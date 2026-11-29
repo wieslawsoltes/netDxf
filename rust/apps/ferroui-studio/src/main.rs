@@ -1,149 +1,146 @@
 #![forbid(unsafe_code)]
 
-//! Native FerroUI desktop host for `netDxf.Shadow` Studio.
+//! Full Native FerroUI CAD Studio Desktop Application (`netDxf.Shadow`).
 //!
-//! Launches a real WinUI-themed FerroUI desktop window wired directly to [`FerroStudioApp`],
-//! allowing interactive sample switching, viewport zoom/fit, undo/redo, and live MCP document
-//! inspection.
+//! Launches a dark WinUI-themed FerroUI CAD Studio with:
+//! - Hardware-accelerated interactive CAD viewport (`CadViewportControl`) supporting vector &
+//!   Skia raster rendering, pan/zoom/marquee/grips/OSNAP/rubber-band drafting/topology overlay
+//! - 8-tab collapsible Ribbon (`Home`, `Insert`, `Annotate`, `View`, `Manage`, `Analyze`, `Modules`, `Agents`)
+//! - Multi-document tab bar & workspace profiles
+//! - All 10 dockable palettes (`Properties`, `Layers`, `Blocks`, `Symbols`, `Explorer`, `Graph`,
+//!   `Health`, `Modules`, `Workspaces`, `Agents/MCP`)
+//! - AutoCAD-style Command Line with autocomplete, history log, and coordinate entry (`@dx,dy`, `@d<a`)
+//! - Layout tabs, drafting aid status bar, and modal dialogs (File Open/Save/Export, Ctrl+K Search, Help)
 //!
-//! Run when `FerroUI` is cloned beside `netDxf`:
+//! Run:
 //! ```text
-//! cargo run --manifest-path rust/apps/ferroui-studio/Cargo.toml
+//! cargo run --manifest-path rust/apps/ferroui-studio/Cargo.toml -- --sample pid
+//! FERROUI_SMOKE_EXIT_MS=1500 cargo run --manifest-path rust/apps/ferroui-studio/Cargo.toml
 //! ```
 
-use std::cell::RefCell;
-use std::rc::Rc;
+mod chrome;
+mod command_bar;
+mod dialogs;
+mod palettes;
+mod state;
+mod viewport_control;
 
-use ferroui_base::layout::{HorizontalAlignment, VerticalAlignment};
+use chrome::{build_document_bar, build_ribbon, build_title_bar};
+use command_bar::{build_command_line, build_layout_bar, build_status_bar};
+use dialogs::build_modal_overlay;
+use ferroui_base::styling::ThemeVariant;
+use ferroui_controls::Control;
 use ferroui_view::prelude::*;
-use netdxf_shadow_mcp::{ShadowMcpContext, ShadowMcpTools};
-use netdxf_shadow_studio_ui::{FerroStudioApp, FerroStudioCommand};
+use netdxf_shadow_studio_ui::PaletteDockSide;
+use palettes::build_palette_sidebar;
+use state::{brush_bg_panel, StudioAppState};
+use std::rc::Rc;
+use viewport_control::CadViewportControl;
 
-fn format_status(app: &FerroStudioApp) -> String {
-    let state = app.view_state();
-    let layers = app.layers().len();
-    let blocks = app.blocks().len();
-    let ctx = ShadowMcpContext::new(app.current_snapshot());
-    let stats = ShadowMcpTools::invoke(&ctx, "shadow.drawing.stats", &serde_json::json!({}))
-        .unwrap_or_default();
-    let entities = stats
-        .get("totalEntities")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    format!(
-        "Doc: {} | Entities: {} (MCP: {}) | Layers: {} | Blocks: {} | Zoom: {:.2}x | Selected: {}",
-        state.document_id,
-        state.entity_count,
-        entities,
-        layers,
-        blocks,
-        state.viewport.zoom,
-        state.selection.len()
-    )
-}
+fn build_studio_shell(state: Rc<StudioAppState>) -> Element {
+    // Mount custom CadViewportControl inside a FerroUI Border host once so it keeps state & focus
+    let vp_ctrl = CadViewportControl::with_state(Rc::clone(&state));
+    *state.viewport_control.borrow_mut() = Some(vp_ctrl.clone());
+    let vp_for_host = vp_ctrl.clone();
+    let viewport_host = border()
+        .background(Some(brush_bg_panel()))
+        .with(move |b| {
+            let as_ctrl: &ferroui_base::Ref<Control> = vp_for_host.upcast_ref();
+            b.set_child(Some(as_ctrl.clone()));
+        });
 
-fn format_layer_summary(app: &FerroStudioApp) -> String {
-    let layers = app.layers();
-    if layers.is_empty() {
-        "Layers: (none)".to_string()
-    } else {
-        format!("Layers: {}", layers.join(", "))
-    }
-}
+    let center_column = grid()
+        .row_definitions("*,Auto,Auto")
+        .child(viewport_host.grid_row(0))
+        .child(border().grid_row(1).child(build_command_line(Rc::clone(&state))))
+        .child(border().grid_row(2).child(build_layout_bar(Rc::clone(&state))));
 
-fn build_studio_view(initial_sample: String) -> Element {
-    let app = Rc::new(RefCell::new(FerroStudioApp::new(&initial_sample)));
-    let status = signal(format_status(&app.borrow()));
-    let layers_text = signal(format_layer_summary(&app.borrow()));
-    let svg_preview = signal({
-        let mut a = app.borrow_mut();
-        format!("SVG payload: {} bytes", a.render_svg("Model").len())
-    });
+    let s_ws = Rc::clone(&state);
+    let left_palette = border().grid_column(0).child(dynamic(move || -> Element {
+        let _ = s_ws.rev.get();
+        let ctrl = s_ws.controller.borrow();
+        if ctrl.palette_open && ctrl.palette_dock == PaletteDockSide::Left {
+            drop(ctrl);
+            build_palette_sidebar(Rc::clone(&s_ws))
+        } else {
+            stack_panel().into()
+        }
+    }));
 
-    let make_sample_btn = |label: &'static str, sample: &'static str| {
-        let app_ref = Rc::clone(&app);
-        let status_sig = status;
-        let layers_sig = layers_text;
-        let svg_sig = svg_preview;
-        button()
-            .name(label)
-            .on_click(move |_| {
-                let mut guard = app_ref.borrow_mut();
-                *guard = FerroStudioApp::new(sample);
-                guard.zoom_to_fit("Model", 0.1);
-                status_sig.set(format_status(&guard));
-                layers_sig.set(format_layer_summary(&guard));
-                svg_sig.set(format!("SVG payload: {} bytes", guard.render_svg("Model").len()));
-            })
-            .child(text_block().text(label))
-    };
+    let s_ws_r = Rc::clone(&state);
+    let right_palette = border().grid_column(2).child(dynamic(move || -> Element {
+        let _ = s_ws_r.rev.get();
+        let ctrl = s_ws_r.controller.borrow();
+        if ctrl.palette_open && ctrl.palette_dock == PaletteDockSide::Right {
+            drop(ctrl);
+            build_palette_sidebar(Rc::clone(&s_ws_r))
+        } else {
+            stack_panel().into()
+        }
+    }));
 
-    let make_cmd_btn = |label: &'static str, cmd: FerroStudioCommand| {
-        let app_ref = Rc::clone(&app);
-        let status_sig = status;
-        let svg_sig = svg_preview;
-        button()
-            .name(label)
-            .on_click(move |_| {
-                let mut guard = app_ref.borrow_mut();
-                let _ = guard.dispatch(cmd.clone());
-                status_sig.set(format_status(&guard));
-                svg_sig.set(format!("SVG payload: {} bytes", guard.render_svg("Model").len()));
-            })
-            .child(text_block().text(label))
-    };
+    let workspace_body = grid()
+        .column_definitions("Auto,*,Auto")
+        .child(left_palette)
+        .child(center_column.grid_column(1))
+        .child(right_palette);
 
-    stack_panel()
-        .horizontal_alignment(HorizontalAlignment::Stretch)
-        .vertical_alignment(VerticalAlignment::Top)
-        .spacing(12.0)
-        .child(
-            text_block()
-                .text("netDxf.Shadow — FerroUI Studio")
-                .font_size(24.0),
-        )
-        .child(text_block().text(move || status.get()).font_size(14.0))
-        .child(text_block().text(move || layers_text.get()).font_size(13.0))
-        .child(text_block().text(move || svg_preview.get()).font_size(12.0))
-        .child(
-            stack_panel()
-                .spacing(8.0)
-                .child(make_sample_btn("Sample: Line", "line"))
-                .child(make_sample_btn("Sample: Blocks", "blocks"))
-                .child(make_sample_btn("Sample: P&ID", "pid"))
-                .child(make_sample_btn("Sample: Electrical", "electrical"))
-                .child(make_sample_btn("Sample: Piping", "piping")),
-        )
-        .child(
-            stack_panel()
-                .spacing(8.0)
-                .child(make_cmd_btn("Zoom In", FerroStudioCommand::ZoomBy { factor: 1.25 }))
-                .child(make_cmd_btn("Zoom Out", FerroStudioCommand::ZoomBy { factor: 0.8 }))
-                .child(make_cmd_btn(
-                    "Zoom Fit",
-                    FerroStudioCommand::ZoomToFit {
-                        layout: "Model".to_string(),
-                        margin_ratio: 0.1,
-                    },
-                ))
-                .child(make_cmd_btn("Undo", FerroStudioCommand::Undo))
-                .child(make_cmd_btn("Redo", FerroStudioCommand::Redo)),
-        )
+    let main_layout = grid()
+        .row_definitions("Auto,Auto,Auto,*,Auto")
+        .child(border().grid_row(0).child(build_title_bar(Rc::clone(&state))))
+        .child(border().grid_row(1).child(build_ribbon(Rc::clone(&state))))
+        .child(border().grid_row(2).child(build_document_bar(Rc::clone(&state))))
+        .child(workspace_body.grid_row(3))
+        .child(border().grid_row(4).child(build_status_bar(Rc::clone(&state))));
+
+    // Layer modal overlays on top of the main CAD workspace
+    grid()
+        .child(main_layout)
+        .child(build_modal_overlay(state))
         .into()
 }
 
 fn main() {
-    let initial_sample = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "pid".to_string());
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut initial_sample = "pid".to_string();
+    let mut initial_file: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sample" if i + 1 < args.len() => {
+                initial_sample = args[i + 1].clone();
+                i += 2;
+            }
+            "--file" if i + 1 < args.len() => {
+                initial_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if !other.starts_with('-') => {
+                if other.ends_with(".dxf") || other.ends_with(".dwg") {
+                    initial_file = Some(other.to_string());
+                } else {
+                    initial_sample = other.to_string();
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let sample_clone = initial_sample.clone();
+    let file_clone = initial_file.clone();
+
     launch_themed(
         || ferroui_themes_winui::WinUITheme::new().as_style(),
         move || {
+            let state = StudioAppState::new(&sample_clone, file_clone.as_deref());
             window()
-                .title("netDxf.Shadow Studio (FerroUI)")
-                .width(960.0)
-                .height(640.0)
-                .child(build_studio_view(initial_sample.clone()))
+                .title("netDxf · Shadow CAD Studio (FerroUI)")
+                .width(1400.0)
+                .height(880.0)
+                .requested_theme_variant(Some(ThemeVariant::dark()))
+                .child(build_studio_shell(state))
                 .into()
         },
         |_| {},

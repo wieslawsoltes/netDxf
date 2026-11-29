@@ -21,10 +21,11 @@ impl StudioSamples {
 
     pub fn create(name: &str) -> DxfDocument {
         match name.trim().to_ascii_lowercase().as_str() {
-            "architectural-plan" => Self::create_architectural_plan(),
-            "mechanical-part" => Self::create_mechanical_part(),
-            "electrical-schematic" => Self::create_electrical_schematic(),
-            "typography-and-linetypes" => Self::create_typography_sample(),
+            "empty" | "blank" => DxfDocument::new(),
+            "architectural-plan" | "architectural" => Self::create_architectural_plan(),
+            "mechanical-part" | "mechanical" | "blocks" => Self::create_mechanical_part(),
+            "electrical-schematic" | "electrical" => Self::create_electrical_schematic(),
+            "typography-and-linetypes" | "typography" | "hatch" => Self::create_typography_sample(),
             _ => ProcessDiagramFactory::create_basic_diagram(),
         }
     }
