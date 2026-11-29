@@ -204,8 +204,8 @@ impl SkiaRenderBackend {
         frame: &RenderFrame,
     ) -> Option<Vec<u8>> {
         use skia_safe::{
-            surfaces, AlphaType, Color, ColorType, Data, Font, ImageInfo, Paint, PaintStyle, Path,
-            PathEffect, PathFillType, Rect,
+            surfaces, AlphaType, Color, ColorType, Data, Font, ImageInfo, Paint, PaintStyle,
+            PathBuilder, PathEffect, PathFillType, Rect,
         };
         let w = (frame.viewport.width.max(1.0) as i32).min(4096);
         let h = (frame.viewport.height.max(1.0) as i32).min(4096);
@@ -251,14 +251,14 @@ impl SkiaRenderBackend {
                 fill_paint.set_anti_alias(true);
                 fill_paint.set_style(PaintStyle::Fill);
                 fill_paint.set_color(Color::new(region.argb.unwrap_or(item.paint.argb)));
-                let mut path = Path::new();
-                path.set_fill_type(match region.fill_rule {
+                let mut builder = PathBuilder::new_with_fill_type(match region.fill_rule {
                     CadFillRule::EvenOdd => PathFillType::EvenOdd,
                     CadFillRule::NonZero => PathFillType::Winding,
                 });
                 for c in &region.contours {
-                    add_skia_contour(&mut path, c, frame);
+                    add_skia_contour(&mut builder, c, frame);
                 }
+                let path = builder.detach();
                 canvas.draw_path(&path, &fill_paint);
             }
 
@@ -285,8 +285,9 @@ impl SkiaRenderBackend {
                 if c.points.len() < 2 {
                     continue;
                 }
-                let mut path = Path::new();
-                add_skia_contour(&mut path, c, frame);
+                let mut builder = PathBuilder::new();
+                add_skia_contour(&mut builder, c, frame);
+                let path = builder.detach();
                 canvas.draw_path(&path, &stroke_paint);
             }
 
@@ -299,8 +300,9 @@ impl SkiaRenderBackend {
                     if c.points.len() < 2 {
                         continue;
                     }
-                    let mut path = Path::new();
-                    add_skia_contour(&mut path, c, frame);
+                    let mut builder = PathBuilder::new();
+                    add_skia_contour(&mut builder, c, frame);
+                    let path = builder.detach();
                     canvas.draw_path(&path, &gp);
                 }
             }
@@ -378,7 +380,7 @@ impl SkiaRenderBackend {
 }
 
 #[cfg(feature = "skia-native")]
-fn add_skia_contour(path: &mut skia_safe::Path, c: &RenderContour, frame: &RenderFrame) {
+fn add_skia_contour(path: &mut skia_safe::PathBuilder, c: &RenderContour, frame: &RenderFrame) {
     if c.points.len() < 2 {
         return;
     }

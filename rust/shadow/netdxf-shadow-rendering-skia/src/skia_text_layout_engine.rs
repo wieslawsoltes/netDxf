@@ -116,17 +116,56 @@ impl ITextLayoutEngine for SkiaTextLayoutEngine {
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let width_scale = if style.bold { 0.64 } else { 0.58 };
-        let metrics = TextRunMetrics {
-            width: text.chars().count() as f64 * style.height * width_scale,
-            ascent: style.height * 0.82,
-            descent: style.height * 0.18,
-        };
+        let metrics = measure_run_impl(text, style);
         if let Ok(mut guard) = self.cache.write() {
             if guard.len() < 16_384 {
                 guard.insert(key, metrics);
             }
         }
         metrics
+    }
+}
+
+#[cfg(feature = "skia-native")]
+fn measure_run_impl(text: &str, style: &RichTextStyle) -> TextRunMetrics {
+    use skia_safe::font_style::{Slant, Weight, Width};
+    use skia_safe::{Font, FontMgr, FontStyle};
+
+    let weight = if style.bold {
+        Weight::BOLD
+    } else {
+        Weight::NORMAL
+    };
+    let slant = if style.italic {
+        Slant::Italic
+    } else {
+        Slant::Upright
+    };
+    let font_style = FontStyle::new(weight, Width::NORMAL, slant);
+    let mgr = FontMgr::default();
+    let size = style.height.max(1.0) as f32;
+    let font = if let Some(tf) = mgr.match_family_style(&style.font, font_style) {
+        Font::from_typeface(tf, size)
+    } else {
+        let mut fallback = Font::default();
+        fallback.set_size(size);
+        fallback
+    };
+    let (advance, _bounds) = font.measure_str(text, None);
+    let (_spacing, fm) = font.metrics();
+    TextRunMetrics {
+        width: advance as f64,
+        ascent: (-fm.ascent).max(0.0) as f64,
+        descent: fm.descent.max(0.0) as f64,
+    }
+}
+
+#[cfg(not(feature = "skia-native"))]
+fn measure_run_impl(text: &str, style: &RichTextStyle) -> TextRunMetrics {
+    let width_scale = if style.bold { 0.64 } else { 0.58 };
+    TextRunMetrics {
+        width: text.chars().count() as f64 * style.height * width_scale,
+        ascent: style.height * 0.82,
+        descent: style.height * 0.18,
     }
 }
