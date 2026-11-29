@@ -16,6 +16,7 @@ pub struct Polyline3D {
     pub is_closed: bool,
     pub smooth_type: PolylineSmoothType,
     pub linetype_generation: bool,
+    pub end_sequence_handle: Option<String>,
 }
 
 impl Polyline3D {
@@ -30,6 +31,7 @@ impl Polyline3D {
             is_closed,
             smooth_type: PolylineSmoothType::NoSmooth,
             linetype_generation: false,
+            end_sequence_handle: None,
         }
     }
 
@@ -66,7 +68,7 @@ impl Polyline3D {
 
     #[inline]
     pub fn end_sequence_record(&self) -> Option<&str> {
-        None
+        self.end_sequence_handle.as_deref()
     }
 
     #[inline]

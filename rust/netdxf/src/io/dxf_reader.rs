@@ -2000,6 +2000,7 @@ impl DxfReader {
                     start_width: sw,
                     end_width: ew,
                     bulge,
+                    identifier: 0,
                 });
             }
         }

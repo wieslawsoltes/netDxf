@@ -672,6 +672,7 @@ impl Polyline {
                 bulge: v.z,
                 start_width: 0.0,
                 end_width: 0.0,
+                identifier: 0,
             });
         }
         EntityObject::Polyline2D(Box::new(poly))

@@ -421,10 +421,37 @@ impl DraftingPlanner {
 
     pub fn plan_in_block(
         snapshot: &ShadowSnapshot,
-        _block_name: &str,
+        block_name: &str,
         command: &DraftingCommand,
     ) -> DraftingPlan {
-        Self::plan(snapshot, command)
+        let mut plan = Self::plan(snapshot, command);
+        if let Some(block_id) = DraftingBlocks::definition(snapshot, block_name) {
+            if let Some(block_obj) = snapshot.objects.get(&block_id) {
+                let created_ids = plan.created();
+                if !created_ids.is_empty() {
+                    let mut updated = (**block_obj).clone();
+                    let mut existing_refs: Vec<ShadowValue> = snapshot
+                        .read(block_id.clone())
+                        .field("Entities")
+                        .items()
+                        .into_iter()
+                        .map(|r| r.value)
+                        .collect();
+                    for cid in created_ids {
+                        existing_refs.push(ShadowValue::reference(cid));
+                    }
+                    updated
+                        .properties
+                        .insert("Entities".into(), ShadowValue::sequence(existing_refs));
+                    plan.patch.changes.push(ShadowObjectChange {
+                        id: block_id,
+                        before: Some((**block_obj).clone()),
+                        after: Some(updated),
+                    });
+                }
+            }
+        }
+        plan
     }
 
     pub fn create_block(snapshot: &ShadowSnapshot, request: &BlockCreation) -> DraftingPlan {
@@ -465,10 +492,34 @@ impl DraftingPlanner {
 
     pub fn create_block_in_definition(
         snapshot: &ShadowSnapshot,
-        _owner_block: &str,
+        owner_block: &str,
         request: &BlockCreation,
     ) -> DraftingPlan {
-        Self::create_block(snapshot, request)
+        let mut plan = Self::create_block(snapshot, request);
+        if let Some(owner_id) = DraftingBlocks::definition(snapshot, owner_block) {
+            if let Some(owner_obj) = snapshot.objects.get(&owner_id) {
+                let mut updated = (**owner_obj).clone();
+                let mut refs: Vec<ShadowValue> = snapshot
+                    .read(owner_id.clone())
+                    .field("Entities")
+                    .items()
+                    .into_iter()
+                    .map(|r| r.value)
+                    .collect();
+                for created in plan.created() {
+                    refs.push(ShadowValue::reference(created));
+                }
+                updated
+                    .properties
+                    .insert("Entities".into(), ShadowValue::sequence(refs));
+                plan.patch.changes.push(ShadowObjectChange {
+                    id: owner_id,
+                    before: Some((**owner_obj).clone()),
+                    after: Some(updated),
+                });
+            }
+        }
+        plan
     }
 
     pub fn plan_block_definition(

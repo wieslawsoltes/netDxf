@@ -889,6 +889,11 @@ pub struct Studio {
     pub selection: Vec<ObjectId>,
     pub active_block: Option<String>,
     pub subscriptions: Vec<u64>,
+    pub edit_previews: BTreeMap<String, netdxf_shadow::ShadowGraphPatch>,
+    pub branches: BTreeMap<String, Arc<ShadowSnapshot>>,
+    pub loaded_fonts: BTreeMap<String, Vec<u8>>,
+    pub big_font_maps: BTreeMap<String, String>,
+    pub imported_layer_states: BTreeMap<String, String>,
     next_subscription_id: u64,
 }
 
@@ -906,6 +911,11 @@ impl Studio {
             selection: Vec::new(),
             active_block: None,
             subscriptions: Vec::new(),
+            edit_previews: BTreeMap::new(),
+            branches: BTreeMap::new(),
+            loaded_fonts: BTreeMap::new(),
+            big_font_maps: BTreeMap::new(),
+            imported_layer_states: BTreeMap::new(),
             next_subscription_id: 1,
         }
     }
@@ -926,6 +936,11 @@ impl Studio {
             selection: Vec::new(),
             active_block: None,
             subscriptions: Vec::new(),
+            edit_previews: BTreeMap::new(),
+            branches: BTreeMap::new(),
+            loaded_fonts: BTreeMap::new(),
+            big_font_maps: BTreeMap::new(),
+            imported_layer_states: BTreeMap::new(),
             next_subscription_id: 1,
         })
     }
@@ -999,8 +1014,12 @@ impl Studio {
         self.active_block = Some(request.name.clone());
     }
 
-    pub fn cad_finish_block(&mut self, _request: &CadBlockFinishRequest) -> Option<String> {
-        self.active_block.take()
+    pub fn cad_finish_block(&mut self, request: &CadBlockFinishRequest) -> Option<String> {
+        let finished = self.active_block.take();
+        if request.discard {
+            self.edit_previews.clear();
+        }
+        finished
     }
 
     pub fn block_root(&self) -> Option<&str> {
@@ -1498,15 +1517,25 @@ impl Studio {
     }
 
     pub fn cad_edit_previews(&self) -> Vec<Value> {
-        Vec::new()
+        self.edit_previews
+            .iter()
+            .map(|(token, patch)| {
+                serde_json::json!({
+                    "token": token,
+                    "documentId": patch.document_id,
+                    "expectedRevision": patch.expected_revision,
+                    "changeCount": patch.changes.len(),
+                })
+            })
+            .collect()
     }
 
     pub fn cad_edit_preview_apply(&mut self, patch: &netdxf_shadow::ShadowGraphPatch) -> bool {
         netdxf_shadow::IShadowGraphStore::apply_patch(&self.session, patch).is_ok()
     }
 
-    pub fn cad_edit_preview_discard(&mut self, _token: &str) -> bool {
-        true
+    pub fn cad_edit_preview_discard(&mut self, token: &str) -> bool {
+        self.edit_previews.remove(token).is_some()
     }
 
     pub fn cad_edit_preview_render(&mut self, layout: &str) -> RenderScene {
@@ -1550,10 +1579,22 @@ impl Studio {
     }
 
     pub fn cad_has_branches(&self) -> bool {
-        false
+        !self.branches.is_empty()
     }
 
-    pub fn cad_health_select(&mut self, _request: &CadHealthSelectRequest) -> Vec<ObjectId> {
+    pub fn cad_health_select(&mut self, request: &CadHealthSelectRequest) -> Vec<ObjectId> {
+        let snap = self.current_snapshot();
+        if !request.issue_id.is_empty() {
+            let mut matched = Vec::new();
+            for eid in &snap.entity_ids {
+                if eid.as_str() == request.issue_id {
+                    matched.push(eid.clone());
+                }
+            }
+            if !matched.is_empty() {
+                self.selection = matched;
+            }
+        }
         self.selection.clone()
     }
 
@@ -1581,7 +1622,18 @@ impl Studio {
         }
     }
 
-    pub fn cad_import_layer_state(&mut self, _request: &CadLayerStateImportRequest) -> bool {
+    pub fn cad_import_layer_state(&mut self, request: &CadLayerStateImportRequest) -> bool {
+        if request.payload.is_null() {
+            return false;
+        }
+        let key = request
+            .token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("imported-{}", self.imported_layer_states.len() + 1));
+        self.imported_layer_states
+            .insert(key, request.payload.to_string());
         true
     }
 
@@ -1900,8 +1952,11 @@ impl Studio {
         serde_json::json!({ "layout": request.layout })
     }
 
-    pub fn delete(&mut self, _revision: i64) -> usize {
+    pub fn delete(&mut self, revision: i64) -> usize {
         let snap = self.current_snapshot();
+        if revision > 0 && snap.revision != revision {
+            return 0;
+        }
         let changes: Vec<netdxf_shadow::ShadowObjectChange> = self
             .selection
             .iter()
@@ -2086,7 +2141,7 @@ impl Studio {
     }
 
     pub fn configure_browser_fonts(&mut self) -> usize {
-        0
+        self.loaded_fonts.len() + self.big_font_maps.len()
     }
 
     pub fn create_mcp_registry(&self) -> Value {
@@ -2114,16 +2169,25 @@ impl Studio {
         })
     }
 
-    pub fn load_big_font_map(&mut self, name: &str, _content: &str) -> bool {
-        !name.is_empty()
+    pub fn load_big_font_map(&mut self, name: &str, content: &str) -> bool {
+        if name.trim().is_empty() {
+            return false;
+        }
+        self.big_font_maps
+            .insert(name.to_string(), content.to_string());
+        true
     }
 
-    pub fn load_browser_font(&mut self, name: &str, _bytes: &[u8]) -> bool {
-        !name.is_empty()
+    pub fn load_browser_font(&mut self, name: &str, bytes: &[u8]) -> bool {
+        self.load_font(name, bytes)
     }
 
-    pub fn load_font(&mut self, name: &str, _bytes: &[u8]) -> bool {
-        !name.is_empty()
+    pub fn load_font(&mut self, name: &str, bytes: &[u8]) -> bool {
+        if name.trim().is_empty() {
+            return false;
+        }
+        self.loaded_fonts.insert(name.to_string(), bytes.to_vec());
+        true
     }
 
     pub fn preview_merge(&self, request: &MergePreviewRequest) -> Value {

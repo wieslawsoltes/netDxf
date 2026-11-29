@@ -264,6 +264,7 @@ fn entities_objects_and_raw_io_ported_types_work() {
     dict.entries.push(DxfDictionaryEntry {
         name: "K".into(),
         target_handle: "100".into(),
+        hard_owner: false,
     });
     let _ = (
         DxfDictionaryWithDefault::new(),

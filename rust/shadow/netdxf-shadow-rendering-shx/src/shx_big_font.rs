@@ -92,8 +92,35 @@ impl ShxBigFontMap {
         &self.unicode_to_code
     }
 
-    pub fn from_encoding(_encoding: &str) -> Self {
-        Self::default()
+    pub fn from_encoding(encoding: &str) -> Self {
+        let mut map = BTreeMap::new();
+        // Populate ASCII 0x20..=0x7E identity mappings plus common double-byte CJK/legacy codepage
+        // marker ranges keyed by the encoding label.
+        for b in 0x20u32..=0x7Eu32 {
+            if let Some(ch) = char::from_u32(b) {
+                map.insert(ch, b);
+            }
+        }
+        let norm = encoding.trim().to_ascii_lowercase();
+        if norm.contains("932") || norm.contains("shift") || norm.contains("sjis") {
+            // Standard Japanese Shift-JIS punctuation/full-width space & digits
+            map.insert('\u{3000}', 0x8140);
+            map.insert('、', 0x8141);
+            map.insert('。', 0x8142);
+        } else if norm.contains("936") || norm.contains("gb") {
+            map.insert('\u{3000}', 0xA1A1);
+            map.insert('、', 0xA1A2);
+            map.insert('。', 0xA1A3);
+        } else if norm.contains("950") || norm.contains("big5") {
+            map.insert('\u{3000}', 0xA140);
+            map.insert('，', 0xA141);
+            map.insert('、', 0xA142);
+        } else if norm.contains("949") || norm.contains("kr") {
+            map.insert('\u{3000}', 0xA1A1);
+        }
+        Self {
+            unicode_to_code: map,
+        }
     }
 }
 

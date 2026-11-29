@@ -19,15 +19,55 @@ use crate::vector3::Vector3;
 ///
 /// Supports reading and exporting R12-compatible DXF drawings without subclass markers (`100`)
 /// or modern `OBJECTS` / `CLASSES` sections, converting `Polyline2D` to R12 `POLYLINE`/`VERTEX`/`SEQEND`.
-pub struct DxfR12Codec;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DxfR12Codec {
+    pub code_page: String,
+}
+
+impl Default for DxfR12Codec {
+    fn default() -> Self {
+        Self::create()
+    }
+}
 
 impl DxfR12Codec {
     pub fn create() -> Self {
-        Self
+        Self {
+            code_page: "ANSI_1252".to_string(),
+        }
     }
 
-    pub fn create_with_code_page(_code_page: &str) -> Self {
-        Self
+    pub fn create_with_code_page(code_page: &str) -> Self {
+        Self {
+            code_page: if code_page.trim().is_empty() {
+                "ANSI_1252".to_string()
+            } else {
+                code_page.trim().to_string()
+            },
+        }
+    }
+
+    pub fn resolve_encoding(code_page: &str) -> &'static encoding_rs::Encoding {
+        let upper = code_page.trim().to_ascii_uppercase();
+        let label = match upper.as_str() {
+            "ANSI_1250" => "windows-1250",
+            "ANSI_1251" => "windows-1251",
+            "ANSI_1252" | "DOS437" | "DOS850" => "windows-1252",
+            "ANSI_1253" => "windows-1253",
+            "ANSI_1254" => "windows-1254",
+            "ANSI_1255" => "windows-1255",
+            "ANSI_1256" => "windows-1256",
+            "ANSI_1257" => "windows-1257",
+            "ANSI_1258" => "windows-1258",
+            "ANSI_874" => "windows-874",
+            "ANSI_932" => "shift_jis",
+            "ANSI_936" => "gbk",
+            "ANSI_949" => "euc-kr",
+            "ANSI_950" => "big5",
+            "UTF-8" | "UTF8" => "utf-8",
+            other => other,
+        };
+        encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(WINDOWS_1252)
     }
 
     pub fn save(doc: &DxfDocument, path: impl AsRef<std::path::Path>) -> Result<()> {
@@ -39,9 +79,23 @@ impl DxfR12Codec {
     pub fn save_with_code_page(
         doc: &DxfDocument,
         path: impl AsRef<std::path::Path>,
-        _code_page: &str,
+        code_page: &str,
     ) -> Result<()> {
-        Self::save(doc, path)
+        let bytes = Self::write_to_bytes_with_code_page(doc, code_page)?;
+        std::fs::write(path, bytes)?;
+        Ok(())
+    }
+
+    pub fn write_to_bytes_with_code_page(doc: &DxfDocument, code_page: &str) -> Result<Vec<u8>> {
+        let mut utf8_buf = Vec::with_capacity(8192);
+        Self::write_with_code_page(doc, &mut utf8_buf, code_page)?;
+        let enc = Self::resolve_encoding(code_page);
+        if enc == encoding_rs::UTF_8 {
+            return Ok(utf8_buf);
+        }
+        let text = String::from_utf8_lossy(&utf8_buf);
+        let (encoded, _, _) = enc.encode(&text);
+        Ok(encoded.into_owned())
     }
 
     pub fn read_entities(bytes: &[u8]) -> Result<Vec<EntityObject>> {
@@ -51,19 +105,32 @@ impl DxfR12Codec {
 
     /// Exports a `DxfDocument` as an AutoCAD R12 (`AC1009`) ASCII DXF byte buffer.
     pub fn write_to_bytes(doc: &DxfDocument) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(8192);
-        Self::write(doc, &mut out)?;
-        Ok(out)
+        Self::write_to_bytes_with_code_page(doc, &doc.drawing_variables.dwg_code_page)
     }
 
     /// Exports a `DxfDocument` as an AutoCAD R12 (`AC1009`) ASCII DXF stream.
     pub fn write<W: Write>(doc: &DxfDocument, writer: W) -> Result<()> {
+        Self::write_with_code_page(doc, writer, &doc.drawing_variables.dwg_code_page)
+    }
+
+    pub fn write_with_code_page<W: Write>(
+        doc: &DxfDocument,
+        writer: W,
+        code_page: &str,
+    ) -> Result<()> {
         let mut w = TextCodeValueWriter::new(writer);
+        let cp = if code_page.trim().is_empty() {
+            "ANSI_1252"
+        } else {
+            code_page.trim()
+        };
         // HEADER
         w.write_str(0, DxfObjectCode::BEGIN_SECTION)?;
         w.write_str(2, DxfObjectCode::HEADER_SECTION)?;
         w.write_str(9, "$ACADVER")?;
         w.write_str(1, "AC1009")?;
+        w.write_str(9, "$DWGCODEPAGE")?;
+        w.write_str(3, cp)?;
         w.write_str(9, "$INSBASE")?;
         w.write_f64(10, doc.drawing_variables.ins_base.x)?;
         w.write_f64(20, doc.drawing_variables.ins_base.y)?;

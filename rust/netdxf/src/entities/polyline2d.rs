@@ -64,6 +64,7 @@ pub struct Polyline2D {
     pub linetype_generation: bool,
     pub legacy_default_start_width: f64,
     pub legacy_default_end_width: f64,
+    pub end_sequence_handle: Option<String>,
 }
 
 impl Polyline2D {
@@ -79,6 +80,7 @@ impl Polyline2D {
             linetype_generation: false,
             legacy_default_start_width: 0.0,
             legacy_default_end_width: 0.0,
+            end_sequence_handle: None,
         }
     }
 
@@ -159,7 +161,7 @@ impl Polyline2D {
 
     #[inline]
     pub fn end_sequence_record(&self) -> Option<&str> {
-        None
+        self.end_sequence_handle.as_deref()
     }
 
     /// Computes a polygonal approximation of the 2D polyline in OCS, tessellating bulge arcs

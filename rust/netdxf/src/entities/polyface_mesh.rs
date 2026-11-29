@@ -38,6 +38,7 @@ pub struct PolyfaceMesh {
     pub common: EntityCommon,
     pub vertexes: Vec<Vector3>,
     pub faces: Vec<PolyfaceMeshFace>,
+    pub end_sequence_handle: Option<String>,
 }
 
 impl PolyfaceMesh {
@@ -46,6 +47,7 @@ impl PolyfaceMesh {
             common: EntityCommon::new(EntityType::PolyfaceMesh, DxfObjectCode::POLYLINE),
             vertexes,
             faces,
+            end_sequence_handle: None,
         }
     }
 
@@ -76,7 +78,7 @@ impl PolyfaceMesh {
 
     #[inline]
     pub fn end_sequence_record(&self) -> Option<&str> {
-        None
+        self.end_sequence_handle.as_deref()
     }
 
     pub fn set_vertex(&mut self, index: usize, point: Vector3) -> bool {

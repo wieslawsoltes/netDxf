@@ -606,33 +606,71 @@ impl DxfRawDocument {
         if !record.name.eq_ignore_ascii_case("3DFACE") {
             return None;
         }
-        Some(crate::io::DxfRawQuadGeometry::default())
+        Some(Self::read_quad_tags(record))
     }
 
     pub fn read_solid_geometry(record: &DxfRawRecord) -> Option<crate::io::DxfRawQuadGeometry> {
         if !record.name.eq_ignore_ascii_case("SOLID") {
             return None;
         }
-        Some(crate::io::DxfRawQuadGeometry::default())
+        Some(Self::read_quad_tags(record))
     }
 
     pub fn read_trace_geometry(record: &DxfRawRecord) -> Option<crate::io::DxfRawQuadGeometry> {
         if !record.name.eq_ignore_ascii_case("TRACE") {
             return None;
         }
-        Some(crate::io::DxfRawQuadGeometry::default())
+        Some(Self::read_quad_tags(record))
+    }
+
+    fn read_quad_tags(record: &DxfRawRecord) -> crate::io::DxfRawQuadGeometry {
+        let mut g = crate::io::DxfRawQuadGeometry {
+            extrusion: crate::Vector3::UNIT_Z,
+            ..Default::default()
+        };
+        for t in &record.tags {
+            match t.code {
+                10 => g.first_vertex.x = t.value.as_f64(),
+                20 => g.first_vertex.y = t.value.as_f64(),
+                30 => g.first_vertex.z = t.value.as_f64(),
+                11 => g.second_vertex.x = t.value.as_f64(),
+                21 => g.second_vertex.y = t.value.as_f64(),
+                31 => g.second_vertex.z = t.value.as_f64(),
+                12 => g.third_vertex.x = t.value.as_f64(),
+                22 => g.third_vertex.y = t.value.as_f64(),
+                32 => g.third_vertex.z = t.value.as_f64(),
+                13 => g.fourth_vertex.x = t.value.as_f64(),
+                23 => g.fourth_vertex.y = t.value.as_f64(),
+                33 => g.fourth_vertex.z = t.value.as_f64(),
+                39 => g.thickness = t.value.as_f64(),
+                210 => g.extrusion.x = t.value.as_f64(),
+                220 => g.extrusion.y = t.value.as_f64(),
+                230 => g.extrusion.z = t.value.as_f64(),
+                _ => {}
+            }
+        }
+        g
+    }
+
+    fn upsert_f64_tag(tags: &mut Vec<DxfTag>, code: i16, val: f64) {
+        if let Some(t) = tags.iter_mut().find(|t| t.code == code) {
+            t.value = CodeValue::Double(val);
+        } else {
+            tags.push(DxfTag::new(code, CodeValue::Double(val)));
+        }
+    }
+
+    fn apply_extrusion_tags(tags: &mut Vec<DxfTag>, extrusion: crate::Vector3) {
+        Self::upsert_f64_tag(tags, 210, extrusion.x);
+        Self::upsert_f64_tag(tags, 220, extrusion.y);
+        Self::upsert_f64_tag(tags, 230, extrusion.z);
     }
 
     pub fn with_point_position(&self, record: &DxfRawRecord, pos: crate::Vector3) -> Self {
         let mut tags = record.tags.clone();
-        for t in &mut tags {
-            match t.code {
-                10 => t.value = CodeValue::Double(pos.x),
-                20 => t.value = CodeValue::Double(pos.y),
-                30 => t.value = CodeValue::Double(pos.z),
-                _ => {}
-            }
-        }
+        Self::upsert_f64_tag(&mut tags, 10, pos.x);
+        Self::upsert_f64_tag(&mut tags, 20, pos.y);
+        Self::upsert_f64_tag(&mut tags, 30, pos.z);
         self.with_record(record, tags)
     }
 
@@ -643,31 +681,21 @@ impl DxfRawDocument {
         end: crate::Vector3,
     ) -> Self {
         let mut tags = record.tags.clone();
-        for t in &mut tags {
-            match t.code {
-                10 => t.value = CodeValue::Double(start.x),
-                20 => t.value = CodeValue::Double(start.y),
-                30 => t.value = CodeValue::Double(start.z),
-                11 => t.value = CodeValue::Double(end.x),
-                21 => t.value = CodeValue::Double(end.y),
-                31 => t.value = CodeValue::Double(end.z),
-                _ => {}
-            }
-        }
+        Self::upsert_f64_tag(&mut tags, 10, start.x);
+        Self::upsert_f64_tag(&mut tags, 20, start.y);
+        Self::upsert_f64_tag(&mut tags, 30, start.z);
+        Self::upsert_f64_tag(&mut tags, 11, end.x);
+        Self::upsert_f64_tag(&mut tags, 21, end.y);
+        Self::upsert_f64_tag(&mut tags, 31, end.z);
         self.with_record(record, tags)
     }
 
     pub fn with_circle_geometry(&self, record: &DxfRawRecord, center: crate::Vector3, radius: f64) -> Self {
         let mut tags = record.tags.clone();
-        for t in &mut tags {
-            match t.code {
-                10 => t.value = CodeValue::Double(center.x),
-                20 => t.value = CodeValue::Double(center.y),
-                30 => t.value = CodeValue::Double(center.z),
-                40 => t.value = CodeValue::Double(radius),
-                _ => {}
-            }
-        }
+        Self::upsert_f64_tag(&mut tags, 10, center.x);
+        Self::upsert_f64_tag(&mut tags, 20, center.y);
+        Self::upsert_f64_tag(&mut tags, 30, center.z);
+        Self::upsert_f64_tag(&mut tags, 40, radius);
         self.with_record(record, tags)
     }
 
@@ -676,9 +704,15 @@ impl DxfRawDocument {
         record: &DxfRawRecord,
         center: crate::Vector3,
         radius: f64,
-        _extrusion: crate::Vector3,
+        extrusion: crate::Vector3,
     ) -> Self {
-        self.with_circle_geometry(record, center, radius)
+        let mut tags = record.tags.clone();
+        Self::upsert_f64_tag(&mut tags, 10, center.x);
+        Self::upsert_f64_tag(&mut tags, 20, center.y);
+        Self::upsert_f64_tag(&mut tags, 30, center.z);
+        Self::upsert_f64_tag(&mut tags, 40, radius);
+        Self::apply_extrusion_tags(&mut tags, extrusion);
+        self.with_record(record, tags)
     }
 
     pub fn with_arc_geometry(
@@ -690,17 +724,12 @@ impl DxfRawDocument {
         end_angle: f64,
     ) -> Self {
         let mut tags = record.tags.clone();
-        for t in &mut tags {
-            match t.code {
-                10 => t.value = CodeValue::Double(center.x),
-                20 => t.value = CodeValue::Double(center.y),
-                30 => t.value = CodeValue::Double(center.z),
-                40 => t.value = CodeValue::Double(radius),
-                50 => t.value = CodeValue::Double(start_angle),
-                51 => t.value = CodeValue::Double(end_angle),
-                _ => {}
-            }
-        }
+        Self::upsert_f64_tag(&mut tags, 10, center.x);
+        Self::upsert_f64_tag(&mut tags, 20, center.y);
+        Self::upsert_f64_tag(&mut tags, 30, center.z);
+        Self::upsert_f64_tag(&mut tags, 40, radius);
+        Self::upsert_f64_tag(&mut tags, 50, start_angle);
+        Self::upsert_f64_tag(&mut tags, 51, end_angle);
         self.with_record(record, tags)
     }
 
@@ -711,9 +740,17 @@ impl DxfRawDocument {
         radius: f64,
         start_angle: f64,
         end_angle: f64,
-        _extrusion: crate::Vector3,
+        extrusion: crate::Vector3,
     ) -> Self {
-        self.with_arc_geometry(record, center, radius, start_angle, end_angle)
+        let mut tags = record.tags.clone();
+        Self::upsert_f64_tag(&mut tags, 10, center.x);
+        Self::upsert_f64_tag(&mut tags, 20, center.y);
+        Self::upsert_f64_tag(&mut tags, 30, center.z);
+        Self::upsert_f64_tag(&mut tags, 40, radius);
+        Self::upsert_f64_tag(&mut tags, 50, start_angle);
+        Self::upsert_f64_tag(&mut tags, 51, end_angle);
+        Self::apply_extrusion_tags(&mut tags, extrusion);
+        self.with_record(record, tags)
     }
 
     pub fn with_ellipse_geometry(
@@ -724,18 +761,13 @@ impl DxfRawDocument {
         ratio: f64,
     ) -> Self {
         let mut tags = record.tags.clone();
-        for t in &mut tags {
-            match t.code {
-                10 => t.value = CodeValue::Double(center.x),
-                20 => t.value = CodeValue::Double(center.y),
-                30 => t.value = CodeValue::Double(center.z),
-                11 => t.value = CodeValue::Double(major_axis.x),
-                21 => t.value = CodeValue::Double(major_axis.y),
-                31 => t.value = CodeValue::Double(major_axis.z),
-                40 => t.value = CodeValue::Double(ratio),
-                _ => {}
-            }
-        }
+        Self::upsert_f64_tag(&mut tags, 10, center.x);
+        Self::upsert_f64_tag(&mut tags, 20, center.y);
+        Self::upsert_f64_tag(&mut tags, 30, center.z);
+        Self::upsert_f64_tag(&mut tags, 11, major_axis.x);
+        Self::upsert_f64_tag(&mut tags, 21, major_axis.y);
+        Self::upsert_f64_tag(&mut tags, 31, major_axis.z);
+        Self::upsert_f64_tag(&mut tags, 40, ratio);
         self.with_record(record, tags)
     }
 
@@ -745,9 +777,18 @@ impl DxfRawDocument {
         center: crate::Vector3,
         major_axis: crate::Vector3,
         ratio: f64,
-        _extrusion: crate::Vector3,
+        extrusion: crate::Vector3,
     ) -> Self {
-        self.with_ellipse_geometry(record, center, major_axis, ratio)
+        let mut tags = record.tags.clone();
+        Self::upsert_f64_tag(&mut tags, 10, center.x);
+        Self::upsert_f64_tag(&mut tags, 20, center.y);
+        Self::upsert_f64_tag(&mut tags, 30, center.z);
+        Self::upsert_f64_tag(&mut tags, 11, major_axis.x);
+        Self::upsert_f64_tag(&mut tags, 21, major_axis.y);
+        Self::upsert_f64_tag(&mut tags, 31, major_axis.z);
+        Self::upsert_f64_tag(&mut tags, 40, ratio);
+        Self::apply_extrusion_tags(&mut tags, extrusion);
+        self.with_record(record, tags)
     }
 
     pub fn with_ray_geometry(&self, record: &DxfRawRecord, start: crate::Vector3, dir: crate::Vector3) -> Self {
@@ -758,15 +799,40 @@ impl DxfRawDocument {
         self.with_line_endpoints(record, start, dir)
     }
 
-    pub fn with_face3d_geometry(&self, _record: &DxfRawRecord, _geom: &crate::io::DxfRawQuadGeometry) -> Self {
-        self.clone()
+    fn with_quad_geometry(&self, record: &DxfRawRecord, geom: &crate::io::DxfRawQuadGeometry, include_plane: bool) -> Self {
+        let mut tags = record.tags.clone();
+        Self::upsert_f64_tag(&mut tags, 10, geom.first_vertex.x);
+        Self::upsert_f64_tag(&mut tags, 20, geom.first_vertex.y);
+        Self::upsert_f64_tag(&mut tags, 30, geom.first_vertex.z);
+        Self::upsert_f64_tag(&mut tags, 11, geom.second_vertex.x);
+        Self::upsert_f64_tag(&mut tags, 21, geom.second_vertex.y);
+        Self::upsert_f64_tag(&mut tags, 31, geom.second_vertex.z);
+        Self::upsert_f64_tag(&mut tags, 12, geom.third_vertex.x);
+        Self::upsert_f64_tag(&mut tags, 22, geom.third_vertex.y);
+        Self::upsert_f64_tag(&mut tags, 32, geom.third_vertex.z);
+        Self::upsert_f64_tag(&mut tags, 13, geom.fourth_vertex.x);
+        Self::upsert_f64_tag(&mut tags, 23, geom.fourth_vertex.y);
+        Self::upsert_f64_tag(&mut tags, 33, geom.fourth_vertex.z);
+        if include_plane {
+            if geom.thickness != 0.0 {
+                Self::upsert_f64_tag(&mut tags, 39, geom.thickness);
+            }
+            if geom.extrusion != crate::Vector3::ZERO {
+                Self::apply_extrusion_tags(&mut tags, geom.extrusion);
+            }
+        }
+        self.with_record(record, tags)
     }
 
-    pub fn with_solid_geometry(&self, _record: &DxfRawRecord, _geom: &crate::io::DxfRawQuadGeometry) -> Self {
-        self.clone()
+    pub fn with_face3d_geometry(&self, record: &DxfRawRecord, geom: &crate::io::DxfRawQuadGeometry) -> Self {
+        self.with_quad_geometry(record, geom, false)
     }
 
-    pub fn with_trace_geometry(&self, _record: &DxfRawRecord, _geom: &crate::io::DxfRawQuadGeometry) -> Self {
-        self.clone()
+    pub fn with_solid_geometry(&self, record: &DxfRawRecord, geom: &crate::io::DxfRawQuadGeometry) -> Self {
+        self.with_quad_geometry(record, geom, true)
+    }
+
+    pub fn with_trace_geometry(&self, record: &DxfRawRecord, geom: &crate::io::DxfRawQuadGeometry) -> Self {
+        self.with_quad_geometry(record, geom, true)
     }
 }

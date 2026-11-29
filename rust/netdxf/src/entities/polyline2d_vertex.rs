@@ -7,6 +7,7 @@ pub struct Polyline2DVertex {
     pub start_width: f64,
     pub end_width: f64,
     pub bulge: f64,
+    pub identifier: i32,
 }
 
 impl Polyline2DVertex {
@@ -17,6 +18,7 @@ impl Polyline2DVertex {
             start_width: 0.0,
             end_width: 0.0,
             bulge: 0.0,
+            identifier: 0,
         }
     }
 
@@ -27,6 +29,7 @@ impl Polyline2DVertex {
             start_width: 0.0,
             end_width: 0.0,
             bulge,
+            identifier: 0,
         }
     }
 
@@ -37,6 +40,7 @@ impl Polyline2DVertex {
             start_width: 0.0,
             end_width: 0.0,
             bulge: 0.0,
+            identifier: 0,
         }
     }
 
@@ -52,6 +56,6 @@ impl Polyline2DVertex {
 
     #[inline]
     pub fn vertex_identifier(&self) -> i32 {
-        0
+        self.identifier
     }
 }

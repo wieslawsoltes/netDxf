@@ -248,9 +248,19 @@ impl DxfFieldDataValue {
         }
     }
 
-    #[inline]
     pub fn tags(&self) -> Vec<(i32, String)> {
-        Vec::new()
+        match self {
+            Self::Empty => vec![(90, "0".to_string())],
+            Self::Integer(v) => vec![(90, "1".to_string()), (91, v.to_string())],
+            Self::Double(v) => vec![(90, "2".to_string()), (140, format!("{v}"))],
+            Self::String(s) => vec![(90, "4".to_string()), (1, s.clone())],
+            Self::Point3D(p) => vec![
+                (90, "32".to_string()),
+                (10, format!("{}", p.x)),
+                (20, format!("{}", p.y)),
+                (30, format!("{}", p.z)),
+            ],
+        }
     }
 
     #[inline]

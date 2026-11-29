@@ -15,6 +15,7 @@ pub struct ShapeStyle {
     pub width_factor: f64,
     pub oblique_angle: f64,
     pub flags: i16,
+    pub text_generation: i16,
 }
 
 impl ShapeStyle {
@@ -29,6 +30,7 @@ impl ShapeStyle {
             width_factor: 1.0,
             oblique_angle: 0.0,
             flags: 1,
+            text_generation: 0,
         })
     }
 
@@ -99,7 +101,7 @@ impl ShapeStyle {
 
     #[inline]
     pub fn text_generation_flags(&self) -> i16 {
-        0
+        self.text_generation
     }
 }
 

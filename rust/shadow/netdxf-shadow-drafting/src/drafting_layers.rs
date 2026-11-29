@@ -1,11 +1,9 @@
-#[allow(unused_imports)]
-use crate::*;
-#[allow(unused_imports)]
-use netdxf_shadow::{ObjectId, ShadowGraphPatch, Vec3};
-#[allow(unused_imports)]
+use crate::{DraftingCommand, DraftingPlan};
+use netdxf_shadow::{
+    ObjectId, ShadowGraphPatch, ShadowObject, ShadowObjectChange, ShadowObjectKind, ShadowSnapshot,
+    ShadowValue,
+};
 use serde::{Deserialize, Serialize};
-#[allow(unused_imports)]
-use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftingLayer {
@@ -45,7 +43,7 @@ pub struct LayerEdit {
 pub struct DraftingLayers;
 
 impl DraftingLayers {
-    pub fn list(snapshot: &netdxf_shadow::ShadowSnapshot) -> Vec<DraftingLayer> {
+    pub fn list(snapshot: &ShadowSnapshot) -> Vec<DraftingLayer> {
         snapshot
             .objects
             .values()
@@ -72,22 +70,142 @@ impl DraftingLayers {
             .collect()
     }
 
-    pub fn read(snapshot: &netdxf_shadow::ShadowSnapshot) -> Vec<DraftingLayer> {
+    pub fn read(snapshot: &ShadowSnapshot) -> Vec<DraftingLayer> {
         Self::list(snapshot)
     }
 
-    pub fn plan(
-        snapshot: &netdxf_shadow::ShadowSnapshot,
-        _edit: &LayerEdit,
-    ) -> DraftingPlan {
-        DraftingPlanner::empty_plan(snapshot, "EDIT LAYER")
+    /// Plans a layer creation or property update patch from `edit`.
+    pub fn plan(snapshot: &ShadowSnapshot, edit: &LayerEdit) -> DraftingPlan {
+        let existing_id = edit.id.clone().or_else(|| {
+            snapshot
+                .objects
+                .values()
+                .find(|o| {
+                    o.short_type() == "Layer"
+                        && snapshot
+                            .read(o.id.clone())
+                            .field("Name")
+                            .text()
+                            .eq_ignore_ascii_case(&edit.name)
+                })
+                .map(|o| o.id.clone())
+        });
+
+        let (id, before, mut obj) = if let Some(ref eid) = existing_id {
+            if let Some(existing) = snapshot.objects.get(eid) {
+                (eid.clone(), Some((**existing).clone()), (**existing).clone())
+            } else {
+                let mut o = ShadowObject::new(eid.clone(), "netDxf.Tables.Layer");
+                o.kind = ShadowObjectKind::OBJECT;
+                (eid.clone(), None, o)
+            }
+        } else {
+            let new_id = ObjectId::new(format!("O:Layer:{}", edit.name));
+            let mut o = ShadowObject::new(new_id.clone(), "netDxf.Tables.Layer");
+            o.kind = ShadowObjectKind::OBJECT;
+            (new_id, None, o)
+        };
+
+        if !edit.name.trim().is_empty() {
+            obj.properties
+                .insert("Name".into(), ShadowValue::from_string(edit.name.clone()));
+        }
+        if let Some(ref desc) = edit.description {
+            obj.properties
+                .insert("Description".into(), ShadowValue::from_string(desc.clone()));
+        }
+        if let Some(v) = edit.is_visible {
+            obj.properties
+                .insert("IsVisible".into(), ShadowValue::from_bool(v));
+        }
+        if let Some(v) = edit.is_frozen {
+            obj.properties
+                .insert("IsFrozen".into(), ShadowValue::from_bool(v));
+        }
+        if let Some(v) = edit.is_locked {
+            obj.properties
+                .insert("IsLocked".into(), ShadowValue::from_bool(v));
+        }
+        if let Some(v) = edit.frozen_in_new_viewports {
+            obj.properties
+                .insert("FrozenInNewViewports".into(), ShadowValue::from_bool(v));
+        }
+        if let Some(v) = edit.plot {
+            obj.properties
+                .insert("Plot".into(), ShadowValue::from_bool(v));
+        }
+        if let Some(idx) = edit.color_index {
+            obj.properties
+                .insert("ColorIndex".into(), ShadowValue::from_f64(idx as f64));
+        }
+        if let Some(ref lt) = edit.linetype {
+            obj.properties
+                .insert("Linetype".into(), ShadowValue::from_string(lt.clone()));
+        }
+        if let Some(lw) = edit.lineweight {
+            obj.properties
+                .insert("Lineweight".into(), ShadowValue::from_f64(lw as f64));
+        }
+        if let Some(tr) = edit.transparency {
+            obj.properties
+                .insert("Transparency".into(), ShadowValue::from_f64(tr as f64));
+        }
+
+        DraftingPlan {
+            command: DraftingCommand {
+                name: "EDIT LAYER".into(),
+                layer: Some(edit.name.clone()),
+                ..Default::default()
+            },
+            patch: ShadowGraphPatch::new(
+                snapshot.document_id.clone(),
+                snapshot.revision,
+                vec![ShadowObjectChange {
+                    id,
+                    before,
+                    after: Some(obj),
+                }],
+            ),
+        }
     }
 
-    pub fn assign(
-        snapshot: &netdxf_shadow::ShadowSnapshot,
-        _entities: &[ObjectId],
-        _layer: &str,
-    ) -> DraftingPlan {
-        DraftingPlanner::empty_plan(snapshot, "ASSIGN LAYER")
+    /// Assigns `entities` to the target `layer` (resolving to its `ObjectId` reference when present).
+    pub fn assign(snapshot: &ShadowSnapshot, entities: &[ObjectId], layer: &str) -> DraftingPlan {
+        let layer_value = snapshot
+            .objects
+            .values()
+            .find(|o| {
+                o.short_type() == "Layer"
+                    && snapshot
+                        .read(o.id.clone())
+                        .field("Name")
+                        .text()
+                        .eq_ignore_ascii_case(layer)
+            })
+            .map(|o| ShadowValue::reference(o.id.clone()))
+            .unwrap_or_else(|| ShadowValue::from_string(layer.to_string()));
+
+        let mut changes = Vec::new();
+        for eid in entities {
+            if let Some(existing) = snapshot.objects.get(eid) {
+                let mut updated = (**existing).clone();
+                updated.properties.insert("Layer".into(), layer_value.clone());
+                changes.push(ShadowObjectChange {
+                    id: eid.clone(),
+                    before: Some((**existing).clone()),
+                    after: Some(updated),
+                });
+            }
+        }
+
+        DraftingPlan {
+            command: DraftingCommand {
+                name: "ASSIGN LAYER".into(),
+                entities: entities.to_vec(),
+                layer: Some(layer.to_string()),
+                ..Default::default()
+            },
+            patch: ShadowGraphPatch::new(snapshot.document_id.clone(), snapshot.revision, changes),
+        }
     }
 }

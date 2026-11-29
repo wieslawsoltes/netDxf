@@ -22,19 +22,70 @@ impl ICadModule for DomainCadModule {
 
     fn analyze(
         &self,
-        _snapshot: &ShadowSnapshot,
-        _options: &CadModuleAnalysisOptions,
+        snapshot: &ShadowSnapshot,
+        options: &CadModuleAnalysisOptions,
     ) -> CadModuleAnalysis {
+        let mut records = Vec::new();
+        let mut objects_visited = 0usize;
+        let mut issues = Vec::new();
+        let limit = if options.maximum_objects > 0 {
+            options.maximum_objects
+        } else {
+            usize::MAX
+        };
+        for obj in snapshot.objects.values().take(limit) {
+            objects_visited += 1;
+            let r = snapshot.read(obj.id.clone());
+            if r.field("Domain").text().eq_ignore_ascii_case(&self.descriptor.id)
+                || r.field("Module").text().eq_ignore_ascii_case(&self.descriptor.id)
+            {
+                let tag = r.field("Tag").text().to_string();
+                let symbol_id = r.field("SymbolId").text().to_string();
+                let class = r.field("Class").text().to_string();
+                if tag.trim().is_empty() {
+                    issues.push(netdxf_shadow_modules::CadModuleIssue {
+                        code: "domain.missing-tag".into(),
+                        severity: netdxf_shadow::DiagnosticSeverity::Warning,
+                        entity: Some(obj.id.clone()),
+                        message: format!(
+                            "Entity {} in module '{}' has an empty tag.",
+                            obj.id.as_str(),
+                            self.descriptor.id
+                        ),
+                    });
+                }
+                records.push(netdxf_shadow_modules::CadModuleRecord {
+                    entity: obj.id.clone(),
+                    module_id: self.descriptor.id.clone(),
+                    symbol_id,
+                    class,
+                    tag,
+                    ..Default::default()
+                });
+            }
+        }
         CadModuleAnalysis {
+            document_id: snapshot.document_id.clone(),
+            revision: snapshot.revision,
             module_id: self.descriptor.id.clone(),
+            complete: snapshot.objects.len() <= limit,
+            objects_visited,
+            records,
+            issues,
             ..Default::default()
         }
     }
 }
 
 impl DomainCadModule {
-    pub fn plan(&self, _snapshot: &ShadowSnapshot) -> Option<String> {
-        None
+    pub fn plan(&self, snapshot: &ShadowSnapshot) -> Option<String> {
+        let analysis = self.analyze(snapshot, &CadModuleAnalysisOptions::default());
+        Some(format!(
+            "module={} records={} issues={}",
+            self.descriptor.id,
+            analysis.records.len(),
+            analysis.issues.len()
+        ))
     }
 }
 

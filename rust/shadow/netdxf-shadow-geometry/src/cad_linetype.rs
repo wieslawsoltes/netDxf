@@ -101,7 +101,81 @@ impl CadLinetype {
         }
     }
 
-    pub fn read(_snapshot: &ShadowSnapshot, _name: &str) -> Self {
-        Self::default()
+    pub fn read(snapshot: &ShadowSnapshot, name: &str) -> Self {
+        let Some(lt_obj) = snapshot.objects.values().find(|o| {
+            o.short_type() == "Linetype"
+                && snapshot
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(name)
+        }) else {
+            return Self::default();
+        };
+        let r = snapshot.read(lt_obj.id.clone());
+        let segments = r.field("Segments").items();
+        let mut elements = Vec::with_capacity(segments.len());
+        for seg in segments {
+            let length = seg.field("Length").number(0.0);
+            let decoration = match seg.type_name() {
+                "LinetypeTextSegment" => {
+                    let style = seg.field("Style");
+                    let rot_text = seg.field("RotationType").text().to_string();
+                    let rotation = if rot_text.eq_ignore_ascii_case("Absolute") {
+                        CadLinetypeRotation::Absolute
+                    } else if rot_text.eq_ignore_ascii_case("Relative") {
+                        CadLinetypeRotation::Relative
+                    } else {
+                        CadLinetypeRotation::Upright
+                    };
+                    Some(CadLinetypeDecoration {
+                        kind: CadLinetypeDecorationKind::Text,
+                        content: seg.field("Text").text().to_string(),
+                        resource: style.field("FontFile").text().to_string(),
+                        big_font: style.field("BigFont").text().to_string(),
+                        font_family: style.field("FontFamilyName").text().to_string(),
+                        shape_number: 0,
+                        rotation,
+                        angle: seg.field("Rotation").number(0.0),
+                        scale: seg.field("Scale").number(1.0),
+                        offset: seg.field("Offset").vector(Vec3::ZERO),
+                        style_height: style.field("Height").number(0.0),
+                        width_factor: style.field("WidthFactor").number(1.0),
+                        oblique_angle: style.field("ObliqueAngle").number(0.0),
+                        is_backward: style.field("IsBackward").boolean(false),
+                        is_upside_down: style.field("IsUpsideDown").boolean(false),
+                        is_vertical: style.field("IsVertical").boolean(false),
+                    })
+                }
+                "LinetypeShapeSegment" => {
+                    let style = seg.field("Style");
+                    Some(CadLinetypeDecoration {
+                        kind: CadLinetypeDecorationKind::Shape,
+                        content: seg.field("Name").text().to_string(),
+                        resource: style.field("File").text().to_string(),
+                        big_font: String::new(),
+                        font_family: String::new(),
+                        shape_number: seg.field("ShapeNumber").number(0.0) as i16,
+                        rotation: CadLinetypeRotation::Relative,
+                        angle: seg.field("Rotation").number(0.0),
+                        scale: seg.field("Scale").number(1.0),
+                        offset: seg.field("Offset").vector(Vec3::ZERO),
+                        style_height: 0.0,
+                        width_factor: 1.0,
+                        oblique_angle: 0.0,
+                        is_backward: false,
+                        is_upside_down: false,
+                        is_vertical: false,
+                    })
+                }
+                _ => None,
+            };
+            elements.push(CadLinetypeElement { length, decoration });
+        }
+        Self {
+            elements,
+            scale: 1.0,
+            normal: Vec3::UNIT_Z,
+        }
     }
 }

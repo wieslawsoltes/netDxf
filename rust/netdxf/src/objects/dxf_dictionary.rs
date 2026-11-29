@@ -3,10 +3,11 @@ use crate::dxf_object_code::DxfObjectCode;
 use crate::objects::DictionaryCloningFlags;
 
 /// Single key/handle entry inside a [`DxfDictionary`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DxfDictionaryEntry {
     pub name: String,
     pub target_handle: String,
+    pub hard_owner: bool,
 }
 
 impl DxfDictionaryEntry {
@@ -17,12 +18,13 @@ impl DxfDictionaryEntry {
         Self {
             name: name.into(),
             target_handle: target_handle.into(),
+            hard_owner: false,
         }
     }
 
     #[inline]
     pub fn is_hard_owner(&self) -> bool {
-        false
+        self.hard_owner
     }
 
     #[inline]
@@ -79,6 +81,7 @@ impl DxfDictionary {
         self.entries.push(DxfDictionaryEntry {
             name: key,
             target_handle: target_handle.into(),
+            hard_owner: self.is_hard_owner,
         });
         true
     }

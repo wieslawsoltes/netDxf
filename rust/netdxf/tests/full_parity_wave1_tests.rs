@@ -118,6 +118,7 @@ fn curves_and_meshes_full_parity() {
                 start_width: 0.0,
                 end_width: 0.0,
                 bulge: 1.0,
+                identifier: 0,
             },
             Polyline2DVertex::from_position(Vector2::new(10.0, 0.0)),
         ],
