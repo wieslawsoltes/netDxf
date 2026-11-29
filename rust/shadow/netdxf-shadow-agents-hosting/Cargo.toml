@@ -8,11 +8,16 @@ repository.workspace = true
 authors.workspace = true
 description = "External agent host, browser studio relay, and companion workspace for netDxf.Shadow"
 
+[[bin]]
+name = "shadow-agent-host"
+path = "src/bin/shadow_agent_host.rs"
+
 [dependencies]
 netdxf-shadow-agents.workspace = true
 netdxf-shadow-agents-acp.workspace = true
 netdxf-shadow-agents-codex.workspace = true
 netdxf-shadow-mcp.workspace = true
+netdxf-shadow-studio-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

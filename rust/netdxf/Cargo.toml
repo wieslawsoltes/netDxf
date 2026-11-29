@@ -8,6 +8,14 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[[bin]]
+name = "netdxf-field-audit"
+path = "src/bin/netdxf_field_audit.rs"
+
+[[bin]]
+name = "test-dxf-document"
+path = "src/bin/test_dxf_document.rs"
+
 [lints]
 workspace = true
 

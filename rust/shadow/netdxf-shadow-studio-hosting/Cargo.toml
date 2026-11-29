@@ -6,11 +6,21 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Studio HTTP/RPC host adapters for netDxf.Shadow"
+description = "Studio HTTP/RPC host server and adapters for netDxf.Shadow"
+
+[[bin]]
+name = "shadow-studio"
+path = "src/bin/shadow_studio.rs"
 
 [dependencies]
+netdxf-shadow.workspace = true
+netdxf-shadow-mcp.workspace = true
+netdxf-shadow-rendering.workspace = true
+netdxf-shadow-rendering-skia.workspace = true
 netdxf-shadow-studio-core.workspace = true
 netdxf-shadow-studio-agents.workspace = true
+netdxf-shadow-studio-ui.workspace = true
+netdxf-shadow-studio-wasm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
