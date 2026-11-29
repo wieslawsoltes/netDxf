@@ -208,4 +208,6 @@ __pycache__/
 # Rust build artifacts
 /rust/target/
 rust/Cargo.lock
+/rust/apps/*/target/
+rust/apps/*/Cargo.lock
 
