@@ -4,6 +4,7 @@ use indexmap::IndexMap;
 
 use crate::collections::TableObjects;
 use crate::error::{DxfError, Result};
+use crate::io::DxfAtomicFile;
 use crate::objects::{LayerPropertiesRestoreFlags, LayerState, LayerStateProperties};
 use crate::tables::{Layer, Linetype, TableObject};
 
@@ -250,6 +251,29 @@ impl LayerStateManager {
             DxfError::InvalidValue(format!("Invalid layer state name: '{name}'."))
         })?;
         state.save(path)
+    }
+
+    /// Imports a `.las` file from disk, matching C# `LayerStateManager.Import`.
+    pub fn import(
+        &mut self,
+        path: impl AsRef<Path>,
+        overwrite: bool,
+        layers: &mut TableObjects<Layer>,
+        linetypes: &TableObjects<Linetype>,
+        current_layer: &mut String,
+    ) -> Result<String> {
+        self.import_las_file(path, overwrite, layers, linetypes, current_layer)
+    }
+
+    /// Exports a named layer state to a `.las` file, matching C# `LayerStateManager.Export`.
+    pub fn export(&self, path: impl AsRef<Path>, name: &str) -> Result<()> {
+        self.export_las_file(path, name)
+    }
+
+    /// Atomically exports a named layer state to a `.las` file via temp-file rename, matching C# `LayerStateManager.ExportAtomic`.
+    pub fn export_atomic(&self, path: impl AsRef<Path>, name: &str) -> Result<()> {
+        let text = self.export_las_text(name)?;
+        DxfAtomicFile::write_all(path, text.as_bytes())
     }
 
     /// Renames a stored layer state while preserving insertion bucket validity.

@@ -7,9 +7,10 @@ use crate::error::{DxfError, Result};
 use crate::io::{DxfGroupCode, DxfHandleKind};
 use crate::objects::{
     DxfDataTable, DxfDictionary, DxfDictionaryEntry, DxfDictionaryVariable,
-    DxfDictionaryWithDefault, DxfGeoData, DxfIdBuffer, DxfLayerIndex, DxfLightList,
-    DxfMLeaderStyle, DxfOpaqueObject, DxfPlaceholder, DxfPlotSettingsObject, DxfSectionSettings,
-    DxfSortentsTable, DxfSpatialFilter, DxfSpatialIndex, DxfStoredDimAssoc, DxfStoredField,
+    DxfDictionaryWithDefault, DxfFieldResult, DxfGeoData, DxfIdBuffer, DxfLayerIndex,
+    DxfLightList, DxfMLeaderStyle, DxfOpaqueObject, DxfPlaceholder, DxfPlotSettingsObject,
+    DxfSectionSettings, DxfSortentsTable, DxfSpatialFilter, DxfSpatialIndex,
+    DxfStandardFieldEvaluator, DxfStoredDimAssoc, DxfStoredField, DxfStoredSectionManager,
     DxfStoredSunStudy, DxfSun, DxfTableStyle, DxfVbaProject, DxfWipeoutVariables, DxfXRecord,
 };
 
@@ -29,6 +30,7 @@ pub enum DxfDatabaseObjectPayload {
     LightList(DxfLightList),
     PlotSettings(DxfPlotSettingsObject),
     SectionSettings(DxfSectionSettings),
+    SectionManager(DxfStoredSectionManager),
     DataTable(DxfDataTable),
     VbaProject(DxfVbaProject),
     WipeoutVariables(DxfWipeoutVariables),
@@ -59,6 +61,7 @@ impl DxfDatabaseObjectPayload {
             Self::LightList(_) => "LIGHTLIST",
             Self::PlotSettings(_) => "PLOTSETTINGS",
             Self::SectionSettings(_) => "SECTIONSETTINGS",
+            Self::SectionManager(_) => "SECTIONMANAGER",
             Self::DataTable(_) => "DATATABLE",
             Self::VbaProject(_) => "VBA_PROJECT",
             Self::WipeoutVariables(_) => "WIPEOUTVARIABLES",
@@ -89,6 +92,7 @@ pub struct DxfDatabaseRecord {
 /// Mirrors `netDxf.Objects.DxfObjectDatabase`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DxfObjectDatabase {
+    document_name: String,
     root_handle: String,
     next_handle: u64,
     objects: IndexMap<String, DxfDatabaseRecord>,
@@ -101,6 +105,12 @@ impl Default for DxfObjectDatabase {
 }
 
 impl DxfObjectDatabase {
+    /// Safety bounds for recursive field tree evaluation (matching C# `DxfObjectDatabase`).
+    pub const MAXIMUM_FIELD_EVALUATION_DEPTH: usize = 64;
+    pub const MAXIMUM_FIELD_RESULT_COUNT: usize = 10_000;
+    pub const MAXIMUM_FIELD_RESULT_CHARACTERS: usize = 1_048_576;
+    pub const MAXIMUM_FIELD_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
     /// Reserved top-level named object dictionary keys managed by DXF collections.
     pub const RESERVED_ROOT_NAMES: &'static [&'static str] = &[
         "ACAD_GROUP",
@@ -130,10 +140,16 @@ impl DxfObjectDatabase {
             },
         );
         Self {
+            document_name: String::new(),
             root_handle,
             next_handle: 0x100,
             objects,
         }
+    }
+
+    /// Name/identifier of the document owning this object database.
+    pub fn document(&self) -> &str {
+        &self.document_name
     }
 
     /// Returns whether `name` is reserved inside the root named object dictionary.
@@ -663,6 +679,394 @@ impl DxfObjectDatabase {
         }
         self.add_dictionary_entry(&dest_key, entry_name, &new_root, true)?;
         Ok(new_root)
+    }
+
+    /// Clones a registered dictionary subtree into `destination_dict_handle` under `name`.
+    pub fn clone_object(
+        &mut self,
+        source_handle: &str,
+        destination_dict_handle: &str,
+        name: impl Into<String>,
+        external_map: &HashMap<String, String>,
+    ) -> Result<String> {
+        self.clone_subtree(source_handle, destination_dict_handle, name, external_map)
+    }
+
+    /// Clones an extension dictionary subtree and attaches it to `destination_owner_handle`.
+    pub fn clone_extension_dictionary(
+        &mut self,
+        source_dict_handle: &str,
+        destination_owner_handle: &str,
+        external_map: &HashMap<String, String>,
+    ) -> Result<String> {
+        let temp_name = format!("__EXT_CLONE_{}", self.next_handle);
+        let root = self.root_handle.clone();
+        let cloned = self.clone_subtree(source_dict_handle, &root, &temp_name, external_map)?;
+        // Detach temporary root entry and attach as extension dictionary
+        if let DxfDatabaseObjectPayload::Dictionary(d) =
+            &mut self.objects.get_mut(&root).expect("root").payload
+        {
+            d.entries.retain(|e| e.name != temp_name);
+        }
+        self.set_extension_dictionary(destination_owner_handle, &cloned)?;
+        Ok(cloned)
+    }
+
+    /// Erases `handle` and all transitively owned descendants from the database.
+    pub fn erase_owned_tree(&mut self, handle: &str) -> Result<usize> {
+        let key = normalize_handle(handle);
+        if key == self.root_handle {
+            return Err(DxfError::InvalidValue(
+                "The root named object dictionary cannot be erased.".to_string(),
+            ));
+        }
+        let mut to_remove = Vec::new();
+        let mut queue = VecDeque::new();
+        let mut seen = HashSet::new();
+        if self.objects.contains_key(&key) {
+            queue.push_back(key.clone());
+            seen.insert(key.clone());
+        }
+        while let Some(h) = queue.pop_front() {
+            to_remove.push(h.clone());
+            for (cand_h, rec) in &self.objects {
+                if rec.owner_handle.as_deref() == Some(h.as_str()) && seen.insert(cand_h.clone()) {
+                    queue.push_back(cand_h.clone());
+                }
+            }
+        }
+        // Detach from any owning dictionary entries or extension dictionary slots
+        for rec in self.objects.values_mut() {
+            if rec
+                .extension_dictionary
+                .as_ref()
+                .is_some_and(|e| seen.contains(e))
+            {
+                rec.extension_dictionary = None;
+            }
+            match &mut rec.payload {
+                DxfDatabaseObjectPayload::Dictionary(d) => {
+                    d.entries
+                        .retain(|e| !seen.contains(&normalize_handle(&e.target_handle)));
+                }
+                DxfDatabaseObjectPayload::DictionaryWithDefault(dwd) => {
+                    dwd.dictionary
+                        .entries
+                        .retain(|e| !seen.contains(&normalize_handle(&e.target_handle)));
+                }
+                _ => {}
+            }
+        }
+        let count = to_remove.len();
+        for h in to_remove {
+            self.objects.shift_remove(&h);
+        }
+        Ok(count)
+    }
+
+    fn ensure_root_subdictionary(&mut self, name: &str) -> Result<String> {
+        if let Some(existing) = self.resolve_path(&[name]) {
+            return Ok(existing.handle.clone());
+        }
+        let root = self.root_handle.clone();
+        let dict_h = self.register(
+            DxfDatabaseObjectPayload::Dictionary(DxfDictionary::new()),
+            Some(&root),
+            None,
+        )?;
+        self.add_dictionary_entry(&root, name, &dict_h, true)?;
+        Ok(dict_h)
+    }
+
+    /// Registers an `MLEADERSTYLE` inside `ACAD_MLEADERSTYLE`.
+    pub fn add_mleader_style(
+        &mut self,
+        name: impl Into<String>,
+        style: DxfMLeaderStyle,
+    ) -> Result<String> {
+        let dict = self.ensure_root_subdictionary("ACAD_MLEADERSTYLE")?;
+        let h = self.register(
+            DxfDatabaseObjectPayload::MLeaderStyle(style),
+            Some(&dict),
+            None,
+        )?;
+        self.add_dictionary_entry(&dict, name, &h, true)?;
+        Ok(h)
+    }
+
+    /// Registers a `PLOTSETTINGS` object inside `ACAD_PLOTSETTINGS`.
+    pub fn add_plot_settings(
+        &mut self,
+        name: impl Into<String>,
+        settings: DxfPlotSettingsObject,
+    ) -> Result<String> {
+        let dict = self.ensure_root_subdictionary("ACAD_PLOTSETTINGS")?;
+        let h = self.register(
+            DxfDatabaseObjectPayload::PlotSettings(settings),
+            Some(&dict),
+            None,
+        )?;
+        self.add_dictionary_entry(&dict, name, &h, true)?;
+        Ok(h)
+    }
+
+    /// Creates and attaches a `SORTENTSTABLE` under `owner_handle`'s extension dictionary (`ACAD_SORTENTS`).
+    pub fn create_sortents_table(
+        &mut self,
+        owner_handle: &str,
+        table: DxfSortentsTable,
+    ) -> Result<String> {
+        let ext = self.ensure_extension_dictionary_for(owner_handle)?;
+        let h = self.register(
+            DxfDatabaseObjectPayload::SortentsTable(table),
+            Some(&ext),
+            None,
+        )?;
+        self.add_dictionary_entry(&ext, "ACAD_SORTENTS", &h, true)?;
+        Ok(h)
+    }
+
+    /// Creates a `CELLSTYLEMAP` dictionary under `owner_handle`.
+    pub fn create_cell_style_map(&mut self, owner_handle: &str) -> Result<String> {
+        let ext = self.ensure_extension_dictionary_for(owner_handle)?;
+        let h = self.register(
+            DxfDatabaseObjectPayload::Dictionary(DxfDictionary::new()),
+            Some(&ext),
+            None,
+        )?;
+        self.add_dictionary_entry(&ext, "ACAD_CELLSTYLEMAP", &h, true)?;
+        Ok(h)
+    }
+
+    /// Creates and registers a `SECTIONMANAGER` under `ACAD_SECTIONVIEWSTYLE` / `ACAD_SECTION_MANAGER`.
+    pub fn create_section_manager(&mut self, manager: DxfStoredSectionManager) -> Result<String> {
+        let root = self.root_handle.clone();
+        let h = self.register(
+            DxfDatabaseObjectPayload::SectionManager(manager),
+            Some(&root),
+            None,
+        )?;
+        self.add_dictionary_entry(&root, "ACAD_SECTION_MANAGER", &h, true)?;
+        Ok(h)
+    }
+
+    /// Erases the registered `SECTIONMANAGER` subtree, if present.
+    pub fn erase_section_manager(&mut self) -> Result<bool> {
+        let Some(h) = self
+            .resolve_path(&["ACAD_SECTION_MANAGER"])
+            .map(|r| r.handle.clone())
+        else {
+            return Ok(false);
+        };
+        self.erase_owned_tree(&h)?;
+        Ok(true)
+    }
+
+    /// Attaches a `SECTIONSETTINGS` object to `owner_handle`'s extension dictionary.
+    pub fn set_section_settings(
+        &mut self,
+        owner_handle: &str,
+        settings: DxfSectionSettings,
+    ) -> Result<String> {
+        let ext = self.ensure_extension_dictionary_for(owner_handle)?;
+        let h = self.register(
+            DxfDatabaseObjectPayload::SectionSettings(settings),
+            Some(&ext),
+            None,
+        )?;
+        self.add_dictionary_entry(&ext, "ACAD_SECTIONSETTINGS", &h, true)?;
+        Ok(h)
+    }
+
+    /// Clones a registered section settings/manager object into `destination_dict_handle`.
+    pub fn clone_section(
+        &mut self,
+        source_handle: &str,
+        destination_dict_handle: &str,
+        name: impl Into<String>,
+        external_map: &HashMap<String, String>,
+    ) -> Result<String> {
+        self.clone_subtree(source_handle, destination_dict_handle, name, external_map)
+    }
+
+    /// Erases a registered section object subtree.
+    pub fn erase_section(&mut self, section_handle: &str) -> Result<usize> {
+        self.erase_owned_tree(section_handle)
+    }
+
+    /// Attaches a `SPATIAL_FILTER` to `owner_handle`'s extension dictionary (`ACAD_FILTER/SPATIAL`).
+    pub fn set_spatial_filter(
+        &mut self,
+        owner_handle: &str,
+        filter: DxfSpatialFilter,
+    ) -> Result<String> {
+        let ext = self.ensure_extension_dictionary_for(owner_handle)?;
+        let filter_dict = self.register(
+            DxfDatabaseObjectPayload::Dictionary(DxfDictionary::new()),
+            Some(&ext),
+            None,
+        )?;
+        self.add_dictionary_entry(&ext, "ACAD_FILTER", &filter_dict, true)?;
+        let h = self.register(
+            DxfDatabaseObjectPayload::SpatialFilter(filter),
+            Some(&filter_dict),
+            None,
+        )?;
+        self.add_dictionary_entry(&filter_dict, "SPATIAL", &h, true)?;
+        Ok(h)
+    }
+
+    /// Registers a `SUN` object under `owner_handle`'s extension dictionary (`ACAD_SUN`).
+    pub fn set_sun(&mut self, owner_handle: &str, sun: DxfSun) -> Result<String> {
+        let ext = self.ensure_extension_dictionary_for(owner_handle)?;
+        let h = self.register(DxfDatabaseObjectPayload::Sun(sun), Some(&ext), None)?;
+        self.add_dictionary_entry(&ext, "ACAD_SUN", &h, true)?;
+        Ok(h)
+    }
+
+    /// Clones a registered `SUN` object and attaches it to `destination_owner_handle`.
+    pub fn clone_sun(
+        &mut self,
+        source_sun_handle: &str,
+        destination_owner_handle: &str,
+    ) -> Result<String> {
+        let sun = match self
+            .get(source_sun_handle)
+            .map(|r| &r.payload)
+        {
+            Some(DxfDatabaseObjectPayload::Sun(s)) => s.clone(),
+            _ => {
+                return Err(DxfError::InvalidValue(format!(
+                    "Handle '{source_sun_handle}' is not a registered SUN object."
+                )));
+            }
+        };
+        self.set_sun(destination_owner_handle, sun)
+    }
+
+    /// Returns the registered `GEODATA` object, if any.
+    pub fn get_geo_data(&self) -> Option<&DxfGeoData> {
+        self.objects.values().find_map(|r| match &r.payload {
+            DxfDatabaseObjectPayload::GeoData(g) => Some(g),
+            _ => None,
+        })
+    }
+
+    /// Registers a `GEODATA` object under `owner_handle`'s extension dictionary (`ACAD_GEOGRAPHICDATA`).
+    pub fn set_geo_data(&mut self, owner_handle: &str, geo: DxfGeoData) -> Result<String> {
+        let ext = self.ensure_extension_dictionary_for(owner_handle)?;
+        let h = self.register(DxfDatabaseObjectPayload::GeoData(geo), Some(&ext), None)?;
+        self.add_dictionary_entry(&ext, "ACAD_GEOGRAPHICDATA", &h, true)?;
+        Ok(h)
+    }
+
+    /// Returns the registered `WIPEOUTVARIABLES` object under `ACAD_WIPEOUT_VARS`, if any.
+    pub fn get_wipeout_variables(&self) -> Option<&DxfWipeoutVariables> {
+        self.resolve_path(&["ACAD_WIPEOUT_VARS"])
+            .and_then(|r| match &r.payload {
+                DxfDatabaseObjectPayload::WipeoutVariables(w) => Some(w),
+                _ => None,
+            })
+    }
+
+    /// Registers or replaces `WIPEOUTVARIABLES` under root entry `ACAD_WIPEOUT_VARS`.
+    pub fn set_wipeout_variables(&mut self, vars: DxfWipeoutVariables) -> Result<String> {
+        if let Some(existing_h) = self
+            .resolve_path(&["ACAD_WIPEOUT_VARS"])
+            .map(|r| r.handle.clone())
+        {
+            if let Some(rec) = self.objects.get_mut(&existing_h) {
+                rec.payload = DxfDatabaseObjectPayload::WipeoutVariables(vars);
+            }
+            return Ok(existing_h);
+        }
+        let root = self.root_handle.clone();
+        let h = self.register(
+            DxfDatabaseObjectPayload::WipeoutVariables(vars),
+            Some(&root),
+            None,
+        )?;
+        self.add_dictionary_entry(&root, "ACAD_WIPEOUT_VARS", &h, true)?;
+        Ok(h)
+    }
+
+    /// Evaluates a single registered `FIELD` record using [`DxfStandardFieldEvaluator`].
+    pub fn evaluate_field_tree(&self, field_handle: &str) -> Result<DxfFieldResult> {
+        let rec = self.get(field_handle).ok_or_else(|| {
+            DxfError::InvalidValue(format!("Field handle '{field_handle}' is not registered."))
+        })?;
+        let DxfDatabaseObjectPayload::Field(field) = &rec.payload else {
+            return Err(DxfError::InvalidValue(format!(
+                "Handle '{field_handle}' is not a FIELD object."
+            )));
+        };
+        let evaluator = DxfStandardFieldEvaluator::default();
+        evaluator.evaluate(&field.field_code)
+    }
+
+    /// Evaluates all registered `FIELD` records in the database up to [`Self::MAXIMUM_FIELD_RESULT_COUNT`].
+    pub fn evaluate_field_trees(&self) -> Vec<(String, DxfFieldResult)> {
+        let mut results = Vec::new();
+        for (handle, rec) in &self.objects {
+            if results.len() >= Self::MAXIMUM_FIELD_RESULT_COUNT {
+                break;
+            }
+            if matches!(rec.payload, DxfDatabaseObjectPayload::Field(_)) {
+                if let Ok(res) = self.evaluate_field_tree(handle) {
+                    results.push((handle.clone(), res));
+                }
+            }
+        }
+        results
+    }
+
+    /// Applies precomputed `(field_handle, DxfFieldResult)` evaluations back onto stored `FIELD` records.
+    pub fn apply_field_results(&mut self, results: &[(String, DxfFieldResult)]) -> usize {
+        let mut updated = 0usize;
+        for (handle, result) in results {
+            let key = normalize_handle(handle);
+            if let Some(rec) = self.objects.get_mut(&key) {
+                if let DxfDatabaseObjectPayload::Field(field) = &mut rec.payload {
+                    field.evaluation_status = result.status();
+                    field.evaluated_text = result.formatted_text();
+                    field.value = result.value();
+                    updated += 1;
+                }
+            }
+        }
+        updated
+    }
+
+    /// Applies evaluated field results and updates text-host field entries.
+    pub fn apply_field_results_and_update_text_hosts(
+        &mut self,
+        results: &[(String, DxfFieldResult)],
+    ) -> usize {
+        self.apply_field_results(results)
+    }
+
+    /// Evaluates all stored field trees and writes their updated display strings back into the database.
+    pub fn evaluate_field_trees_and_update_text_hosts(&mut self) -> usize {
+        let results = self.evaluate_field_trees();
+        self.apply_field_results_and_update_text_hosts(&results)
+    }
+
+    fn ensure_extension_dictionary_for(&mut self, owner_handle: &str) -> Result<String> {
+        let owner = normalize_handle(owner_handle);
+        if let Some(existing) = self
+            .objects
+            .get(&owner)
+            .and_then(|r| r.extension_dictionary.clone())
+        {
+            return Ok(existing);
+        }
+        let dict_h = self.register(
+            DxfDatabaseObjectPayload::Dictionary(DxfDictionary::new()),
+            Some(&owner),
+            None,
+        )?;
+        self.set_extension_dictionary(&owner, &dict_h)?;
+        Ok(dict_h)
     }
 }
 

@@ -380,7 +380,7 @@ struct TestImageResolver;
 impl ISkiaImageResolver for TestImageResolver {
     fn resolve_rgba(&self, file_name: &str) -> Option<(u32, u32, Vec<u8>)> {
         if file_name == "logo.png" {
-            Some((2, 2, vec![255, 0, 0, 255].repeat(4)))
+            Some((2, 2, [255, 0, 0, 255].repeat(4)))
         } else {
             None
         }
