@@ -111,8 +111,37 @@ impl EditOperations {
                     shift_number(&entity, "Elevation", local.z, edits);
                 }
             }
+            "Ray" | "XLine" => {
+                shift_point(&entity, "Origin", delta, edits);
+            }
+            "Tolerance" | "Shape" | "Underlay" | "Wipeout" => {
+                shift_point(&entity, "Position", delta, edits);
+            }
+            "Helix" => {
+                shift_point(&entity, "AxisBasePoint", delta, edits);
+                shift_point(&entity, "StartPoint", delta, edits);
+            }
+            "Hatch" => {
+                let local = ocs_delta(&entity, delta);
+                if local.z.abs() > 0.0 {
+                    shift_number(&entity, "Elevation", local.z, edits);
+                }
+                let local_xy = Vec3::new(local.x, local.y, 0.0);
+                for bp in entity.field("BoundaryPaths").items() {
+                    for edge in bp.field("Edges").items() {
+                        for prop in ["Start", "End", "Center"] {
+                            if edge.field(prop).exists() {
+                                shift_point(&edge, prop, local_xy, edits);
+                            }
+                        }
+                        if edge.field("Vertexes").exists() {
+                            shift_sequence_points(&edge, "Vertexes", local_xy, edits);
+                        }
+                    }
+                }
+            }
             _ => {
-                for prop in ["StartPoint", "EndPoint", "Center", "Position"] {
+                for prop in ["StartPoint", "EndPoint", "Center", "Position", "Origin"] {
                     shift_point(&entity, prop, delta, edits);
                 }
             }

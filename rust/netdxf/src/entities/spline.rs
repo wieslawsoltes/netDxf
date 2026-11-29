@@ -361,16 +361,25 @@ impl Spline {
             .iter()
             .rposition(|&k| (k - u).abs() <= refined.knot_tolerance)?;
 
-        let left_cp_count = first_idx;
+        let left_cp_count = first_idx.min(refined.control_points.len());
         let mut left_knots = refined.knots[..=last_idx].to_vec();
         left_knots.push(u);
         let left_cps = refined.control_points[..left_cp_count].to_vec();
-        let left_wts = refined.weights[..left_cp_count].to_vec();
+        let left_wts = if refined.weights.len() >= left_cp_count {
+            refined.weights[..left_cp_count].to_vec()
+        } else {
+            vec![1.0; left_cp_count]
+        };
 
+        let right_start = first_idx.saturating_sub(1).min(refined.control_points.len());
         let mut right_knots = vec![u];
         right_knots.extend_from_slice(&refined.knots[first_idx..]);
-        let right_cps = refined.control_points[(first_idx - 1)..].to_vec();
-        let right_wts = refined.weights[(first_idx - 1)..].to_vec();
+        let right_cps = refined.control_points[right_start..].to_vec();
+        let right_wts = if refined.weights.len() >= right_start && !refined.weights.is_empty() {
+            refined.weights[right_start..].to_vec()
+        } else {
+            vec![1.0; right_cps.len()]
+        };
 
         let mut left = self.clone();
         left.knots = left_knots;

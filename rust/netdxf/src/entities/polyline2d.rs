@@ -275,41 +275,70 @@ impl Polyline2D {
             } else {
                 i - 1
             };
-            v.bulge = if i == 0 && !self.is_closed {
-                0.0
+            if i == 0 && !self.is_closed {
+                v.bulge = 0.0;
+                v.start_width = 0.0;
+                v.end_width = 0.0;
             } else {
-                -self.vertexes[prev_idx].bulge
-            };
-            std::mem::swap(&mut v.start_width, &mut v.end_width);
+                let prev = self.vertexes[prev_idx];
+                v.bulge = -prev.bulge;
+                v.start_width = prev.end_width;
+                v.end_width = prev.start_width;
+            }
             new_verts.push(v);
         }
         self.vertexes = new_verts;
     }
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
-        let new_normal = Vector3::normalize_finite_direction(transformation * self.common.normal)
+        let old_normal = self.common.normal;
+        let new_normal = Vector3::normalize_finite_direction(transformation * old_normal)
             .unwrap_or(Vector3::UNIT_Z);
+        let basis = MathHelper::arbitrary_axis(old_normal);
+        let tu = transformation * Vector3::new(basis.m11, basis.m21, basis.m31);
+        let tv = transformation * Vector3::new(basis.m12, basis.m22, basis.m32);
+        let reflected = Vector3::dot_product(Vector3::cross_product(tu, tv), new_normal) < 0.0;
+        let planar_scale = 0.5 * (tu.modulus() + tv.modulus());
+        let normal_scale = (transformation * old_normal).modulus();
         let mut elev_sum = 0.0;
         let count = self.vertexes.len();
         for v in &mut self.vertexes {
             let wcs = transformation
-                * MathHelper::transform_ocs_to_wcs(v.position, self.common.normal, self.elevation)
+                * MathHelper::transform_ocs_to_wcs(v.position, old_normal, self.elevation)
                 + translation;
             let (ocs, elev) = MathHelper::transform_wcs_to_ocs(wcs, new_normal);
             v.position = ocs;
+            if reflected {
+                v.bulge = -v.bulge;
+            }
+            if planar_scale > f64::EPSILON {
+                v.start_width *= planar_scale;
+                v.end_width *= planar_scale;
+            }
             elev_sum += elev;
         }
         self.common.normal = new_normal;
+        if normal_scale > f64::EPSILON {
+            self.thickness *= normal_scale;
+        }
         if count > 0 {
             self.elevation = elev_sum / count as f64;
         }
     }
 
     pub fn bounding_rectangle(&self) -> Option<BoundingRectangle> {
-        BoundingRectangle::from_points(self.vertexes.iter().map(|v| {
-            MathHelper::transform_ocs_to_wcs(v.position, self.common.normal, self.elevation)
-                .to_vector2()
-        }))
+        let has_bulge = self.vertexes.iter().any(|v| !MathHelper::is_zero(v.bulge));
+        if has_bulge {
+            let pts = self.polygonal_vertexes(16);
+            BoundingRectangle::from_points(pts.into_iter().map(|p| {
+                MathHelper::transform_ocs_to_wcs(p, self.common.normal, self.elevation).to_vector2()
+            }))
+        } else {
+            BoundingRectangle::from_points(self.vertexes.iter().map(|v| {
+                MathHelper::transform_ocs_to_wcs(v.position, self.common.normal, self.elevation)
+                    .to_vector2()
+            }))
+        }
     }
 }
 

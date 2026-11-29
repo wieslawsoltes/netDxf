@@ -97,7 +97,52 @@ impl SvgRenderBackend {
         for item in &scene.items {
             let rgb = item.paint.argb & 0x00FF_FFFF;
             let sw = item.paint.lineweight.max(0.5);
-            for c in &item.contours {
+            let dash_attr = item
+                .paint
+                .pattern
+                .as_ref()
+                .filter(|p| !p.dashes.is_empty())
+                .map(|p| {
+                    let zoom = frame.viewport.zoom.abs().max(1e-6);
+                    let list: Vec<String> = p
+                        .dashes
+                        .iter()
+                        .map(|d| format!("{:.2}", (d.abs() * zoom).max(0.5)))
+                        .collect();
+                    format!(" stroke-dasharray=\"{}\"", list.join(","))
+                })
+                .unwrap_or_default();
+
+            for region in &item.regions {
+                let mut d = String::new();
+                for c in &region.contours {
+                    if c.points.is_empty() {
+                        continue;
+                    }
+                    for (i, &p) in c.points.iter().enumerate() {
+                        let s = frame.viewport.world_to_screen(p);
+                        if i == 0 {
+                            d.push_str(&format!("M{:.2},{:.2}", s.x, s.y));
+                        } else {
+                            d.push_str(&format!(" L{:.2},{:.2}", s.x, s.y));
+                        }
+                    }
+                    d.push_str(" Z ");
+                }
+                if !d.is_empty() {
+                    let fill_rgb = region.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
+                    let rule = match region.fill_rule {
+                        CadFillRule::EvenOdd => "evenodd",
+                        CadFillRule::NonZero => "nonzero",
+                    };
+                    svg.push_str(&format!(
+                        "  <path d=\"{}\" fill=\"#{fill_rgb:06x}\" fill-rule=\"{rule}\" stroke=\"none\"/>\n",
+                        d.trim_end()
+                    ));
+                }
+            }
+
+            for c in item.contours.iter().chain(item.strokes.iter()) {
                 if c.points.is_empty() {
                     continue;
                 }
@@ -113,9 +158,58 @@ impl SvgRenderBackend {
                 if c.closed {
                     d.push_str(" Z");
                 }
+                let fill = if item.filled && c.closed {
+                    format!("#{rgb:06x}")
+                } else {
+                    "none".to_string()
+                };
                 svg.push_str(&format!(
-                    "  <path d=\"{d}\" fill=\"none\" stroke=\"#{rgb:06x}\" stroke-width=\"{sw:.2}\"/>\n"
+                    "  <path d=\"{d}\" fill=\"{fill}\" stroke=\"#{rgb:06x}\" stroke-width=\"{sw:.2}\"{dash_attr}/>\n"
                 ));
+            }
+
+            for group in &item.stroke_groups {
+                let g_rgb = group.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
+                for c in &group.contours {
+                    if c.points.is_empty() {
+                        continue;
+                    }
+                    let mut d = String::new();
+                    for (i, &p) in c.points.iter().enumerate() {
+                        let s = frame.viewport.world_to_screen(p);
+                        if i == 0 {
+                            d.push_str(&format!("M{:.2},{:.2}", s.x, s.y));
+                        } else {
+                            d.push_str(&format!(" L{:.2},{:.2}", s.x, s.y));
+                        }
+                    }
+                    if c.closed {
+                        d.push_str(" Z");
+                    }
+                    svg.push_str(&format!(
+                        "  <path d=\"{d}\" fill=\"none\" stroke=\"#{g_rgb:06x}\" stroke-width=\"{sw:.2}\"/>\n"
+                    ));
+                }
+            }
+
+            if let Some(ref text) = item.text {
+                if !text.is_empty() {
+                    let origin = if !item.bounds.is_empty() {
+                        Vec3::xy(item.bounds.min_x, item.bounds.min_y)
+                    } else {
+                        item.source_to_world.point(Vec3::ZERO)
+                    };
+                    let s = frame.viewport.world_to_screen(origin);
+                    let font_size = (frame.viewport.zoom * 2.5).clamp(8.0, 48.0);
+                    let escaped = text
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    svg.push_str(&format!(
+                        "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{rgb:06x}\" font-size=\"{font_size:.1}\">{escaped}</text>\n",
+                        s.x, s.y
+                    ));
+                }
             }
         }
         svg.push_str("</svg>\n");

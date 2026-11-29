@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.93"
 license = "MIT"
 publish = false
-description = "Full native FerroUI desktop CAD studio application for netDxf.Shadow"
+description = "Full native FerroUI + FerroRibbon desktop CAD studio application for netDxf.Shadow"
 
 [dependencies]
 netdxf = { path = "../../netdxf" }
@@ -16,12 +16,20 @@ netdxf-shadow-mcp = { path = "../../shadow/netdxf-shadow-mcp" }
 netdxf-shadow-rendering = { path = "../../shadow/netdxf-shadow-rendering" }
 netdxf-shadow-studio-core = { path = "../../shadow/netdxf-shadow-studio-core" }
 netdxf-shadow-studio-ui = { path = "../../shadow/netdxf-shadow-studio-ui" }
+ferroui-cad-controls = { path = "../ferroui-cad-controls" }
 serde_json = "1"
 ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base" }
 ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
+ferroui-controls-color-picker = { path = "../../../external/FerroUI/src/FerroUI.Controls.ColorPicker" }
 ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop" }
 ferroui-dialogs = { path = "../../../external/FerroUI/src/FerroUI.Dialogs" }
-ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", features = ["desktop"] }
+ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", features = ["desktop", "color-picker"] }
 ferroui-themes-winui = { path = "../../../external/FerroUI/src/FerroUI.Themes.WinUI" }
 ferroribbon = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon" }
 ferroribbon-core = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon.Core" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

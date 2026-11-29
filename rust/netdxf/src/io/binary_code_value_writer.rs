@@ -25,8 +25,13 @@ impl<W: Write> BinaryCodeValueWriter<W> {
 
     #[inline]
     fn write_code(&mut self, code: i16) -> Result<()> {
+        if code == 999 {
+            return Err(DxfError::InvalidBinary(
+                "comment group code 999 is forbidden in binary DXF".to_string(),
+            ));
+        }
         if self.legacy_group_codes {
-            if code >= 255 {
+            if !(0..255).contains(&code) {
                 self.writer.write_all(&[255])?;
                 self.writer.write_all(&code.to_le_bytes())?;
             } else {
@@ -85,10 +90,11 @@ impl<W: Write> ICodeValueWriter for BinaryCodeValueWriter<W> {
     }
 
     fn write_bytes(&mut self, code: i16, value: &[u8]) -> Result<()> {
-        if value.len() > 127 {
+        if value.len() > usize::from(u8::MAX) {
             return Err(DxfError::InvalidBinary(format!(
-                "binary chunk length {} exceeds 127 bytes",
-                value.len()
+                "binary chunk length {} exceeds {} bytes",
+                value.len(),
+                u8::MAX
             )));
         }
         self.write_code(code)?;

@@ -157,6 +157,10 @@ impl Insert {
 
     /// Synchronizes `attributes` against `block.attribute_definitions`, preserving existing values by tag.
     pub fn sync_attributes(&mut self, block: &Block) {
+        let ocs_to_wcs = MathHelper::arbitrary_axis(self.common.normal);
+        let rot = Matrix3::rotation_z(self.rotation * MathHelper::DEG_TO_RAD);
+        let scale = Matrix3::scale(self.scale.x, self.scale.y, self.scale.z);
+        let lin = ocs_to_wcs * rot * scale;
         let existing = std::mem::take(&mut self.attributes);
         for attdef in block.attribute_definitions.values() {
             if let Some(prev) = existing
@@ -166,9 +170,9 @@ impl Insert {
                 self.attributes.push(prev.clone());
             } else {
                 let mut attr = Attribute::new(attdef.tag.clone(), attdef.value.clone());
-                attr.position = attdef.position + self.position;
-                attr.height = attdef.height;
-                attr.rotation = attdef.rotation + self.rotation;
+                attr.position = self.position + lin * (attdef.position - block.origin);
+                attr.height = (attdef.height * self.scale.y.abs()).max(f64::EPSILON);
+                attr.rotation = MathHelper::normalize_angle(attdef.rotation + self.rotation);
                 attr.style = attdef.style.clone();
                 attr.layer = attdef.layer.clone();
                 attr.color = attdef.color;
@@ -209,9 +213,63 @@ impl Insert {
     }
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
+        let old_normal = self.common.normal;
+        let ocs_to_wcs = MathHelper::arbitrary_axis(old_normal);
+        let rot = Matrix3::rotation_z(self.rotation * MathHelper::DEG_TO_RAD);
+        let scale = Matrix3::scale(self.scale.x, self.scale.y, self.scale.z);
+        let combined = transformation * (ocs_to_wcs * rot * scale);
+        let new_x = combined * Vector3::UNIT_X;
+        let new_y = combined * Vector3::UNIT_Y;
+        let new_z = combined * Vector3::UNIT_Z;
+
         self.position = transformation * self.position + translation;
-        if let Some(n) = Vector3::normalize_finite_direction(transformation * self.common.normal) {
-            self.common.normal = n;
+        let new_normal = Vector3::normalize_finite_direction(transformation * old_normal)
+            .unwrap_or(Vector3::UNIT_Z);
+        self.common.normal = new_normal;
+
+        let (x_ocs, _) = MathHelper::transform_wcs_to_ocs(new_x, new_normal);
+        let (y_ocs, _) = MathHelper::transform_wcs_to_ocs(new_y, new_normal);
+        let sx = new_x.modulus();
+        let sy = new_y.modulus();
+        let sz = new_z.modulus();
+        let det = x_ocs.x * y_ocs.y - x_ocs.y * y_ocs.x;
+        let sy_signed = if det < 0.0 { -sy } else { sy };
+        if sx > f64::EPSILON {
+            self.rotation = MathHelper::normalize_angle(
+                crate::vector2::Vector2::angle(x_ocs) * MathHelper::RAD_TO_DEG,
+            );
+            self.scale.x = sx;
+        }
+        if sy > f64::EPSILON {
+            self.scale.y = sy_signed;
+        }
+        if sz > f64::EPSILON {
+            self.scale.z = if Vector3::dot_product(new_z, new_normal) < 0.0 {
+                -sz
+            } else {
+                sz
+            };
+        }
+        for attr in &mut self.attributes {
+            attr.position = transformation * attr.position + translation;
+            let rad = attr.rotation * MathHelper::DEG_TO_RAD;
+            let ax = MathHelper::transform_ocs_to_wcs(
+                crate::vector2::Vector2::new(rad.cos(), rad.sin()),
+                old_normal,
+                0.0,
+            );
+            let (nax, _) = MathHelper::transform_wcs_to_ocs(transformation * ax, new_normal);
+            if nax.modulus() > f64::EPSILON {
+                attr.rotation = MathHelper::normalize_angle(
+                    crate::vector2::Vector2::angle(nax) * MathHelper::RAD_TO_DEG,
+                );
+            }
+            if sy > f64::EPSILON {
+                let scale_factor = (transformation * Vector3::UNIT_Y).modulus();
+                if scale_factor > f64::EPSILON {
+                    attr.height = (attr.height * scale_factor).max(f64::EPSILON);
+                }
+            }
         }
     }
 

@@ -50,9 +50,39 @@ impl Text {
     }
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
+        let old_normal = self.common.normal;
+        let rad = self.rotation * crate::math_helper::MathHelper::DEG_TO_RAD;
+        let old_x = crate::math_helper::MathHelper::transform_ocs_to_wcs(
+            crate::vector2::Vector2::new(rad.cos(), rad.sin()),
+            old_normal,
+            0.0,
+        );
+        let old_y = crate::math_helper::MathHelper::transform_ocs_to_wcs(
+            crate::vector2::Vector2::new(-rad.sin(), rad.cos()),
+            old_normal,
+            0.0,
+        );
+        let new_x = transformation * old_x;
+        let new_y = transformation * old_y;
         self.position = transformation * self.position + translation;
-        if let Some(n) = Vector3::normalize_finite_direction(transformation * self.common.normal) {
+        if let Some(n) = Vector3::normalize_finite_direction(transformation * old_normal) {
             self.common.normal = n;
+        }
+        let (x_ocs, _) =
+            crate::math_helper::MathHelper::transform_wcs_to_ocs(new_x, self.common.normal);
+        if x_ocs.modulus() > f64::EPSILON {
+            self.rotation = crate::math_helper::MathHelper::normalize_angle(
+                crate::vector2::Vector2::angle(x_ocs)
+                    * crate::math_helper::MathHelper::RAD_TO_DEG,
+            );
+        }
+        let sy = new_y.modulus();
+        if sy > f64::EPSILON {
+            self.height = (self.height * sy).max(f64::EPSILON);
+            let sx = new_x.modulus();
+            if sx > f64::EPSILON {
+                self.width_factor = (self.width_factor * (sx / sy)).max(f64::EPSILON);
+            }
         }
     }
 

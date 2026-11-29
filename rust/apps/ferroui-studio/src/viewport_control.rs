@@ -223,8 +223,13 @@ impl VisualImpl for CadViewportControl {
             (mode, f)
         };
 
-        // 1. Background fill
-        let bg_brush = make_brush(frame.background_argb);
+        // 1. Exact Shadow Studio viewport background (`#20272F` / `#212830`)
+        let bg_argb = if frame.background_argb == 0xFF16_1920 || frame.background_argb == 0 {
+            0xFF20_272F
+        } else {
+            frame.background_argb
+        };
+        let bg_brush = make_brush(bg_argb);
         context.fill_rectangle(&bg_brush, clip_rect, 0.0);
 
         // 2. Grid & World Origin Axes
@@ -263,21 +268,21 @@ impl VisualImpl for CadViewportControl {
 
         // 5. Rubber-band drafting preview, ghost insertion preview, OTRACK guides & grip drag preview
         if !frame.otrack_guides.is_empty() {
-            let dash = Rc::new(ImmutableDashStyle::new(Some(&[3.0, 5.0]), 0.0));
-            let otrack_pen = make_pen(0x884A_DE80, 1.0, Some(dash));
+            let dash = Rc::new(ImmutableDashStyle::new(Some(&[3.0, 4.0]), 0.0));
+            let otrack_pen = make_pen(0xBBA8_EF68, 1.0, Some(dash));
             for &((x0, y0), (x1, y1)) in &frame.otrack_guides {
                 context.draw_line(&otrack_pen, Point::new(x0, y0), Point::new(x1, y1));
             }
         }
         if !frame.preview_ghost_segments.is_empty() {
-            let ghost_pen = make_pen(0x9938_BDF8, 1.5, None);
+            let ghost_pen = make_pen(0xAA68_BAFF, 1.5, None);
             for &((x0, y0), (x1, y1)) in &frame.preview_ghost_segments {
                 context.draw_line(&ghost_pen, Point::new(x0, y0), Point::new(x1, y1));
             }
         }
         if !frame.preview_segments.is_empty() || !frame.preview_circles.is_empty() {
-            let dash = Rc::new(ImmutableDashStyle::new(Some(&[5.0, 4.0]), 0.0));
-            let preview_pen = make_pen(0xFF38_BDF8, 1.6, Some(dash));
+            let dash = Rc::new(ImmutableDashStyle::new(Some(&[6.0, 3.0]), 0.0));
+            let preview_pen = make_pen(0xFFE4_ECF3, 1.4, Some(dash));
             for &((x0, y0), (x1, y1)) in &frame.preview_segments {
                 context.draw_line(&preview_pen, Point::new(x0, y0), Point::new(x1, y1));
             }
@@ -291,22 +296,22 @@ impl VisualImpl for CadViewportControl {
         }
         if let Some(((gx0, gy0), (gx1, gy1))) = frame.grip_drag_preview {
             let dash = Rc::new(ImmutableDashStyle::new(Some(&[4.0, 3.0]), 0.0));
-            let drag_pen = make_pen(0xFFF5_9E0B, 1.5, Some(dash));
+            let drag_pen = make_pen(0xFFFF_E58C, 1.5, Some(dash));
             context.draw_line(&drag_pen, Point::new(gx0, gy0), Point::new(gx1, gy1));
         }
 
-        // 6. Selected entity grips
+        // 6. Selected entity grips (6x6px `#429CED` fill, `#BDDEFC` stroke — `cad/viewport.mjs:325`)
         if !frame.grips.is_empty() {
-            let grip_fill = make_brush(0xFF3B_82F6);
-            let grip_pen = make_pen(0xFFFF_FFFF, 1.0, None);
+            let grip_fill = make_brush(0xFF42_9CED);
+            let grip_pen = make_pen(0xFFBD_DEFC, 1.0, None);
             for &(_, _, gx, gy) in &frame.grips {
-                let r = Rect::new(gx - 4.0, gy - 4.0, 8.0, 8.0);
+                let r = Rect::new(gx - 3.0, gy - 3.0, 6.0, 6.0);
                 context.fill_rectangle(&grip_fill, r, 0.0);
                 context.draw_rectangle_outline(&grip_pen, r, 0.0);
             }
         }
 
-        // 7. Drag Marquee Selection Rectangle (blue enclosed / green crossing)
+        // 7. Drag Marquee Selection Rectangle (L->R `#4B95DC40`/`#8CBBF4`, R->L `#5CBD7840`/`#90E6A5` dashed `[5,3]`)
         if let Some(m) = frame.marquee {
             let rx = m.start_x.min(m.end_x);
             let ry = m.start_y.min(m.end_y);
@@ -315,13 +320,13 @@ impl VisualImpl for CadViewportControl {
             if rw > 1.0 && rh > 1.0 {
                 let rect = Rect::new(rx, ry, rw, rh);
                 let (fill_argb, stroke_argb, dashed) = if m.crossing {
-                    (0x2822_C55E, 0xFF22_C55E, true)
+                    (0x405C_BD78, 0xFF90_E6A5, true)
                 } else {
-                    (0x283B_82F6, 0xFF3B_82F6, false)
+                    (0x404B_95DC, 0xFF8C_BBF4, false)
                 };
                 let fill = make_brush(fill_argb);
                 let dash = if dashed {
-                    Some(Rc::new(ImmutableDashStyle::new(Some(&[4.0, 3.0]), 0.0)))
+                    Some(Rc::new(ImmutableDashStyle::new(Some(&[5.0, 3.0]), 0.0)))
                 } else {
                     None
                 };
@@ -331,9 +336,9 @@ impl VisualImpl for CadViewportControl {
             }
         }
 
-        // 8. Active OSNAP Geometric Marker (all 9 AutoCAD modes) + Tooltip
+        // 8. Active OSNAP Geometric Marker (all 9 AutoCAD modes, `#A8EF68` — `cad/viewport.mjs:336`)
         if let Some(snap) = frame.active_snap {
-            let snap_pen = make_pen(0xFF4A_DE80, 2.0, None);
+            let snap_pen = make_pen(0xFFA8_EF68, 2.0, None);
             let sx = snap.screen_x;
             let sy = snap.screen_y;
             match snap.kind {
@@ -382,29 +387,26 @@ impl VisualImpl for CadViewportControl {
                     );
                 }
             }
-            draw_label(context, snap.kind, sx + 9.0, sy - 16.0, 11.0, 0xFF4A_DE80);
+            draw_label(context, snap.kind, sx + 9.0, sy - 16.0, 11.0, 0xFFA8_EF68);
         }
 
-        // 9. Full-Viewport CAD Crosshair Cursor, Pickbox & Dynamic Input HUD
+        // 9. Full-Viewport CAD Crosshair Cursor (`#DCE5EF`), 9x9 Pickbox & Shadow Studio Light Dynamic Input HUD (`#F0F3F7`)
         if let Some((cx, cy)) = frame.cursor_screen {
-            let cross_pen = make_pen(0x55E2_E8F0, 1.0, None);
+            let cross_pen = make_pen(0x70DC_E5EF, 1.0, None);
             context.draw_line(&cross_pen, Point::new(0.0, cy), Point::new(w, cy));
             context.draw_line(&cross_pen, Point::new(cx, 0.0), Point::new(cx, h));
-            let pickbox_pen = make_pen(0xAA94_A3B8, 1.0, None);
-            context.draw_rectangle_outline(&pickbox_pen, Rect::new(cx - 4.0, cy - 4.0, 8.0, 8.0), 0.0);
+            let pickbox_pen = make_pen(0xCCDC_E5EF, 1.0, None);
+            context.draw_rectangle_outline(&pickbox_pen, Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 0.0);
             if let Some(ref hud) = frame.dynamic_hud {
-                let hud_bg = make_brush(0xD81E_293B);
-                let hud_border = make_pen(0xFF38_BDF8, 1.0, None);
+                let hud_bg = make_brush(0xF5F0_F3F7);
+                let hud_border = make_pen(0xFF7A_9BBB, 1.0, None);
                 let box_w = (hud.len() as f64 * 6.8 + 14.0).clamp(110.0, 360.0);
-                let rect = Rect::new(cx + 14.0, cy + 14.0, box_w, 22.0);
-                context.fill_rectangle(&hud_bg, rect, 3.0);
-                context.draw_rectangle_outline(&hud_border, rect, 3.0);
-                draw_label(context, hud, cx + 20.0, cy + 18.0, 11.0, 0xFFF1_F5F9);
+                let rect = Rect::new(cx + 18.0, cy + 20.0, box_w, 22.0);
+                context.fill_rectangle(&hud_bg, rect, 2.0);
+                context.draw_rectangle_outline(&hud_border, rect, 2.0);
+                draw_label(context, hud, cx + 24.0, cy + 24.0, 11.0, 0xFF1B_2531);
             }
         }
-
-        // 10. Viewport Overlays: Heading ([Top] [2D Wireframe]), Compass, UCS Triad, Block Editor Banner
-        draw_viewport_overlays(context, &frame, w, h, backend_mode);
 
         context.pop(clip);
     }
@@ -465,8 +467,9 @@ fn draw_grid(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h:
     let min_y = tl.y.min(br.y);
     let max_y = tl.y.max(br.y);
 
-    let minor_pen = make_pen(0xFF21_2632, 1.0, None);
-    let major_pen = make_pen(0xFF2B_3242, 1.0, None);
+    // Exact Shadow Studio grid & axis colors (`cad/viewport.mjs:361-363`)
+    let minor_pen = make_pen(0xFF29_313B, 1.0, None);
+    let major_pen = make_pen(0xFF33_3E49, 1.0, None);
 
     let ix0 = (min_x / step).floor() as i64;
     let ix1 = (max_x / step).ceil() as i64;
@@ -490,14 +493,14 @@ fn draw_grid(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h:
         }
     }
 
-    // World origin X (red) and Y (green) axes
+    // World origin X (`#72404B`) and Y (`#386356`) axes
     let origin = vp.world_to_screen(Vec3::ZERO);
     if origin.y >= 0.0 && origin.y <= h {
-        let x_axis = make_pen(0x66EF_4444, 1.2, None);
+        let x_axis = make_pen(0xFF72_404B, 1.25, None);
         context.draw_line(&x_axis, Point::new(0.0, origin.y), Point::new(w, origin.y));
     }
     if origin.x >= 0.0 && origin.x <= w {
-        let y_axis = make_pen(0x6622_C55E, 1.2, None);
+        let y_axis = make_pen(0xFF38_6356, 1.25, None);
         context.draw_line(&y_axis, Point::new(origin.x, 0.0), Point::new(origin.x, h));
     }
 }
@@ -594,10 +597,19 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData) {
         if let Some(ref text) = item.text
             && !text.trim().is_empty()
         {
-            let origin = item.source_to_world.point(Vec3::ZERO);
+            let origin = if !item.bounds.is_empty() {
+                Vec3::xy(item.bounds.min_x, item.bounds.max_y)
+            } else {
+                item.source_to_world.point(Vec3::ZERO)
+            };
             let s = vp.world_to_screen(origin);
-            let font_px = (3.5 * vp.zoom).clamp(9.0, 28.0);
-            draw_label(context, text, s.x, s.y - font_px, font_px, stroke_argb);
+            let world_h = if !item.bounds.is_empty() && item.bounds.height() > 0.1 {
+                item.bounds.height()
+            } else {
+                3.5
+            };
+            let font_px = (world_h * vp.zoom).clamp(10.0, 32.0);
+            draw_label(context, text, s.x, s.y, font_px, stroke_argb);
         }
     }
 }
@@ -621,26 +633,6 @@ fn draw_contour(
         let first = vp.world_to_screen(c.points[0]);
         context.draw_line(pen, Point::new(prev.x, prev.y), Point::new(first.x, first.y));
     }
-}
-
-fn draw_viewport_overlays(
-    context: &mut DrawingContext,
-    _frame: &ViewportFrameData,
-    _w: f64,
-    h: f64,
-    _mode: RenderBackendMode,
-) {
-    // Bottom-left UCS X/Y triad (non-interactive canvas emblem)
-    let ux = 26.0;
-    let uy = (h - 26.0).max(40.0);
-    let pen_x = make_pen(0xFFEF_4444, 2.0, None);
-    let pen_y = make_pen(0xFF22_C55E, 2.0, None);
-    let pen_o = make_pen(0xFFE2_E8F0, 1.2, None);
-    context.draw_line(&pen_x, Point::new(ux, uy), Point::new(ux + 34.0, uy));
-    context.draw_line(&pen_y, Point::new(ux, uy), Point::new(ux, uy - 34.0));
-    context.draw_rectangle_outline(&pen_o, Rect::new(ux - 3.5, uy - 3.5, 7.0, 7.0), 0.0);
-    draw_label(context, "X", ux + 38.0, uy - 7.0, 10.0, 0xFFEF_4444);
-    draw_label(context, "Y", ux - 4.0, uy - 48.0, 10.0, 0xFF22_C55E);
 }
 
 /// Interactive CAD Viewport host combining `CadViewportControl` with clickable HUD overlays:
@@ -711,78 +703,80 @@ pub fn build_viewport_overlay_host(
                 .into()
         }));
 
-    // Top-right View Compass + Floating Navigation Bar
+    // Top-right ViewCube + Compass & Floating Translucent Navigation Bar (`ferroui-cad-controls`)
+    let s_cube = Rc::clone(&state);
+    let s_north = Rc::clone(&state);
+    let view_cube = ferroui_cad_controls::CadViewCube::new(
+        "TOP",
+        move || {
+            s_cube.controller.borrow_mut().cycle_viewport_projection();
+            s_cube.refresh();
+        },
+        move || {
+            s_north.controller.borrow_mut().zoom_extents();
+            s_north.refresh();
+        },
+    );
+    let s_cube_sync = Rc::clone(&state);
+    let vc_sync = view_cube.clone();
+    effect(move || {
+        let _ = s_cube_sync.rev.get();
+        let proj = s_cube_sync.controller.borrow().viewport_projection;
+        let lbl = match proj {
+            netdxf_shadow_studio_ui::ViewportProjectionMode::Top2D => "TOP",
+            netdxf_shadow_studio_ui::ViewportProjectionMode::Isometric => "ISO",
+            netdxf_shadow_studio_ui::ViewportProjectionMode::Perspective => "PERSP",
+        };
+        vc_sync.set_label(lbl);
+    });
+
     let s_nav_pan = Rc::clone(&state);
     let s_nav_zi = Rc::clone(&state);
     let s_nav_zo = Rc::clone(&state);
     let s_nav_fit = Rc::clone(&state);
-    let s_compass = Rc::clone(&state);
+    let s_nav_proj = Rc::clone(&state);
+    let nav_bar = ferroui_cad_controls::cad_floating_nav_bar(ferroui_cad_controls::NavBarCallbacks {
+        on_pan: Rc::new(move || {
+            s_nav_pan.controller.borrow_mut().set_tool(ActiveTool::Pan);
+            s_nav_pan.refresh();
+        }),
+        on_zoom_in: Rc::new(move || {
+            s_nav_zi.controller.borrow_mut().zoom_by(1.25);
+            s_nav_zi.refresh();
+        }),
+        on_zoom_out: Rc::new(move || {
+            s_nav_zo.controller.borrow_mut().zoom_by(0.8);
+            s_nav_zo.refresh();
+        }),
+        on_zoom_extents: Rc::new(move || {
+            s_nav_fit.controller.borrow_mut().zoom_extents();
+            s_nav_fit.refresh();
+        }),
+        on_projection: Rc::new(move || {
+            s_nav_proj.controller.borrow_mut().cycle_viewport_projection();
+            s_nav_proj.refresh();
+        }),
+    });
+
     let right_hud = border()
         .horizontal_alignment(HorizontalAlignment::Right)
         .vertical_alignment(VerticalAlignment::Top)
-        .margin(Thickness::new(0.0, 10.0, 12.0, 0.0))
+        .margin(Thickness::new(0.0, 14.0, 14.0, 0.0))
         .child(
             stack_panel()
-                .spacing(8.0)
-                .horizontal_alignment(HorizontalAlignment::Center)
-                .child(
-                    border()
-                        .background(Some(brush_bg_chrome()))
-                        .border_brush(Some(brush_border()))
-                        .border_thickness(Thickness::uniform(1.0))
-                        .padding(Thickness::uniform(4.0))
-                        .child(
-                            stack_panel()
-                                .horizontal_alignment(HorizontalAlignment::Center)
-                                .spacing(1.0)
-                                .child(
-                                    text_block()
-                                        .text("N")
-                                        .font_size(9.5)
-                                        .foreground(Some(brush_text_accent()))
-                                        .horizontal_alignment(HorizontalAlignment::Center),
-                                )
-                                .child(chrome_btn("TOP", move || {
-                                    s_compass.controller.borrow_mut().zoom_extents();
-                                    s_compass.refresh();
-                                }))
-                                .child(
-                                    text_block()
-                                        .text("WCS")
-                                        .font_size(8.5)
-                                        .foreground(Some(brush_text_muted()))
-                                        .horizontal_alignment(HorizontalAlignment::Center),
-                                ),
-                        ),
-                )
-                .child(
-                    border()
-                        .background(Some(brush_bg_chrome()))
-                        .border_brush(Some(brush_border()))
-                        .border_thickness(Thickness::uniform(1.0))
-                        .padding(Thickness::uniform(3.0))
-                        .child(
-                            stack_panel()
-                                .spacing(3.0)
-                                .child(chrome_btn("✋", move || {
-                                    s_nav_pan.controller.borrow_mut().set_tool(ActiveTool::Pan);
-                                    s_nav_pan.refresh();
-                                }))
-                                .child(chrome_btn("+", move || {
-                                    s_nav_zi.controller.borrow_mut().zoom_by(1.25);
-                                    s_nav_zi.refresh();
-                                }))
-                                .child(chrome_btn("−", move || {
-                                    s_nav_zo.controller.borrow_mut().zoom_by(0.8);
-                                    s_nav_zo.refresh();
-                                }))
-                                .child(chrome_btn("⤢", move || {
-                                    s_nav_fit.controller.borrow_mut().zoom_extents();
-                                    s_nav_fit.refresh();
-                                })),
-                        ),
-                ),
+                .spacing(12.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .child(view_cube)
+                .child(nav_bar),
         );
+
+    // Bottom-left native Shadow Studio UCS Triad (`ferroui-cad-controls`)
+    let ucs_triad = border()
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Bottom)
+        .margin(Thickness::new(16.0, 0.0, 0.0, 14.0))
+        .is_hit_test_visible(false)
+        .child(ferroui_cad_controls::CadUcsTriad::new());
 
     // Top-center View Notices (Read-only Snapshot / Block Editor / Active Edit Diff Preview)
     let s_notice = Rc::clone(&state);
@@ -1074,6 +1068,7 @@ pub fn build_viewport_overlay_host(
         .child(canvas_host)
         .child(heading_bar)
         .child(right_hud)
+        .child(ucs_triad)
         .child(notices)
         .child(toast_overlay)
         .child(popups)

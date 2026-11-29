@@ -592,8 +592,32 @@ impl DxfDocument {
             if entity.common().layer.eq_ignore_ascii_case(old_name) {
                 entity.common_mut().layer = new_name.to_string();
             }
+            if let EntityObject::Insert(ins) = entity {
+                for attr in &mut ins.attributes {
+                    if attr.layer.eq_ignore_ascii_case(old_name) {
+                        attr.layer = new_name.to_string();
+                    }
+                }
+            } else if let EntityObject::Viewport(vp) = entity {
+                for fl in &mut vp.frozen_layers {
+                    if fl.eq_ignore_ascii_case(old_name) {
+                        *fl = new_name.to_string();
+                    }
+                }
+            }
         }
         for block in self.blocks.iter_mut() {
+            if block.layer.eq_ignore_ascii_case(old_name) {
+                block.layer = new_name.to_string();
+            }
+            if block.end.layer.eq_ignore_ascii_case(old_name) {
+                block.end.layer = new_name.to_string();
+            }
+            for attdef in block.attribute_definitions.values_mut() {
+                if attdef.layer.eq_ignore_ascii_case(old_name) {
+                    attdef.layer = new_name.to_string();
+                }
+            }
             for entity in &mut block.entities {
                 if entity.common().layer.eq_ignore_ascii_case(old_name) {
                     entity.common_mut().layer = new_name.to_string();

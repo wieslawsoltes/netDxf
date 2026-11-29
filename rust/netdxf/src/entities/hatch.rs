@@ -417,19 +417,30 @@ impl HatchBoundaryPath {
                     radius,
                     start_angle,
                     end_angle,
-                    ..
+                    is_counter_clockwise,
                 } => {
+                    let (sa, ea) = if *is_counter_clockwise {
+                        (*start_angle, *end_angle)
+                    } else {
+                        (
+                            MathHelper::normalize_angle(360.0 - *end_angle),
+                            MathHelper::normalize_angle(360.0 - *start_angle),
+                        )
+                    };
                     out.push(EntityObject::Arc(Box::new(crate::entities::Arc::new(
                         center.to_vector3(0.0),
                         *radius,
-                        *start_angle,
-                        *end_angle,
+                        sa,
+                        ea,
                     ))));
                 }
                 HatchBoundaryPathEdge::Polyline { vertexes, is_closed } => {
-                    let pts: Vec<Vector2> = vertexes.iter().map(|(p, _)| *p).collect();
+                    let verts: Vec<crate::entities::Polyline2DVertex> = vertexes
+                        .iter()
+                        .map(|(p, b)| crate::entities::Polyline2DVertex::with_bulge(p.x, p.y, *b))
+                        .collect();
                     out.push(EntityObject::Polyline2D(Box::new(
-                        crate::entities::Polyline2D::from_points(pts, *is_closed),
+                        crate::entities::Polyline2D::new(verts, *is_closed),
                     )));
                 }
                 _ => {}

@@ -1,0 +1,15 @@
+[workspace]
+
+[package]
+name = "ferroui-cad-controls"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+description = "Reusable FerroUI CAD controls, Shadow Studio iconography, ViewCube, UCS triad, and vector schematic canvases"
+
+[dependencies]
+ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base" }
+ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
+ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View" }

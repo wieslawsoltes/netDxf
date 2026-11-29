@@ -272,11 +272,23 @@ impl SkiaRenderBackend {
             });
             stroke_paint.set_stroke_width(item.paint.lineweight.max(0.5) as f32);
             if let Some(ref pat) = item.paint.pattern {
-                if pat.dashes.len() >= 2 {
-                    let intervals: Vec<f32> =
-                        pat.dashes.iter().map(|&d| d.abs().max(0.5) as f32).collect();
-                    if let Some(effect) = PathEffect::dash(&intervals, pat.phase as f32) {
-                        stroke_paint.set_path_effect(effect);
+                if !pat.dashes.is_empty() {
+                    let zoom = frame.viewport.zoom.abs().max(1e-6);
+                    let mut intervals: Vec<f32> = pat
+                        .dashes
+                        .iter()
+                        .map(|&d| (d.abs() * zoom).max(0.5) as f32)
+                        .collect();
+                    if intervals.len() % 2 == 1 {
+                        let dup = intervals.clone();
+                        intervals.extend(dup);
+                    }
+                    if intervals.len() >= 2 {
+                        if let Some(effect) =
+                            PathEffect::dash(&intervals, (pat.phase * zoom) as f32)
+                        {
+                            stroke_paint.set_path_effect(effect);
+                        }
                     }
                 }
             }
@@ -344,12 +356,10 @@ impl SkiaRenderBackend {
                 }
             }
 
-            // Fill closed regions using scanline even-odd rasterization
+            // Fill closed regions jointly across all contours so islands/holes are preserved
             for region in &item.regions {
                 let fill_rgba = unpack_argb_to_rgba(region.argb.unwrap_or(item.paint.argb));
-                for c in &region.contours {
-                    fill_polygon_rgba(&mut pixels, w, h, c, frame, fill_rgba);
-                }
+                fill_contours_rgba(&mut pixels, w, h, &region.contours, frame, fill_rgba);
             }
 
             let stroke_rgba = unpack_argb_to_rgba(item.paint.argb);
@@ -470,6 +480,23 @@ fn stroke_contour_rgba(
     }
 }
 
+#[inline]
+fn blend_pixel_rgba(pixels: &mut [u8], idx: usize, rgba: [u8; 4]) {
+    if idx + 4 > pixels.len() {
+        return;
+    }
+    let a = rgba[3] as u32;
+    if a == 255 {
+        pixels[idx..idx + 4].copy_from_slice(&rgba);
+    } else if a > 0 {
+        let inv = 255 - a;
+        pixels[idx] = ((rgba[0] as u32 * a + pixels[idx] as u32 * inv) / 255) as u8;
+        pixels[idx + 1] = ((rgba[1] as u32 * a + pixels[idx + 1] as u32 * inv) / 255) as u8;
+        pixels[idx + 2] = ((rgba[2] as u32 * a + pixels[idx + 2] as u32 * inv) / 255) as u8;
+        pixels[idx + 3] = 255;
+    }
+}
+
 fn fill_polygon_rgba(
     pixels: &mut [u8],
     w: usize,
@@ -478,41 +505,60 @@ fn fill_polygon_rgba(
     frame: &RenderFrame,
     rgba: [u8; 4],
 ) {
-    if contour.points.len() < 3 {
-        return;
-    }
-    let screen: Vec<(f64, f64)> = contour
-        .points
+    fill_contours_rgba(pixels, w, h, std::slice::from_ref(contour), frame, rgba);
+}
+
+fn fill_contours_rgba(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    contours: &[RenderContour],
+    frame: &RenderFrame,
+    rgba: [u8; 4],
+) {
+    let loops: Vec<Vec<(f64, f64)>> = contours
         .iter()
-        .map(|&p| {
-            let s = frame.viewport.world_to_screen(p);
-            (s.x, s.y)
+        .filter(|c| c.points.len() >= 3)
+        .map(|c| {
+            c.points
+                .iter()
+                .map(|&p| {
+                    let s = frame.viewport.world_to_screen(p);
+                    (s.x, s.y)
+                })
+                .collect()
         })
         .collect();
-    let min_y = screen
-        .iter()
-        .map(|(_, y)| *y)
-        .fold(f64::INFINITY, f64::min)
-        .floor()
-        .max(0.0) as usize;
-    let max_y = screen
-        .iter()
-        .map(|(_, y)| *y)
-        .fold(f64::NEG_INFINITY, f64::max)
-        .ceil()
-        .min((h.saturating_sub(1)) as f64) as usize;
+    if loops.is_empty() {
+        return;
+    }
+    let mut min_yf = f64::INFINITY;
+    let mut max_yf = f64::NEG_INFINITY;
+    for l in &loops {
+        for &(_, y) in l {
+            min_yf = min_yf.min(y);
+            max_yf = max_yf.max(y);
+        }
+    }
+    let min_y = min_yf.floor().max(0.0) as usize;
+    let max_y = max_yf.ceil().min((h.saturating_sub(1)) as f64) as usize;
+    if min_y > max_y {
+        return;
+    }
 
-    let n = screen.len();
     let mut xs = Vec::new();
     for y in min_y..=max_y {
         let fy = y as f64 + 0.5;
         xs.clear();
-        for i in 0..n {
-            let (x0, y0) = screen[i];
-            let (x1, y1) = screen[(i + 1) % n];
-            if (y0 <= fy && y1 > fy) || (y1 <= fy && y0 > fy) {
-                let t = (fy - y0) / (y1 - y0);
-                xs.push(x0 + t * (x1 - x0));
+        for screen in &loops {
+            let n = screen.len();
+            for i in 0..n {
+                let (x0, y0) = screen[i];
+                let (x1, y1) = screen[(i + 1) % n];
+                if (y0 <= fy && y1 > fy) || (y1 <= fy && y0 > fy) {
+                    let t = (fy - y0) / (y1 - y0);
+                    xs.push(x0 + t * (x1 - x0));
+                }
             }
         }
         xs.sort_by(|a, b| a.total_cmp(b));
@@ -521,9 +567,7 @@ fn fill_polygon_rgba(
             let x_end = pair[1].ceil().min((w.saturating_sub(1)) as f64) as usize;
             for x in x_start..=x_end {
                 let idx = (y * w + x) * 4;
-                if idx + 4 <= pixels.len() {
-                    pixels[idx..idx + 4].copy_from_slice(&rgba);
-                }
+                blend_pixel_rgba(pixels, idx, rgba);
             }
         }
     }

@@ -1,8 +1,7 @@
 use crate::chrome::{accent_btn, chrome_btn, muted_header};
 use crate::state::{
-    brush_accent, brush_bg_card, brush_bg_chrome, brush_bg_panel, brush_border,
-    brush_text_accent, brush_text_muted, brush_text_primary, solid_brush, StudioAppState,
-    StudioModal,
+    brush_accent, brush_bg_card, brush_border, brush_text_accent, brush_text_muted,
+    brush_text_primary, solid_brush, StudioAppState, StudioModal,
 };
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::Thickness;
@@ -31,6 +30,10 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
             StudioModal::DraftingSettings => ("Drafting & 9-Mode OSNAP Settings", build_settings_dialog(Rc::clone(&s_dyn))),
             StudioModal::HatchSettings => ("Hatch Pattern & Properties", build_hatch_dialog(Rc::clone(&s_dyn))),
             StudioModal::LayerStateTransfer => ("Layer States & LAS Transfer", build_las_dialog(Rc::clone(&s_dyn))),
+            StudioModal::LayerFilters => ("Layer Filters & Isolation", build_layer_filters_dialog(Rc::clone(&s_dyn))),
+            StudioModal::LinetypeManager => ("Linetype Manager", build_linetype_manager_dialog(Rc::clone(&s_dyn))),
+            StudioModal::TextStyleManager => ("Text Style Manager", build_text_style_manager_dialog(Rc::clone(&s_dyn))),
+            StudioModal::AnnotationScale => ("Model Annotation & Linetype Scale", build_annotation_scale_dialog(Rc::clone(&s_dyn))),
             StudioModal::WorkspaceTransfer => ("UI Workspaces JSON Transfer", build_workspace_transfer_dialog(Rc::clone(&s_dyn))),
             StudioModal::BlockManagerDialog => ("Block & Attribute Manager (BATTMAN / EATTEDIT)", build_block_manager_dialog(Rc::clone(&s_dyn))),
             StudioModal::CommandTextWindow => ("Command History Text Window (Ctrl+F2)", build_command_text_window(Rc::clone(&s_dyn))),
@@ -40,28 +43,34 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
 
         let s_close = Rc::clone(&s_dyn);
         border()
-            .background(Some(solid_brush(0xAA, 0x0A, 0x0C, 0x10)))
+            .background(Some(solid_brush(0x9C, 0x11, 0x17, 0x22)))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
             .child(
                 border()
-                    .width(560.0)
-                    .max_height(580.0)
+                    .width(580.0)
+                    .max_height(600.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .background(Some(brush_bg_panel()))
-                    .border_brush(Some(brush_accent()))
-                    .border_thickness(Thickness::uniform(1.5))
+                    .background(Some(ferroui_cad_controls::theme::brush_rgb(
+                        ferroui_cad_controls::theme::COLOR_DIALOG_BG,
+                    )))
+                    .border_brush(Some(ferroui_cad_controls::theme::brush_rgb(
+                        ferroui_cad_controls::theme::COLOR_DIALOG_BORDER,
+                    )))
+                    .border_thickness(Thickness::uniform(1.0))
                     .child(
                         grid()
                             .row_definitions("Auto,*")
                             .child(
                                 border()
                                     .grid_row(0)
-                                    .background(Some(brush_bg_chrome()))
+                                    .background(Some(ferroui_cad_controls::theme::brush_rgb(
+                                        ferroui_cad_controls::theme::COLOR_DIALOG_HEADER,
+                                    )))
                                     .border_brush(Some(brush_border()))
                                     .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                                    .padding(Thickness::new(12.0, 8.0, 8.0, 8.0))
+                                    .padding(Thickness::new(12.0, 7.0, 8.0, 7.0))
                                     .child(
                                         grid()
                                             .column_definitions("*,Auto")
@@ -829,4 +838,158 @@ fn pick_native_save_file(default_name: &str) -> Option<String> {
         let _ = default_name;
         None
     }
+}
+
+
+fn build_layer_filters_dialog(state: Rc<StudioAppState>) -> Element {
+    let filter_val = state.layer_filter.get();
+    let matching = state.controller.borrow().layer_rows(&filter_val);
+    let s_iso = Rc::clone(&state);
+    let s_uniso = Rc::clone(&state);
+    let s_apply = Rc::clone(&state);
+
+    let mut col = stack_panel()
+        .spacing(8.0)
+        .child(muted_header("Wildcard Layer Filter & Isolation"))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(text_box().width(280.0).text(state.layer_filter.two_way()))
+                .child(accent_btn("Apply Filter", move || s_apply.refresh()))
+                .child(chrome_btn("Isolate Sel", move || {
+                    s_iso.controller.borrow_mut().isolate_selected_layers();
+                    s_iso.refresh();
+                }))
+                .child(chrome_btn("Unisolate", move || {
+                    s_uniso.controller.borrow_mut().unisolate_layers();
+                    s_uniso.refresh();
+                })),
+        )
+        .child(muted_header(&format!("Matching Layers ({}):", matching.len())));
+
+    for row in matching.into_iter().take(20) {
+        col = col.child(
+            border()
+                .background(Some(brush_bg_card()))
+                .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                .child(
+                    text_block()
+                        .text(format!(
+                            "{} — {} entities · On:{} · Frozen:{} · Locked:{} · ACI {}",
+                            row.name,
+                            row.entity_count,
+                            row.visible,
+                            row.frozen,
+                            row.locked,
+                            row.color_index
+                        ))
+                        .font_size(11.0)
+                        .foreground(Some(brush_text_primary())),
+                ),
+        );
+    }
+    col.into()
+}
+
+fn build_linetype_manager_dialog(state: Rc<StudioAppState>) -> Element {
+    let summary = state.controller.borrow().list_resources_summary();
+    let cur_lt = state.linetype_scale.get_untracked();
+    let summary_text = serde_json::to_string_pretty(&summary)
+        .unwrap_or_else(|_| summary.to_string());
+    let s1 = Rc::clone(&state);
+    let s2 = Rc::clone(&state);
+    let s3 = Rc::clone(&state);
+    stack_panel()
+        .spacing(8.0)
+        .child(muted_header(&format!("Global Linetype Scale (LTSCALE): {cur_lt:.2}")))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(chrome_btn("0.5×", move || {
+                    s1.linetype_scale.set(0.5);
+                    s1.controller.borrow_mut().set_linetype_scale(0.5);
+                    s1.refresh();
+                }))
+                .child(chrome_btn("1.0×", move || {
+                    s2.linetype_scale.set(1.0);
+                    s2.controller.borrow_mut().set_linetype_scale(1.0);
+                    s2.refresh();
+                }))
+                .child(chrome_btn("2.0×", move || {
+                    s3.linetype_scale.set(2.0);
+                    s3.controller.borrow_mut().set_linetype_scale(2.0);
+                    s3.refresh();
+                })),
+        )
+        .child(muted_header("Drawing Linetypes & Resources"))
+        .child(
+            border()
+                .background(Some(brush_bg_card()))
+                .padding(Thickness::uniform(8.0))
+                .child(
+                    text_block()
+                        .text(summary_text)
+                        .font_size(11.0)
+                        .foreground(Some(brush_text_primary())),
+                ),
+        )
+        .into()
+}
+
+fn build_text_style_manager_dialog(state: Rc<StudioAppState>) -> Element {
+    let cur_h = state.controller.borrow().aids.text_height;
+    let s1 = Rc::clone(&state);
+    let s2 = Rc::clone(&state);
+    let s3 = Rc::clone(&state);
+    stack_panel()
+        .spacing(8.0)
+        .child(muted_header(&format!("Default Text Height: {cur_h:.2}")))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(chrome_btn("2.5", move || {
+                    s1.controller.borrow_mut().aids.text_height = 2.5;
+                    s1.refresh();
+                }))
+                .child(chrome_btn("3.5", move || {
+                    s2.controller.borrow_mut().aids.text_height = 3.5;
+                    s2.refresh();
+                }))
+                .child(chrome_btn("5.0", move || {
+                    s3.controller.borrow_mut().aids.text_height = 5.0;
+                    s3.refresh();
+                })),
+        )
+        .child(muted_header("Default Drafting Text String"))
+        .child(text_box().text(state.text_draft_input.two_way()))
+        .into()
+}
+
+fn build_annotation_scale_dialog(state: Rc<StudioAppState>) -> Element {
+    let cur_scale = state.annotation_scale.get_untracked();
+    let mut row = wrap_panel();
+    for (label, val) in [
+        ("1:1", 1.0),
+        ("1:2", 2.0),
+        ("1:5", 5.0),
+        ("1:10", 10.0),
+        ("1:20", 20.0),
+        ("1:50", 50.0),
+        ("1:100", 100.0),
+    ] {
+        let s = Rc::clone(&state);
+        row = row.child(chrome_btn(label, move || {
+            s.annotation_scale.set(val);
+            s.controller.borrow_mut().set_annotation_scale(val);
+            s.refresh();
+        }));
+    }
+    stack_panel()
+        .spacing(8.0)
+        .child(muted_header(&format!("Active Annotation Scale: 1:{cur_scale:.0}")))
+        .child(row)
+        .into()
 }

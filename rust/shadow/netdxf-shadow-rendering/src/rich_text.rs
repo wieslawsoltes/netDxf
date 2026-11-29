@@ -164,7 +164,7 @@ impl RichText {
                 '\\' if i + 1 < chars.len() => {
                     let cmd = chars[i + 1];
                     match cmd {
-                        'P' => {
+                        'P' | 'N' => {
                             buf.push('\n');
                             i += 2;
                         }
@@ -196,7 +196,31 @@ impl RichText {
                             cur_style.decoration = TextDecoration::StrikeThrough;
                             i += 2;
                         }
-                        'H' | 'C' | 'f' | 'F' => {
+                        'U' | 'u' if i + 6 < chars.len() && chars[i + 2] == '+' => {
+                            let hex: String = chars[i + 3..i + 7].iter().collect();
+                            if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                                if let Some(decoded) = char::from_u32(cp) {
+                                    buf.push(decoded);
+                                    i += 7;
+                                    continue;
+                                }
+                            }
+                            buf.push('\\');
+                            buf.push(cmd);
+                            i += 2;
+                        }
+                        'S' => {
+                            let start = i + 2;
+                            let mut end = start;
+                            while end < chars.len() && chars[end] != ';' {
+                                end += 1;
+                            }
+                            for &ch in &chars[start..end] {
+                                buf.push(if ch == '^' { ' ' } else { ch });
+                            }
+                            i = if end < chars.len() { end + 1 } else { end };
+                        }
+                        'H' | 'C' | 'c' | 'f' | 'F' | 'p' | 'W' | 'Q' | 'T' | 'A' => {
                             flush(&mut buf, &cur_style, &mut inlines);
                             let start = i + 2;
                             let mut end = start;
@@ -206,7 +230,9 @@ impl RichText {
                             let arg: String = chars[start..end].iter().collect();
                             match cmd {
                                 'H' => {
-                                    if let Some(mult) = arg.strip_suffix('x') {
+                                    if let Some(mult) =
+                                        arg.strip_suffix('x').or_else(|| arg.strip_suffix('X'))
+                                    {
                                         if let Ok(m) = mult.parse::<f64>() {
                                             if m > 0.0 {
                                                 cur_style.height *= m;
@@ -219,8 +245,13 @@ impl RichText {
                                     }
                                 }
                                 'C' => {
-                                    if let Ok(aci) = arg.parse::<u32>() {
-                                        cur_style.argb = Some(0xFF00_0000 | (aci * 0x01_0101));
+                                    if let Ok(aci) = arg.parse::<i32>() {
+                                        cur_style.argb = MTextColorCodec::resolve_indexed(aci);
+                                    }
+                                }
+                                'c' => {
+                                    if let Ok(bgr) = arg.parse::<i32>() {
+                                        cur_style.argb = MTextColorCodec::decode_true_color(bgr);
                                     }
                                 }
                                 'f' | 'F' => {
@@ -250,6 +281,26 @@ impl RichText {
                             buf.push('\\');
                             buf.push(cmd);
                             i += 2;
+                        }
+                    }
+                }
+                '%' if i + 2 < chars.len() && chars[i + 1] == '%' => {
+                    match chars[i + 2] {
+                        'c' | 'C' => {
+                            buf.push('Ø');
+                            i += 3;
+                        }
+                        'd' | 'D' => {
+                            buf.push('°');
+                            i += 3;
+                        }
+                        'p' | 'P' => {
+                            buf.push('±');
+                            i += 3;
+                        }
+                        _ => {
+                            buf.push('%');
+                            i += 1;
                         }
                     }
                 }

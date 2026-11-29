@@ -217,16 +217,84 @@ impl DxfWriter {
         for var in hv.custom_variables.values() {
             w.write_str(9, &var.name)?;
             match &var.value {
-                HeaderVariableValue::String(s) => w.write_str(var.group_code, s)?,
-                HeaderVariableValue::Int16(v) => w.write_i16(var.group_code, *v)?,
-                HeaderVariableValue::Int32(v) => w.write_i32(var.group_code, *v)?,
-                HeaderVariableValue::Float(v) => w.write_f64(var.group_code, *v)?,
-                HeaderVariableValue::Bool(v) => w.write_bool(var.group_code, *v)?,
                 HeaderVariableValue::Vector3(v) => {
                     w.write_f64(10, v.x)?;
                     w.write_f64(20, v.y)?;
-                    w.write_f64(30, v.z)?;
+                    if var.group_code != 20 {
+                        w.write_f64(30, v.z)?;
+                    }
                 }
+                _ => match crate::io::dxf_group_code::DxfGroupCode::try_get_value_type(var.group_code) {
+                    Some(crate::io::dxf_group_code::DxfTagValueType::Double) => {
+                        let f = match &var.value {
+                            HeaderVariableValue::Float(v) => *v,
+                            HeaderVariableValue::Int16(v) => f64::from(*v),
+                            HeaderVariableValue::Int32(v) => f64::from(*v),
+                            HeaderVariableValue::Bool(v) => f64::from(u8::from(*v)),
+                            HeaderVariableValue::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                            HeaderVariableValue::Vector3(v) => v.x,
+                        };
+                        w.write_f64(var.group_code, f)?;
+                    }
+                    Some(crate::io::dxf_group_code::DxfTagValueType::Int16) => {
+                        let n = match &var.value {
+                            HeaderVariableValue::Int16(v) => *v,
+                            HeaderVariableValue::Int32(v) => *v as i16,
+                            HeaderVariableValue::Bool(v) => i16::from(*v),
+                            HeaderVariableValue::Float(v) => *v as i16,
+                            HeaderVariableValue::String(s) => s.trim().parse::<i16>().unwrap_or(0),
+                            HeaderVariableValue::Vector3(_) => 0,
+                        };
+                        w.write_i16(var.group_code, n)?;
+                    }
+                    Some(crate::io::dxf_group_code::DxfTagValueType::Int32) => {
+                        let n = match &var.value {
+                            HeaderVariableValue::Int32(v) => *v,
+                            HeaderVariableValue::Int16(v) => i32::from(*v),
+                            HeaderVariableValue::Bool(v) => i32::from(*v),
+                            HeaderVariableValue::Float(v) => *v as i32,
+                            HeaderVariableValue::String(s) => s.trim().parse::<i32>().unwrap_or(0),
+                            HeaderVariableValue::Vector3(_) => 0,
+                        };
+                        w.write_i32(var.group_code, n)?;
+                    }
+                    Some(crate::io::dxf_group_code::DxfTagValueType::Int64) => {
+                        let n = match &var.value {
+                            HeaderVariableValue::Int32(v) => i64::from(*v),
+                            HeaderVariableValue::Int16(v) => i64::from(*v),
+                            HeaderVariableValue::Bool(v) => i64::from(*v),
+                            HeaderVariableValue::Float(v) => *v as i64,
+                            HeaderVariableValue::String(s) => s.trim().parse::<i64>().unwrap_or(0),
+                            HeaderVariableValue::Vector3(_) => 0,
+                        };
+                        w.write_i64(var.group_code, n)?;
+                    }
+                    Some(crate::io::dxf_group_code::DxfTagValueType::Boolean) => {
+                        let b = match &var.value {
+                            HeaderVariableValue::Bool(v) => *v,
+                            HeaderVariableValue::Int16(v) => *v != 0,
+                            HeaderVariableValue::Int32(v) => *v != 0,
+                            HeaderVariableValue::Float(v) => *v != 0.0,
+                            HeaderVariableValue::String(s) => {
+                                let t = s.trim();
+                                t == "1" || t.eq_ignore_ascii_case("true")
+                            }
+                            HeaderVariableValue::Vector3(_) => false,
+                        };
+                        w.write_bool(var.group_code, b)?;
+                    }
+                    _ => {
+                        let s = match &var.value {
+                            HeaderVariableValue::String(s) => s.clone(),
+                            HeaderVariableValue::Int16(v) => v.to_string(),
+                            HeaderVariableValue::Int32(v) => v.to_string(),
+                            HeaderVariableValue::Float(v) => v.to_string(),
+                            HeaderVariableValue::Bool(v) => u8::from(*v).to_string(),
+                            HeaderVariableValue::Vector3(_) => String::new(),
+                        };
+                        w.write_str(var.group_code, &s)?;
+                    }
+                },
             }
         }
 
@@ -344,10 +412,11 @@ impl DxfWriter {
             w.write_str(6, &layer.linetype)?;
             w.write_bool(290, layer.plot)?;
             w.write_i16(370, layer.lineweight.as_i16())?;
-            if !layer.transparency.is_by_layer() && layer.transparency.value() != 0 {
-                w.write_i32(440, layer.transparency.to_alpha_value())?;
-            }
             Self::write_xdata(&layer.table.object, w)?;
+            if !layer.transparency.is_by_layer() && layer.transparency.value() != 0 {
+                w.write_str(1001, "AcCmTransparency")?;
+                w.write_i32(1071, layer.transparency.to_alpha_value())?;
+            }
         }
         Self::end_table(w)?;
 
@@ -758,8 +827,20 @@ impl DxfWriter {
                     w.write_f64(41, 0.0)?;
                     w.write_f64(42, MathHelper::TWO_PI)?;
                 } else {
-                    w.write_f64(41, e.start_angle * MathHelper::DEG_TO_RAD)?;
-                    w.write_f64(42, e.end_angle * MathHelper::DEG_TO_RAD)?;
+                    // Convert polar degrees to DXF eccentric (parametric) radians.
+                    let a = 0.5 * e.major_axis;
+                    let b = 0.5 * e.minor_axis;
+                    let s_rad = e.start_angle * MathHelper::DEG_TO_RAD;
+                    let e_rad = e.end_angle * MathHelper::DEG_TO_RAD;
+                    let start_param =
+                        (a * s_rad.sin()).atan2(b * s_rad.cos()).rem_euclid(MathHelper::TWO_PI);
+                    let mut end_param =
+                        (a * e_rad.sin()).atan2(b * e_rad.cos()).rem_euclid(MathHelper::TWO_PI);
+                    if end_param <= start_param + f64::EPSILON {
+                        end_param += MathHelper::TWO_PI;
+                    }
+                    w.write_f64(41, start_param)?;
+                    w.write_f64(42, end_param)?;
                 }
                 Self::write_xdata(&e.common.object, w)?;
             }
@@ -900,7 +981,16 @@ impl DxfWriter {
                 }
                 w.write_str(7, &mt.style)?;
                 Self::write_normal(mt.common.normal, w)?;
-                if !MathHelper::is_zero(mt.rotation) { w.write_f64(50, mt.rotation)?; }
+                let rad = mt.rotation * MathHelper::DEG_TO_RAD;
+                let dir = MathHelper::transform_3d(
+                    crate::vector3::Vector3::new(rad.cos(), rad.sin(), 0.0),
+                    mt.common.normal,
+                    CoordinateSystem::Object,
+                    CoordinateSystem::World,
+                );
+                w.write_f64(11, dir.x)?;
+                w.write_f64(21, dir.y)?;
+                w.write_f64(31, dir.z)?;
                 w.write_i16(73, mt.line_spacing_style as i16)?;
                 w.write_f64(44, mt.line_spacing_factor)?;
                 if let Some(ref bg) = mt.background_fill {
@@ -919,8 +1009,6 @@ impl DxfWriter {
                     }
                 }
                 if let Some(ref cols) = mt.columns {
-                    let rad = mt.rotation * MathHelper::DEG_TO_RAD;
-                    let dir = crate::vector3::Vector3::new(rad.cos(), rad.sin(), 0.0);
                     if let Ok(col_tags) = DxfMTextColumns::write_column_tags(
                         cols,
                         mt.position,
@@ -1112,7 +1200,57 @@ impl DxfWriter {
                                     w.write_f64(51, *end_angle)?;
                                     w.write_i16(73, i16::from(*is_counter_clockwise))?;
                                 }
-                                _ => {}
+                                HatchBoundaryPathEdge::Ellipse {
+                                    center,
+                                    end_major_axis,
+                                    minor_ratio,
+                                    start_angle,
+                                    end_angle,
+                                    is_counter_clockwise,
+                                } => {
+                                    w.write_i16(72, 3)?;
+                                    w.write_f64(10, center.x)?;
+                                    w.write_f64(20, center.y)?;
+                                    w.write_f64(11, end_major_axis.x)?;
+                                    w.write_f64(21, end_major_axis.y)?;
+                                    w.write_f64(40, *minor_ratio)?;
+                                    w.write_f64(50, *start_angle)?;
+                                    w.write_f64(51, *end_angle)?;
+                                    w.write_i16(73, i16::from(*is_counter_clockwise))?;
+                                }
+                                HatchBoundaryPathEdge::Spline {
+                                    degree,
+                                    is_rational,
+                                    is_periodic,
+                                    knots,
+                                    control_points,
+                                    fit_points,
+                                } => {
+                                    w.write_i16(72, 4)?;
+                                    w.write_i32(94, *degree)?;
+                                    w.write_i16(73, i16::from(*is_rational))?;
+                                    w.write_i16(74, i16::from(*is_periodic))?;
+                                    w.write_i32(95, knots.len() as i32)?;
+                                    w.write_i32(96, control_points.len() as i32)?;
+                                    for k in knots {
+                                        w.write_f64(40, *k)?;
+                                    }
+                                    for (cp, weight) in control_points {
+                                        w.write_f64(10, cp.x)?;
+                                        w.write_f64(20, cp.y)?;
+                                        if *is_rational {
+                                            w.write_f64(42, *weight)?;
+                                        }
+                                    }
+                                    if !fit_points.is_empty() {
+                                        w.write_i32(97, fit_points.len() as i32)?;
+                                        for fp in fit_points {
+                                            w.write_f64(11, fp.x)?;
+                                            w.write_f64(21, fp.y)?;
+                                        }
+                                    }
+                                }
+                                HatchBoundaryPathEdge::Polyline { .. } => {}
                             }
                         }
                     }
@@ -1123,8 +1261,19 @@ impl DxfWriter {
                 if h.pattern.fill == HatchFillType::PatternFill {
                     w.write_f64(52, h.pattern.angle)?;
                     w.write_f64(41, h.pattern.scale)?;
-                    w.write_i16(77, 0)?;
+                    w.write_i16(77, i16::from(h.pattern.is_double))?;
                     w.write_i16(78, h.pattern.line_definitions.len() as i16)?;
+                    for def in &h.pattern.line_definitions {
+                        w.write_f64(53, def.angle)?;
+                        w.write_f64(43, def.origin.x)?;
+                        w.write_f64(44, def.origin.y)?;
+                        w.write_f64(45, def.delta.x)?;
+                        w.write_f64(46, def.delta.y)?;
+                        w.write_i16(79, def.dash_pattern.len() as i16)?;
+                        for dash in &def.dash_pattern {
+                            w.write_f64(49, *dash)?;
+                        }
+                    }
                 }
                 w.write_i32(98, h.seed_points.len() as i32)?;
                 for sp in &h.seed_points {
@@ -1187,7 +1336,12 @@ impl DxfWriter {
                 }
             }
             EntityObject::Dimension(d) => {
-                w.write_str(0, DxfObjectCode::DIMENSION)?;
+                let code = if d.dimension_type == DimensionType::ArcLength {
+                    DxfObjectCode::ARC_DIMENSION
+                } else {
+                    DxfObjectCode::DIMENSION
+                };
+                w.write_str(0, code)?;
                 Self::write_entity_common(&d.common, owner, version, w)?;
                 w.write_str(100, SubclassMarker::DIMENSION)?;
                 if !d.block_name.is_empty() { w.write_str(2, &d.block_name)?; }
@@ -1220,6 +1374,54 @@ impl DxfWriter {
                             w.write_str(100, SubclassMarker::LINEAR_DIMENSION)?;
                         }
                     }
+                    DimensionType::Angular => {
+                        w.write_str(100, SubclassMarker::ANGULAR_2_LINE_DIMENSION)?;
+                        w.write_f64(13, d.first_reference_point.x)?;
+                        w.write_f64(23, d.first_reference_point.y)?;
+                        w.write_f64(33, d.first_reference_point.z)?;
+                        w.write_f64(14, d.second_reference_point.x)?;
+                        w.write_f64(24, d.second_reference_point.y)?;
+                        w.write_f64(34, d.second_reference_point.z)?;
+                        w.write_f64(15, d.arc_definition_point.x)?;
+                        w.write_f64(25, d.arc_definition_point.y)?;
+                        w.write_f64(35, d.arc_definition_point.z)?;
+                        w.write_f64(16, d.arc_definition_point.x)?;
+                        w.write_f64(26, d.arc_definition_point.y)?;
+                        w.write_f64(36, d.arc_definition_point.z)?;
+                    }
+                    DimensionType::Angular3Point => {
+                        w.write_str(100, SubclassMarker::ANGULAR_3_POINT_DIMENSION)?;
+                        w.write_f64(13, d.first_reference_point.x)?;
+                        w.write_f64(23, d.first_reference_point.y)?;
+                        w.write_f64(33, d.first_reference_point.z)?;
+                        w.write_f64(14, d.second_reference_point.x)?;
+                        w.write_f64(24, d.second_reference_point.y)?;
+                        w.write_f64(34, d.second_reference_point.z)?;
+                        w.write_f64(15, d.arc_definition_point.x)?;
+                        w.write_f64(25, d.arc_definition_point.y)?;
+                        w.write_f64(35, d.arc_definition_point.z)?;
+                    }
+                    DimensionType::Ordinate => {
+                        w.write_str(100, SubclassMarker::ORDINATE_DIMENSION)?;
+                        w.write_f64(13, d.first_reference_point.x)?;
+                        w.write_f64(23, d.first_reference_point.y)?;
+                        w.write_f64(33, d.first_reference_point.z)?;
+                        w.write_f64(14, d.second_reference_point.x)?;
+                        w.write_f64(24, d.second_reference_point.y)?;
+                        w.write_f64(34, d.second_reference_point.z)?;
+                    }
+                    DimensionType::ArcLength => {
+                        w.write_str(100, SubclassMarker::ARC_DIMENSION)?;
+                        w.write_f64(13, d.first_reference_point.x)?;
+                        w.write_f64(23, d.first_reference_point.y)?;
+                        w.write_f64(33, d.first_reference_point.z)?;
+                        w.write_f64(14, d.second_reference_point.x)?;
+                        w.write_f64(24, d.second_reference_point.y)?;
+                        w.write_f64(34, d.second_reference_point.z)?;
+                        w.write_f64(15, d.arc_definition_point.x)?;
+                        w.write_f64(25, d.arc_definition_point.y)?;
+                        w.write_f64(35, d.arc_definition_point.z)?;
+                    }
                     DimensionType::Radius => {
                         w.write_str(100, SubclassMarker::RADIAL_DIMENSION)?;
                         w.write_f64(15, d.first_reference_point.x)?;
@@ -1234,7 +1436,6 @@ impl DxfWriter {
                         w.write_f64(35, d.first_reference_point.z)?;
                         w.write_f64(40, d.leader_length)?;
                     }
-                    _ => {}
                 }
                 Self::write_xdata(&d.common.object, w)?;
             }
@@ -1673,7 +1874,40 @@ impl DxfWriter {
             EntityObject::Opaque(o) => {
                 w.write_str(0, &o.entity_name)?;
                 for tag in &o.raw_tags {
-                    w.write_str(tag.code, &tag.value)?;
+                    match crate::io::dxf_group_code::DxfGroupCode::try_get_value_type(tag.code) {
+                        Some(crate::io::dxf_group_code::DxfTagValueType::Double) => {
+                            if let Ok(v) = tag.value.trim().parse::<f64>() {
+                                w.write_f64(tag.code, v)?;
+                            } else {
+                                w.write_f64(tag.code, 0.0)?;
+                            }
+                        }
+                        Some(crate::io::dxf_group_code::DxfTagValueType::Int16) => {
+                            let v = tag.value.trim().parse::<i16>().unwrap_or(0);
+                            w.write_i16(tag.code, v)?;
+                        }
+                        Some(crate::io::dxf_group_code::DxfTagValueType::Int32) => {
+                            let v = tag.value.trim().parse::<i32>().unwrap_or(0);
+                            w.write_i32(tag.code, v)?;
+                        }
+                        Some(crate::io::dxf_group_code::DxfTagValueType::Int64) => {
+                            let v = tag.value.trim().parse::<i64>().unwrap_or(0);
+                            w.write_i64(tag.code, v)?;
+                        }
+                        Some(crate::io::dxf_group_code::DxfTagValueType::Boolean) => {
+                            let trimmed = tag.value.trim();
+                            let v = trimmed == "1" || trimmed.eq_ignore_ascii_case("true");
+                            w.write_bool(tag.code, v)?;
+                        }
+                        Some(crate::io::dxf_group_code::DxfTagValueType::BinaryData) => {
+                            let bytes = crate::io::code_value_reader::decode_hex(tag.value.trim())
+                                .unwrap_or_default();
+                            w.write_bytes(tag.code, &bytes)?;
+                        }
+                        _ => {
+                            w.write_str(tag.code, &tag.value)?;
+                        }
+                    }
                 }
             }
         }
@@ -1732,6 +1966,49 @@ impl DxfWriter {
             if let Some(h) = ms.handle() {
                 w.write_str(3, ms.name())?;
                 w.write_str(350, h)?;
+            }
+        }
+
+        // Layouts
+        for l in doc.layouts.iter() {
+            w.write_str(0, DxfObjectCode::LAYOUT)?;
+            if let Some(h) = l.handle() {
+                w.write_str(5, h)?;
+            }
+            w.write_str(330, "1A")?;
+            w.write_str(100, SubclassMarker::PLOT_SETTINGS)?;
+            w.write_str(1, &l.plot_settings.page_setup_name)?;
+            w.write_str(2, &l.plot_settings.plotter_name)?;
+            w.write_str(4, &l.plot_settings.paper_size_name)?;
+            w.write_str(100, SubclassMarker::LAYOUT)?;
+            w.write_str(1, l.name())?;
+            w.write_i16(70, 1)?;
+            w.write_i16(71, l.tab_order)?;
+            w.write_f64(10, l.min_limit.x)?;
+            w.write_f64(20, l.min_limit.y)?;
+            w.write_f64(11, l.max_limit.x)?;
+            w.write_f64(21, l.max_limit.y)?;
+            w.write_f64(12, l.base_point.x)?;
+            w.write_f64(22, l.base_point.y)?;
+            w.write_f64(32, l.base_point.z)?;
+            w.write_f64(14, l.min_extents.x)?;
+            w.write_f64(24, l.min_extents.y)?;
+            w.write_f64(34, l.min_extents.z)?;
+            w.write_f64(15, l.max_extents.x)?;
+            w.write_f64(25, l.max_extents.y)?;
+            w.write_f64(35, l.max_extents.z)?;
+            w.write_f64(146, l.elevation)?;
+            w.write_f64(13, l.origin.x)?;
+            w.write_f64(23, l.origin.y)?;
+            w.write_f64(33, l.origin.z)?;
+            w.write_f64(16, l.x_axis.x)?;
+            w.write_f64(26, l.x_axis.y)?;
+            w.write_f64(36, l.x_axis.z)?;
+            w.write_f64(17, l.y_axis.x)?;
+            w.write_f64(27, l.y_axis.y)?;
+            w.write_f64(37, l.y_axis.z)?;
+            if let Some(vp) = &l.viewport_handle {
+                w.write_str(331, vp)?;
             }
         }
 

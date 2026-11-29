@@ -210,19 +210,21 @@ impl DimensionBlock {
                 );
             }
             DimensionType::Radius | DimensionType::Diameter => {
-                let center = dim.definition_point.to_vector2();
+                // In DXF: for Radius, definition_point = center, first_reference_point = circle edge;
+                // for Diameter, definition_point and first_reference_point are opposite points on the circle.
+                let p_def = dim.definition_point.to_vector2();
                 let edge = dim.first_reference_point.to_vector2();
-                Self::add_defpoint(&mut block, center);
+                Self::add_defpoint(&mut block, p_def);
                 Self::add_defpoint(&mut block, edge);
 
+                let center = if dim.dimension_type == DimensionType::Diameter {
+                    (p_def + edge) * 0.5
+                } else {
+                    p_def
+                };
                 let radius = Vector2::distance(center, edge);
-                let dir = Vector2::normalize(edge - center);
-                let start =
-                    if dim.dimension_type == DimensionType::Diameter && !Vector2::is_nan(dir) {
-                        center - dir * radius
-                    } else {
-                        center
-                    };
+                let dir = Vector2::normalize(edge - p_def);
+                let start = p_def;
 
                 Self::add_dim_line(&mut block, start, edge, style);
 

@@ -95,6 +95,7 @@ impl Arc {
             )
             + translation;
         let new_center = transformation * self.center + translation;
+        let det = transformation.determinant();
         let new_normal = Vector3::normalize_finite_direction(transformation * self.common.normal)
             .unwrap_or(Vector3::UNIT_Z);
         let (nc_ocs, _) = MathHelper::transform_wcs_to_ocs(new_center, new_normal);
@@ -104,12 +105,22 @@ impl Arc {
         self.center = new_center;
         self.common.normal = new_normal;
         self.radius = Vector3::distance(new_center, p_start).max(f64::EPSILON);
-        self.start_angle = MathHelper::normalize_angle(
+        let mut sa = MathHelper::normalize_angle(
             Vector2::angle_between_points(nc_ocs, ns_ocs) * MathHelper::RAD_TO_DEG,
         );
-        self.end_angle = MathHelper::normalize_angle(
+        let mut ea = MathHelper::normalize_angle(
             Vector2::angle_between_points(nc_ocs, ne_ocs) * MathHelper::RAD_TO_DEG,
         );
+        // Orientation-reversing transform swaps CCW start/end when normal keeps orientation.
+        let basis = MathHelper::arbitrary_axis(self.common.normal);
+        let tu = transformation * Vector3::new(basis.m11, basis.m21, basis.m31);
+        let tv = transformation * Vector3::new(basis.m12, basis.m22, basis.m32);
+        let handed = Vector3::dot_product(Vector3::cross_product(tu, tv), new_normal);
+        if handed < 0.0 || (handed == 0.0 && det < 0.0) {
+            std::mem::swap(&mut sa, &mut ea);
+        }
+        self.start_angle = sa;
+        self.end_angle = ea;
     }
 
     pub fn bounding_rectangle(&self) -> BoundingRectangle {

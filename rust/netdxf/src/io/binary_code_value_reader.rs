@@ -178,13 +178,25 @@ impl<R: BufRead> ICodeValueReader for BinaryCodeValueReader<R> {
             };
             self.code = code;
 
+            if code == 999 {
+                return Err(DxfError::InvalidBinary(format!(
+                    "comment group code 999 is not valid in binary DXF at byte offset {}",
+                    self.bytes_read
+                )));
+            }
             if code == 5 && self.code5_is_string {
                 let s = self.read_null_terminated_string()?;
                 self.value = CodeValue::String(s);
             } else {
                 self.value = match DxfGroupCode::try_get_value_type(code) {
-                    Some(DxfTagValueType::String) | None => {
+                    Some(DxfTagValueType::String) => {
                         CodeValue::String(self.read_null_terminated_string()?)
+                    }
+                    None => {
+                        return Err(DxfError::InvalidBinary(format!(
+                            "unknown binary DXF group code {code} at byte offset {}",
+                            self.bytes_read
+                        )));
                     }
                     Some(DxfTagValueType::Handle) => {
                         let raw = self.read_null_terminated_string()?;

@@ -106,9 +106,18 @@ impl MText {
                 '\\' => {
                     if let Some(&next) = chars.peek() {
                         match next {
-                            'P' | 'p' => {
+                            'P' | 'N' => {
                                 chars.next();
                                 out.push('\n');
+                            }
+                            'p' => {
+                                // Paragraph format directive: \p...;
+                                chars.next();
+                                for ch in chars.by_ref() {
+                                    if ch == ';' {
+                                        break;
+                                    }
+                                }
                             }
                             '~' => {
                                 chars.next();
@@ -121,6 +130,38 @@ impl MText {
                             'L' | 'l' | 'O' | 'o' | 'K' | 'k' => {
                                 chars.next();
                             }
+                            'S' => {
+                                // Stacked fraction: \Snum/den; or \Snum^den; or \Snum#den;
+                                chars.next();
+                                for ch in chars.by_ref() {
+                                    if ch == ';' {
+                                        break;
+                                    }
+                                    out.push(if ch == '^' { ' ' } else { ch });
+                                }
+                            }
+                            'U' | 'u' => {
+                                chars.next();
+                                if chars.peek() == Some(&'+') {
+                                    chars.next();
+                                    let mut hex = String::with_capacity(4);
+                                    for _ in 0..4 {
+                                        if let Some(&hc) = chars.peek() {
+                                            if hc.is_ascii_hexdigit() {
+                                                hex.push(hc);
+                                                chars.next();
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Ok(cp) = u32::from_str_radix(&hex, 16) {
+                                        if let Some(decoded) = char::from_u32(cp) {
+                                            out.push(decoded);
+                                        }
+                                    }
+                                }
+                            }
                             _ => {
                                 for ch in chars.by_ref() {
                                     if ch == ';' {
@@ -131,6 +172,24 @@ impl MText {
                         }
                     }
                 }
+                '%' if chars.peek() == Some(&'%') => {
+                    chars.next();
+                    match chars.peek().copied() {
+                        Some('c' | 'C') => {
+                            chars.next();
+                            out.push('Ø');
+                        }
+                        Some('d' | 'D') => {
+                            chars.next();
+                            out.push('°');
+                        }
+                        Some('p' | 'P') => {
+                            chars.next();
+                            out.push('±');
+                        }
+                        _ => out.push_str("%%"),
+                    }
+                }
                 _ => out.push(c),
             }
         }
@@ -138,9 +197,39 @@ impl MText {
     }
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
+        let old_normal = self.common.normal;
+        let rad = self.rotation * crate::math_helper::MathHelper::DEG_TO_RAD;
+        let old_x = crate::math_helper::MathHelper::transform_ocs_to_wcs(
+            crate::vector2::Vector2::new(rad.cos(), rad.sin()),
+            old_normal,
+            0.0,
+        );
+        let old_y = crate::math_helper::MathHelper::transform_ocs_to_wcs(
+            crate::vector2::Vector2::new(-rad.sin(), rad.cos()),
+            old_normal,
+            0.0,
+        );
+        let new_x = transformation * old_x;
+        let new_y = transformation * old_y;
         self.position = transformation * self.position + translation;
-        if let Some(n) = Vector3::normalize_finite_direction(transformation * self.common.normal) {
+        if let Some(n) = Vector3::normalize_finite_direction(transformation * old_normal) {
             self.common.normal = n;
+        }
+        let (x_ocs, _) =
+            crate::math_helper::MathHelper::transform_wcs_to_ocs(new_x, self.common.normal);
+        if x_ocs.modulus() > f64::EPSILON {
+            self.rotation = crate::math_helper::MathHelper::normalize_angle(
+                crate::vector2::Vector2::angle(x_ocs)
+                    * crate::math_helper::MathHelper::RAD_TO_DEG,
+            );
+        }
+        let scale_y = new_y.modulus();
+        if scale_y > f64::EPSILON {
+            self.height = (self.height * scale_y).max(f64::EPSILON);
+        }
+        let scale_x = new_x.modulus();
+        if scale_x > f64::EPSILON && self.rectangle_width > 0.0 {
+            self.rectangle_width *= scale_x;
         }
     }
 

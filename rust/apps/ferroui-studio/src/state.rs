@@ -3,6 +3,8 @@ use ferroribbon::controls::Ribbon;
 use ferroui_base::media::immutable::ImmutableSolidColorBrush;
 use ferroui_base::media::{Color, IBrush};
 use ferroui_base::Ref;
+use ferroui_cad_controls::theme;
+use ferroui_controls::Window;
 use ferroui_view::prelude::*;
 use netdxf_shadow_studio_ui::StudioController;
 use std::cell::RefCell;
@@ -19,6 +21,10 @@ pub enum StudioModal {
     DraftingSettings,
     HatchSettings,
     LayerStateTransfer,
+    LayerFilters,
+    LinetypeManager,
+    TextStyleManager,
+    AnnotationScale,
     WorkspaceTransfer,
     BlockManagerDialog,
     CommandTextWindow,
@@ -39,6 +45,7 @@ pub struct StudioAppState {
     pub new_block_name: Signal<String>,
     pub rename_block_new: Signal<String>,
     pub explorer_filter: Signal<String>,
+    pub explorer_tree_mode: Signal<bool>,
     pub symbol_filter: Signal<String>,
     pub symbol_discipline_filter: Signal<String>,
     pub prop_edit_name: Signal<String>,
@@ -57,6 +64,18 @@ pub struct StudioAppState {
     pub attr_edit_value: Signal<String>,
     pub workflow_name_input: Signal<String>,
     pub ref_root_input: Signal<String>,
+    // Shadow Studio shell preferences & dock chrome signals
+    pub cmd_history_open: Signal<bool>,
+    pub status_show_labels: Signal<bool>,
+    pub status_show_coords: Signal<bool>,
+    pub lock_ui_mask: Signal<u8>,
+    pub agent_dock_open: Signal<bool>,
+    pub agent_dock_expanded: Signal<bool>,
+    pub left_auto_hide: Signal<bool>,
+    pub right_auto_hide: Signal<bool>,
+    pub linetype_scale: Signal<f64>,
+    pub annotation_scale: Signal<f64>,
+    pub window: RefCell<Option<Ref<Window>>>,
     pub viewport_control: RefCell<Option<Ref<CadViewportControl>>>,
     pub ribbon_control: RefCell<Option<Ref<Ribbon>>>,
 }
@@ -83,6 +102,7 @@ impl StudioAppState {
             new_block_name: signal("CustomBlock".to_string()),
             rename_block_new: signal("RenamedBlock".to_string()),
             explorer_filter: signal(String::new()),
+            explorer_tree_mode: signal(true),
             symbol_filter: signal(String::new()),
             symbol_discipline_filter: signal("All".to_string()),
             prop_edit_name: signal("Layer".to_string()),
@@ -101,6 +121,17 @@ impl StudioAppState {
             attr_edit_value: signal(String::new()),
             workflow_name_input: signal("Session1".to_string()),
             ref_root_input: signal(String::new()),
+            cmd_history_open: signal(true),
+            status_show_labels: signal(false),
+            status_show_coords: signal(true),
+            lock_ui_mask: signal(0u8),
+            agent_dock_open: signal(false),
+            agent_dock_expanded: signal(false),
+            left_auto_hide: signal(false),
+            right_auto_hide: signal(false),
+            linetype_scale: signal(1.0),
+            annotation_scale: signal(1.0),
+            window: RefCell::new(None),
             viewport_control: RefCell::new(None),
             ribbon_control: RefCell::new(None),
         })
@@ -110,6 +141,7 @@ impl StudioAppState {
     pub fn refresh(&self) {
         self.rev.update(|r| *r += 1);
         self.invalidate_viewport();
+        self.update_window_title();
     }
 
     /// Repaints the CAD viewport canvas without rebuilding the chrome/palette tree.
@@ -123,6 +155,33 @@ impl StudioAppState {
         let w = self.controller.borrow().cursor_world;
         self.cursor_text
             .set(format!("{:.4}, {:.4}, {:.4}", w.x, w.y, w.z));
+    }
+
+    pub fn update_window_title(&self) {
+        if let Some(win) = self.window.borrow().as_ref() {
+            let ctrl = self.controller.borrow();
+            let doc = ctrl.active_doc();
+            let dirty = if doc.dirty { " *" } else { "" };
+            win.set_title(Some(format!("{}{} — netDxf Shadow Studio", doc.title, dirty)));
+        }
+    }
+
+    pub fn execute_command(&self, raw: &str) {
+        let upper = raw.trim().to_ascii_uppercase();
+        if upper == "AGENTS" {
+            self.agent_dock_open.update(|v| *v = !*v);
+            self.refresh();
+            return;
+        }
+        self.controller.borrow_mut().execute_command_line(raw);
+        self.refresh();
+    }
+
+    pub fn toggle_lock_bit(&self, bit: u8) {
+        self.lock_ui_mask.update(|m| *m ^= bit);
+        let mask = self.lock_ui_mask.get_untracked();
+        self.controller.borrow_mut().aids.lock_ui = mask != 0;
+        self.refresh();
     }
 
     /// Saves current UI & Ribbon preferences to `~/.config/netdxf-shadow-studio/preferences.json`.
@@ -141,51 +200,127 @@ impl StudioAppState {
     }
 }
 
-/// Dark CAD Studio palette helpers (`studio.css` / `cad.css`).
+/// Exact Shadow Studio dark graphite palette helpers (`cad/cad.css` + `cad/workspace-shell.css`).
 pub fn solid_brush(a: u8, r: u8, g: u8, b: u8) -> Rc<dyn IBrush> {
     Rc::new(ImmutableSolidColorBrush::new(Color::new(a, r, g, b)))
 }
 
+pub fn brush_bg_root() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_BG_ROOT)
+}
+
+pub fn brush_bg_menubar() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_MENUBAR)
+}
+
 pub fn brush_bg_chrome() -> Rc<dyn IBrush> {
-    solid_brush(0xFF, 0x1E, 0x22, 0x2B)
+    theme::brush_rgb(theme::COLOR_CHROME)
+}
+
+pub fn brush_bg_doc_bar() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_DOC_BAR)
 }
 
 pub fn brush_bg_panel() -> Rc<dyn IBrush> {
-    solid_brush(0xFF, 0x1A, 0x1D, 0x24)
+    theme::brush_rgb(theme::COLOR_PANEL)
 }
 
 pub fn brush_bg_card() -> Rc<dyn IBrush> {
-    solid_brush(0xFF, 0x26, 0x2C, 0x38)
+    theme::brush_rgb(theme::COLOR_CARD)
+}
+
+pub fn brush_bg_dock_title() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_DOCK_TITLE)
+}
+
+pub fn brush_bg_dock_tabs() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_DOCK_TAB_STRIP)
+}
+
+pub fn brush_bg_cmd() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_CMD_BG)
+}
+
+pub fn brush_bg_cmd_input() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_CMD_INPUT_BG)
+}
+
+pub fn brush_bg_layout_bar() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_LAYOUT_BAR)
+}
+
+pub fn brush_bg_status_bar() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_STATUS_BAR)
+}
+
+pub fn brush_bg_agent() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_AGENT_BG)
+}
+
+pub fn brush_bg_agent_panel() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_AGENT_PANEL)
 }
 
 pub fn brush_border() -> Rc<dyn IBrush> {
-    solid_brush(0xFF, 0x38, 0x40, 0x52)
+    theme::brush_rgb(theme::COLOR_EDGE)
+}
+
+pub fn brush_border_subtle() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_BORDER_SUBTLE)
+}
+
+pub fn brush_border_dock() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_BORDER_DOCK)
+}
+
+pub fn brush_splitter() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_SPLITTER)
 }
 
 pub fn brush_accent() -> Rc<dyn IBrush> {
-    solid_brush(0xFF, 0x3B, 0x82, 0xF6)
+    theme::brush_rgb(theme::COLOR_PRIMARY_BTN)
+}
+
+pub fn brush_accent_line() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_ACCENT)
+}
+
+pub fn brush_status_on() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_STATUS_BTN_ON)
+}
+
+pub fn brush_status_off() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_STATUS_BTN_OFF)
+}
+
+pub fn brush_lock_on() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_STATUS_LOCK_ON)
 }
 
 pub fn brush_text_primary() -> Rc<dyn IBrush> {
-    solid_brush(0xFF, 0xEC, 0xF0, 0xF7)
+    theme::brush_rgb(theme::COLOR_TEXT_PRIMARY)
+}
+
+pub fn brush_text_bright() -> Rc<dyn IBrush> {
+    theme::brush_rgb(theme::COLOR_TEXT_BRIGHT)
 }
 
 pub fn brush_text_muted() -> Rc<dyn IBrush> {
-    solid_brush(0xFF, 0x9C, 0xA8, 0xBC)
+    theme::brush_rgb(theme::COLOR_TEXT_MUTED)
 }
 
 pub fn brush_text_accent() -> Rc<dyn IBrush> {
-    solid_brush(0xFF, 0x60, 0xA5, 0xFA)
+    theme::brush_rgb(theme::COLOR_ACCENT)
 }
 
 pub fn brush_warn_bg() -> Rc<dyn IBrush> {
-    solid_brush(0xEE, 0x7C, 0x2D, 0x12)
+    theme::brush_argb(0xEE, theme::COLOR_VIEW_NOTICE_BG)
 }
 
 pub fn brush_info_bg() -> Rc<dyn IBrush> {
-    solid_brush(0xEE, 0x1E, 0x3A, 0x5F)
+    theme::brush_argb(0xEE, theme::COLOR_INFO_BG)
 }
 
 pub fn brush_ok_bg() -> Rc<dyn IBrush> {
-    solid_brush(0xEE, 0x14, 0x53, 0x2D)
+    theme::brush_argb(0xEE, theme::COLOR_OK_BG)
 }

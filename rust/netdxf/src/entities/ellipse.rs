@@ -228,12 +228,34 @@ impl Ellipse {
             self.common.normal,
             0.0,
         );
+        let was_full = self.is_full_ellipse();
+        let (p_start_old, p_end_old) = if !was_full {
+            let (c_ocs, elev) = MathHelper::transform_wcs_to_ocs(self.center, self.common.normal);
+            let pts = self.polygonal_vertexes(4);
+            let ps = pts
+                .first()
+                .map(|p| MathHelper::transform_ocs_to_wcs(c_ocs + *p, self.common.normal, elev))
+                .unwrap_or(self.center);
+            let pe = pts
+                .last()
+                .map(|p| MathHelper::transform_ocs_to_wcs(c_ocs + *p, self.common.normal, elev))
+                .unwrap_or(self.center);
+            (
+                transformation * ps + translation,
+                transformation * pe + translation,
+            )
+        } else {
+            (Vector3::ZERO, Vector3::ZERO)
+        };
         let new_major = transformation * old_major;
         let new_minor = transformation * old_minor;
+        let old_normal = self.common.normal;
+        let new_normal = Vector3::normalize_finite_direction(transformation * old_normal)
+            .unwrap_or(Vector3::UNIT_Z);
+        let reflected =
+            Vector3::dot_product(Vector3::cross_product(new_major, new_minor), new_normal) < 0.0;
         self.center = transformation * self.center + translation;
-        if let Some(n) = Vector3::normalize_finite_direction(transformation * self.common.normal) {
-            self.common.normal = n;
-        }
+        self.common.normal = new_normal;
         let m1 = new_major.modulus() * 2.0;
         let m2 = new_minor.modulus() * 2.0;
         if m1 >= m2 {
@@ -249,9 +271,33 @@ impl Ellipse {
             self.rotation =
                 MathHelper::normalize_angle(Vector2::angle(min_ocs) * MathHelper::RAD_TO_DEG);
         }
+        if !was_full {
+            let (nc_ocs, _) = MathHelper::transform_wcs_to_ocs(self.center, self.common.normal);
+            let (ns_ocs, _) = MathHelper::transform_wcs_to_ocs(p_start_old, self.common.normal);
+            let (ne_ocs, _) = MathHelper::transform_wcs_to_ocs(p_end_old, self.common.normal);
+            let mut sa = MathHelper::normalize_angle(
+                Vector2::angle_between_points(nc_ocs, ns_ocs) * MathHelper::RAD_TO_DEG
+                    - self.rotation,
+            );
+            let mut ea = MathHelper::normalize_angle(
+                Vector2::angle_between_points(nc_ocs, ne_ocs) * MathHelper::RAD_TO_DEG
+                    - self.rotation,
+            );
+            if reflected {
+                std::mem::swap(&mut sa, &mut ea);
+            }
+            self.start_angle = sa;
+            self.end_angle = ea;
+        }
     }
 
     pub fn bounding_rectangle(&self) -> BoundingRectangle {
-        BoundingRectangle::from_center_radius(self.center.to_vector2(), self.major_axis * 0.5)
+        let (ocs_c, elev) = MathHelper::transform_wcs_to_ocs(self.center, self.common.normal);
+        let pts = self.polygonal_vertexes(48).into_iter().map(|p| {
+            MathHelper::transform_ocs_to_wcs(ocs_c + p, self.common.normal, elev).to_vector2()
+        });
+        BoundingRectangle::from_points(pts).unwrap_or_else(|| {
+            BoundingRectangle::from_center_radius(self.center.to_vector2(), self.major_axis * 0.5)
+        })
     }
 }

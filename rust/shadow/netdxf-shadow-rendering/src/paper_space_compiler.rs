@@ -112,11 +112,11 @@ impl PaperSpaceCompiler {
             for item in r.field("FrozenLayers").items() {
                 let name = item.field("Name").text().to_string();
                 if !name.is_empty() {
-                    frozen_layers.insert(name);
+                    frozen_layers.insert(name.to_ascii_lowercase());
                 } else {
                     let t = item.text().to_string();
                     if !t.is_empty() {
-                        frozen_layers.insert(t);
+                        frozen_layers.insert(t.to_ascii_lowercase());
                     }
                 }
             }
@@ -159,7 +159,7 @@ fn is_frozen(snapshot: &ShadowSnapshot, item: &RenderItem, frozen: &BTreeSet<Str
     if frozen.is_empty() {
         return false;
     }
-    if frozen.contains(&item.layer) {
+    if frozen.contains(&item.layer.to_ascii_lowercase()) {
         return true;
     }
     let mut inherited = String::from("0");
@@ -173,7 +173,7 @@ fn is_frozen(snapshot: &ShadowSnapshot, item: &RenderItem, frozen: &BTreeSet<Str
         if layer.is_empty() || layer == "0" {
             layer = inherited.clone();
         }
-        if frozen.contains(&layer) {
+        if frozen.contains(&layer.to_ascii_lowercase()) {
             return true;
         }
         inherited = layer;

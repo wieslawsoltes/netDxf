@@ -107,14 +107,59 @@ impl HatchPatternGenerator {
             return Vec::new();
         }
         let spacing = pattern.delta.y.abs().max(1e-6);
-        let rows = ((bounds.height() / spacing).ceil() as usize).min(options.maximum_rows);
-        let mut out = Vec::with_capacity(rows);
-        for r in 0..=rows {
-            let y = bounds.min_y + r as f64 * spacing;
-            if y > bounds.max_y + options.boundary_tolerance {
+        let rad = pattern.angle.to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        let dir = Vec3::xy(cos_a, sin_a);
+        let normal = Vec3::xy(-sin_a, cos_a);
+        let origin = Vec3::xy(pattern.origin.x, pattern.origin.y);
+
+        // Project all 4 bounding box corners onto dir (u) and normal (v) relative to pattern origin.
+        let corners = [
+            Vec3::xy(bounds.min_x, bounds.min_y),
+            Vec3::xy(bounds.max_x, bounds.min_y),
+            Vec3::xy(bounds.max_x, bounds.max_y),
+            Vec3::xy(bounds.min_x, bounds.max_y),
+        ];
+        let mut u_min = f64::INFINITY;
+        let mut u_max = f64::NEG_INFINITY;
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for c in corners {
+            let rel = c - origin;
+            let u = rel.x * dir.x + rel.y * dir.y;
+            let v = rel.x * normal.x + rel.y * normal.y;
+            u_min = u_min.min(u);
+            u_max = u_max.max(u);
+            v_min = v_min.min(v);
+            v_max = v_max.max(v);
+        }
+
+        let start_row = (v_min / spacing).floor() as i64;
+        let end_row = (v_max / spacing).ceil() as i64;
+        let total_rows = (end_row - start_row + 1).max(0) as usize;
+        let clamped_rows = total_rows.min(options.maximum_rows);
+        let mut out = Vec::with_capacity(clamped_rows);
+
+        for offset in 0..clamped_rows {
+            let r = start_row + offset as i64;
+            let v = r as f64 * spacing;
+            if v > v_max + options.boundary_tolerance {
                 break;
             }
-            out.push((Vec3::xy(bounds.min_x, y), Vec3::xy(bounds.max_x, y)));
+            let row_base = origin + normal * v;
+            if pattern.dashes.is_empty() {
+                out.push((row_base + dir * u_min, row_base + dir * u_max));
+            } else {
+                let stagger = r as f64 * pattern.delta.x;
+                let intervals =
+                    DashPattern::intervals(&pattern.dashes, u_min - stagger, u_max - stagger);
+                for iv in intervals.into_iter().take(options.maximum_segments) {
+                    out.push((
+                        row_base + dir * (iv.start + stagger),
+                        row_base + dir * (iv.end + stagger),
+                    ));
+                }
+            }
         }
         out
     }

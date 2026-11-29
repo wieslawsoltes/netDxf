@@ -165,13 +165,21 @@ impl MathHelper {
 
     #[inline]
     pub fn point_line_distance_3d(p: Vector3, origin: Vector3, dir: Vector3) -> f64 {
-        let t = Vector3::dot_product(dir, p - origin);
+        let len_sq = Vector3::dot_product(dir, dir);
+        if len_sq <= f64::EPSILON {
+            return Vector3::distance(p, origin);
+        }
+        let t = Vector3::dot_product(dir, p - origin) / len_sq;
         (p - (origin + dir * t)).modulus()
     }
 
     #[inline]
     pub fn point_line_distance_2d(p: Vector2, origin: Vector2, dir: Vector2) -> f64 {
-        let t = Vector2::dot_product(dir, p - origin);
+        let len_sq = Vector2::dot_product(dir, dir);
+        if len_sq <= f64::EPSILON {
+            return Vector2::distance(p, origin);
+        }
+        let t = Vector2::dot_product(dir, p - origin) / len_sq;
         (p - (origin + dir * t)).modulus()
     }
 

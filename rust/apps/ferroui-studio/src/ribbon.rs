@@ -16,7 +16,7 @@
 
 use crate::cad_icons;
 use crate::state::{
-    brush_accent, brush_bg_card, brush_text_accent, brush_text_primary, StudioAppState, StudioModal,
+    brush_bg_card, brush_text_accent, brush_text_primary, StudioAppState, StudioModal,
 };
 use ferroribbon::controls::{
     Ribbon, RibbonApplicationMenu, RibbonApplicationMenuItem, RibbonApplicationMenuRecentItem,
@@ -514,14 +514,14 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     ribbon.select_tab_id("home");
 
     // -------------------------------------------------------------------------
-    // 7. RibbonTitleBar wired to Ribbon
+    // 7. RibbonTitleBar wired to Ribbon (Shadow Studio `#202328` titlebar + crimson `S` badge)
     // -------------------------------------------------------------------------
     let title_bar = RibbonTitleBar::new();
     title_bar.set_name(Some("ShadowCadTitleBar".into()));
     title_bar.set_title(Some(state.controller.borrow().active_doc().title.clone()));
-    title_bar.set_subtitle(Some("netDxf · Shadow CAD Studio".into()));
-    title_bar.set_height(38.0);
-    title_bar.set_search_width(250.0);
+    title_bar.set_subtitle(Some("netDxf Shadow Studio".into()));
+    title_bar.set_height(34.0);
+    title_bar.set_search_width(240.0);
     title_bar.set_app_icon(cad_icons::app_logo());
     title_bar.set_is_app_icon_menu_enabled(true);
     title_bar.set_ribbon(Some(ribbon.clone()));
@@ -535,35 +535,54 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         .spacing(6.0)
         .child(
             border()
-                .background(Some(brush_bg_card()))
-                .border_brush(Some(brush_accent()))
+                .background(Some(ferroui_cad_controls::theme::brush_rgb(
+                    ferroui_cad_controls::theme::COLOR_CARD,
+                )))
+                .border_brush(Some(ferroui_cad_controls::theme::brush_rgb(
+                    ferroui_cad_controls::theme::COLOR_BORDER_SUBTLE,
+                )))
                 .border_thickness(Thickness::uniform(1.0))
                 .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
                 .child(
                     text_block()
                         .text("LOCAL CAD")
-                        .font_size(10.0)
+                        .font_size(9.0)
                         .foreground(Some(brush_text_accent())),
                 ),
         )
         .child(
             button()
-                .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
+                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
                 .background(Some(brush_bg_card()))
+                .border_brush(Some(ferroui_cad_controls::theme::brush_rgb(
+                    ferroui_cad_controls::theme::COLOR_BORDER_SUBTLE,
+                )))
+                .border_thickness(Thickness::uniform(1.0))
                 .foreground(Some(brush_text_primary()))
+                .tool_tip_tip(Some(Rc::new("Customize Ribbon (CUI)".to_string()) as BoxedValue))
                 .on_click(move |_| {
                     let _ = r_cui.show_customize_dialog(RibbonCustomizePage::Ribbon);
                     s_cui.persist_preferences();
                 })
-                .child(text_block().text("CUI").font_size(11.0)),
+                .child(text_block().text("CUI").font_size(10.5)),
         )
         .child(
             button()
-                .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
+                .width(24.0)
+                .height(24.0)
+                .padding(Thickness::new(3.0, 3.0, 3.0, 3.0))
                 .background(Some(brush_bg_card()))
-                .foreground(Some(brush_text_primary()))
+                .border_brush(Some(ferroui_cad_controls::theme::brush_rgb(
+                    ferroui_cad_controls::theme::COLOR_BORDER_SUBTLE,
+                )))
+                .border_thickness(Thickness::uniform(1.0))
+                .tool_tip_tip(Some(Rc::new("Shortcuts & Command Help (F1)".to_string()) as BoxedValue))
                 .on_click(move |_| s_help.modal.set(StudioModal::Help))
-                .child(text_block().text("?").font_size(11.5)),
+                .child(ferroui_cad_controls::shell_icon(
+                    "help",
+                    14.0,
+                    ferroui_cad_controls::theme::COLOR_TEXT_PRIMARY,
+                )),
         )
         .into_element()
         .mount();

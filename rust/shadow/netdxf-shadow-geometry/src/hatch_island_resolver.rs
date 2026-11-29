@@ -89,7 +89,9 @@ impl HatchIslandResolver {
         let mut boundaries = Vec::with_capacity(bounds_list.len());
         for (i, &b) in bounds_list.iter().enumerate() {
             let mut parent: isize = -1;
+            let mut best_area = f64::INFINITY;
             let mut depth = 0usize;
+            let b_area = b.width() * b.height();
             for (j, &other) in bounds_list.iter().enumerate() {
                 if i != j
                     && !other.is_empty()
@@ -99,8 +101,17 @@ impl HatchIslandResolver {
                     && other.max_x >= b.max_x
                     && other.max_y >= b.max_y
                 {
-                    depth += 1;
-                    parent = j as isize;
+                    let other_area = other.width() * other.height();
+                    // Break ties on identical AABBs by lower index to prevent cycles.
+                    let strictly_contains =
+                        other_area > b_area + 1e-12 || ((other_area - b_area).abs() <= 1e-12 && j < i);
+                    if strictly_contains {
+                        depth += 1;
+                        if other_area < best_area {
+                            best_area = other_area;
+                            parent = j as isize;
+                        }
+                    }
                 }
             }
             boundaries.push(HatchBoundaryInfo {

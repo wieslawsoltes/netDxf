@@ -114,7 +114,11 @@ impl CadSceneBuilder {
             let pos = reader.field("Position").vector(Vec3::ZERO);
             let scale = reader.field("Scale").vector(Vec3::new(1.0, 1.0, 1.0));
             let rot = reader.field("Rotation").number(0.0).to_radians();
-            let local = Affine3::move_by(pos) * Affine3::rotate_z(rot) * Affine3::scale(scale);
+            let block_origin = reader.field("Block").field("Origin").vector(Vec3::ZERO);
+            let local = Affine3::move_by(pos)
+                * Affine3::rotate_z(rot)
+                * Affine3::scale(scale)
+                * Affine3::move_by(-block_origin);
             let combined = transform * local;
             let mut next_path = insert_path.to_vec();
             next_path.push(entity_id.clone());
@@ -147,6 +151,31 @@ impl CadSceneBuilder {
                     for c in &mut geom.contours {
                         for curve in &mut c.curves {
                             *curve = curve.transform(transform);
+                        }
+                    }
+                    for region in &mut geom.regions {
+                        for c in &mut region.contours {
+                            for curve in &mut c.curves {
+                                *curve = curve.transform(transform);
+                            }
+                        }
+                    }
+                    for group in &mut geom.stroke_groups {
+                        for c in &mut group.contours {
+                            for curve in &mut c.curves {
+                                *curve = curve.transform(transform);
+                            }
+                        }
+                    }
+                    let t_origin = transform.point(Vec3::ZERO);
+                    for text in &mut geom.texts {
+                        text.origin = transform.point(text.origin);
+                        text.x_axis = transform.point(text.x_axis) - t_origin;
+                        text.y_axis = transform.point(text.y_axis) - t_origin;
+                    }
+                    for img in &mut geom.images {
+                        for corner in &mut img.corners {
+                            *corner = transform.point(*corner);
                         }
                     }
                     for pt in &mut geom.points {

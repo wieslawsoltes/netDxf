@@ -42,30 +42,35 @@ impl RenderCompiler {
             tolerance: options.curve_tolerance,
             ..Default::default()
         };
+        let text_engine = ApproximateTextLayoutEngine;
         let mut items = Vec::with_capacity(scene.occurrences.len().min(options.maximum_items));
         for occ in scene.occurrences.iter().take(options.maximum_items) {
-            let mut contours = Vec::new();
-            for c in &occ.geometry.contours {
-                let mut pts = Vec::new();
-                for curve in &c.curves {
-                    let sampled = CurveSampler::sample(curve, &sample_opts);
-                    if !pts.is_empty() && !sampled.is_empty() && pts.last() == sampled.first() {
-                        pts.extend_from_slice(&sampled[1..]);
-                    } else {
-                        pts.extend(sampled);
-                    }
-                }
-                if !pts.is_empty() {
-                    contours.push(RenderContour {
-                        points: pts,
-                        closed: c.closed,
-                    });
-                }
-            }
+            let compiled =
+                RenderGeometryCompiler::compile(&occ.geometry, &sample_opts, &text_engine);
+            self.statistics.geometry_compilations += 1;
+            let text = occ
+                .geometry
+                .texts
+                .first()
+                .map(|t| t.content.clone())
+                .filter(|s| !s.is_empty());
+            let image = occ
+                .geometry
+                .images
+                .first()
+                .filter(|img| img.visible)
+                .map(|img| img.file_name.clone())
+                .filter(|s| !s.is_empty());
+            let item_bounds = if !compiled.bounds.is_empty() {
+                compiled.bounds.union(occ.bounds)
+            } else {
+                occ.bounds
+            };
             items.push(RenderItem {
                 key: occ.key.clone(),
                 entity: occ.entity.clone(),
                 layer: occ.style.layer.clone(),
+                source_to_world: occ.transform,
                 paint: RenderPaint {
                     argb: occ.style.argb,
                     lineweight: occ.style.lineweight,
@@ -75,10 +80,14 @@ impl RenderCompiler {
                     }),
                     gradient: None,
                 },
-                contours,
-                regions: Vec::new(),
-                stroke_groups: Vec::new(),
-                bounds: occ.bounds,
+                contours: compiled.contours,
+                regions: compiled.regions,
+                stroke_groups: compiled.strokes,
+                filled: occ.geometry.filled,
+                text,
+                text_layout: compiled.text_layout,
+                image,
+                bounds: item_bounds,
                 clip: None,
                 ..Default::default()
             });
