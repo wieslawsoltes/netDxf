@@ -10,6 +10,7 @@ description = "Studio agent controller and UI relay for netDxf.Shadow"
 
 [dependencies]
 netdxf-shadow-agents.workspace = true
+netdxf-shadow-mcp.workspace = true
 netdxf-shadow-studio-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true

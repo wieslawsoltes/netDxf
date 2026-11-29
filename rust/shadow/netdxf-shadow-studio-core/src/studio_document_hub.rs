@@ -80,6 +80,10 @@ impl StudioDocumentHub {
         self.documents.get(document_id)
     }
 
+    pub fn studio_mut(&mut self, document_id: &str) -> Option<&mut Studio> {
+        self.documents.get_mut(document_id)
+    }
+
     pub fn owned(&self, document_id: &str) -> bool {
         self.documents.contains_key(document_id)
     }
