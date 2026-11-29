@@ -9,10 +9,13 @@ use crate::entities::*;
 use crate::error::Result;
 use crate::header::{DxfVersion, HeaderVariableCode, HeaderVariableValue};
 use crate::io::binary_code_value_writer::BinaryCodeValueWriter;
+use crate::io::code_value_reader::CodeValue;
 use crate::io::code_value_writer::ICodeValueWriter;
+use crate::io::dxf_mtext_columns::DxfMTextColumns;
 use crate::io::text_code_value_writer::TextCodeValueWriter;
 use crate::lineweight::Lineweight;
 use crate::math_helper::MathHelper;
+use crate::objects::DxfDatabaseObjectPayload;
 use crate::subclass_marker::SubclassMarker;
 use crate::tables::*;
 use crate::units::DrawingTime;
@@ -900,7 +903,61 @@ impl DxfWriter {
                 if !MathHelper::is_zero(mt.rotation) { w.write_f64(50, mt.rotation)?; }
                 w.write_i16(73, mt.line_spacing_style as i16)?;
                 w.write_f64(44, mt.line_spacing_factor)?;
-                Self::write_xdata(&mt.common.object, w)?;
+                if let Some(ref bg) = mt.background_fill {
+                    w.write_i32(90, bg.flags.bits())?;
+                    if let Some(c) = bg.color {
+                        w.write_i16(63, c.index)?;
+                        if c.use_true_color && version >= DxfVersion::AutoCad2004 {
+                            w.write_i32(421, c.to_true_color())?;
+                        }
+                    }
+                    w.write_f64(45, bg.scale_factor)?;
+                    if let Some(t) = bg.transparency {
+                        if t.value() > 0 {
+                            w.write_i32(441, t.to_alpha_value())?;
+                        }
+                    }
+                }
+                if let Some(ref cols) = mt.columns {
+                    let rad = mt.rotation * MathHelper::DEG_TO_RAD;
+                    let dir = crate::vector3::Vector3::new(rad.cos(), rad.sin(), 0.0);
+                    if let Ok(col_tags) = DxfMTextColumns::write_column_tags(
+                        cols,
+                        mt.position,
+                        dir,
+                        mt.rectangle_width,
+                        version,
+                    ) {
+                        for tag in &col_tags {
+                            match &tag.value {
+                                CodeValue::String(s) => w.write_str(tag.code, s)?,
+                                CodeValue::Double(d) => w.write_f64(tag.code, *d)?,
+                                CodeValue::Int16(v) => w.write_i16(tag.code, *v)?,
+                                CodeValue::Int32(v) => w.write_i32(tag.code, *v)?,
+                                CodeValue::Int64(v) => w.write_i64(tag.code, *v)?,
+                                CodeValue::Bool(b) => w.write_bool(tag.code, *b)?,
+                                _ => {}
+                            }
+                        }
+                    }
+                    let legacy_xd = DxfMTextColumns::write_legacy_xdata(Some(cols), None, version);
+                    if !legacy_xd.is_empty() {
+                        let mut obj_clone = mt.common.object.clone();
+                        let entry = obj_clone
+                            .x_data
+                            .entry("ACAD".to_string())
+                            .or_insert_with(|| crate::x_data::XData::new("ACAD"));
+                        entry.x_data_record.extend(legacy_xd);
+                        Self::write_xdata(&obj_clone, w)?;
+                    } else {
+                        Self::write_xdata(&mt.common.object, w)?;
+                    }
+                } else {
+                    if mt.defined_height > 0.0 && version >= DxfVersion::AutoCad2007 {
+                        w.write_f64(46, mt.defined_height)?;
+                    }
+                    Self::write_xdata(&mt.common.object, w)?;
+                }
             }
             EntityObject::Polyline2D(pl) => {
                 w.write_str(0, DxfObjectCode::LW_POLYLINE)?;
@@ -1857,6 +1914,123 @@ impl DxfWriter {
             w.write_i16(74, ss.shade_plot_type)?;
             w.write_i16(75, ss.viewports_per_page as i16)?;
             w.write_f64(40, ss.spacing_between_viewports)?;
+        }
+
+        // WipeoutVariables
+        if let Some(wv) = &doc.wipeout_variables {
+            w.write_str(0, "WIPEOUTVARIABLES")?;
+            if let Some(h) = wv.object.handle.as_deref() {
+                w.write_str(5, h)?;
+            }
+            w.write_str(330, "C")?;
+            w.write_str(100, "AcDbWipeoutVariables")?;
+            w.write_i16(70, wv.display_frame)?;
+        }
+
+        // Additional registered objects from doc.object_database
+        for rec in doc.object_database.items() {
+            if rec.handle == doc.object_database.root_handle() {
+                continue;
+            }
+            let owner = rec.owner_handle.as_deref().unwrap_or("C");
+            match &rec.payload {
+                DxfDatabaseObjectPayload::XRecord(xr) => {
+                    w.write_str(0, "XRECORD")?;
+                    w.write_str(5, &rec.handle)?;
+                    w.write_str(330, owner)?;
+                    w.write_str(100, "AcDbXrecord")?;
+                    w.write_i16(280, xr.cloning_flags)?;
+                    for tag in &xr.entries {
+                        match crate::io::DxfGroupCode::try_get_value_type(tag.code) {
+                            Some(crate::io::DxfTagValueType::Double) => {
+                                if let Ok(v) = tag.value.trim().parse::<f64>() {
+                                    w.write_f64(tag.code, v)?;
+                                }
+                            }
+                            Some(crate::io::DxfTagValueType::Int16) => {
+                                if let Ok(v) = tag.value.trim().parse::<i16>() {
+                                    w.write_i16(tag.code, v)?;
+                                }
+                            }
+                            Some(crate::io::DxfTagValueType::Int32) => {
+                                if let Ok(v) = tag.value.trim().parse::<i32>() {
+                                    w.write_i32(tag.code, v)?;
+                                }
+                            }
+                            Some(crate::io::DxfTagValueType::Int64) => {
+                                if let Ok(v) = tag.value.trim().parse::<i64>() {
+                                    w.write_i64(tag.code, v)?;
+                                }
+                            }
+                            Some(crate::io::DxfTagValueType::Boolean) => {
+                                let b = matches!(
+                                    tag.value.trim().to_ascii_lowercase().as_str(),
+                                    "1" | "true"
+                                );
+                                w.write_bool(tag.code, b)?;
+                            }
+                            Some(crate::io::DxfTagValueType::BinaryData) => {
+                                if let Some(bytes) = crate::io::decode_hex(tag.value.trim()) {
+                                    w.write_bytes(tag.code, &bytes)?;
+                                } else {
+                                    w.write_str(tag.code, &tag.value)?;
+                                }
+                            }
+                            _ => w.write_str(tag.code, &tag.value)?,
+                        }
+                    }
+                }
+                DxfDatabaseObjectPayload::SortentsTable(tbl) => {
+                    w.write_str(0, "SORTENTSTABLE")?;
+                    w.write_str(5, &rec.handle)?;
+                    w.write_str(330, owner)?;
+                    w.write_str(100, "AcDbSortentsTable")?;
+                    if let Some(br) = tbl.block_record_handle.as_deref() {
+                        w.write_str(330, br)?;
+                    }
+                    for entry in &tbl.entries {
+                        w.write_str(331, &entry.entity_handle)?;
+                        w.write_str(5, &entry.sort_handle)?;
+                    }
+                }
+                DxfDatabaseObjectPayload::IdBuffer(buf) => {
+                    w.write_str(0, "IDBUFFER")?;
+                    w.write_str(5, &rec.handle)?;
+                    w.write_str(330, owner)?;
+                    w.write_str(100, "AcDbIdBuffer")?;
+                    for h in &buf.object_handles {
+                        w.write_str(330, h)?;
+                    }
+                }
+                DxfDatabaseObjectPayload::PlotSettings(ps) => {
+                    w.write_str(0, "PLOTSETTINGS")?;
+                    w.write_str(5, &rec.handle)?;
+                    w.write_str(330, owner)?;
+                    w.write_str(100, "AcDbPlotSettings")?;
+                    w.write_str(1, &ps.page_setup_name)?;
+                    w.write_str(2, &ps.settings.plotter_name)?;
+                    w.write_str(4, &ps.settings.paper_size_name)?;
+                    w.write_str(7, &ps.settings.current_style_sheet)?;
+                }
+                DxfDatabaseObjectPayload::Field(field) => {
+                    w.write_str(0, "FIELD")?;
+                    w.write_str(5, &rec.handle)?;
+                    w.write_str(330, owner)?;
+                    w.write_str(100, "AcDbField")?;
+                    w.write_str(1, &field.evaluator_id)?;
+                    w.write_str(2, &field.field_code)?;
+                    if !field.format_string.is_empty() {
+                        w.write_str(4, &field.format_string)?;
+                    }
+                    if !field.evaluated_text.is_empty() {
+                        w.write_str(301, &field.evaluated_text)?;
+                    }
+                    for oid in &field.object_ids {
+                        w.write_str(331, oid)?;
+                    }
+                }
+                _ => {}
+            }
         }
 
         Self::end_section(w)

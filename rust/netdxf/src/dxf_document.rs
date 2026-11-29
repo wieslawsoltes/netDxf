@@ -3,7 +3,7 @@ use std::io::{BufReader, Cursor, Read, Seek, Write};
 use std::path::Path;
 
 use crate::blocks::Block;
-use crate::collections::{DrawingEntities, SupportFolders, TableObjects};
+use crate::collections::{DrawingEntities, LayerStateManager, SupportFolders, TableObjects};
 use crate::dxf_class::DxfClass;
 use crate::dxf_object::DxfObject;
 use crate::dxf_object_code::DxfObjectCode;
@@ -12,8 +12,9 @@ use crate::error::Result;
 use crate::header::{DxfVersion, HeaderVariables};
 use crate::io::{DxfReader, DxfWriter};
 use crate::objects::{
-    DxfGeoData, DxfMLeaderStyle, DxfStoredSunStudy, DxfSun, DxfTableStyle, Group, ImageDefinition,
-    LayerState, Layout, MLineStyle, RasterVariables, UnderlayDefinition,
+    DxfGeoData, DxfMLeaderStyle, DxfObjectDatabase, DxfStoredSunStudy, DxfSun, DxfTableStyle,
+    DxfWipeoutVariables, Group, ImageDefinition, LayerState, Layout, MLineStyle, RasterVariables,
+    UnderlayDefinition,
 };
 use crate::tables::{
     ApplicationRegistry, DimensionStyle, Layer, Linetype, ShapeStyle, TableObject, TextStyle, View,
@@ -68,6 +69,8 @@ pub struct DxfDocument {
     pub layouts: TableObjects<Layout>,
     pub layer_states: TableObjects<LayerState>,
     pub raster_variables: RasterVariables,
+    pub wipeout_variables: Option<DxfWipeoutVariables>,
+    pub object_database: DxfObjectDatabase,
     pub geo_data: Option<DxfGeoData>,
     pub sun: Option<DxfSun>,
     pub sun_studies: Vec<DxfStoredSunStudy>,
@@ -119,6 +122,8 @@ impl DxfDocument {
             layouts: TableObjects::new("Layout"),
             layer_states: TableObjects::new("LayerState"),
             raster_variables: RasterVariables::default(),
+            wipeout_variables: None,
+            object_database: DxfObjectDatabase::new(),
             geo_data: None,
             sun: None,
             sun_studies: Vec::new(),
@@ -549,6 +554,69 @@ impl DxfDocument {
         for blk in new_blocks {
             self.blocks.insert(blk);
         }
+    }
+
+    /// Creates a [`LayerStateManager`] snapshot initialized from `self.layer_states`.
+    pub fn layer_state_manager(&self) -> LayerStateManager {
+        LayerStateManager::from_table(&self.layer_states)
+    }
+
+    /// Renames a layer across the `LAYERS` table, current layer (`$CLAYER`), model-space entities,
+    /// block-definition entities, and stored `LayerState` snapshots.
+    pub fn rename_layer(&mut self, old_name: &str, new_name: &str) -> Result<()> {
+        if old_name.eq_ignore_ascii_case(Layer::DEFAULT_NAME) {
+            return Err(crate::error::DxfError::InvalidValue(
+                "The default layer '0' cannot be renamed.".to_string(),
+            ));
+        }
+        if !self.layers.contains(old_name) {
+            return Err(crate::error::DxfError::NotFound {
+                kind: "Layer",
+                name: old_name.to_string(),
+            });
+        }
+        if !old_name.eq_ignore_ascii_case(new_name) && self.layers.contains(new_name) {
+            return Err(crate::error::DxfError::InvalidName {
+                name: new_name.to_string(),
+                reason: "a layer with this name already exists".to_string(),
+            });
+        }
+        let mut layer = self.layers.remove(old_name)?;
+        layer.table.name = new_name.to_string();
+        self.layers.insert(layer);
+
+        if self.drawing_variables.c_layer.eq_ignore_ascii_case(old_name) {
+            self.drawing_variables.c_layer = new_name.to_string();
+        }
+        for entity in self.entities.iter_mut() {
+            if entity.common().layer.eq_ignore_ascii_case(old_name) {
+                entity.common_mut().layer = new_name.to_string();
+            }
+        }
+        for block in self.blocks.iter_mut() {
+            for entity in &mut block.entities {
+                if entity.common().layer.eq_ignore_ascii_case(old_name) {
+                    entity.common_mut().layer = new_name.to_string();
+                }
+            }
+        }
+        for ls in self.layer_states.iter_mut() {
+            if ls.current_layer.eq_ignore_ascii_case(old_name) {
+                ls.current_layer = new_name.to_string();
+            }
+            let found_key = ls
+                .properties
+                .keys()
+                .find(|k| k.eq_ignore_ascii_case(old_name))
+                .cloned();
+            if let Some(key) = found_key {
+                if let Some(mut prop) = ls.properties.shift_remove(&key) {
+                    prop.name = new_name.to_string();
+                    ls.properties.insert(new_name.to_string(), prop);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Writes the DXF document to any `Write` sink in ASCII or Binary format.

@@ -14,6 +14,8 @@ use crate::error::{DxfError, Result};
 use crate::header::{AttMode, DxfVersion, HeaderVariable, HeaderVariableCode, HeaderVariableValue, PointShape};
 use crate::io::binary_code_value_reader::{BinaryCodeValueReader, BINARY_DXF_SENTINEL};
 use crate::io::code_value_reader::{decode_hex, ICodeValueReader};
+use crate::io::dxf_mtext_columns::DxfMTextColumns;
+use crate::io::dxf_tag::DxfTag as IoDxfTag;
 use crate::io::text_code_value_reader::TextCodeValueReader;
 use crate::lineweight::Lineweight;
 use crate::math_helper::MathHelper;
@@ -1397,6 +1399,172 @@ impl DxfReader {
                         }
                         continue;
                     }
+                    "WIPEOUTVARIABLES" => {
+                        let mut vars = DxfWipeoutVariables::default();
+                        while reader.next()? {
+                            if reader.code() == 0 { break; }
+                            match reader.code() {
+                                5 => vars.object.handle = Some(reader.value().as_str().to_string()),
+                                70 => vars.display_frame = reader.value().as_i16(),
+                                _ => {}
+                            }
+                        }
+                        let _ = doc.object_database.set_wipeout_variables(vars.clone());
+                        doc.wipeout_variables = Some(vars);
+                        continue;
+                    }
+                    "PLOTSETTINGS" => {
+                        let mut ps = DxfPlotSettingsObject::default();
+                        let mut handle: Option<String> = None;
+                        while reader.next()? {
+                            if reader.code() == 0 { break; }
+                            match reader.code() {
+                                5 => handle = Some(reader.value().as_str().to_string()),
+                                1 => {
+                                    let s = reader.value().as_str().to_string();
+                                    ps.page_setup_name = s.clone();
+                                    ps.settings.page_setup_name = s;
+                                }
+                                2 => ps.settings.plotter_name = reader.value().as_str().to_string(),
+                                4 => ps.settings.paper_size_name = reader.value().as_str().to_string(),
+                                7 => ps.settings.current_style_sheet = reader.value().as_str().to_string(),
+                                _ => {}
+                            }
+                        }
+                        ps.object.handle = handle.clone();
+                        let setup_name = if ps.page_setup_name.is_empty() {
+                            handle.clone().unwrap_or_else(|| "PlotSettings".to_string())
+                        } else {
+                            ps.page_setup_name.clone()
+                        };
+                        let _ = doc.object_database.add_plot_settings(setup_name, ps);
+                        continue;
+                    }
+                    "SORTENTSTABLE" => {
+                        let mut tbl = DxfSortentsTable::default();
+                        let mut handle: Option<String> = None;
+                        let mut pending_entity: Option<String> = None;
+                        while reader.next()? {
+                            if reader.code() == 0 { break; }
+                            match reader.code() {
+                                5 if handle.is_none() => {
+                                    handle = Some(reader.value().as_str().to_string());
+                                }
+                                5 => {
+                                    if let Some(eh) = pending_entity.take() {
+                                        tbl.entries.push(DxfSortOrderEntry {
+                                            entity_handle: eh,
+                                            sort_handle: reader.value().as_str().to_string(),
+                                        });
+                                    }
+                                }
+                                330 => tbl.block_record_handle = Some(reader.value().as_str().to_string()),
+                                331 => pending_entity = Some(reader.value().as_str().to_string()),
+                                _ => {}
+                            }
+                        }
+                        tbl.object.handle = handle.clone();
+                        let root = doc.object_database.root_handle().to_string();
+                        let _ = doc.object_database.register(
+                            DxfDatabaseObjectPayload::SortentsTable(tbl),
+                            Some(&root),
+                            handle.as_deref(),
+                        );
+                        continue;
+                    }
+                    "IDBUFFER" => {
+                        let mut buf = DxfIdBuffer::default();
+                        let mut handle: Option<String> = None;
+                        while reader.next()? {
+                            if reader.code() == 0 { break; }
+                            match reader.code() {
+                                5 => handle = Some(reader.value().as_str().to_string()),
+                                330 => {
+                                    if !buf.object_handles.is_empty() || buf.object.owner_handle.is_some() {
+                                        buf.object_handles.push(reader.value().as_str().to_string());
+                                    } else {
+                                        buf.object.owner_handle = Some(reader.value().as_str().to_string());
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        buf.object.handle = handle.clone();
+                        let root = doc.object_database.root_handle().to_string();
+                        let _ = doc.object_database.register(
+                            DxfDatabaseObjectPayload::IdBuffer(buf),
+                            Some(&root),
+                            handle.as_deref(),
+                        );
+                        continue;
+                    }
+                    "FIELD" => {
+                        let mut field = DxfStoredField::new("", "");
+                        let mut handle: Option<String> = None;
+                        while reader.next()? {
+                            if reader.code() == 0 { break; }
+                            match reader.code() {
+                                5 => handle = Some(reader.value().as_str().to_string()),
+                                1 => field.evaluator_id = reader.value().as_str().to_string(),
+                                2 => field.field_code.push_str(reader.value().as_str()),
+                                3 => field.field_code.push_str(reader.value().as_str()),
+                                4 => field.format_string = reader.value().as_str().to_string(),
+                                301 => field.evaluated_text = reader.value().as_str().to_string(),
+                                331 => field.object_ids.push(reader.value().as_str().to_string()),
+                                _ => {}
+                            }
+                        }
+                        field.object.handle = handle.clone();
+                        let root = doc.object_database.root_handle().to_string();
+                        let _ = doc.object_database.register(
+                            DxfDatabaseObjectPayload::Field(field),
+                            Some(&root),
+                            handle.as_deref(),
+                        );
+                        continue;
+                    }
+                    "XRECORD" => {
+                        let mut xr = XRecord::new();
+                        let mut handle: Option<String> = None;
+                        let mut in_payload = false;
+                        while reader.next()? {
+                            if reader.code() == 0 { break; }
+                            let code = reader.code();
+                            if !in_payload {
+                                match code {
+                                    5 => handle = Some(reader.value().as_str().to_string()),
+                                    280 => xr.cloning_flags = reader.value().as_i16(),
+                                    100 if reader.value().as_str().eq_ignore_ascii_case("AcDbXrecord") => {
+                                        in_payload = true;
+                                    }
+                                    _ => {}
+                                }
+                            } else if code == 280 && xr.entries.is_empty() {
+                                xr.cloning_flags = reader.value().as_i16();
+                            } else {
+                                let text_val = match reader.value() {
+                                    crate::io::CodeValue::String(s) => s.clone(),
+                                    crate::io::CodeValue::Double(d) => format!("{d}"),
+                                    crate::io::CodeValue::Int16(v) => v.to_string(),
+                                    crate::io::CodeValue::Int32(v) => v.to_string(),
+                                    crate::io::CodeValue::Int64(v) => v.to_string(),
+                                    crate::io::CodeValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                                    crate::io::CodeValue::Byte(b) => b.to_string(),
+                                    crate::io::CodeValue::Bytes(bytes) => crate::io::encode_hex(bytes),
+                                    crate::io::CodeValue::None => String::new(),
+                                };
+                                xr.entries.push(DxfTag::new(code, text_val));
+                            }
+                        }
+                        xr.object.handle = handle.clone();
+                        let root = doc.object_database.root_handle().to_string();
+                        let _ = doc.object_database.register(
+                            DxfDatabaseObjectPayload::XRecord(xr),
+                            Some(&root),
+                            handle.as_deref(),
+                        );
+                        continue;
+                    }
                     _ => {
                         while reader.next()? {
                             if reader.code() == 0 {
@@ -1834,10 +2002,33 @@ impl DxfReader {
     fn read_mtext(reader: &mut dyn ICodeValueReader) -> Result<MText> {
         let mut mt = MText::new("", Vector3::ZERO, 1.0);
         let mut text_buf = String::new();
+        let mut direct_col_tags: Vec<IoDxfTag> = Vec::new();
+        let mut embedded_tags: Vec<IoDxfTag> = Vec::new();
+        let mut in_embedded = false;
+        let mut bg_flags: i32 = 0;
+        let mut bg_color = AciColor::DEFAULT;
+        let mut bg_scale: f64 = 1.5;
+        let mut bg_transparency = Transparency::default();
+        let mut has_bg = false;
+
         while reader.next()? {
             if reader.code() == 0 { break; }
-            if Self::apply_common_code(reader, &mut mt.common)? { if reader.code() == 0 { break; } continue; }
-            match reader.code() {
+            if !in_embedded && Self::apply_common_code(reader, &mut mt.common)? {
+                if reader.code() == 0 { break; }
+                continue;
+            }
+            let code = reader.code();
+            if in_embedded {
+                if code == 1001 {
+                    let xd = Self::read_xdata(reader)?;
+                    mt.common.object.add_xdata(xd);
+                    if reader.code() == 0 { break; }
+                    continue;
+                }
+                embedded_tags.push(IoDxfTag::new(code, reader.value().clone()));
+                continue;
+            }
+            match code {
                 3 | 1 => text_buf.push_str(reader.value().as_str()),
                 7 => mt.style = reader.value().as_str().to_string(),
                 10 => mt.position.x = reader.value().as_f64(),
@@ -1846,7 +2037,28 @@ impl DxfReader {
                 40 => mt.height = reader.value().as_f64().abs().max(f64::EPSILON),
                 41 => mt.rectangle_width = reader.value().as_f64(),
                 44 => mt.line_spacing_factor = reader.value().as_f64(),
-                50 => mt.rotation = reader.value().as_f64(),
+                45 => {
+                    bg_scale = reader.value().as_f64();
+                    has_bg = true;
+                }
+                46 => {
+                    mt.defined_height = reader.value().as_f64();
+                    direct_col_tags.push(IoDxfTag::new(code, reader.value().clone()));
+                }
+                48 | 49 | 75 | 76 | 78 | 79 => {
+                    direct_col_tags.push(IoDxfTag::new(code, reader.value().clone()));
+                }
+                50 => {
+                    if direct_col_tags.iter().any(|t| t.code == 75) {
+                        direct_col_tags.push(IoDxfTag::new(code, reader.value().clone()));
+                    } else {
+                        mt.rotation = reader.value().as_f64();
+                    }
+                }
+                63 => {
+                    bg_color = AciColor::from_cad_index(reader.value().as_i16());
+                    has_bg = true;
+                }
                 71 => {
                     if let Some(ap) = MTextAttachmentPoint::from_i16(reader.value().as_i16()) {
                         mt.attachment_point = ap;
@@ -1862,10 +2074,66 @@ impl DxfReader {
                         mt.line_spacing_style = ls;
                     }
                 }
+                90 => {
+                    bg_flags = reader.value().as_i32();
+                    if bg_flags != 0 {
+                        has_bg = true;
+                    }
+                }
+                101 if reader.value().as_str() == "Embedded Object" => {
+                    in_embedded = true;
+                    embedded_tags.push(IoDxfTag::new(code, reader.value().clone()));
+                }
+                421 => {
+                    bg_color = AciColor::from_true_color(reader.value().as_i32());
+                    has_bg = true;
+                }
+                441 => {
+                    bg_transparency = Transparency::from_alpha_value(reader.value().as_i32());
+                    has_bg = true;
+                }
                 _ => {}
             }
         }
         mt.value = text_buf;
+        if has_bg {
+            mt.background_fill = Some(MTextBackgroundFill {
+                flags: MTextBackgroundFillFlags::from_bits_truncate(bg_flags),
+                scale_factor: bg_scale,
+                color: Some(bg_color),
+                color_name: None,
+                transparency: Some(bg_transparency),
+            });
+        }
+        if !embedded_tags.is_empty() {
+            if let Ok(cols) = DxfMTextColumns::parse_embedded_tags(&embedded_tags) {
+                mt.defined_height = cols.defined_height;
+                mt.columns = Some(cols);
+            }
+        } else if direct_col_tags.iter().any(|t| t.code != 46) {
+            if let Ok((Some(cols), def_h)) = DxfMTextColumns::parse_direct_tags(&direct_col_tags) {
+                if let Some(h) = def_h {
+                    mt.defined_height = h;
+                }
+                mt.columns = Some(cols);
+            }
+        } else if let Some(acad) = mt.common.object.x_data.get("ACAD").cloned() {
+            if let Ok((cols, def_h, retained)) =
+                DxfMTextColumns::parse_legacy_xdata(&acad.x_data_record)
+            {
+                if let Some(h) = def_h {
+                    mt.defined_height = h;
+                }
+                if let Some(c) = cols {
+                    mt.columns = Some(c);
+                }
+                if retained.is_empty() {
+                    mt.common.object.x_data.shift_remove("ACAD");
+                } else if let Some(slot) = mt.common.object.x_data.get_mut("ACAD") {
+                    slot.x_data_record = retained;
+                }
+            }
+        }
         Ok(mt)
     }
 
