@@ -16,6 +16,7 @@ pub mod projection_cache;
 pub mod root_projection_cache;
 pub mod spatial_index;
 pub mod standard_entity_projector;
+pub mod viewport_entity_projector;
 
 pub use cad_appearance::*;
 pub use cad_component::*;
@@ -31,3 +32,4 @@ pub use projection_cache::*;
 pub use root_projection_cache::*;
 pub use spatial_index::*;
 pub use standard_entity_projector::*;
+pub use viewport_entity_projector::*;

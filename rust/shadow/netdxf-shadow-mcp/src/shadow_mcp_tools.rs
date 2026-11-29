@@ -24,6 +24,8 @@ impl ShadowMcpTools {
             "shadow.object.incoming",
             "shadow.object.inline",
             "shadow.objects.ordered",
+            "dxf.types.list",
+            "dxf.types.describe",
         ]
     }
 
@@ -84,6 +86,20 @@ impl ShadowMcpTools {
             "shadow.objects.ordered" => {
                 let ids: Vec<String> = Self::ordered(ctx).into_iter().map(|o| o.0).collect();
                 Ok(serde_json::json!({ "objects": ids }))
+            }
+            "dxf.types.list" => {
+                let types: Vec<&str> = DxfTypeCatalog::types().iter().map(|t| t.full_name).collect();
+                Ok(serde_json::json!({ "types": types }))
+            }
+            "dxf.types.describe" => {
+                let name = args
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing type".to_string())?;
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+                let desc = DxfTypeCatalog::resolve(name)?;
+                Ok(DxfTypeCatalog::describe(desc, offset, limit))
             }
             _ => Err(format!("Unknown MCP tool '{tool}'")),
         }
