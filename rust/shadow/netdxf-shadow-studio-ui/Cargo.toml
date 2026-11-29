@@ -36,6 +36,8 @@ netdxf-shadow-pid.workspace = true
 netdxf-shadow-rendering-shx.workspace = true
 netdxf-shadow-samples.workspace = true
 netdxf-shadow-studio-agents.workspace = true
+netdxf-shadow-studio-hosting.workspace = true
+netdxf-shadow-studio-wasm.workspace = true
 netdxf-shadow-symbols.workspace = true
 serde_json.workspace = true
 

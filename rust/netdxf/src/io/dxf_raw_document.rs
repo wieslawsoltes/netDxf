@@ -131,7 +131,8 @@ impl DxfRawDocument {
                     }
                     end_idx += 1;
                 }
-                let records = Self::index_records(tags, body_start, end_idx);
+                let marker_code = if name.eq_ignore_ascii_case("HEADER") { 9 } else { 0 };
+                let records = Self::index_records(tags, body_start, end_idx, marker_code);
                 sections.push(DxfRawSection {
                     name,
                     start_tag_index: start_idx,
@@ -146,15 +147,20 @@ impl DxfRawDocument {
         sections
     }
 
-    fn index_records(tags: &[DxfTag], start: usize, end: usize) -> Vec<DxfRawRecord> {
+    fn index_records(
+        tags: &[DxfTag],
+        start: usize,
+        end: usize,
+        marker_code: i16,
+    ) -> Vec<DxfRawRecord> {
         let mut records = Vec::new();
         let mut i = start;
         while i < end {
-            if tags[i].code == 0 {
+            if tags[i].code == marker_code {
                 let rec_start = i;
                 let name = tags[i].value.as_str().to_ascii_uppercase();
                 let mut rec_end = i + 1;
-                while rec_end < end && tags[rec_end].code != 0 {
+                while rec_end < end && tags[rec_end].code != marker_code {
                     rec_end += 1;
                 }
                 records.push(DxfRawRecord {
