@@ -1,8 +1,8 @@
 [package]
 name = "netdxf-ferroui-studio"
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.89"
+edition = "2024"
+rust-version = "1.93"
 license = "MIT"
 publish = false
 description = "Full native FerroUI desktop CAD studio application for netDxf.Shadow"
@@ -10,13 +10,18 @@ description = "Full native FerroUI desktop CAD studio application for netDxf.Sha
 [dependencies]
 netdxf = { path = "../../netdxf" }
 netdxf-shadow = { path = "../../shadow/netdxf-shadow" }
+netdxf-shadow-agents = { path = "../../shadow/netdxf-shadow-agents" }
 netdxf-shadow-exchange-dwg = { path = "../../shadow/netdxf-shadow-exchange-dwg" }
 netdxf-shadow-mcp = { path = "../../shadow/netdxf-shadow-mcp" }
 netdxf-shadow-rendering = { path = "../../shadow/netdxf-shadow-rendering" }
 netdxf-shadow-studio-core = { path = "../../shadow/netdxf-shadow-studio-core" }
 netdxf-shadow-studio-ui = { path = "../../shadow/netdxf-shadow-studio-ui" }
 serde_json = "1"
-ferroui-base = { path = "../../../../FerroUI/src/FerroUI.Base" }
-ferroui-controls = { path = "../../../../FerroUI/src/FerroUI.Controls" }
-ferroui-view = { path = "../../../../FerroUI/src/FerroUI.View", features = ["desktop"] }
-ferroui-themes-winui = { path = "../../../../FerroUI/src/FerroUI.Themes.WinUI" }
+ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base" }
+ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
+ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop" }
+ferroui-dialogs = { path = "../../../external/FerroUI/src/FerroUI.Dialogs" }
+ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", features = ["desktop"] }
+ferroui-themes-winui = { path = "../../../external/FerroUI/src/FerroUI.Themes.WinUI" }
+ferroribbon = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon" }
+ferroribbon-core = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon.Core" }

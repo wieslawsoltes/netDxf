@@ -25,21 +25,23 @@ pub enum RibbonTab {
     Home,
     Insert,
     Annotate,
+    Analyze,
     View,
     Manage,
-    Analyze,
+    Output,
     Modules,
     Agents,
 }
 
 impl RibbonTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Home,
         Self::Insert,
         Self::Annotate,
+        Self::Analyze,
         Self::View,
         Self::Manage,
-        Self::Analyze,
+        Self::Output,
         Self::Modules,
         Self::Agents,
     ];
@@ -49,11 +51,26 @@ impl RibbonTab {
             Self::Home => "Home",
             Self::Insert => "Insert",
             Self::Annotate => "Annotate",
+            Self::Analyze => "Graph",
             Self::View => "View",
             Self::Manage => "Manage",
-            Self::Analyze => "Analyze",
+            Self::Output => "Output",
             Self::Modules => "Modules",
             Self::Agents => "Agents",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Insert => "insert",
+            Self::Annotate => "annotate",
+            Self::Analyze => "graph",
+            Self::View => "view",
+            Self::Manage => "manage",
+            Self::Output => "output",
+            Self::Modules => "modules",
+            Self::Agents => "agents",
         }
     }
 }
@@ -79,7 +96,7 @@ impl RibbonDisplayMode {
     }
 }
 
-/// Docked Studio palettes covering all panels in the original Shadow CAD Studio.
+/// Docked Studio palettes covering all 14 panels in the original Shadow CAD Studio.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum PaletteId {
     #[default]
@@ -89,23 +106,31 @@ pub enum PaletteId {
     Symbols,
     Explorer,
     Graph,
+    References,
     Health,
     Modules,
     Workspaces,
+    EditPreviews,
+    Workflows,
+    Diagnostics,
     Agents,
 }
 
 impl PaletteId {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 14] = [
         Self::Properties,
         Self::Layers,
         Self::Blocks,
         Self::Symbols,
         Self::Explorer,
         Self::Graph,
+        Self::References,
         Self::Health,
         Self::Modules,
         Self::Workspaces,
+        Self::EditPreviews,
+        Self::Workflows,
+        Self::Diagnostics,
         Self::Agents,
     ];
 
@@ -115,12 +140,16 @@ impl PaletteId {
             Self::Layers => "LAYERS",
             Self::Blocks => "BLOCKS",
             Self::Symbols => "SYMBOLS",
-            Self::Explorer => "EXPLORER",
-            Self::Graph => "GRAPH",
-            Self::Health => "HEALTH",
-            Self::Modules => "MODULES",
-            Self::Workspaces => "WORKSPACES",
-            Self::Agents => "AGENTS",
+            Self::Explorer => "EXPLORER & RESOURCES",
+            Self::Graph => "TOPOLOGY GRAPH",
+            Self::References => "REFERENCE GRAPH",
+            Self::Health => "HEALTH & PURGE",
+            Self::Modules => "DISCIPLINE MODULES",
+            Self::Workspaces => "WORKSPACES & BRANCHES",
+            Self::EditPreviews => "EDIT PREVIEWS",
+            Self::Workflows => "WORKFLOWS",
+            Self::Diagnostics => "DIAGNOSTICS",
+            Self::Agents => "SHADOW AGENTS & MCP",
         }
     }
 
@@ -132,9 +161,13 @@ impl PaletteId {
             Self::Symbols => "Symbols",
             Self::Explorer => "Explore",
             Self::Graph => "Graph",
+            Self::References => "Refs",
             Self::Health => "Health",
             Self::Modules => "Modules",
             Self::Workspaces => "Space",
+            Self::EditPreviews => "Diffs",
+            Self::Workflows => "Flow",
+            Self::Diagnostics => "Diag",
             Self::Agents => "Agents",
         }
     }
@@ -145,6 +178,33 @@ pub enum PaletteDockSide {
     Left,
     #[default]
     Right,
+    Dual,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ViewportProjectionMode {
+    #[default]
+    Top2D,
+    Isometric,
+    Perspective,
+}
+
+impl ViewportProjectionMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Top2D => "Top",
+            Self::Isometric => "SE Iso",
+            Self::Perspective => "Perspective",
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Top2D => Self::Isometric,
+            Self::Isometric => Self::Perspective,
+            Self::Perspective => Self::Top2D,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -183,24 +243,38 @@ pub enum ActiveTool {
     Line,
     Polyline,
     Rectangle,
+    Polygon,
     Circle,
     Arc,
     Ellipse,
+    Spline,
+    Point,
     Text,
     MText,
     DimLinear,
     DimAligned,
+    DimAngular,
     DimRadial,
     DimDiametric,
     Hatch,
+    HatchPoly,
     InsertBlock,
     InsertSymbol,
     Move,
     Copy,
+    Stretch,
     Rotate,
     Scale,
     Mirror,
     Offset,
+    Trim,
+    Extend,
+    Fillet,
+    Chamfer,
+    Break,
+    BreakAtPoint,
+    ArrayRect,
+    ArrayPolar,
     MeasureDistance,
     MeasureArea,
 }
@@ -214,31 +288,75 @@ impl ActiveTool {
             Self::Line => "LINE",
             Self::Polyline => "PLINE",
             Self::Rectangle => "RECTANG",
+            Self::Polygon => "POLYGON",
             Self::Circle => "CIRCLE",
             Self::Arc => "ARC",
             Self::Ellipse => "ELLIPSE",
+            Self::Spline => "SPLINE",
+            Self::Point => "POINT",
             Self::Text => "TEXT",
             Self::MText => "MTEXT",
             Self::DimLinear => "DIMLINEAR",
             Self::DimAligned => "DIMALIGNED",
+            Self::DimAngular => "DIMANGULAR",
             Self::DimRadial => "DIMRADIUS",
             Self::DimDiametric => "DIMDIAMETER",
             Self::Hatch => "HATCH",
+            Self::HatchPoly => "HATCHPOLY",
             Self::InsertBlock => "INSERT",
             Self::InsertSymbol => "INSERTSYMBOL",
             Self::Move => "MOVE",
             Self::Copy => "COPY",
+            Self::Stretch => "STRETCH",
             Self::Rotate => "ROTATE",
             Self::Scale => "SCALE",
             Self::Mirror => "MIRROR",
             Self::Offset => "OFFSET",
+            Self::Trim => "TRIM",
+            Self::Extend => "EXTEND",
+            Self::Fillet => "FILLET",
+            Self::Chamfer => "CHAMFER",
+            Self::Break => "BREAK",
+            Self::BreakAtPoint => "BREAKATPOINT",
+            Self::ArrayRect => "ARRAY",
+            Self::ArrayPolar => "ARRAYPOLAR",
             Self::MeasureDistance => "DIST",
             Self::MeasureArea => "AREA",
         }
     }
 }
 
-/// Drafting aid toggles matching the original Shadow Studio status bar.
+/// All 9 AutoCAD running OSNAP modes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsnapModes {
+    pub endpoint: bool,
+    pub midpoint: bool,
+    pub center: bool,
+    pub quadrant: bool,
+    pub intersection: bool,
+    pub perpendicular: bool,
+    pub nearest: bool,
+    pub insertion: bool,
+    pub tangent: bool,
+}
+
+impl Default for OsnapModes {
+    fn default() -> Self {
+        Self {
+            endpoint: true,
+            midpoint: true,
+            center: true,
+            quadrant: true,
+            intersection: true,
+            perpendicular: true,
+            nearest: false,
+            insertion: true,
+            tangent: false,
+        }
+    }
+}
+
+/// Drafting aid toggles & authoring parameters matching the original Shadow Studio.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DraftingAids {
     pub grid: bool,
@@ -249,10 +367,33 @@ pub struct DraftingAids {
     pub polar: bool,
     pub polar_angle_deg: f64,
     pub osnap: bool,
+    pub osnap_modes: OsnapModes,
+    pub otrack: bool,
     pub dynamic_input: bool,
     pub lineweight_display: bool,
     pub graph_overlay: bool,
     pub selection_cycling: bool,
+    pub lock_ui: bool,
+    pub show_menu_bar: bool,
+    pub ws_autosave: bool,
+    pub attreq: bool,
+    pub layer_isolation_lock: bool,
+    pub fillet_radius: f64,
+    pub chamfer_dist1: f64,
+    pub chamfer_dist2: f64,
+    pub polygon_sides: usize,
+    pub array_rows: usize,
+    pub array_cols: usize,
+    pub array_dx: f64,
+    pub array_dy: f64,
+    pub array_polar_count: usize,
+    pub hatch_pattern: String,
+    pub hatch_scale: f64,
+    pub hatch_angle_deg: f64,
+    pub text_height: f64,
+    pub text_rotation_deg: f64,
+    pub insert_scale: f64,
+    pub insert_rotation_deg: f64,
 }
 
 impl Default for DraftingAids {
@@ -266,12 +407,55 @@ impl Default for DraftingAids {
             polar: false,
             polar_angle_deg: 45.0,
             osnap: true,
+            osnap_modes: OsnapModes::default(),
+            otrack: true,
             dynamic_input: true,
             lineweight_display: true,
             graph_overlay: false,
-            selection_cycling: false,
+            selection_cycling: true,
+            lock_ui: false,
+            show_menu_bar: false,
+            ws_autosave: true,
+            attreq: true,
+            layer_isolation_lock: false,
+            fillet_radius: 2.0,
+            chamfer_dist1: 2.0,
+            chamfer_dist2: 2.0,
+            polygon_sides: 6,
+            array_rows: 2,
+            array_cols: 3,
+            array_dx: 25.0,
+            array_dy: 25.0,
+            array_polar_count: 6,
+            hatch_pattern: "ANSI31".to_string(),
+            hatch_scale: 1.0,
+            hatch_angle_deg: 45.0,
+            text_height: 4.0,
+            text_rotation_deg: 0.0,
+            insert_scale: 1.0,
+            insert_rotation_deg: 0.0,
         }
     }
+}
+
+/// Candidate item shown in the Selection Cycling floating popup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionCandidateRow {
+    pub id: ObjectId,
+    pub short_type: String,
+    pub layer: String,
+}
+
+/// Active pending edit preview with visual diff classification for the viewport & Edit Previews palette.
+#[derive(Debug, Clone)]
+pub struct ActiveEditPreview {
+    pub token: String,
+    pub label: String,
+    pub patch: ShadowGraphPatch,
+    pub added_ids: BTreeSet<ObjectId>,
+    pub changed_ids: BTreeSet<ObjectId>,
+    pub removed_ids: BTreeSet<ObjectId>,
+    pub summary_json: Value,
 }
 
 /// Named UI workspace layout profile (`workspace-profiles.mjs`).
@@ -327,12 +511,21 @@ pub struct ViewportFrameData {
     pub marquee: Option<MarqueeRect>,
     pub preview_segments: Vec<((f64, f64), (f64, f64))>,
     pub preview_circles: Vec<((f64, f64), f64)>,
+    pub preview_ghost_segments: Vec<((f64, f64), (f64, f64))>,
+    pub otrack_guides: Vec<((f64, f64), (f64, f64))>,
+    pub grip_drag_preview: Option<((f64, f64), (f64, f64))>,
     pub graph_edges: Vec<((f64, f64), (f64, f64))>,
+    pub diff_added: BTreeSet<ObjectId>,
+    pub diff_changed: BTreeSet<ObjectId>,
+    pub diff_removed: BTreeSet<ObjectId>,
+    pub hover_highlight_id: Option<ObjectId>,
     pub cursor_screen: Option<(f64, f64)>,
     pub cursor_world: Vec3,
     pub dynamic_hud: Option<String>,
     pub active_layout: String,
     pub block_editor_name: Option<String>,
+    pub projection_mode: ViewportProjectionMode,
+    pub readonly_snapshot_rev: Option<i64>,
     pub aids: DraftingAids,
 }
 
@@ -509,11 +702,14 @@ pub struct StudioController {
     pub palette_open: bool,
     pub palette_dock: PaletteDockSide,
     pub active_palette: PaletteId,
+    pub secondary_palette: PaletteId,
+    pub palette_width: f64,
     pub command_line_visible: bool,
     pub command_history_open: bool,
     pub clean_screen: bool,
     pub render_backend: RenderBackendMode,
     pub background_argb: u32,
+    pub viewport_projection: ViewportProjectionMode,
     pub aids: DraftingAids,
 
     // Interactive tool & pointer state
@@ -526,21 +722,40 @@ pub struct StudioController {
     pub cursor_screen: Option<(f64, f64)>,
     pub cursor_world: Vec3,
     pub active_snap: Option<ActiveSnapHit>,
+    pub one_shot_osnap: Option<&'static str>,
     pan_anchor: Option<(f64, f64, Vec3)>,
     marquee: Option<MarqueeRect>,
     dragging_grip: Option<(ObjectId, usize, Vec3)>,
     selection_cycle_candidates: Vec<ObjectId>,
     selection_cycle_index: usize,
+    pub selection_cycling_popup: Option<((f64, f64), Vec<SelectionCandidateRow>)>,
+    pub context_menu_pos: Option<(f64, f64)>,
+    pub hover_highlight_entity: Option<ObjectId>,
+    pub active_edit_preview: Option<ActiveEditPreview>,
+    pub readonly_snapshot_rev: Option<i64>,
 
-    // Command history & toast notifications
+    // Command history, input recall & toast notifications
     pub command_log: Vec<CommandLogEntry>,
+    pub command_input_history: Vec<String>,
+    pub command_history_cursor: Option<usize>,
     pub toast_message: Option<String>,
 
-    // Discipline module toggles & caches
+    // Discipline module toggles, palette states & caches
     pub enabled_modules: BTreeSet<String>,
+    pub active_module_id: String,
+    pub active_module_subtab: String,
+    pub active_agent_subtab: String,
+    pub active_graph_operation: String,
+    pub active_ref_operation: String,
+    pub health_severity_filter: String,
     pub last_health_diagnostics: Vec<String>,
     pub last_module_output: Value,
     pub last_graph_output: Value,
+    pub last_reference_graph_output: Value,
+    pub last_workflow_status: Value,
+    pub last_diagnostics_report: Vec<String>,
+    pub attached_agent_references: Vec<ObjectId>,
+    pub ribbon_state_json: Option<String>,
 
     // Embedded Skia backend, Agent session, and optional external child-process RPC host
     pub skia_backend: SkiaRenderBackend,
@@ -581,11 +796,14 @@ impl StudioController {
             palette_open: true,
             palette_dock: PaletteDockSide::Right,
             active_palette: PaletteId::Properties,
+            secondary_palette: PaletteId::Explorer,
+            palette_width: 348.0,
             command_line_visible: true,
             command_history_open: true,
             clean_screen: false,
             render_backend: RenderBackendMode::FerroVector,
             background_argb: 0xFF16_1920,
+            viewport_projection: ViewportProjectionMode::Top2D,
             aids: DraftingAids::default(),
             active_tool: ActiveTool::Select,
             tool_points: Vec::new(),
@@ -596,17 +814,36 @@ impl StudioController {
             cursor_screen: None,
             cursor_world: Vec3::ZERO,
             active_snap: None,
+            one_shot_osnap: None,
             pan_anchor: None,
             marquee: None,
             dragging_grip: None,
             selection_cycle_candidates: Vec::new(),
             selection_cycle_index: 0,
+            selection_cycling_popup: None,
+            context_menu_pos: None,
+            hover_highlight_entity: None,
+            active_edit_preview: None,
+            readonly_snapshot_rev: None,
             command_log: Vec::new(),
+            command_input_history: Vec::new(),
+            command_history_cursor: None,
             toast_message: None,
             enabled_modules,
+            active_module_id: "pid".to_string(),
+            active_module_subtab: "schedules".to_string(),
+            active_agent_subtab: "conversation".to_string(),
+            active_graph_operation: "summary".to_string(),
+            active_ref_operation: "explore".to_string(),
+            health_severity_filter: "all".to_string(),
             last_health_diagnostics: Vec::new(),
             last_module_output: Value::Null,
             last_graph_output: Value::Null,
+            last_reference_graph_output: Value::Null,
+            last_workflow_status: Value::Null,
+            last_diagnostics_report: Vec::new(),
+            attached_agent_references: Vec::new(),
+            ribbon_state_json: None,
             skia_backend: SkiaRenderBackend::new(),
             agent_session: AgentSession::new(agent_opts),
             external_agent: None,
@@ -917,9 +1154,34 @@ impl StudioController {
 
     pub fn toggle_palette_dock(&mut self) {
         self.palette_dock = match self.palette_dock {
-            PaletteDockSide::Left => PaletteDockSide::Right,
             PaletteDockSide::Right => PaletteDockSide::Left,
+            PaletteDockSide::Left => PaletteDockSide::Dual,
+            PaletteDockSide::Dual => PaletteDockSide::Right,
         };
+    }
+
+    pub fn dismiss_toast(&mut self) {
+        self.toast_message = None;
+    }
+
+    pub fn recall_command_history(&mut self, older: bool) -> Option<String> {
+        if self.command_input_history.is_empty() {
+            return None;
+        }
+        let len = self.command_input_history.len();
+        let next = match (self.command_history_cursor, older) {
+            (None, true) => Some(len - 1),
+            (None, false) => None,
+            (Some(0), true) => Some(0),
+            (Some(i), true) => Some(i - 1),
+            (Some(i), false) if i + 1 < len => Some(i + 1),
+            (Some(_), false) => None,
+        };
+        self.command_history_cursor = next;
+        match next {
+            Some(i) => self.command_input_history.get(i).cloned(),
+            None => Some(String::new()),
+        }
     }
 
     pub fn reset_ui(&mut self) {
@@ -1005,6 +1267,10 @@ impl StudioController {
         self.marquee = None;
         self.dragging_grip = None;
         self.pan_anchor = None;
+        self.one_shot_osnap = None;
+        self.selection_cycling_popup = None;
+        self.context_menu_pos = None;
+        self.hover_highlight_entity = None;
         self.active_doc_mut().studio.selection.clear();
     }
 
@@ -1018,14 +1284,14 @@ impl StudioController {
                 if n == 0 {
                     "LINE — Specify first point:".to_string()
                 } else {
-                    "LINE — Specify next point (Enter/Right-click to finish):".to_string()
+                    "LINE — Specify next point [Undo(U)] (Enter to finish):".to_string()
                 }
             }
             ActiveTool::Polyline => {
                 if n == 0 {
                     "PLINE — Specify start point:".to_string()
                 } else {
-                    "PLINE — Specify next vertex (Enter to finish, C to close):".to_string()
+                    "PLINE — Specify next vertex [Close(C)/Undo(U)] (Enter to finish):".to_string()
                 }
             }
             ActiveTool::Rectangle => {
@@ -1033,6 +1299,13 @@ impl StudioController {
                     "RECTANG — Specify first corner:".to_string()
                 } else {
                     "RECTANG — Specify opposite corner:".to_string()
+                }
+            }
+            ActiveTool::Polygon => {
+                if n == 0 {
+                    format!("POLYGON ({} sides) — Specify center point:", self.aids.polygon_sides)
+                } else {
+                    "POLYGON — Specify radius point or enter radius:".to_string()
                 }
             }
             ActiveTool::Circle => {
@@ -1052,8 +1325,16 @@ impl StudioController {
                 1 => "ELLIPSE — Specify major axis endpoint:".to_string(),
                 _ => "ELLIPSE — Specify minor axis distance:".to_string(),
             },
-            ActiveTool::Text => format!("TEXT ('{}') — Specify insertion point:", self.pending_text),
-            ActiveTool::MText => format!("MTEXT ('{}') — Specify corner point:", self.pending_text),
+            ActiveTool::Spline => {
+                if n == 0 {
+                    "SPLINE — Specify first fit point:".to_string()
+                } else {
+                    "SPLINE — Specify next fit point [Undo(U)] (Enter to finish):".to_string()
+                }
+            }
+            ActiveTool::Point => "POINT — Specify point location (Esc to exit):".to_string(),
+            ActiveTool::Text => format!("TEXT ('{}', H={:.1}) — Specify insertion point:", self.pending_text, self.aids.text_height),
+            ActiveTool::MText => format!("MTEXT ('{}', H={:.1}) — Specify corner point:", self.pending_text, self.aids.text_height),
             ActiveTool::DimLinear => match n {
                 0 => "DIMLINEAR — Specify first extension origin:".to_string(),
                 1 => "DIMLINEAR — Specify second extension origin:".to_string(),
@@ -1064,6 +1345,11 @@ impl StudioController {
                 1 => "DIMALIGNED — Specify second extension origin:".to_string(),
                 _ => "DIMALIGNED — Specify dimension line location:".to_string(),
             },
+            ActiveTool::DimAngular => match n {
+                0 => "DIMANGULAR — Specify vertex point:".to_string(),
+                1 => "DIMANGULAR — Specify first leg point:".to_string(),
+                _ => "DIMANGULAR — Specify second leg point:".to_string(),
+            },
             ActiveTool::DimRadial => match n {
                 0 => "DIMRADIUS — Specify circle/arc center:".to_string(),
                 _ => "DIMRADIUS — Specify point on circumference:".to_string(),
@@ -1072,14 +1358,19 @@ impl StudioController {
                 0 => "DIMDIAMETER — Specify first point on diameter:".to_string(),
                 _ => "DIMDIAMETER — Specify opposite point on diameter:".to_string(),
             },
-            ActiveTool::Hatch => "HATCH — Click to create hatch over selected region:".to_string(),
+            ActiveTool::Hatch => format!("HATCH ({}, S={:.2}, ∠{:.0}°) — Click region to hatch:", self.aids.hatch_pattern, self.aids.hatch_scale, self.aids.hatch_angle_deg),
+            ActiveTool::HatchPoly => format!("HATCHPOLY ({}) — Specify boundary vertex {} (Enter to fill):", self.aids.hatch_pattern, n + 1),
             ActiveTool::InsertBlock => format!(
-                "INSERT ('{}') — Specify insertion point:",
-                self.pending_block_name.as_deref().unwrap_or("Block")
+                "INSERT ('{}', S={:.2}, ∠{:.0}°) — Specify insertion point:",
+                self.pending_block_name.as_deref().unwrap_or("Block"),
+                self.aids.insert_scale,
+                self.aids.insert_rotation_deg
             ),
             ActiveTool::InsertSymbol => format!(
-                "SYMBOL ('{}') — Specify insertion point:",
-                self.pending_symbol_id.as_deref().unwrap_or("Symbol")
+                "SYMBOL ('{}', S={:.2}, ∠{:.0}°) — Specify insertion point:",
+                self.pending_symbol_id.as_deref().unwrap_or("Symbol"),
+                self.aids.insert_scale,
+                self.aids.insert_rotation_deg
             ),
             ActiveTool::Move => {
                 if n == 0 {
@@ -1095,6 +1386,12 @@ impl StudioController {
                     "COPY — Specify destination point:".to_string()
                 }
             }
+            ActiveTool::Stretch => match n {
+                0 => "STRETCH — Specify first crossing-window corner:".to_string(),
+                1 => "STRETCH — Specify opposite crossing-window corner:".to_string(),
+                2 => "STRETCH — Specify base point:".to_string(),
+                _ => "STRETCH — Specify displacement target:".to_string(),
+            },
             ActiveTool::Rotate => {
                 if n == 0 {
                     "ROTATE — Specify base point:".to_string()
@@ -1116,7 +1413,21 @@ impl StudioController {
                     "MIRROR — Specify second point of mirror line:".to_string()
                 }
             }
-            ActiveTool::Offset => "OFFSET — Enter offset distance or click offset point:".to_string(),
+            ActiveTool::Offset => "OFFSET — Enter offset distance or click side point:".to_string(),
+            ActiveTool::Trim => "TRIM — Click line segment side to trim to nearest intersection:".to_string(),
+            ActiveTool::Extend => "EXTEND — Click line end to extend to nearest boundary:".to_string(),
+            ActiveTool::Fillet => format!("FILLET (R={:.2}) — Click near corner of two selected lines (or enter radius):", self.aids.fillet_radius),
+            ActiveTool::Chamfer => format!("CHAMFER (D1={:.2}, D2={:.2}) — Click near corner of two selected lines:", self.aids.chamfer_dist1, self.aids.chamfer_dist2),
+            ActiveTool::Break => {
+                if n == 0 {
+                    "BREAK — Specify first break point on selected line:".to_string()
+                } else {
+                    "BREAK — Specify second break point on selected line:".to_string()
+                }
+            }
+            ActiveTool::BreakAtPoint => "BREAKATPOINT — Specify split point on selected line:".to_string(),
+            ActiveTool::ArrayRect => format!("ARRAY RECT ({}x{}, dX={:.1}, dY={:.1}) — Click to apply:", self.aids.array_rows, self.aids.array_cols, self.aids.array_dx, self.aids.array_dy),
+            ActiveTool::ArrayPolar => format!("ARRAY POLAR (count={}) — Specify center of polar array:", self.aids.array_polar_count),
             ActiveTool::MeasureDistance => {
                 if n == 0 {
                     "DIST — Specify first point:".to_string()
@@ -1136,33 +1447,107 @@ impl StudioController {
             .viewport
             .screen_to_world(Vec3::xy(screen_x, screen_y));
 
-        // 1. OSNAP against scene vertices/centers/midpoints
+        // 1. All 9 OSNAP modes (plus one-shot override)
         self.active_snap = None;
-        if self.aids.osnap {
+        let allow_osnap = self.one_shot_osnap != Some("NONE")
+            && (self.aids.osnap || self.one_shot_osnap.is_some());
+        if allow_osnap {
             let tol_world = (12.0 / self.active_doc().viewport.zoom.max(1e-6)).max(1e-4);
             let scene = self.active_doc_mut().render_scene();
+            let anchor = self.tool_points.last().copied();
+            let modes = self.aids.osnap_modes.clone();
+            let ov = self.one_shot_osnap;
+            let want = |name: &str, flag: bool| -> bool {
+                match ov {
+                    Some(req) => req.eq_ignore_ascii_case(name),
+                    None => flag,
+                }
+            };
+
             let mut best: Option<(f64, &'static str, Vec3)> = None;
+            let mut consider = |d: f64, kind: &'static str, pt: Vec3| {
+                if d <= tol_world && best.map(|b| d < b.0).unwrap_or(true) {
+                    best = Some((d, kind, pt));
+                }
+            };
+
+            let mut all_segments: Vec<(Vec3, Vec3)> = Vec::new();
             for item in &scene.items {
                 for c in item.contours.iter().chain(item.strokes.iter()) {
-                    for &pt in &c.points {
-                        let d = (pt - world).length();
-                        if d <= tol_world && best.map(|b| d < b.0).unwrap_or(true) {
-                            best = Some((d, "Endpoint", pt));
+                    if want("Endpoint", modes.endpoint) {
+                        for &pt in &c.points {
+                            consider((pt - world).length(), "Endpoint", pt);
                         }
                     }
                     for win in c.points.windows(2) {
-                        let mid = (win[0] + win[1]) * 0.5;
-                        let d = (mid - world).length();
-                        if d <= tol_world && best.map(|b| d < b.0).unwrap_or(true) {
-                            best = Some((d, "Midpoint", mid));
+                        if all_segments.len() < 400 {
+                            all_segments.push((win[0], win[1]));
+                        }
+                        if want("Midpoint", modes.midpoint) {
+                            let mid = (win[0] + win[1]) * 0.5;
+                            consider((mid - world).length(), "Midpoint", mid);
+                        }
+                        if want("Nearest", modes.nearest) {
+                            let near = closest_point_on_segment_2d(world, win[0], win[1]);
+                            consider((near - world).length() + tol_world * 0.35, "Nearest", near);
+                        }
+                        if want("Perpendicular", modes.perpendicular) {
+                            if let Some(a) = anchor {
+                                let foot = closest_point_on_segment_2d(a, win[0], win[1]);
+                                consider((foot - world).length(), "Perpendicular", foot);
+                            }
                         }
                     }
                 }
                 if !item.bounds.is_empty() {
                     let ctr = item.bounds.center();
-                    let d = (ctr - world).length();
-                    if d <= tol_world && best.map(|b| d < b.0).unwrap_or(true) {
-                        best = Some((d, "Center", ctr));
+                    if want("Center", modes.center) {
+                        consider((ctr - world).length(), "Center", ctr);
+                    }
+                    if want("Quadrant", modes.quadrant) {
+                        let quads = [
+                            Vec3::xy(item.bounds.min_x, ctr.y),
+                            Vec3::xy(item.bounds.max_x, ctr.y),
+                            Vec3::xy(ctr.x, item.bounds.min_y),
+                            Vec3::xy(ctr.x, item.bounds.max_y),
+                        ];
+                        for q in quads {
+                            consider((q - world).length(), "Quadrant", q);
+                        }
+                    }
+                    if want("Insertion", modes.insertion) {
+                        consider((Vec3::xy(item.bounds.min_x, item.bounds.min_y) - world).length(), "Insertion", Vec3::xy(item.bounds.min_x, item.bounds.min_y));
+                    }
+                    if want("Tangent", modes.tangent) {
+                        if let Some(a) = anchor {
+                            let r = (item.bounds.width() * 0.5).max(0.01);
+                            let d_vec = a - ctr;
+                            let d_len = d_vec.length();
+                            if d_len > r + 1e-4 {
+                                let base_ang = d_vec.y.atan2(d_vec.x);
+                                let alpha = (r / d_len).acos();
+                                for sign in [-1.0, 1.0] {
+                                    let t_ang = base_ang + sign * alpha;
+                                    let t_pt = Vec3::new(ctr.x + r * t_ang.cos(), ctr.y + r * t_ang.sin(), ctr.z);
+                                    consider((t_pt - world).length(), "Tangent", t_pt);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if want("Intersection", modes.intersection) && all_segments.len() >= 2 {
+                let lim = all_segments.len().min(120);
+                for i in 0..lim {
+                    for j in (i + 1)..lim {
+                        if let Some(ip) = segment_intersection_2d(
+                            all_segments[i].0,
+                            all_segments[i].1,
+                            all_segments[j].0,
+                            all_segments[j].1,
+                        ) {
+                            consider((ip - world).length(), "Intersection", ip);
+                        }
                     }
                 }
             }
@@ -1280,15 +1665,22 @@ impl StudioController {
             return;
         }
 
-        // Right-click -> finish multi-point tool (Polyline/Line/Area) or cancel
+        // Right-click -> open context menu if in Select mode, or finish multi-point tool
         if button == CadMouseButton::Right {
-            self.finish_or_cancel_tool();
+            self.selection_cycling_popup = None;
+            if self.active_tool == ActiveTool::Select {
+                self.context_menu_pos = Some((screen_x, screen_y));
+            } else {
+                self.finish_or_cancel_tool();
+            }
             return;
         }
 
         if button != CadMouseButton::Left {
             return;
         }
+        self.context_menu_pos = None;
+        self.selection_cycling_popup = None;
 
         if self.active_tool == ActiveTool::ZoomWindow {
             self.marquee = Some(MarqueeRect {
@@ -1312,6 +1704,31 @@ impl StudioController {
             if !hits.is_empty() {
                 self.selection_cycle_candidates = hits.clone();
                 self.selection_cycle_index = 0;
+                if self.aids.selection_cycling && hits.len() > 1 && !shift {
+                    let snap = self.active_doc().studio.current_snapshot();
+                    let rows: Vec<SelectionCandidateRow> = hits
+                        .iter()
+                        .take(8)
+                        .map(|id| {
+                            let (ty, layer) = snap
+                                .objects
+                                .get(id)
+                                .map(|o| {
+                                    (
+                                        o.short_type().to_string(),
+                                        snap.read(id.clone()).field("Layer").text().to_string(),
+                                    )
+                                })
+                                .unwrap_or_else(|| ("Entity".to_string(), "0".to_string()));
+                            SelectionCandidateRow {
+                                id: id.clone(),
+                                short_type: ty,
+                                layer,
+                            }
+                        })
+                        .collect();
+                    self.selection_cycling_popup = Some(((screen_x, screen_y), rows));
+                }
                 let chosen = hits[0].clone();
                 let sel = &mut self.active_doc_mut().studio.selection;
                 if shift {
@@ -1341,6 +1758,7 @@ impl StudioController {
 
         // Active drafting/modify tool -> submit snapped world point
         let world = self.resolve_world_point(screen_x, screen_y);
+        self.one_shot_osnap = None;
         self.cursor_world = world;
         self.submit_tool_point(world);
     }
@@ -1462,6 +1880,10 @@ impl StudioController {
                 self.new_blank_document();
                 true
             }
+            ("a" | "A", true, false) => {
+                self.select_all_visible();
+                true
+            }
             ("0" | "D0", true, false) => {
                 self.toggle_clean_screen();
                 true
@@ -1497,9 +1919,24 @@ impl StudioController {
                 self.log_info(format!("ORTHO {}", if self.aids.ortho { "ON" } else { "OFF" }));
                 true
             }
+            ("F9", false, false) => {
+                self.aids.snap = !self.aids.snap;
+                self.log_info(format!("SNAP {}", if self.aids.snap { "ON" } else { "OFF" }));
+                true
+            }
             ("F10", false, false) => {
                 self.aids.polar = !self.aids.polar;
                 self.log_info(format!("POLAR {}", if self.aids.polar { "ON" } else { "OFF" }));
+                true
+            }
+            ("F11", false, false) => {
+                self.aids.otrack = !self.aids.otrack;
+                self.log_info(format!("OTRACK {}", if self.aids.otrack { "ON" } else { "OFF" }));
+                true
+            }
+            ("F12", false, false) => {
+                self.aids.dynamic_input = !self.aids.dynamic_input;
+                self.log_info(format!("DYN {}", if self.aids.dynamic_input { "ON" } else { "OFF" }));
                 true
             }
             ("Space", false, true) => {
@@ -1574,13 +2011,23 @@ impl StudioController {
                 self.commit_polyline(&pts, false);
                 self.active_tool = ActiveTool::Select;
             }
+            ActiveTool::Spline if self.tool_points.len() >= 2 => {
+                let pts = std::mem::take(&mut self.tool_points);
+                self.commit_spline_fit(&pts);
+                self.active_tool = ActiveTool::Select;
+            }
+            ActiveTool::HatchPoly if self.tool_points.len() >= 3 => {
+                let pts = std::mem::take(&mut self.tool_points);
+                self.commit_hatch_polygon(&pts);
+                self.active_tool = ActiveTool::Select;
+            }
             ActiveTool::MeasureArea if self.tool_points.len() >= 3 => {
                 let pts = std::mem::take(&mut self.tool_points);
                 let (area, perim) = polygon_area_and_perimeter(&pts);
                 self.log_info(format!("AREA = {area:.4}, Perimeter = {perim:.4}"));
                 self.active_tool = ActiveTool::Select;
             }
-            ActiveTool::Line => {
+            ActiveTool::Line | ActiveTool::Point => {
                 self.tool_points.clear();
                 self.active_tool = ActiveTool::Select;
             }
@@ -1592,6 +2039,20 @@ impl StudioController {
     }
 
     fn submit_tool_point(&mut self, pt: Vec3) {
+        if self.readonly_snapshot_rev.is_some()
+            && !matches!(
+                self.active_tool,
+                ActiveTool::Select
+                    | ActiveTool::Pan
+                    | ActiveTool::ZoomWindow
+                    | ActiveTool::MeasureDistance
+                    | ActiveTool::MeasureArea
+            )
+        {
+            self.log_error("Viewing a retained read-only snapshot. Return to Live document to edit.");
+            self.active_tool = ActiveTool::Select;
+            return;
+        }
         match self.active_tool {
             ActiveTool::Line => {
                 if let Some(&prev) = self.tool_points.last() {
@@ -1599,8 +2060,11 @@ impl StudioController {
                 }
                 self.tool_points.push(pt);
             }
-            ActiveTool::Polyline => {
+            ActiveTool::Polyline | ActiveTool::Spline | ActiveTool::HatchPoly => {
                 self.tool_points.push(pt);
+            }
+            ActiveTool::Point => {
+                self.commit_point(pt);
             }
             ActiveTool::Rectangle => {
                 if let Some(&p0) = self.tool_points.first() {
@@ -1611,6 +2075,27 @@ impl StudioController {
                         Vec3::new(p0.x, pt.y, p0.z),
                     ];
                     self.commit_polyline(&corners, true);
+                    self.tool_points.clear();
+                    self.active_tool = ActiveTool::Select;
+                } else {
+                    self.tool_points.push(pt);
+                }
+            }
+            ActiveTool::Polygon => {
+                if let Some(&center) = self.tool_points.first() {
+                    let radius = (pt - center).length().max(0.5);
+                    let start_ang = (pt.y - center.y).atan2(pt.x - center.x);
+                    let sides = self.aids.polygon_sides.clamp(3, 64);
+                    let mut verts = Vec::with_capacity(sides);
+                    for i in 0..sides {
+                        let a = start_ang + (i as f64) * std::f64::consts::TAU / (sides as f64);
+                        verts.push(Vec3::new(
+                            center.x + radius * a.cos(),
+                            center.y + radius * a.sin(),
+                            center.z,
+                        ));
+                    }
+                    self.commit_polyline(&verts, true);
                     self.tool_points.clear();
                     self.active_tool = ActiveTool::Select;
                 } else {
@@ -1653,12 +2138,14 @@ impl StudioController {
             }
             ActiveTool::Text => {
                 let text = self.pending_text.clone();
-                self.commit_text(pt, &text, 4.0, false);
+                let h = self.aids.text_height.max(0.5);
+                self.commit_text(pt, &text, h, false);
                 self.active_tool = ActiveTool::Select;
             }
             ActiveTool::MText => {
                 let text = self.pending_text.clone();
-                self.commit_text(pt, &text, 4.0, true);
+                let h = self.aids.text_height.max(0.5);
+                self.commit_text(pt, &text, h, true);
                 self.active_tool = ActiveTool::Select;
             }
             ActiveTool::DimLinear | ActiveTool::DimAligned => {
@@ -1667,6 +2154,26 @@ impl StudioController {
                     let (p1, p2, loc) = (self.tool_points[0], self.tool_points[1], self.tool_points[2]);
                     let dist = (p2 - p1).length();
                     self.commit_dimension_visual(p1, p2, loc, &format!("{dist:.2}"));
+                    self.tool_points.clear();
+                    self.active_tool = ActiveTool::Select;
+                }
+            }
+            ActiveTool::DimAngular => {
+                self.tool_points.push(pt);
+                if self.tool_points.len() == 3 {
+                    let (v, p1, p2) = (self.tool_points[0], self.tool_points[1], self.tool_points[2]);
+                    let a1 = (p1.y - v.y).atan2(p1.x - v.x);
+                    let a2 = (p2.y - v.y).atan2(p2.x - v.x);
+                    let mut deg = (a2 - a1).to_degrees().abs();
+                    if deg > 180.0 {
+                        deg = 360.0 - deg;
+                    }
+                    let mid = v + ((p1 - v).normalized() + (p2 - v).normalized()).normalized()
+                        * ((p1 - v).length().min((p2 - v).length()) * 0.6).max(4.0);
+                    self.commit_line(v, p1);
+                    self.commit_line(v, p2);
+                    self.commit_text(mid, &format!("{deg:.1}°"), self.aids.text_height.max(2.5), false);
+                    self.log_info(format!("Created angular dimension {deg:.2}°."));
                     self.tool_points.clear();
                     self.active_tool = ActiveTool::Select;
                 }
@@ -1688,13 +2195,16 @@ impl StudioController {
             }
             ActiveTool::Hatch => {
                 let layer = self.active_doc().current_layer.clone();
+                let pat = self.aids.hatch_pattern.clone();
+                let sc = self.aids.hatch_scale;
+                let ang = self.aids.hatch_angle_deg;
                 let id = self
                     .active_doc_mut()
                     .studio
-                    .cad_create_hatch(&layer, "ANSI31", 1.0, 45.0);
+                    .cad_create_hatch(&layer, &pat, sc, ang);
                 self.active_doc_mut().invalidate_scene();
                 self.active_doc_mut().dirty = true;
-                self.log_info(format!("Created ANSI31 hatch ({id:?})."));
+                self.log_info(format!("Created {pat} hatch (scale={sc:.2}, angle={ang:.1}°, {id:?})."));
                 self.active_tool = ActiveTool::Select;
             }
             ActiveTool::InsertBlock => {
@@ -1703,7 +2213,9 @@ impl StudioController {
                     .clone()
                     .or_else(|| self.active_doc().studio.blocks().into_iter().next())
                     .unwrap_or_else(|| "Block1".to_string());
-                self.insert_block_at(&name, pt, 1.0, 0.0);
+                let sc = self.aids.insert_scale;
+                let rot = self.aids.insert_rotation_deg;
+                self.insert_block_at(&name, pt, sc, rot);
                 self.active_tool = ActiveTool::Select;
             }
             ActiveTool::InsertSymbol => {
@@ -1711,7 +2223,7 @@ impl StudioController {
                     .pending_symbol_id
                     .clone()
                     .unwrap_or_else(|| "pid.valve.gate".to_string());
-                self.insert_symbol_at(&sym, pt);
+                self.insert_symbol_at_transformed(&sym, pt, self.aids.insert_scale, self.aids.insert_rotation_deg);
                 self.active_tool = ActiveTool::Select;
             }
             ActiveTool::Move => {
@@ -1730,6 +2242,20 @@ impl StudioController {
                     self.active_tool = ActiveTool::Select;
                 } else {
                     self.tool_points.push(pt);
+                }
+            }
+            ActiveTool::Stretch => {
+                self.tool_points.push(pt);
+                if self.tool_points.len() == 4 {
+                    let (w0, w1, base, dest) = (
+                        self.tool_points[0],
+                        self.tool_points[1],
+                        self.tool_points[2],
+                        self.tool_points[3],
+                    );
+                    self.stretch_window(w0, w1, dest - base);
+                    self.tool_points.clear();
+                    self.active_tool = ActiveTool::Select;
                 }
             }
             ActiveTool::Rotate => {
@@ -1768,8 +2294,50 @@ impl StudioController {
                     .map(|&p0| (pt - p0).length())
                     .unwrap_or(5.0)
                     .max(0.5);
-                self.offset_selection(dist);
+                self.offset_selection_toward(dist, Some(pt));
                 self.tool_points.clear();
+                self.active_tool = ActiveTool::Select;
+            }
+            ActiveTool::Trim => {
+                self.trim_at_point(pt);
+                self.active_tool = ActiveTool::Select;
+            }
+            ActiveTool::Extend => {
+                self.extend_at_point(pt);
+                self.active_tool = ActiveTool::Select;
+            }
+            ActiveTool::Fillet => {
+                self.fillet_selection(self.aids.fillet_radius);
+                self.active_tool = ActiveTool::Select;
+            }
+            ActiveTool::Chamfer => {
+                self.chamfer_selection(self.aids.chamfer_dist1, self.aids.chamfer_dist2);
+                self.active_tool = ActiveTool::Select;
+            }
+            ActiveTool::Break => {
+                self.tool_points.push(pt);
+                if self.tool_points.len() == 2 {
+                    let (p1, p2) = (self.tool_points[0], self.tool_points[1]);
+                    self.break_selection(p1, p2);
+                    self.tool_points.clear();
+                    self.active_tool = ActiveTool::Select;
+                }
+            }
+            ActiveTool::BreakAtPoint => {
+                self.break_selection(pt, pt);
+                self.active_tool = ActiveTool::Select;
+            }
+            ActiveTool::ArrayRect => {
+                self.array_rect_selection(
+                    self.aids.array_rows,
+                    self.aids.array_cols,
+                    self.aids.array_dx,
+                    self.aids.array_dy,
+                );
+                self.active_tool = ActiveTool::Select;
+            }
+            ActiveTool::ArrayPolar => {
+                self.array_polar_selection(pt, self.aids.array_polar_count);
                 self.active_tool = ActiveTool::Select;
             }
             ActiveTool::MeasureDistance => {
@@ -1806,7 +2374,7 @@ impl StudioController {
         }
     }
 
-    fn base_entity_props(&self) -> BTreeMap<String, ShadowValue> {
+    pub(crate) fn base_entity_props(&self) -> BTreeMap<String, ShadowValue> {
         let mut props = BTreeMap::new();
         props.insert(
             "Layer".into(),
@@ -1819,7 +2387,7 @@ impl StudioController {
         props
     }
 
-    fn commit_entity(&mut self, _label: &str, type_name: &str, props: BTreeMap<String, ShadowValue>) -> ObjectId {
+    pub(crate) fn commit_entity(&mut self, _label: &str, type_name: &str, props: BTreeMap<String, ShadowValue>) -> ObjectId {
         let id = self.next_entity_id();
         let mut obj = ShadowObject::new(id.clone(), type_name);
         obj.kind = ShadowObjectKind::ENTITY;
@@ -2039,37 +2607,6 @@ impl StudioController {
         }
     }
 
-    fn offset_selection(&mut self, distance: f64) {
-        let ids = self.active_doc().studio.selection.clone();
-        if ids.is_empty() {
-            self.log_error("Select entities first.");
-            return;
-        }
-        let snap = self.active_doc().studio.current_snapshot();
-        let mut upserts = Vec::new();
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(orig) = snap.objects.get(id) {
-                let mut off = (**orig).clone();
-                off.id = ObjectId::new(format!(
-                    "E:Offset:{}_{}",
-                    snap.objects.len() + i + 1,
-                    id.as_str()
-                ));
-                if orig.short_type() == "Circle" {
-                    let r = snap.read(id.clone()).field("Radius").number(1.0);
-                    off.properties
-                        .insert("Radius".into(), ShadowValue::from_f64((r + distance).max(0.1)));
-                } else {
-                    translate_object_properties(&mut off.properties, Vec3::new(0.0, distance, 0.0));
-                }
-                upserts.push(off);
-            }
-        }
-        if self.active_doc_mut().commit_patch_ops(upserts, Vec::new()) {
-            self.log_info(format!("Offset {} object(s) by {distance:.2}.", ids.len()));
-        }
-    }
-
     fn apply_grip_move(&mut self, oid: &ObjectId, grip_idx: usize, new_pos: Vec3) {
         let snap = self.active_doc().studio.current_snapshot();
         let Some(orig) = snap.objects.get(oid) else {
@@ -2082,6 +2619,20 @@ impl StudioController {
                 updated
                     .properties
                     .insert(key.into(), ShadowValue::from_vec3(new_pos, false));
+            }
+            "Polyline2D" => {
+                if let Some(ShadowValue::Sequence(seq)) = updated.properties.get_mut("Vertexes") {
+                    if let Some(ShadowValue::Structure(st)) = seq.items.get_mut(grip_idx) {
+                        st.fields.insert(
+                            "Position".into(),
+                            ShadowValue::from_vec3(Vec3::xy(new_pos.x, new_pos.y), true),
+                        );
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
             }
             "Circle" | "Arc" | "Ellipse" => {
                 if grip_idx == 0 {
@@ -2129,17 +2680,63 @@ impl StudioController {
             return;
         }
 
+        if self.command_input_history.last().map(String::as_str) != Some(trimmed) {
+            self.command_input_history.push(trimmed.to_string());
+            if self.command_input_history.len() > 100 {
+                self.command_input_history.remove(0);
+            }
+        }
+        self.command_history_cursor = None;
         self.log_command(format!("> {trimmed}"));
 
-        // If a multi-point tool is active, try coordinate/scalar input or sub-options first
+        // One-shot OSNAP override tokens (END, MID, CEN, QUA, INT, PER, NEA, INS, TAN, NONE)
+        let upper = trimmed.to_ascii_uppercase();
+        if matches!(
+            upper.as_str(),
+            "END" | "MID" | "CEN" | "QUA" | "INT" | "PER" | "NEA" | "INS" | "TAN" | "NONE"
+        ) && self.active_tool != ActiveTool::Select
+        {
+            let mode = match upper.as_str() {
+                "END" => "Endpoint",
+                "MID" => "Midpoint",
+                "CEN" => "Center",
+                "QUA" => "Quadrant",
+                "INT" => "Intersection",
+                "PER" => "Perpendicular",
+                "NEA" => "Nearest",
+                "INS" => "Insertion",
+                "TAN" => "Tangent",
+                _ => "NONE",
+            };
+            self.one_shot_osnap = Some(mode);
+            self.log_info(format!("One-shot OSNAP override: {mode}"));
+            return;
+        }
+
+        // If a multi-point tool is active, try sub-options, coordinates, or scalar input first
         if self.active_tool != ActiveTool::Select {
-            if (trimmed.eq_ignore_ascii_case("C") || trimmed.eq_ignore_ascii_case("CLOSE"))
-                && self.active_tool == ActiveTool::Polyline
+            if (upper == "C" || upper == "CLOSE")
+                && matches!(self.active_tool, ActiveTool::Polyline | ActiveTool::HatchPoly)
                 && self.tool_points.len() >= 3
             {
                 let pts = std::mem::take(&mut self.tool_points);
-                self.commit_polyline(&pts, true);
+                if self.active_tool == ActiveTool::HatchPoly {
+                    self.commit_hatch_polygon(&pts);
+                } else {
+                    self.commit_polyline(&pts, true);
+                }
                 self.active_tool = ActiveTool::Select;
+                return;
+            }
+            if (upper == "U" || upper == "UNDO")
+                && matches!(
+                    self.active_tool,
+                    ActiveTool::Line | ActiveTool::Polyline | ActiveTool::Spline | ActiveTool::HatchPoly
+                )
+                && !self.tool_points.is_empty()
+            {
+                self.tool_points.pop();
+                self.log_info("Undid last vertex.");
                 return;
             }
             if let Some(parsed) =
@@ -2158,8 +2755,19 @@ impl StudioController {
                             self.active_tool = ActiveTool::Select;
                             return;
                         }
+                        if self.active_tool == ActiveTool::Polygon && !self.tool_points.is_empty() {
+                            let ctr = self.tool_points[0];
+                            let pt = Vec3::new(ctr.x + val.max(0.5), ctr.y, ctr.z);
+                            self.submit_tool_point(pt);
+                            return;
+                        }
+                        if self.active_tool == ActiveTool::Fillet {
+                            self.aids.fillet_radius = val.max(0.0);
+                            self.log_info(format!("Fillet radius set to {:.2}.", self.aids.fillet_radius));
+                            return;
+                        }
                         if self.active_tool == ActiveTool::Offset {
-                            self.offset_selection(val);
+                            self.offset_selection_toward(val, None);
                             self.active_tool = ActiveTool::Select;
                             return;
                         }
@@ -2175,6 +2783,17 @@ impl StudioController {
                             self.rotate_or_scale_selection(base, 0.0, val.max(0.01));
                             self.tool_points.clear();
                             self.active_tool = ActiveTool::Select;
+                            return;
+                        }
+                        // Bare distance along cursor direction for Line / Polyline / Move / Copy
+                        if let Some(&anchor) = self.tool_points.last() {
+                            let dir_raw = self.cursor_world - anchor;
+                            let dir = if dir_raw.length() > 1e-6 {
+                                dir_raw.normalized()
+                            } else {
+                                Vec3::new(1.0, 0.0, 0.0)
+                            };
+                            self.submit_tool_point(anchor + dir * val);
                             return;
                         }
                     }
@@ -2203,6 +2822,24 @@ impl StudioController {
                 let sample = if arg.is_empty() { "pid" } else { arg };
                 self.open_sample_tab(sample);
             }
+            "SAVEALL" => {
+                let saved = self.save_all_documents();
+                self.log_info(format!("Saved {saved} open drawing(s)."));
+            }
+            "EXPORTPNG" => {
+                let path = if arg.is_empty() { "viewport.png" } else { arg };
+                match self.export_active_png(std::path::Path::new(path), 1600, 1000) {
+                    Ok(n) => self.log_info(format!("Exported PNG ({n} bytes) to '{path}'.")),
+                    Err(e) => self.log_error(e),
+                }
+            }
+            "EXPORTJSON" => {
+                let path = if arg.is_empty() { "snapshot.json" } else { arg };
+                match self.export_active_snapshot_json(std::path::Path::new(path)) {
+                    Ok(n) => self.log_info(format!("Exported snapshot JSON ({n} bytes) to '{path}'.")),
+                    Err(e) => self.log_error(e),
+                }
+            }
             "CLOSE" => self.close_document(self.active_doc_index),
             "CLOSEALLOTHER" => self.close_other_documents(),
             "CLOSEALL" => {
@@ -2225,14 +2862,30 @@ impl StudioController {
                 let _ = self.active_doc_mut().render_scene();
                 self.log_info("Regenerated drawing.");
             }
+            "SELECTALL" => self.select_all_visible(),
             "SELECT" => self.cancel_tool(),
             "LINE" => self.set_tool(ActiveTool::Line),
             "PLINE" => self.set_tool(ActiveTool::Polyline),
             "RECTANG" => self.set_tool(ActiveTool::Rectangle),
+            "POLYGON" => {
+                if let Ok(sides) = arg.parse::<usize>() {
+                    self.aids.polygon_sides = sides.clamp(3, 64);
+                }
+                self.set_tool(ActiveTool::Polygon);
+            }
             "CIRCLE" => self.set_tool(ActiveTool::Circle),
             "ARC" => self.set_tool(ActiveTool::Arc),
             "ELLIPSE" => self.set_tool(ActiveTool::Ellipse),
+            "SPLINE" => self.set_tool(ActiveTool::Spline),
+            "POINT" => self.set_tool(ActiveTool::Point),
             "HATCH" => self.set_tool(ActiveTool::Hatch),
+            "HATCHPOLY" => self.set_tool(ActiveTool::HatchPoly),
+            "HATCHEDIT" => {
+                if !arg.is_empty() {
+                    self.aids.hatch_pattern = arg.to_ascii_uppercase();
+                }
+                self.apply_hatch_edit_to_selection();
+            }
             "TEXT" => {
                 if !arg.is_empty() {
                     self.pending_text = arg.to_string();
@@ -2247,14 +2900,41 @@ impl StudioController {
             }
             "DIMLINEAR" => self.set_tool(ActiveTool::DimLinear),
             "DIMALIGNED" => self.set_tool(ActiveTool::DimAligned),
+            "DIMANGULAR" => self.set_tool(ActiveTool::DimAngular),
             "DIMRADIUS" => self.set_tool(ActiveTool::DimRadial),
             "DIMDIAMETER" => self.set_tool(ActiveTool::DimDiametric),
             "MOVE" => self.set_tool(ActiveTool::Move),
             "COPY" => self.set_tool(ActiveTool::Copy),
+            "STRETCH" => self.set_tool(ActiveTool::Stretch),
             "ROTATE" => self.set_tool(ActiveTool::Rotate),
             "SCALE" => self.set_tool(ActiveTool::Scale),
             "MIRROR" => self.set_tool(ActiveTool::Mirror),
             "OFFSET" => self.set_tool(ActiveTool::Offset),
+            "TRIM" => self.set_tool(ActiveTool::Trim),
+            "EXTEND" => self.set_tool(ActiveTool::Extend),
+            "FILLET" => {
+                if let Ok(r) = arg.parse::<f64>() {
+                    self.aids.fillet_radius = r.max(0.0);
+                }
+                self.set_tool(ActiveTool::Fillet);
+            }
+            "CHAMFER" => self.set_tool(ActiveTool::Chamfer),
+            "BREAK" => self.set_tool(ActiveTool::Break),
+            "BREAKATPOINT" => self.set_tool(ActiveTool::BreakAtPoint),
+            "ARRAY" => self.set_tool(ActiveTool::ArrayRect),
+            "ARRAYPOLAR" => self.set_tool(ActiveTool::ArrayPolar),
+            "JOIN" => {
+                self.join_selected_lines();
+            }
+            "EXPLODE" => {
+                self.explode_selection();
+            }
+            "MATCHPROP" => {
+                self.assign_current_layer_to_selection();
+            }
+            "QSELECT" => {
+                self.quick_select_similar();
+            }
             "ERASE" => {
                 self.delete_selection();
             }
@@ -2269,6 +2949,18 @@ impl StudioController {
             }
             "BLOCKS" => self.open_palette(PaletteId::Blocks),
             "BLOCK" => {
+                let name = if arg.is_empty() { "CustomBlock" } else { arg };
+                self.create_block_from_selection(name);
+            }
+            "BLOCKRENAME" => {
+                let mut parts = arg.split_whitespace();
+                if let (Some(old), Some(new)) = (parts.next(), parts.next()) {
+                    self.rename_block(old, new);
+                } else {
+                    self.open_palette(PaletteId::Blocks);
+                }
+            }
+            "BLOCKREDEFINE" => {
                 let name = if arg.is_empty() { "CustomBlock" } else { arg };
                 self.create_block_from_selection(name);
             }
@@ -2305,6 +2997,7 @@ impl StudioController {
                         discard: false,
                         ..Default::default()
                     });
+                self.active_doc_mut().invalidate_scene();
                 self.log_info(format!("Saved block editor ({closed:?})."));
             }
             "BCLOSE" => {
@@ -2315,16 +3008,31 @@ impl StudioController {
                         discard: true,
                         ..Default::default()
                     });
+                self.active_doc_mut().invalidate_scene();
                 self.log_info(format!("Closed block editor ({closed:?})."));
             }
+            "BATTMAN" | "ATTDEF" | "EATTEDIT" => self.open_palette(PaletteId::Blocks),
             "ATTSYNC" => {
                 let name = if arg.is_empty() { "*" } else { arg };
-                let _ = self.active_doc().studio.cad_synchronize_attributes(name);
-                self.log_info(format!("Synchronized attributes for '{name}'."));
+                let summary = self.active_doc().studio.cad_synchronize_attributes(name);
+                self.log_info(format!(
+                    "Synchronized attributes for '{name}' (synced {}).",
+                    summary.synced
+                ));
             }
             "PROPERTIES" => self.open_palette(PaletteId::Properties),
             "EXPLORER" => self.open_palette(PaletteId::Explorer),
             "GRAPH" => self.open_palette(PaletteId::Graph),
+            "REFERENCES" => {
+                self.run_reference_graph_query("explore", arg);
+                self.open_palette(PaletteId::References);
+            }
+            "EDITPREVIEWS" => self.open_palette(PaletteId::EditPreviews),
+            "WORKFLOWS" => self.open_palette(PaletteId::Workflows),
+            "DIAGNOSTICS" => {
+                self.refresh_diagnostics_report();
+                self.open_palette(PaletteId::Diagnostics);
+            }
             "GRAPHOVERLAY" => {
                 self.aids.graph_overlay = !self.aids.graph_overlay;
                 self.log_info(format!(
@@ -2348,6 +3056,31 @@ impl StudioController {
             "DOCK" => self.toggle_palette_dock(),
             "CLEANSCREEN" => self.toggle_clean_screen(),
             "RIBBON" => self.ribbon_mode = self.ribbon_mode.cycle(),
+            "MENUBAR" => {
+                self.aids.show_menu_bar = !self.aids.show_menu_bar;
+                self.log_info(format!(
+                    "MENUBAR={}",
+                    if self.aids.show_menu_bar { 1 } else { 0 }
+                ));
+            }
+            "LOCKUI" => {
+                self.aids.lock_ui = !self.aids.lock_ui;
+                self.log_info(format!(
+                    "LOCKUI={}",
+                    if self.aids.lock_ui { 1 } else { 0 }
+                ));
+            }
+            "OTRACK" => {
+                self.aids.otrack = !self.aids.otrack;
+                self.log_info(format!("OTRACK {}", if self.aids.otrack { "ON" } else { "OFF" }));
+            }
+            "CYCLE" => {
+                self.aids.selection_cycling = !self.aids.selection_cycling;
+                self.log_info(format!(
+                    "SELECTIONCYCLING {}",
+                    if self.aids.selection_cycling { "ON" } else { "OFF" }
+                ));
+            }
             "COMMANDLINE" => self.command_line_visible = !self.command_line_visible,
             "TEXTSCR" => self.command_history_open = !self.command_history_open,
             "RESETUI" => self.reset_ui(),
@@ -2356,7 +3089,7 @@ impl StudioController {
                 self.log_info(format!("OSNAP={}", self.aids.osnap));
             }
             "HELP" => {
-                self.log_info("Commands: LINE (L), PLINE (PL), RECTANG (REC), CIRCLE (C), ARC (A), ELLIPSE (EL), TEXT (T), MTEXT (MT), DIMLINEAR (DLI), HATCH (H), MOVE (M), COPY (CO), ROTATE (RO), SCALE (SC), MIRROR (MI), OFFSET (O), ERASE (E), DIST (DI), AREA (AA), UNDO (U), REDO, ZOOMEXTENTS (ZE), LAYER (LA), BLOCK (B), INSERT (I), AUDIT, GRAPH, AGENTS.");
+                self.log_info("Commands: LINE (L), PLINE (PL), RECTANG (REC), POLYGON (POL), CIRCLE (C), ARC (A), ELLIPSE (EL), SPLINE (SPL), POINT (PO), TEXT (T), MTEXT (MT), DIMLINEAR (DLI), DIMANGULAR (DAN), HATCH (H), HATCHPOLY (HP), MOVE (M), COPY (CO), STRETCH (S), ROTATE (RO), SCALE (SC), MIRROR (MI), OFFSET (O), TRIM (TR), EXTEND (EX), FILLET (F), CHAMFER (CHA), BREAK (BR), ARRAY (AR), JOIN (J), EXPLODE (X), ERASE (E), DIST (DI), AREA (AA), UNDO (U), REDO, ZOOMEXTENTS (ZE), LAYER (LA), BLOCK (B), INSERT (I), AUDIT, GRAPH, REFERENCES, EDITPREVIEWS, WORKFLOWS, AGENTS.");
             }
             other => {
                 self.log_info(format!("Action '{other}' triggered."));
@@ -2445,11 +3178,18 @@ impl StudioController {
         // Rubber-band drafting preview
         let mut preview_segments = Vec::new();
         let mut preview_circles = Vec::new();
+        let mut preview_ghost_segments = Vec::new();
+        let mut otrack_guides = Vec::new();
+
         if !self.tool_points.is_empty() {
             let cur_w = self.cursor_world;
             let cur_s = vp.world_to_screen(cur_w);
             match self.active_tool {
-                ActiveTool::Line | ActiveTool::Polyline | ActiveTool::MeasureArea => {
+                ActiveTool::Line
+                | ActiveTool::Polyline
+                | ActiveTool::Spline
+                | ActiveTool::HatchPoly
+                | ActiveTool::MeasureArea => {
                     for win in self.tool_points.windows(2) {
                         let a = vp.world_to_screen(win[0]);
                         let b = vp.world_to_screen(win[1]);
@@ -2458,6 +3198,12 @@ impl StudioController {
                     if let Some(&last) = self.tool_points.last() {
                         let a = vp.world_to_screen(last);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                    }
+                    if matches!(self.active_tool, ActiveTool::HatchPoly | ActiveTool::MeasureArea)
+                        && self.tool_points.len() >= 2
+                    {
+                        let first = vp.world_to_screen(self.tool_points[0]);
+                        preview_ghost_segments.push(((cur_s.x, cur_s.y), (first.x, first.y)));
                     }
                 }
                 ActiveTool::Rectangle => {
@@ -2474,12 +3220,132 @@ impl StudioController {
                         preview_segments.push(((a.x, a.y), (b.x, b.y)));
                     }
                 }
+                ActiveTool::Polygon => {
+                    let c = self.tool_points[0];
+                    let r = (cur_w - c).length().max(0.5);
+                    let start_ang = (cur_w.y - c.y).atan2(cur_w.x - c.x);
+                    let sides = self.aids.polygon_sides.clamp(3, 64);
+                    let mut pts = Vec::with_capacity(sides);
+                    for i in 0..sides {
+                        let a = start_ang + (i as f64) * std::f64::consts::TAU / (sides as f64);
+                        pts.push(vp.world_to_screen(Vec3::new(
+                            c.x + r * a.cos(),
+                            c.y + r * a.sin(),
+                            c.z,
+                        )));
+                    }
+                    for i in 0..sides {
+                        let a = pts[i];
+                        let b = pts[(i + 1) % sides];
+                        preview_segments.push(((a.x, a.y), (b.x, b.y)));
+                    }
+                }
                 ActiveTool::Circle => {
                     let c = self.tool_points[0];
                     let cs = vp.world_to_screen(c);
                     let r_px = ((cur_w - c).length() * vp.zoom).max(1.0);
                     preview_circles.push(((cs.x, cs.y), r_px));
                     preview_segments.push(((cs.x, cs.y), (cur_s.x, cur_s.y)));
+                }
+                ActiveTool::Arc => {
+                    if self.tool_points.len() == 1 {
+                        let a = vp.world_to_screen(self.tool_points[0]);
+                        preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                    } else if self.tool_points.len() >= 2 {
+                        let (p1, p2, p3) = (self.tool_points[0], self.tool_points[1], cur_w);
+                        if let Some((ctr, rad)) = circumcircle_2d(p1, p2, p3) {
+                            let a1 = (p1.y - ctr.y).atan2(p1.x - ctr.x);
+                            let a2 = (p2.y - ctr.y).atan2(p2.x - ctr.x);
+                            let a3 = (p3.y - ctr.y).atan2(p3.x - ctr.x);
+                            let norm = |x: f64| x.rem_euclid(std::f64::consts::TAU);
+                            let span_ccw = norm(a3 - a1);
+                            let mid_ccw = norm(a2 - a1);
+                            let (start_a, sweep) = if mid_ccw <= span_ccw {
+                                (a1, span_ccw)
+                            } else {
+                                (a1, -(std::f64::consts::TAU - span_ccw))
+                            };
+                            let steps = 28usize;
+                            let mut prev = vp.world_to_screen(p1);
+                            for s in 1..=steps {
+                                let t = (s as f64) / (steps as f64);
+                                let ang = start_a + sweep * t;
+                                let wp = Vec3::new(ctr.x + rad * ang.cos(), ctr.y + rad * ang.sin(), ctr.z);
+                                let sp = vp.world_to_screen(wp);
+                                preview_segments.push(((prev.x, prev.y), (sp.x, sp.y)));
+                                prev = sp;
+                            }
+                        } else {
+                            let a = vp.world_to_screen(p1);
+                            let b = vp.world_to_screen(p2);
+                            preview_segments.push(((a.x, a.y), (b.x, b.y)));
+                            preview_segments.push(((b.x, b.y), (cur_s.x, cur_s.y)));
+                        }
+                    }
+                }
+                ActiveTool::Ellipse => {
+                    if self.tool_points.len() == 1 {
+                        let a = vp.world_to_screen(self.tool_points[0]);
+                        preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                    } else if self.tool_points.len() >= 2 {
+                        let ctr = self.tool_points[0];
+                        let maj_pt = self.tool_points[1];
+                        let maj = (maj_pt - ctr).length().max(0.5);
+                        let min = (cur_w - ctr).length().clamp(0.1, maj);
+                        let rot = (maj_pt.y - ctr.y).atan2(maj_pt.x - ctr.x);
+                        let (sr, cr) = rot.sin_cos();
+                        let steps = 36usize;
+                        let mut prev = None;
+                        for s in 0..=steps {
+                            let th = (s as f64) * std::f64::consts::TAU / (steps as f64);
+                            let lx = maj * th.cos();
+                            let ly = min * th.sin();
+                            let wp = Vec3::new(
+                                ctr.x + lx * cr - ly * sr,
+                                ctr.y + lx * sr + ly * cr,
+                                ctr.z,
+                            );
+                            let sp = vp.world_to_screen(wp);
+                            if let Some(p) = prev {
+                                preview_segments.push((p, (sp.x, sp.y)));
+                            }
+                            prev = Some((sp.x, sp.y));
+                        }
+                    }
+                }
+                ActiveTool::Stretch => {
+                    if self.tool_points.len() == 1 {
+                        let p0 = self.tool_points[0];
+                        let corners = [
+                            p0,
+                            Vec3::new(cur_w.x, p0.y, p0.z),
+                            cur_w,
+                            Vec3::new(p0.x, cur_w.y, p0.z),
+                        ];
+                        for i in 0..4 {
+                            let a = vp.world_to_screen(corners[i]);
+                            let b = vp.world_to_screen(corners[(i + 1) % 4]);
+                            preview_segments.push(((a.x, a.y), (b.x, b.y)));
+                        }
+                    } else if self.tool_points.len() >= 2 {
+                        let p0 = self.tool_points[0];
+                        let p1 = self.tool_points[1];
+                        let corners = [
+                            p0,
+                            Vec3::new(p1.x, p0.y, p0.z),
+                            p1,
+                            Vec3::new(p0.x, p1.y, p0.z),
+                        ];
+                        for i in 0..4 {
+                            let a = vp.world_to_screen(corners[i]);
+                            let b = vp.world_to_screen(corners[(i + 1) % 4]);
+                            preview_ghost_segments.push(((a.x, a.y), (b.x, b.y)));
+                        }
+                        if let Some(&base) = self.tool_points.get(2) {
+                            let b = vp.world_to_screen(base);
+                            preview_segments.push(((b.x, b.y), (cur_s.x, cur_s.y)));
+                        }
+                    }
                 }
                 ActiveTool::Move
                 | ActiveTool::Copy
@@ -2489,10 +3355,10 @@ impl StudioController {
                 | ActiveTool::MeasureDistance
                 | ActiveTool::DimLinear
                 | ActiveTool::DimAligned
+                | ActiveTool::DimAngular
                 | ActiveTool::DimRadial
                 | ActiveTool::DimDiametric
-                | ActiveTool::Arc
-                | ActiveTool::Ellipse => {
+                | ActiveTool::Break => {
                     if let Some(&last) = self.tool_points.last() {
                         let a = vp.world_to_screen(last);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
@@ -2501,6 +3367,33 @@ impl StudioController {
                 _ => {}
             }
         }
+
+        // Insertion ghost preview for Block / Discipline Symbol placement
+        if matches!(self.active_tool, ActiveTool::InsertBlock | ActiveTool::InsertSymbol) {
+            preview_ghost_segments.extend(self.build_insertion_ghost_screen_segments(&vp));
+        }
+
+        // OTRACK horizontal & vertical alignment guide lines relative to last tool point or active snap
+        if self.aids.otrack {
+            if let Some((cx, cy)) = self.cursor_screen {
+                if let Some(&anchor) = self.tool_points.last() {
+                    let a = vp.world_to_screen(anchor);
+                    if (cy - a.y).abs() < 10.0 {
+                        otrack_guides.push(((0.0, a.y), (vp.width, a.y)));
+                    }
+                    if (cx - a.x).abs() < 10.0 {
+                        otrack_guides.push(((a.x, 0.0), (a.x, vp.height)));
+                    }
+                }
+            }
+        }
+
+        // Grip drag preview line
+        let grip_drag_preview = self.dragging_grip.as_ref().and_then(|(_, _, orig)| {
+            let cs = self.cursor_screen?;
+            let os = vp.world_to_screen(*orig);
+            Some(((os.x, os.y), cs))
+        });
 
         // Optional topology graph overlay connecting referencing entity centers
         let mut graph_edges = Vec::new();
@@ -2526,6 +3419,15 @@ impl StudioController {
                 }
             }
         }
+
+        let (diff_added, diff_changed, diff_removed) = match &self.active_edit_preview {
+            Some(ep) => (
+                ep.added_ids.clone(),
+                ep.changed_ids.clone(),
+                ep.removed_ids.clone(),
+            ),
+            None => (BTreeSet::new(), BTreeSet::new(), BTreeSet::new()),
+        };
 
         let dynamic_hud = if self.aids.dynamic_input && self.active_tool != ActiveTool::Select {
             if let Some(&anchor) = self.tool_points.last() {
@@ -2560,12 +3462,21 @@ impl StudioController {
             marquee: self.marquee,
             preview_segments,
             preview_circles,
+            preview_ghost_segments,
+            otrack_guides,
+            grip_drag_preview,
             graph_edges,
+            diff_added,
+            diff_changed,
+            diff_removed,
+            hover_highlight_id: self.hover_highlight_entity.clone(),
             cursor_screen: self.cursor_screen,
             cursor_world: self.cursor_world,
             dynamic_hud,
             active_layout: tab.active_layout.clone(),
             block_editor_name: tab.studio.active_block.clone(),
+            projection_mode: self.viewport_projection,
+            readonly_snapshot_rev: self.readonly_snapshot_rev,
             aids: self.aids.clone(),
         }
     }
@@ -2685,20 +3596,58 @@ fn bounds_contains(outer: Bounds2, inner: Bounds2) -> bool {
         && inner.max_y <= outer.max_y
 }
 
-fn point_to_segment_dist_2d(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+pub(crate) fn point_to_segment_dist_2d(p: Vec3, a: Vec3, b: Vec3) -> f64 {
+    let near = closest_point_on_segment_2d(p, a, b);
+    (p.x - near.x).hypot(p.y - near.y)
+}
+
+pub(crate) fn closest_point_on_segment_2d(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
     let abx = b.x - a.x;
     let aby = b.y - a.y;
     let len_sq = abx * abx + aby * aby;
     if len_sq <= 1e-12 {
-        return (p.x - a.x).hypot(p.y - a.y);
+        return a;
     }
     let t = (((p.x - a.x) * abx + (p.y - a.y) * aby) / len_sq).clamp(0.0, 1.0);
-    let px = a.x + t * abx;
-    let py = a.y + t * aby;
-    (p.x - px).hypot(p.y - py)
+    Vec3::new(a.x + t * abx, a.y + t * aby, a.z)
 }
 
-fn circumcircle_2d(p1: Vec3, p2: Vec3, p3: Vec3) -> Option<(Vec3, f64)> {
+pub(crate) fn segment_intersection_2d(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option<Vec3> {
+    let r_x = b.x - a.x;
+    let r_y = b.y - a.y;
+    let s_x = d.x - c.x;
+    let s_y = d.y - c.y;
+    let denom = r_x * s_y - r_y * s_x;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let qp_x = c.x - a.x;
+    let qp_y = c.y - a.y;
+    let t = (qp_x * s_y - qp_y * s_x) / denom;
+    let u = (qp_x * r_y - qp_y * r_x) / denom;
+    if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+        Some(Vec3::new(a.x + t * r_x, a.y + t * r_y, a.z))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn line_intersection_infinite_2d(a: Vec3, b: Vec3, c: Vec3, d: Vec3) -> Option<Vec3> {
+    let r_x = b.x - a.x;
+    let r_y = b.y - a.y;
+    let s_x = d.x - c.x;
+    let s_y = d.y - c.y;
+    let denom = r_x * s_y - r_y * s_x;
+    if denom.abs() < 1e-9 {
+        return None;
+    }
+    let qp_x = c.x - a.x;
+    let qp_y = c.y - a.y;
+    let t = (qp_x * s_y - qp_y * s_x) / denom;
+    Some(Vec3::new(a.x + t * r_x, a.y + t * r_y, a.z))
+}
+
+pub(crate) fn circumcircle_2d(p1: Vec3, p2: Vec3, p3: Vec3) -> Option<(Vec3, f64)> {
     let d = 2.0 * (p1.x * (p2.y - p3.y) + p2.x * (p3.y - p1.y) + p3.x * (p1.y - p2.y));
     if d.abs() < 1e-9 {
         return None;
@@ -2730,7 +3679,7 @@ pub(crate) fn aci_to_argb(index: i16) -> u32 {
     0xFF00_0000u32 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
-fn read_vec3(props: &BTreeMap<String, ShadowValue>, key: &str) -> Option<Vec3> {
+pub(crate) fn read_vec3(props: &BTreeMap<String, ShadowValue>, key: &str) -> Option<Vec3> {
     let ShadowValue::Structure(st) = props.get(key)? else {
         return None;
     };
@@ -2741,7 +3690,7 @@ fn read_vec3(props: &BTreeMap<String, ShadowValue>, key: &str) -> Option<Vec3> {
     Some(Vec3::new(get("X")?, get("Y")?, get("Z").unwrap_or(0.0)))
 }
 
-fn translate_object_properties(props: &mut BTreeMap<String, ShadowValue>, delta: Vec3) {
+pub(crate) fn translate_object_properties(props: &mut BTreeMap<String, ShadowValue>, delta: Vec3) {
     for key in ["StartPoint", "EndPoint", "Center", "Position"] {
         if let Some(v) = read_vec3(props, key) {
             props.insert(key.into(), ShadowValue::from_vec3(v + delta, false));
@@ -2761,7 +3710,7 @@ fn translate_object_properties(props: &mut BTreeMap<String, ShadowValue>, delta:
     }
 }
 
-fn affine_transform_object_properties(
+pub(crate) fn affine_transform_object_properties(
     props: &mut BTreeMap<String, ShadowValue>,
     pivot: Vec3,
     cos_a: f64,

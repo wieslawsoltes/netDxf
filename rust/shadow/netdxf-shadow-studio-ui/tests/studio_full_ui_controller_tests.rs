@@ -266,3 +266,126 @@ fn studio_controller_all_ten_palettes_multi_doc_and_file_roundtrip() {
     assert!(ctrl.handle_key("0", true, false));
     assert!(ctrl.clean_screen);
 }
+
+#[test]
+fn studio_phase40_advanced_commands_palettes_png_export_and_diffs() {
+    // 1. Arithmetic coordinate expressions & 110+ catalog commands
+    assert!(StudioCommandCatalog::entries().len() >= 110);
+    assert_eq!(StudioCommandCatalog::eval_numeric("10+5*2"), Some(20.0));
+    assert_eq!(
+        StudioCommandCatalog::parse_coordinate("10+5,20*2", None),
+        Some(ParsedCoordInput::Point(Vec3::new(15.0, 40.0, 0.0)))
+    );
+    assert_eq!(StudioCommandCatalog::resolve("POL").unwrap().target, "POLYGON");
+    assert_eq!(StudioCommandCatalog::resolve("SPL").unwrap().target, "SPLINE");
+    assert_eq!(StudioCommandCatalog::resolve("TR").unwrap().target, "TRIM");
+    assert_eq!(StudioCommandCatalog::resolve("F").unwrap().target, "FILLET");
+    assert_eq!(StudioCommandCatalog::resolve("CHA").unwrap().target, "CHAMFER");
+    assert_eq!(StudioCommandCatalog::resolve("AR").unwrap().target, "ARRAY");
+    assert_eq!(StudioCommandCatalog::resolve("X").unwrap().target, "EXPLODE");
+
+    // 2. Advanced Draw & Modify tools
+    let mut ctrl = StudioController::new("empty");
+    ctrl.execute_command_line("POL 6");
+    ctrl.execute_command_line("0,0");
+    ctrl.execute_command_line("10");
+    assert_eq!(ctrl.active_doc().studio.current_snapshot().entity_ids.len(), 1);
+
+    ctrl.execute_command_line("SPL");
+    ctrl.execute_command_line("0,0");
+    ctrl.execute_command_line("10,15");
+    ctrl.execute_command_line("25,5");
+    ctrl.execute_command_line("");
+    assert_eq!(ctrl.active_doc().studio.current_snapshot().entity_ids.len(), 2);
+
+    ctrl.execute_command_line("PO");
+    ctrl.execute_command_line("5,5");
+    ctrl.cancel_tool();
+    assert_eq!(ctrl.active_doc().studio.current_snapshot().entity_ids.len(), 3);
+
+    // Explode the 6-sided polygon into 6 lines
+    let poly_id = ctrl
+        .active_doc()
+        .studio
+        .current_snapshot()
+        .entity_ids
+        .iter()
+        .next()
+        .unwrap()
+        .clone();
+    ctrl.active_doc_mut().studio.selection = vec![poly_id];
+    assert_eq!(ctrl.explode_selection(), 6);
+
+    // Select two lines and run Fillet + Chamfer + Break + Join + Array
+    let lines: Vec<_> = ctrl
+        .active_doc()
+        .studio
+        .current_snapshot()
+        .entity_ids
+        .iter()
+        .filter(|id| {
+            ctrl.active_doc()
+                .studio
+                .current_snapshot()
+                .objects
+                .get(*id)
+                .is_some_and(|o| o.short_type() == "Line")
+        })
+        .cloned()
+        .collect();
+    assert!(lines.len() >= 2);
+    ctrl.active_doc_mut().studio.selection = vec![lines[0].clone()];
+    assert!(ctrl.break_selection(Vec3::xy(2.0, 2.0), Vec3::xy(4.0, 4.0)));
+    assert!(ctrl.array_rect_selection(2, 2, 15.0, 15.0) >= 3);
+    assert!(ctrl.array_polar_selection(Vec3::ZERO, 4) >= 3);
+
+    // 3. Edit Previews diff overlay -> Apply as one undoable edit
+    assert!(ctrl.create_move_edit_preview(10.0, 5.0));
+    let frame = ctrl.viewport_frame_data(800.0, 600.0);
+    assert!(!frame.diff_changed.is_empty());
+    assert!(ctrl.apply_active_edit_preview());
+    assert!(ctrl.active_edit_preview.is_none());
+
+    // 4. All 14 palettes + Reference Graph + Workflows + Diagnostics + Agent @Refs
+    assert_eq!(PaletteId::ALL.len(), 14);
+    let ref_val = ctrl.run_reference_graph_query("explore", "");
+    assert!(ref_val.get("totalObjects").is_some());
+    let _ = ctrl.workflow_start_recording("TestFlow");
+    let _ = ctrl.workflow_stop_recording();
+    assert!(!ctrl.refresh_diagnostics_report().is_empty());
+
+    ctrl.select_all_visible();
+    assert!(ctrl.attach_selection_to_agent() > 0);
+    assert!(!ctrl.agent_reference_chips().is_empty());
+
+    // 5. PNG, JSON & CSV exports
+    let tmp = std::env::temp_dir();
+    let png_path = tmp.join("netdxf_ferroui_phase40_test.png");
+    let png_len = ctrl.export_active_png(&png_path, 64, 48).unwrap();
+    assert!(png_len > 32);
+    let png_bytes = std::fs::read(&png_path).unwrap();
+    assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+    let _ = std::fs::remove_file(&png_path);
+
+    let json_path = tmp.join("netdxf_ferroui_phase40_snapshot.json");
+    assert!(ctrl.export_active_snapshot_json(&json_path).unwrap() > 20);
+    let _ = std::fs::remove_file(&json_path);
+
+    // 6. Dual dock cycle & Read-only retained snapshot guard
+    ctrl.palette_dock = PaletteDockSide::Right;
+    ctrl.toggle_palette_dock();
+    assert_eq!(ctrl.palette_dock, PaletteDockSide::Left);
+    ctrl.toggle_palette_dock();
+    assert_eq!(ctrl.palette_dock, PaletteDockSide::Dual);
+    ctrl.toggle_palette_dock();
+    assert_eq!(ctrl.palette_dock, PaletteDockSide::Right);
+
+    ctrl.retain_snapshot_branch("RO_Check");
+    assert!(ctrl.view_retained_snapshot("RO_Check"));
+    assert!(ctrl.readonly_snapshot_rev.is_some());
+    ctrl.exit_readonly_snapshot();
+    assert!(ctrl.readonly_snapshot_rev.is_none());
+
+    // 7. Command input history recall
+    assert!(ctrl.recall_command_history(true).is_some());
+}

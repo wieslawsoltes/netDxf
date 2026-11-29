@@ -1,4 +1,4 @@
-use crate::chrome::chrome_btn;
+use crate::chrome::{accent_btn, chrome_btn, muted_header};
 use crate::state::{
     brush_accent, brush_bg_card, brush_bg_chrome, brush_bg_panel, brush_border,
     brush_text_accent, brush_text_muted, brush_text_primary, solid_brush, StudioAppState,
@@ -13,8 +13,9 @@ use netdxf_shadow_studio_ui::StudioCommandCatalog;
 use std::path::Path;
 use std::rc::Rc;
 
-/// Builds the Modal Overlay host for File Menu, Open/Save/Export, Ctrl+K Command Search,
-/// Sample Picker, Drafting Settings, and Help.
+/// Builds the Modal Overlay host for Open/Save/Export, Ctrl+K Search, Sample Picker,
+/// Drafting Settings (all 9 OSNAP modes), Hatch Settings, Layer State LAS Transfer,
+/// UI Workspace Transfer, Block & Attribute Manager, Command Text Window, and Help.
 pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
     let s_dyn = Rc::clone(&state);
     dynamic(move || -> Element {
@@ -23,12 +24,16 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
             return stack_panel().into();
         }
         let (title, body) = match modal {
-            StudioModal::FileMenu => ("Drawing Menu", build_file_menu(Rc::clone(&s_dyn))),
             StudioModal::OpenFile => ("Open DXF / DWG / SHX Font", build_open_dialog(Rc::clone(&s_dyn))),
             StudioModal::SaveFile => ("Save / Export Drawing", build_save_dialog(Rc::clone(&s_dyn))),
             StudioModal::CommandSearch => ("Search Commands (Ctrl+K)", build_command_search(Rc::clone(&s_dyn))),
             StudioModal::SamplePicker => ("Open Built-in Sample", build_sample_picker(Rc::clone(&s_dyn))),
-            StudioModal::DraftingSettings => ("Drafting & Annotation Settings", build_settings_dialog(Rc::clone(&s_dyn))),
+            StudioModal::DraftingSettings => ("Drafting & 9-Mode OSNAP Settings", build_settings_dialog(Rc::clone(&s_dyn))),
+            StudioModal::HatchSettings => ("Hatch Pattern & Properties", build_hatch_dialog(Rc::clone(&s_dyn))),
+            StudioModal::LayerStateTransfer => ("Layer States & LAS Transfer", build_las_dialog(Rc::clone(&s_dyn))),
+            StudioModal::WorkspaceTransfer => ("UI Workspaces JSON Transfer", build_workspace_transfer_dialog(Rc::clone(&s_dyn))),
+            StudioModal::BlockManagerDialog => ("Block & Attribute Manager (BATTMAN / EATTEDIT)", build_block_manager_dialog(Rc::clone(&s_dyn))),
+            StudioModal::CommandTextWindow => ("Command History Text Window (Ctrl+F2)", build_command_text_window(Rc::clone(&s_dyn))),
             StudioModal::Help => ("Shadow CAD Studio — Shortcuts & Help", build_help_dialog()),
             StudioModal::None => unreachable!(),
         };
@@ -40,8 +45,8 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
             .vertical_alignment(VerticalAlignment::Stretch)
             .child(
                 border()
-                    .width(520.0)
-                    .max_height(520.0)
+                    .width(560.0)
+                    .max_height(580.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
                     .background(Some(brush_bg_panel()))
@@ -88,42 +93,6 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
     })
 }
 
-fn build_file_menu(state: Rc<StudioAppState>) -> Element {
-    let s1 = Rc::clone(&state);
-    let s2 = Rc::clone(&state);
-    let s3 = Rc::clone(&state);
-    let s4 = Rc::clone(&state);
-    let s5 = Rc::clone(&state);
-    let s6 = Rc::clone(&state);
-    stack_panel()
-        .spacing(6.0)
-        .child(chrome_btn("New Blank Drawing (Ctrl+N)", move || {
-            s1.controller.borrow_mut().new_blank_document();
-            s1.modal.set(StudioModal::None);
-            s1.refresh();
-        }))
-        .child(chrome_btn("Open DXF / DWG / SHX Font...", move || {
-            s2.modal.set(StudioModal::OpenFile);
-        }))
-        .child(chrome_btn("Open Built-in Sample Drawing...", move || {
-            s3.modal.set(StudioModal::SamplePicker);
-        }))
-        .child(chrome_btn("Save / Export (ASCII, Binary, R12, SVG)...", move || {
-            s4.modal.set(StudioModal::SaveFile);
-        }))
-        .child(chrome_btn("Close Other Drawings", move || {
-            s5.controller.borrow_mut().close_other_documents();
-            s5.modal.set(StudioModal::None);
-            s5.refresh();
-        }))
-        .child(chrome_btn("Reset Interface Layout", move || {
-            s6.controller.borrow_mut().reset_ui();
-            s6.modal.set(StudioModal::None);
-            s6.refresh();
-        }))
-        .into()
-}
-
 fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
     let s_browse = Rc::clone(&state);
     let s_open = Rc::clone(&state);
@@ -132,21 +101,19 @@ fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
         .spacing(8.0)
         .child(
             text_block()
-                .text("Enter path to a .dxf, .dwg, or .shx file (or click Browse Native Dialog):")
+                .text("Enter path to a .dxf, .dwg, or .shx file (or browse native OS picker):")
                 .font_size(11.5)
                 .foreground(Some(brush_text_muted())),
         )
         .child(text_box().text(state.file_path_input.two_way()))
         .child(
-            stack_panel()
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .child(chrome_btn("Browse OS Picker...", move || {
+            wrap_panel()
+                .child(chrome_btn("Browse OS Picker…", move || {
                     if let Some(chosen) = pick_native_open_file() {
                         s_browse.file_path_input.set(chosen);
                     }
                 }))
-                .child(chrome_btn("Open Drawing", move || {
+                .child(accent_btn("Open Drawing", move || {
                     let path_str = s_open.file_path_input.get();
                     if let Err(e) = s_open
                         .controller
@@ -177,24 +144,37 @@ fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
 }
 
 fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_browse = Rc::clone(&state);
     let s_ascii = Rc::clone(&state);
     let s_bin = Rc::clone(&state);
     let s_r12 = Rc::clone(&state);
     let s_svg = Rc::clone(&state);
+    let s_png = Rc::clone(&state);
+    let s_json = Rc::clone(&state);
+    let s_all = Rc::clone(&state);
     stack_panel()
         .spacing(8.0)
         .child(
             text_block()
-                .text("Target file path:")
+                .text("Target output path:")
                 .font_size(11.5)
                 .foreground(Some(brush_text_muted())),
         )
-        .child(text_box().text(state.file_path_input.two_way()))
         .child(
             stack_panel()
                 .orientation(Orientation::Horizontal)
                 .spacing(6.0)
-                .child(chrome_btn("Save DXF ASCII", move || {
+                .child(text_box().width(390.0).text(state.file_path_input.two_way()))
+                .child(chrome_btn("Save As…", move || {
+                    if let Some(chosen) = pick_native_save_file("drawing.dxf") {
+                        s_browse.file_path_input.set(chosen);
+                    }
+                })),
+        )
+        .child(muted_header("Save Drawing"))
+        .child(
+            wrap_panel()
+                .child(accent_btn("DXF ASCII (2018)", move || {
                     let p = s_ascii.file_path_input.get();
                     if let Err(e) = s_ascii.controller.borrow_mut().save_active_file(
                         Path::new(&p),
@@ -207,7 +187,7 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                     }
                     s_ascii.refresh();
                 }))
-                .child(chrome_btn("Save DXF Binary", move || {
+                .child(chrome_btn("DXF Binary (2018)", move || {
                     let p = s_bin.file_path_input.get();
                     if let Err(e) = s_bin.controller.borrow_mut().save_active_file(
                         Path::new(&p),
@@ -220,7 +200,7 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                     }
                     s_bin.refresh();
                 }))
-                .child(chrome_btn("Export R12 DXF", move || {
+                .child(chrome_btn("AutoCAD R12 DXF", move || {
                     let p = s_r12.file_path_input.get();
                     if let Err(e) = s_r12.controller.borrow_mut().save_active_file(
                         Path::new(&p),
@@ -233,6 +213,15 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                     }
                     s_r12.refresh();
                 }))
+                .child(chrome_btn("Save All Open", move || {
+                    s_all.controller.borrow_mut().dispatch_catalog_target("SAVEALL", "");
+                    s_all.modal.set(StudioModal::None);
+                    s_all.refresh();
+                })),
+        )
+        .child(muted_header("Export Views & Data"))
+        .child(
+            wrap_panel()
                 .child(chrome_btn("Export SVG", move || {
                     let p = s_svg.file_path_input.get();
                     if let Err(e) = s_svg.controller.borrow_mut().export_active_svg(Path::new(&p)) {
@@ -241,6 +230,34 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                         s_svg.modal.set(StudioModal::None);
                     }
                     s_svg.refresh();
+                }))
+                .child(chrome_btn("Export PNG (1600×1000)", move || {
+                    let p = s_png.file_path_input.get();
+                    let png_path = if p.ends_with(".png") { p } else { format!("{p}.png") };
+                    if let Err(e) = s_png
+                        .controller
+                        .borrow_mut()
+                        .export_active_png(Path::new(&png_path), 1600, 1000)
+                    {
+                        s_png.controller.borrow_mut().log_error(e);
+                    } else {
+                        s_png.modal.set(StudioModal::None);
+                    }
+                    s_png.refresh();
+                }))
+                .child(chrome_btn("Export Snapshot JSON", move || {
+                    let p = s_json.file_path_input.get();
+                    let jp = if p.ends_with(".json") { p } else { format!("{p}.json") };
+                    if let Err(e) = s_json
+                        .controller
+                        .borrow()
+                        .export_active_snapshot_json(Path::new(&jp))
+                    {
+                        s_json.controller.borrow_mut().log_error(e);
+                    } else {
+                        s_json.modal.set(StudioModal::None);
+                    }
+                    s_json.refresh();
                 })),
         )
         .into()
@@ -258,28 +275,29 @@ fn build_command_search(state: Rc<StudioAppState>) -> Element {
             for entry in hits {
                 let s_run = Rc::clone(&s_list);
                 let target = entry.target;
-                col = col.child(
-                    button()
-                        .background(Some(brush_bg_card()))
-                        .foreground(Some(brush_text_primary()))
-                        .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
-                        .on_click(move |_| {
+                let label = format!(
+                    "[{}] {} ({}) — {}",
+                    entry.category, entry.label, entry.target, entry.description
+                );
+                col = col.child(chrome_btn(&label, move || {
+                    match target {
+                        "OPEN" | "LOADFONT" => s_run.modal.set(StudioModal::OpenFile),
+                        "SAVE" | "SAVEBIN" | "SAVER12" | "EXPORTSVG" => {
+                            s_run.modal.set(StudioModal::SaveFile)
+                        }
+                        "DEMO" => s_run.modal.set(StudioModal::SamplePicker),
+                        "OPTIONS" => s_run.modal.set(StudioModal::DraftingSettings),
+                        "HELP" => s_run.modal.set(StudioModal::Help),
+                        _ => {
                             s_run
                                 .controller
                                 .borrow_mut()
                                 .dispatch_catalog_target(target, "");
                             s_run.modal.set(StudioModal::None);
                             s_run.refresh();
-                        })
-                        .child(
-                            text_block()
-                                .text(format!(
-                                    "[{}] {} — {} ({})",
-                                    entry.category, entry.target, entry.label, entry.shortcut
-                                ))
-                                .font_size(11.0),
-                        ),
-                );
+                        }
+                    }
+                }));
             }
             col.into()
         }))
@@ -288,19 +306,19 @@ fn build_command_search(state: Rc<StudioAppState>) -> Element {
 
 fn build_sample_picker(state: Rc<StudioAppState>) -> Element {
     let samples = [
-        ("pid", "P&ID Process Diagram (tanks, pumps, valves, piping, metadata)"),
-        ("electrical", "Electrical Schematic (motors, relays, breakers, buses)"),
-        ("piping", "Piping Layout (headers, branches, flanges, valves)"),
-        ("blocks", "Blocks & Attributes Sample"),
-        ("hatch", "Hatches & Regions Sample"),
-        ("line", "Basic CAD Line & Geometry Sample"),
-        ("empty", "Empty Blank Drawing"),
+        ("pid", "P&ID Process Diagram (vessels, pumps, valves, piping)"),
+        ("electrical", "Electrical Schematic (panels, motors, relays)"),
+        ("piping", "Piping Layout (process lines, flanges, reducers)"),
+        ("architectural", "Architectural Plan (walls, doors, rooms)"),
+        ("mechanical", "Mechanical Blocks & Assemblies"),
+        ("typography", "Typography, MText & Hatch Showcase"),
+        ("empty", "Blank Empty Drawing"),
     ];
     let mut col = stack_panel().spacing(5.0);
-    for (name, desc) in samples {
+    for (key, desc) in samples {
         let s = Rc::clone(&state);
-        col = col.child(chrome_btn(&format!("{name} — {desc}"), move || {
-            s.controller.borrow_mut().open_sample_tab(name);
+        col = col.child(chrome_btn(&format!("{key} — {desc}"), move || {
+            s.controller.borrow_mut().open_sample_tab(key);
             s.modal.set(StudioModal::None);
             s.refresh();
         }));
@@ -309,91 +327,416 @@ fn build_sample_picker(state: Rc<StudioAppState>) -> Element {
 }
 
 fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
-    let s_text = Rc::clone(&state);
-    let s_grid_inc = Rc::clone(&state);
-    let s_grid_dec = Rc::clone(&state);
-    let grid_sp = state.controller.borrow().aids.grid_spacing;
+    let s_dyn = Rc::clone(&state);
+    dynamic(move || -> Element {
+        let _ = s_dyn.rev.get();
+        let aids = s_dyn.controller.borrow().aids.clone();
+        let s_txt = Rc::clone(&s_dyn);
+        let s_g1 = Rc::clone(&s_dyn);
+        let s_g2 = Rc::clone(&s_dyn);
+        let s_s1 = Rc::clone(&s_dyn);
+        let s_s2 = Rc::clone(&s_dyn);
+        let s_p1 = Rc::clone(&s_dyn);
+        let s_p2 = Rc::clone(&s_dyn);
+        let s_f1 = Rc::clone(&s_dyn);
+        let s_f2 = Rc::clone(&s_dyn);
+        let s_pg1 = Rc::clone(&s_dyn);
+        let s_pg2 = Rc::clone(&s_dyn);
+        let s_save = Rc::clone(&s_dyn);
+
+        let mut osnap_wrap = wrap_panel();
+        for (label, on, toggle_fn) in [
+            ("Endpoint", aids.osnap_modes.endpoint, (|c: &mut netdxf_shadow_studio_ui::StudioController| c.aids.osnap_modes.endpoint = !c.aids.osnap_modes.endpoint) as fn(&mut netdxf_shadow_studio_ui::StudioController)),
+            ("Midpoint", aids.osnap_modes.midpoint, |c| c.aids.osnap_modes.midpoint = !c.aids.osnap_modes.midpoint),
+            ("Center", aids.osnap_modes.center, |c| c.aids.osnap_modes.center = !c.aids.osnap_modes.center),
+            ("Quadrant", aids.osnap_modes.quadrant, |c| c.aids.osnap_modes.quadrant = !c.aids.osnap_modes.quadrant),
+            ("Intersection", aids.osnap_modes.intersection, |c| c.aids.osnap_modes.intersection = !c.aids.osnap_modes.intersection),
+            ("Perpendicular", aids.osnap_modes.perpendicular, |c| c.aids.osnap_modes.perpendicular = !c.aids.osnap_modes.perpendicular),
+            ("Nearest", aids.osnap_modes.nearest, |c| c.aids.osnap_modes.nearest = !c.aids.osnap_modes.nearest),
+            ("Insertion", aids.osnap_modes.insertion, |c| c.aids.osnap_modes.insertion = !c.aids.osnap_modes.insertion),
+            ("Tangent", aids.osnap_modes.tangent, |c| c.aids.osnap_modes.tangent = !c.aids.osnap_modes.tangent),
+        ] {
+            let s = Rc::clone(&s_dyn);
+            osnap_wrap = osnap_wrap.child(
+                button()
+                    .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
+                    .background(Some(if on { brush_accent() } else { brush_bg_card() }))
+                    .foreground(Some(brush_text_primary()))
+                    .on_click(move |_| {
+                        toggle_fn(&mut s.controller.borrow_mut());
+                        s.refresh();
+                    })
+                    .child(text_block().text(format!("{} {}", if on { "☑" } else { "☐" }, label)).font_size(10.5)),
+            );
+        }
+
+        stack_panel()
+            .spacing(8.0)
+            .child(muted_header("Running OSNAP Modes (All 9 AutoCAD Modes)"))
+            .child(osnap_wrap)
+            .child(muted_header("Grid, Snap, Polar & Geometry Defaults"))
+            .child(
+                wrap_panel()
+                    .child(text_block().text(format!("Grid: {:.1} ", aids.grid_spacing)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
+                    .child(chrome_btn("÷2", move || {
+                        let mut c = s_g1.controller.borrow_mut();
+                        c.aids.grid_spacing = (c.aids.grid_spacing * 0.5).max(1.0);
+                        drop(c);
+                        s_g1.refresh();
+                    }))
+                    .child(chrome_btn("×2", move || {
+                        let mut c = s_g2.controller.borrow_mut();
+                        c.aids.grid_spacing = (c.aids.grid_spacing * 2.0).min(200.0);
+                        drop(c);
+                        s_g2.refresh();
+                    }))
+                    .child(text_block().text(format!("  Snap: {:.1} ", aids.snap_spacing)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
+                    .child(chrome_btn("÷2", move || {
+                        let mut c = s_s1.controller.borrow_mut();
+                        c.aids.snap_spacing = (c.aids.snap_spacing * 0.5).max(0.5);
+                        drop(c);
+                        s_s1.refresh();
+                    }))
+                    .child(chrome_btn("×2", move || {
+                        let mut c = s_s2.controller.borrow_mut();
+                        c.aids.snap_spacing = (c.aids.snap_spacing * 2.0).min(100.0);
+                        drop(c);
+                        s_s2.refresh();
+                    })),
+            )
+            .child(
+                wrap_panel()
+                    .child(text_block().text(format!("Polar: {:.0}° ", aids.polar_angle_deg)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
+                    .child(chrome_btn("15°", move || {
+                        s_p1.controller.borrow_mut().aids.polar_angle_deg = 15.0;
+                        s_p1.refresh();
+                    }))
+                    .child(chrome_btn("45°", move || {
+                        s_p2.controller.borrow_mut().aids.polar_angle_deg = 45.0;
+                        s_p2.refresh();
+                    }))
+                    .child(text_block().text(format!("  Fillet R={:.1} ", aids.fillet_radius)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
+                    .child(chrome_btn("R-1", move || {
+                        let mut c = s_f1.controller.borrow_mut();
+                        c.aids.fillet_radius = (c.aids.fillet_radius - 1.0).max(0.0);
+                        drop(c);
+                        s_f1.refresh();
+                    }))
+                    .child(chrome_btn("R+1", move || {
+                        s_f2.controller.borrow_mut().aids.fillet_radius += 1.0;
+                        s_f2.refresh();
+                    }))
+                    .child(text_block().text(format!("  Polygon: {} sides ", aids.polygon_sides)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
+                    .child(chrome_btn("-", move || {
+                        let mut c = s_pg1.controller.borrow_mut();
+                        c.aids.polygon_sides = c.aids.polygon_sides.saturating_sub(1).max(3);
+                        drop(c);
+                        s_pg1.refresh();
+                    }))
+                    .child(chrome_btn("+", move || {
+                        let mut c = s_pg2.controller.borrow_mut();
+                        c.aids.polygon_sides = (c.aids.polygon_sides + 1).min(32);
+                        drop(c);
+                        s_pg2.refresh();
+                    })),
+            )
+            .child(muted_header("Default Text String (TEXT / MTEXT)"))
+            .child(
+                stack_panel()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .child(text_box().width(320.0).text(s_dyn.text_draft_input.two_way()))
+                    .child(chrome_btn("Set Text", move || {
+                        let v = s_txt.text_draft_input.get();
+                        s_txt.controller.borrow_mut().pending_text = v;
+                        s_txt.refresh();
+                    })),
+            )
+            .child(accent_btn("Save Preferences to Disk", move || {
+                s_save.persist_preferences();
+                s_save.controller.borrow_mut().log_info("Preferences saved to ~/.config/netdxf-shadow-studio/preferences.json");
+                s_save.modal.set(StudioModal::None);
+                s_save.refresh();
+            }))
+            .into()
+    })
+}
+
+fn build_hatch_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_dyn = Rc::clone(&state);
+    dynamic(move || -> Element {
+        let _ = s_dyn.rev.get();
+        let (pat, sc, ang) = {
+            let c = s_dyn.controller.borrow();
+            (c.aids.hatch_pattern.clone(), c.aids.hatch_scale, c.aids.hatch_angle_deg)
+        };
+        let mut pat_row = wrap_panel();
+        for p in ["ANSI31", "SOLID", "CROSS", "DOTS", "ANSI37", "DASH", "LINE"] {
+            let s = Rc::clone(&s_dyn);
+            let is_on = pat == p;
+            pat_row = pat_row.child(
+                button()
+                    .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                    .background(Some(if is_on { brush_accent() } else { brush_bg_card() }))
+                    .foreground(Some(brush_text_primary()))
+                    .on_click(move |_| {
+                        s.controller.borrow_mut().aids.hatch_pattern = p.to_string();
+                        s.refresh();
+                    })
+                    .child(text_block().text(p).font_size(11.0)),
+            );
+        }
+        let s_sc1 = Rc::clone(&s_dyn);
+        let s_sc2 = Rc::clone(&s_dyn);
+        let s_a1 = Rc::clone(&s_dyn);
+        let s_a2 = Rc::clone(&s_dyn);
+        let s_apply = Rc::clone(&s_dyn);
+        stack_panel()
+            .spacing(8.0)
+            .child(muted_header("Hatch Pattern"))
+            .child(pat_row)
+            .child(
+                text_block()
+                    .text(format!("Active: {pat} · Scale={sc:.2} · Angle={ang:.1}°"))
+                    .font_size(11.5)
+                    .foreground(Some(brush_text_primary())),
+            )
+            .child(
+                wrap_panel()
+                    .child(chrome_btn("Scale ÷2", move || {
+                        let mut c = s_sc1.controller.borrow_mut();
+                        c.aids.hatch_scale = (c.aids.hatch_scale * 0.5).max(0.1);
+                        drop(c);
+                        s_sc1.refresh();
+                    }))
+                    .child(chrome_btn("Scale ×2", move || {
+                        let mut c = s_sc2.controller.borrow_mut();
+                        c.aids.hatch_scale = (c.aids.hatch_scale * 2.0).min(50.0);
+                        drop(c);
+                        s_sc2.refresh();
+                    }))
+                    .child(chrome_btn("Angle -15°", move || {
+                        let mut c = s_a1.controller.borrow_mut();
+                        c.aids.hatch_angle_deg = (c.aids.hatch_angle_deg - 15.0).rem_euclid(360.0);
+                        drop(c);
+                        s_a1.refresh();
+                    }))
+                    .child(chrome_btn("Angle +15°", move || {
+                        let mut c = s_a2.controller.borrow_mut();
+                        c.aids.hatch_angle_deg = (c.aids.hatch_angle_deg + 15.0) % 360.0;
+                        drop(c);
+                        s_a2.refresh();
+                    }))
+                    .child(accent_btn("Apply to Selected Hatch", move || {
+                        s_apply.controller.borrow_mut().apply_hatch_edit_to_selection();
+                        s_apply.modal.set(StudioModal::None);
+                        s_apply.refresh();
+                    })),
+            )
+            .into()
+    })
+}
+
+fn build_las_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_exp = Rc::clone(&state);
+    let s_imp = Rc::clone(&state);
     stack_panel()
         .spacing(8.0)
-        .child(
-            text_block()
-                .text("Default Text / MText string for TEXT & MTEXT tools:")
-                .font_size(11.5)
-                .foreground(Some(brush_text_muted())),
-        )
-        .child(text_box().text(state.text_draft_input.two_way()))
-        .child(chrome_btn("Apply Draft Text", move || {
-            let txt = s_text.text_draft_input.get();
-            s_text.controller.borrow_mut().pending_text = txt;
-            s_text.refresh();
-        }))
-        .child(
-            text_block()
-                .text(format!("Grid spacing: {grid_sp:.1} units"))
-                .font_size(11.5)
-                .foreground(Some(brush_text_primary())),
-        )
+        .child(muted_header("Layer State Name"))
+        .child(text_box().text(state.las_state_name.two_way()))
+        .child(muted_header("LAS / JSON Payload"))
+        .child(text_box().height(180.0).text(state.las_payload_input.two_way()))
         .child(
             stack_panel()
                 .orientation(Orientation::Horizontal)
                 .spacing(6.0)
-                .child(chrome_btn("Grid Spacing ÷2", move || {
-                    let mut ctrl = s_grid_dec.controller.borrow_mut();
-                    ctrl.aids.grid_spacing = (ctrl.aids.grid_spacing * 0.5).max(1.0);
-                    drop(ctrl);
-                    s_grid_dec.refresh();
+                .child(chrome_btn("Export LAS", move || {
+                    let n = s_exp.las_state_name.get();
+                    let las = s_exp.controller.borrow().export_layer_state_las(&n);
+                    s_exp.las_payload_input.set(las);
                 }))
-                .child(chrome_btn("Grid Spacing ×2", move || {
-                    let mut ctrl = s_grid_inc.controller.borrow_mut();
-                    ctrl.aids.grid_spacing = (ctrl.aids.grid_spacing * 2.0).min(1000.0);
-                    drop(ctrl);
-                    s_grid_inc.refresh();
+                .child(accent_btn("Import LAS", move || {
+                    let n = s_imp.las_state_name.get();
+                    let p = s_imp.las_payload_input.get();
+                    s_imp.controller.borrow_mut().import_layer_state_las(&n, &p);
+                    s_imp.modal.set(StudioModal::None);
+                    s_imp.refresh();
                 })),
         )
         .into()
 }
 
-fn build_help_dialog() -> Element {
-    let help_text = "\
-Viewport Controls:
-  • Left Click: Select entity / place drafting point / drag grip
-  • Shift + Left Click: Add/remove from selection
-  • Left Drag (L→R): Window select (blue, enclosed)
-  • Left Drag (R→L): Crossing select (green, intersecting)
-  • Middle Drag (or Pan tool): Pan viewport
-  • Mouse Wheel: Zoom centered on cursor
-  • Right Click / Enter: Finish Polyline/Line/Area or repeat last command
-  • Escape: Cancel active tool & clear selection
-
-Keyboard Shortcuts:
-  • Ctrl+K: Command Palette Search   • F1: Help
-  • Ctrl+Z / Ctrl+Y: Undo / Redo     • Delete: Erase selection
-  • Ctrl+N: New Drawing              • Ctrl+0: Clean Screen
-  • Ctrl+1: Properties Palette       • Ctrl+9: Toggle Command Line
-  • Ctrl+Shift+H: Toggle Palettes    • F2: Command History
-  • F3: OSNAP   • F7: GRID   • F8: ORTHO   • F10: POLAR
-  • Shift+Space: Cycle overlapping selection candidates
-
-Coordinate Entry (Command Line):
-  • Absolute: 10,20 or 10,20,0
-  • Relative: @15,25
-  • Polar:    @50<45";
-
-    text_block()
-        .text(help_text)
-        .font_size(11.5)
-        .foreground(Some(brush_text_primary()))
+fn build_workspace_transfer_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_exp = Rc::clone(&state);
+    let s_imp = Rc::clone(&state);
+    stack_panel()
+        .spacing(8.0)
+        .child(muted_header("UI Workspace Profiles JSON"))
+        .child(text_box().height(220.0).text(state.transfer_json_input.two_way()))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(chrome_btn("Refresh Export", move || {
+                    let json = s_exp.controller.borrow().export_ui_workspaces_json();
+                    s_exp.transfer_json_input.set(json);
+                }))
+                .child(accent_btn("Import Profiles", move || {
+                    let raw = s_imp.transfer_json_input.get();
+                    if let Err(e) = s_imp.controller.borrow_mut().import_ui_workspaces_json(&raw) {
+                        s_imp.controller.borrow_mut().log_error(e);
+                    } else {
+                        s_imp.persist_preferences();
+                        s_imp.modal.set(StudioModal::None);
+                    }
+                    s_imp.refresh();
+                })),
+        )
         .into()
 }
 
-/// Invokes the OS native file picker when available (macOS `osascript` / Linux `zenity`).
+fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
+    let (attrs_json, lib_json) = {
+        let ctrl = state.controller.borrow();
+        (
+            serde_json::to_string_pretty(&ctrl.read_selected_insert_attributes()).unwrap_or_default(),
+            ctrl.export_block_library_json(),
+        )
+    };
+    let s_ren = Rc::clone(&state);
+    let s_edit_attr = Rc::clone(&state);
+    let s_sync = Rc::clone(&state);
+
+    stack_panel()
+        .spacing(8.0)
+        .child(muted_header("Rename Block Definition"))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .child(text_box().width(160.0).text(state.new_block_name.two_way()))
+                .child(text_box().width(160.0).text(state.rename_block_new.two_way()))
+                .child(accent_btn("Rename", move || {
+                    let old_n = s_ren.new_block_name.get();
+                    let new_n = s_ren.rename_block_new.get();
+                    s_ren.controller.borrow_mut().rename_block(&old_n, &new_n);
+                    s_ren.refresh();
+                })),
+        )
+        .child(muted_header("Edit Insert Attribute (EATTEDIT) / ATTSYNC"))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(4.0)
+                .child(text_box().width(150.0).text(state.attr_edit_id.two_way()))
+                .child(text_box().width(150.0).text(state.attr_edit_value.two_way()))
+                .child(chrome_btn("Apply Attr", move || {
+                    let id = s_edit_attr.attr_edit_id.get();
+                    let val = s_edit_attr.attr_edit_value.get();
+                    s_edit_attr.controller.borrow_mut().edit_selected_insert_attribute(&id, &val);
+                    s_edit_attr.refresh();
+                }))
+                .child(chrome_btn("ATTSYNC", move || {
+                    s_sync.controller.borrow_mut().dispatch_catalog_target("ATTSYNC", "*");
+                    s_sync.refresh();
+                })),
+        )
+        .child(muted_header("Selected Insert Attributes"))
+        .child(
+            border()
+                .background(Some(brush_bg_card()))
+                .padding(Thickness::uniform(6.0))
+                .child(
+                    text_block()
+                        .text(attrs_json)
+                        .font_size(10.0)
+                        .foreground(Some(brush_text_primary())),
+                ),
+        )
+        .child(muted_header("Block Library Summary"))
+        .child(
+            border()
+                .background(Some(brush_bg_card()))
+                .padding(Thickness::uniform(6.0))
+                .child(
+                    text_block()
+                        .text(lib_json)
+                        .font_size(10.0)
+                        .foreground(Some(brush_text_muted())),
+                ),
+        )
+        .into()
+}
+
+fn build_command_text_window(state: Rc<StudioAppState>) -> Element {
+    let lines: Vec<String> = state
+        .controller
+        .borrow()
+        .command_log
+        .iter()
+        .map(|e| format!("[{}] {}", e.kind, e.text))
+        .collect();
+    let mut col = stack_panel().spacing(2.0);
+    for line in lines {
+        col = col.child(
+            text_block()
+                .text(line)
+                .font_size(10.5)
+                .foreground(Some(brush_text_primary())),
+        );
+    }
+    col.into()
+}
+
+fn build_help_dialog() -> Element {
+    let lines = [
+        "Mouse & Viewport:",
+        "  • Left-click: Select entity, drag grip, or place tool point",
+        "  • Left-drag left→right: Enclosed Window selection (blue)",
+        "  • Left-drag right→left: Crossing selection (green dashed)",
+        "  • Middle-drag (or Pan tool): Pan viewport · Middle double-click: Zoom Extents",
+        "  • Mouse Wheel: Zoom smoothly around cursor · Right-click: Context Menu / Finish",
+        "",
+        "Global Keyboard Shortcuts:",
+        "  • Ctrl/Cmd+K: Command Search · Ctrl/Cmd+O: Open · Ctrl/Cmd+S: Save/Export",
+        "  • Ctrl/Cmd+N: New Drawing · Ctrl/Cmd+Z / Y: Undo / Redo · Ctrl/Cmd+A: Select All",
+        "  • Ctrl/Cmd+0: Clean Screen · Ctrl/Cmd+1: Properties · Ctrl/Cmd+9: Command Line",
+        "  • Ctrl/Cmd+Shift+H: Toggle Palettes · F1: Help · F2 / Ctrl+F2: History / Text Window",
+        "  • F3: OSNAP · F7: GRID · F8: ORTHO · F9: SNAP · F10: POLAR · F11: OTRACK · F12: DYN",
+        "  • Alt: FerroRibbon KeyTips · Shift+Space: Cycle overlapping selection",
+        "",
+        "Command Line & Arithmetic Precision:",
+        "  • Draw: LINE (L), PLINE (PL), RECTANG (REC), POLYGON (POL), CIRCLE (C), ARC (A),",
+        "          ELLIPSE (EL), SPLINE (SPL), POINT (PO), HATCH (H), HATCHPOLY (HP), TEXT (T), MTEXT (MT)",
+        "  • Modify: MOVE (M), COPY (CO), STRETCH (S), ROTATE (RO), SCALE (SC), MIRROR (MI),",
+        "            OFFSET (O), TRIM (TR), EXTEND (EX), FILLET (F), CHAMFER (CHA), ARRAY (AR),",
+        "            BREAK (BR), JOIN (J), EXPLODE (X), MATCHPROP (MA), QSELECT, ERASE (E)",
+        "  • Coordinates & Math: 10,20 · @10+5,20*2 · @50<45 · pi*10 · One-shot OSNAP: END/MID/CEN/INT",
+    ];
+    let mut col = stack_panel().spacing(3.0);
+    for l in lines {
+        col = col.child(
+            text_block()
+                .text(l)
+                .font_size(11.0)
+                .foreground(Some(if l.ends_with(':') {
+                    brush_text_accent()
+                } else {
+                    brush_text_primary()
+                })),
+        );
+    }
+    col.into()
+}
+
+/// Cross-platform native Open File picker (macOS `osascript`, Linux `zenity`, Windows PowerShell).
 fn pick_native_open_file() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
         let out = std::process::Command::new("osascript")
             .args([
                 "-e",
-                "POSIX path of (choose file with prompt \"Select DXF, DWG, or SHX file\")",
+                "POSIX path of (choose file with prompt \"Open DXF, DWG, or SHX file\")",
             ])
             .output()
             .ok()?;
@@ -405,8 +748,85 @@ fn pick_native_open_file() -> Option<String> {
         }
         None
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
+        let out = std::process::Command::new("zenity")
+            .args(["--file-selection", "--title=Open DXF, DWG, or SHX file"])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; if ($f.ShowDialog() -eq 'OK') { $f.FileName }",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Cross-platform native Save File picker.
+fn pick_native_save_file(default_name: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!(
+            "POSIX path of (choose file name with prompt \"Save CAD Drawing\" default name \"{default_name}\")"
+        );
+        let out = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let out = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                &format!("--filename={default_name}"),
+                "--title=Save CAD Drawing",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = default_name;
         None
     }
 }
