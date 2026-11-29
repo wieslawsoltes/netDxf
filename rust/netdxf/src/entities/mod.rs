@@ -40,6 +40,7 @@ pub mod mtext_paragraph_options;
 pub mod mtext_paragraph_vertical_alignment;
 pub mod multi_leader;
 pub mod ole2_frame;
+pub mod periodic_spline_exact_evaluation;
 pub mod point;
 pub mod polyface_mesh;
 pub mod polyface_mesh_record;
@@ -126,6 +127,7 @@ pub use multi_leader::{
     MLeaderContentType, MLeaderLeaderLine, MLeaderLeaderNode, MultiLeader,
 };
 pub use ole2_frame::{Ole2Frame, Ole2FrameMetadataFields, OleFrame, OleObjectType};
+pub use periodic_spline_exact_evaluation::PeriodicSplineExactEvaluation;
 pub use point::Point;
 pub use polyface_mesh::{PolyfaceMesh, PolyfaceMeshFace};
 pub use polyface_mesh_record::PolyfaceMeshRecord;

@@ -65,7 +65,18 @@ impl DxfRawHandleOccurrence {
     }
 
     pub fn is_reference(&self) -> bool {
-        !matches!(self.role, DxfRawHandleRole::Identity)
+        matches!(
+            self.role,
+            DxfRawHandleRole::Owner
+                | DxfRawHandleRole::SoftPointer
+                | DxfRawHandleRole::HardPointer
+                | DxfRawHandleRole::SoftOwner
+                | DxfRawHandleRole::HardOwner
+                | DxfRawHandleRole::Reactor
+                | DxfRawHandleRole::ExtensionDictionary
+                | DxfRawHandleRole::XData
+                | DxfRawHandleRole::HeaderReference
+        )
     }
 }
 

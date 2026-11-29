@@ -7,6 +7,7 @@ use crate::aci_color::AciColor;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::error::{DxfError, Result};
 use crate::lineweight::Lineweight;
+use crate::objects::layer_properties_flags_restore::LayerPropertiesRestoreFlags;
 use crate::tables::{Layer, TableObject, TableObjectData};
 use crate::transparency::Transparency;
 
@@ -66,15 +67,62 @@ impl LayerStateProperties {
         *self = Self::from(layer);
     }
 
+    pub fn copy_from_with_flags(&mut self, layer: &Layer, flags: LayerPropertiesRestoreFlags) {
+        if flags.contains(LayerPropertiesRestoreFlags::HIDDEN) {
+            self.is_visible = layer.is_visible;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::FROZEN) {
+            self.is_frozen = layer.is_frozen;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::LOCKED) {
+            self.is_locked = layer.is_locked;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::PLOT) {
+            self.plot = layer.plot;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::COLOR) {
+            self.color = layer.color;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::LINETYPE) {
+            self.linetype = layer.linetype.clone();
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::LINEWEIGHT) {
+            self.lineweight = layer.lineweight;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::TRANSPARENCY) {
+            self.transparency = layer.transparency;
+        }
+    }
+
     pub fn copy_to(&self, layer: &mut Layer) {
-        layer.is_visible = self.is_visible;
-        layer.is_frozen = self.is_frozen;
-        layer.is_locked = self.is_locked;
-        layer.plot = self.plot;
-        layer.color = self.color;
-        layer.linetype = self.linetype.clone();
-        layer.lineweight = self.lineweight;
-        layer.transparency = self.transparency;
+        self.copy_to_with_flags(layer, LayerPropertiesRestoreFlags::ALL);
+    }
+
+    pub fn copy_to_with_flags(&self, layer: &mut Layer, flags: LayerPropertiesRestoreFlags) {
+        if flags.contains(LayerPropertiesRestoreFlags::HIDDEN) {
+            layer.is_visible = self.is_visible;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::FROZEN) {
+            layer.is_frozen = self.is_frozen;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::LOCKED) {
+            layer.is_locked = self.is_locked;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::PLOT) {
+            layer.plot = self.plot;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::COLOR) {
+            layer.color = self.color;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::LINETYPE) {
+            layer.linetype = self.linetype.clone();
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::LINEWEIGHT) {
+            layer.lineweight = self.lineweight;
+        }
+        if flags.contains(LayerPropertiesRestoreFlags::TRANSPARENCY) {
+            layer.transparency = self.transparency;
+        }
     }
 }
 
