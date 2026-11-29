@@ -27,6 +27,7 @@ netdxf-shadow-disciplines.workspace = true
 netdxf-shadow-drafting.workspace = true
 netdxf-shadow-editor.workspace = true
 netdxf-shadow-electrical.workspace = true
+netdxf-shadow-exchange-dwg.workspace = true
 netdxf-shadow-geometry.workspace = true
 netdxf-shadow-graph.workspace = true
 netdxf-shadow-health.workspace = true

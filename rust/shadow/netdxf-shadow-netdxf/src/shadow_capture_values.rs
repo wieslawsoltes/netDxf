@@ -8,11 +8,11 @@ pub struct ShadowCaptureValues;
 
 impl ShadowCaptureValues {
     pub fn from_vector3(v: Vector3) -> ShadowValue {
-        ShadowValue::from_vec3(Vec3::new(v.x, v.y, v.z), true)
+        ShadowValue::from_vec3(Vec3::new(v.x, v.y, v.z), false)
     }
 
     pub fn from_vector2(v: Vector2) -> ShadowValue {
-        ShadowValue::from_vec3(Vec3::new(v.x, v.y, 0.0), false)
+        ShadowValue::from_vec3(Vec3::new(v.x, v.y, 0.0), true)
     }
 
     pub fn from_color(c: AciColor) -> ShadowValue {

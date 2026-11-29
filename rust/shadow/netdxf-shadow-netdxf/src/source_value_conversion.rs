@@ -37,7 +37,11 @@ impl SourceValueConversion {
 
     pub fn to_bool(val: &ShadowValue) -> Option<bool> {
         match val {
-            ShadowValue::Atom(a) => a.text.parse::<bool>().ok(),
+            ShadowValue::Atom(a) => match a.text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -51,11 +55,37 @@ impl SourceValueConversion {
 
     pub fn to_color(val: &ShadowValue) -> Option<AciColor> {
         match val {
-            ShadowValue::Atom(a) => a
-                .text
-                .parse::<i16>()
-                .ok()
-                .map(AciColor::from_cad_index),
+            ShadowValue::Atom(a) => {
+                let s = a.text.trim();
+                if let Ok(idx) = s.parse::<i16>() {
+                    return Some(AciColor::from_cad_index(idx));
+                }
+                if let Some(hex) = s.strip_prefix('#') {
+                    if hex.len() == 6 {
+                        if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+                            return Some(AciColor::from_rgb(
+                                ((rgb >> 16) & 0xFF) as u8,
+                                ((rgb >> 8) & 0xFF) as u8,
+                                (rgb & 0xFF) as u8,
+                            ));
+                        }
+                    }
+                }
+                match s.to_ascii_lowercase().as_str() {
+                    "bylayer" => Some(AciColor::BY_LAYER),
+                    "byblock" => Some(AciColor::BY_BLOCK),
+                    "red" => Some(AciColor::RED),
+                    "yellow" => Some(AciColor::YELLOW),
+                    "green" => Some(AciColor::GREEN),
+                    "cyan" => Some(AciColor::CYAN),
+                    "blue" => Some(AciColor::BLUE),
+                    "magenta" => Some(AciColor::MAGENTA),
+                    "white" | "default" => Some(AciColor::DEFAULT),
+                    "darkgray" | "darkgrey" => Some(AciColor::DARK_GRAY),
+                    "lightgray" | "lightgrey" => Some(AciColor::LIGHT_GRAY),
+                    _ => None,
+                }
+            }
             ShadowValue::Structure(st) => {
                 let use_tc = st
                     .fields

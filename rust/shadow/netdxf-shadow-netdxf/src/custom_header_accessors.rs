@@ -18,7 +18,7 @@ impl CustomHeaderAccessors {
                 HeaderVariableValue::Float(v) => ShadowValue::from_f64(*v),
                 HeaderVariableValue::Bool(b) => ShadowValue::from_bool(*b),
                 HeaderVariableValue::Vector3(v) => {
-                    ShadowValue::from_vec3(Vec3::new(v.x, v.y, v.z), true)
+                    ShadowValue::from_vec3(Vec3::new(v.x, v.y, v.z), false)
                 }
             };
             out.insert(name.clone(), val);

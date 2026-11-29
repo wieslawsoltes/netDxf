@@ -6,5 +6,5 @@ pub mod drawing_exchange;
 
 pub use drawing_exchange::{
     DrawingEncoding, DrawingExchange, DrawingExchangeDiagnostic, DrawingExchangeException,
-    DrawingExchangeLimits, DrawingExchangeResult,
+    DrawingExchangeLimits, DrawingExchangeResult, DwgConverterConfig,
 };

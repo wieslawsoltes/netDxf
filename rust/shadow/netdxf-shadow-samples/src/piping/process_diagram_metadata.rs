@@ -211,7 +211,12 @@ impl ProcessDiagramMetadata {
             rec.references = refs;
         }
 
-        // Persist summary record XData on the document root for lossless DXF inspection
+        // Register APPID and persist summary record XData on the document root for lossless DXF inspection
+        if !document.application_registries.contains(Self::APP_ID) {
+            if let Ok(app_reg) = netdxf::tables::ApplicationRegistry::new(Self::APP_ID) {
+                document.application_registries.add(app_reg);
+            }
+        }
         if let Ok(json) = serde_json::to_string(&records) {
             let mut xdata = XData::new(Self::APP_ID);
             for chunk in json.as_bytes().chunks(240) {
