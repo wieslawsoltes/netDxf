@@ -92,4 +92,183 @@ impl AnthropicBrowserClient {
             })
             .unwrap_or_default()
     }
+
+    /// Extracts all `tool_use` content blocks from a non-streaming Anthropic Messages payload.
+    pub fn extract_tool_uses(response: &Value) -> Vec<AnthropicToolUse> {
+        response
+            .get("content")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    .map(|b| AnthropicToolUse {
+                        id: b
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        name: b
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string(),
+                        input: b.get("input").cloned().unwrap_or_else(|| json!({})),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Parses an Anthropic Messages Server-Sent Events (SSE) stream into typed events.
+    pub fn parse_sse_stream(sse_payload: &str) -> Vec<AnthropicSseEvent> {
+        let mut events = Vec::new();
+        let mut current_event: Option<String> = None;
+        let mut data_lines: Vec<&str> = Vec::new();
+
+        let flush = |events: &mut Vec<AnthropicSseEvent>,
+                     ev: &mut Option<String>,
+                     lines: &mut Vec<&str>| {
+            if lines.is_empty() && ev.is_none() {
+                return;
+            }
+            let raw_data = lines.join("\n");
+            let event_type = ev.take().unwrap_or_else(|| "message".to_string());
+            lines.clear();
+            if raw_data.is_empty() || raw_data == "[DONE]" {
+                return;
+            }
+            let data = serde_json::from_str::<Value>(&raw_data)
+                .unwrap_or_else(|_| Value::String(raw_data.clone()));
+            events.push(AnthropicSseEvent {
+                event_type,
+                data,
+                raw_data,
+            });
+        };
+
+        for raw_line in sse_payload.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.is_empty() {
+                flush(&mut events, &mut current_event, &mut data_lines);
+                continue;
+            }
+            if line.starts_with(':') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("event:") {
+                current_event = Some(rest.trim().to_string());
+            } else if let Some(rest) = line.strip_prefix("data:") {
+                data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+            }
+        }
+        flush(&mut events, &mut current_event, &mut data_lines);
+        events
+    }
+
+    /// Accumulates all `text_delta` chunks across a parsed SSE stream.
+    pub fn accumulate_sse_text(events: &[AnthropicSseEvent]) -> String {
+        let mut out = String::new();
+        for ev in events {
+            if ev.event_type == "content_block_delta"
+                || ev.data.get("type").and_then(Value::as_str) == Some("content_block_delta")
+            {
+                if let Some(delta) = ev.data.get("delta") {
+                    if delta.get("type").and_then(Value::as_str) == Some("text_delta") {
+                        if let Some(t) = delta.get("text").and_then(Value::as_str) {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Reconstructs streamed `tool_use` blocks from `content_block_start` / `input_json_delta` SSE events.
+    pub fn accumulate_sse_tool_uses(events: &[AnthropicSseEvent]) -> Vec<AnthropicToolUse> {
+        let mut active: std::collections::BTreeMap<usize, (String, String, String)> =
+            std::collections::BTreeMap::new();
+        let mut completed = Vec::new();
+
+        for ev in events {
+            let kind = ev
+                .data
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or(ev.event_type.as_str());
+            let idx = ev
+                .data
+                .get("index")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as usize;
+            match kind {
+                "content_block_start" => {
+                    if let Some(block) = ev.data.get("content_block") {
+                        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                            let id = block
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let name = block
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            active.insert(idx, (id, name, String::new()));
+                        }
+                    }
+                }
+                "content_block_delta" => {
+                    if let Some(delta) = ev.data.get("delta") {
+                        if delta.get("type").and_then(Value::as_str) == Some("input_json_delta") {
+                            if let Some(partial) =
+                                delta.get("partial_json").and_then(Value::as_str)
+                            {
+                                if let Some(entry) = active.get_mut(&idx) {
+                                    entry.2.push_str(partial);
+                                }
+                            }
+                        }
+                    }
+                }
+                "content_block_stop" => {
+                    if let Some((id, name, json_buf)) = active.remove(&idx) {
+                        let input = if json_buf.trim().is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(&json_buf).unwrap_or_else(|_| json!({}))
+                        };
+                        completed.push(AnthropicToolUse { id, name, input });
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (_, (id, name, json_buf)) in active {
+            let input = if json_buf.trim().is_empty() {
+                json!({})
+            } else {
+                serde_json::from_str(&json_buf).unwrap_or_else(|_| json!({}))
+            };
+            completed.push(AnthropicToolUse { id, name, input });
+        }
+        completed
+    }
+}
+
+/// Single parsed Server-Sent Event from the Anthropic Messages streaming API.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnthropicSseEvent {
+    pub event_type: String,
+    pub data: Value,
+    pub raw_data: String,
+}
+
+/// Extracted `tool_use` request block from an Anthropic response or SSE stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AnthropicToolUse {
+    pub id: String,
+    pub name: String,
+    pub input: Value,
 }

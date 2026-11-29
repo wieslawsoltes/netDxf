@@ -5,7 +5,9 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::process;
 
-use netdxf_shadow_mcp::{ShadowMcpContext, ShadowMcpServer, ShadowMcpTools};
+use netdxf_shadow_mcp::{
+    McpJsonRpcSession, McpToolRegistry, ShadowMcpContext, ShadowMcpServer, ShadowMcpTools,
+};
 use netdxf_shadow_studio_core::Studio;
 use serde_json::{json, Value};
 
@@ -79,6 +81,7 @@ fn main() {
         return;
     }
 
+    let session = McpJsonRpcSession::with_context(McpToolRegistry::new(), ctx);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -105,61 +108,16 @@ fn main() {
             }
         };
 
-        let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or(Value::Null);
-
-        let response = match method {
-            "initialize" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "serverInfo": { "name": "netdxf-shadow-agent-host", "version": "0.1.0" },
-                    "instructions": ShadowMcpServer::INSTRUCTIONS,
-                    "capabilities": { "tools": {} }
-                }
-            }),
-            "tools/list" => {
-                let tools: Vec<Value> = ShadowMcpTools::standard_tool_names()
-                    .iter()
-                    .map(|name| json!({ "name": name, "inputSchema": { "type": "object" } }))
-                    .collect();
-                json!({ "jsonrpc": "2.0", "id": id, "result": { "tools": tools } })
-            }
-            "tools/call" => {
-                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let tool_args = params.get("arguments").cloned().unwrap_or(Value::Null);
-                match ShadowMcpTools::invoke(&ctx, tool_name, &tool_args) {
-                    Ok(result) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": result.to_string() }],
-                            "structuredContent": result
-                        }
-                    }),
-                    Err(e) => json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": -32602, "message": e }
-                    }),
-                }
-            }
-            "shutdown" => {
-                let ack = json!({ "jsonrpc": "2.0", "id": id, "result": Value::Null });
-                let _ = writeln!(out, "{ack}");
-                let _ = out.flush();
-                break;
-            }
-            _ => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": { "code": -32601, "message": format!("Method not found: {method}") }
-            }),
-        };
-
+        let is_shutdown = req.get("method").and_then(Value::as_str) == Some("shutdown");
+        let is_notification = req.get("id").is_none();
+        let response = session.handle_request(&req);
+        if is_notification && !is_shutdown {
+            continue;
+        }
         if writeln!(out, "{response}").is_err() || out.flush().is_err() {
+            break;
+        }
+        if is_shutdown {
             break;
         }
     }

@@ -60,6 +60,33 @@ pub struct DrawingExchangeException {
     pub diagnostics: Vec<DrawingExchangeDiagnostic>,
 }
 
+/// Configuration for invoking an external DWG-to-DXF CLI converter (e.g., LibreDWG `dwg2dxf`
+/// or ODA File Converter) with `{input}` / `{output}` placeholders.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DwgConverterConfig {
+    pub executable: String,
+    pub args_template: Vec<String>,
+    pub output_extension: String,
+}
+
+impl DwgConverterConfig {
+    pub fn libre_dwg() -> Self {
+        Self {
+            executable: "dwg2dxf".to_string(),
+            args_template: vec!["-o".to_string(), "{output}".to_string(), "{input}".to_string()],
+            output_extension: "dxf".to_string(),
+        }
+    }
+
+    pub fn custom(executable: impl Into<String>, args_template: Vec<String>) -> Self {
+        Self {
+            executable: executable.into(),
+            args_template,
+            output_extension: "dxf".to_string(),
+        }
+    }
+}
+
 /// Bounded DXF/DWG exchange converter built on `netdxf`.
 #[derive(Debug, Clone, Default)]
 pub struct DrawingExchange {
@@ -198,5 +225,110 @@ impl DrawingExchange {
             named_block_count: doc.blocks.len(),
             diagnostics: Vec::new(),
         })
+    }
+
+    /// Converts a binary `.dwg` buffer to a [`DxfDocument`] by invoking a configured external
+    /// converter CLI (e.g. LibreDWG `dwg2dxf` or ODA File Converter) inside an isolated temporary
+    /// directory while enforcing [`DrawingExchangeLimits`].
+    pub fn convert_dwg_via_cli(
+        &self,
+        dwg_bytes: &[u8],
+        config: &DwgConverterConfig,
+    ) -> Result<DxfDocument, DrawingExchangeException> {
+        if dwg_bytes.len() > self.limits.maximum_input_bytes {
+            return Err(DrawingExchangeException {
+                message: "DWG input exceeds configured byte limit.".into(),
+                diagnostics: vec![DrawingExchangeDiagnostic {
+                    stage: "DwgConvert".into(),
+                    kind: "LimitExceeded".into(),
+                    message: format!("{} bytes exceeds limit", dwg_bytes.len()),
+                }],
+            });
+        }
+        if !Self::is_dwg(dwg_bytes) {
+            return Err(DrawingExchangeException {
+                message: "Input buffer does not start with a valid AC10xx DWG header.".into(),
+                diagnostics: vec![DrawingExchangeDiagnostic {
+                    stage: "DwgConvert".into(),
+                    kind: "InvalidHeader".into(),
+                    message: "Expected AC10xx signature".into(),
+                }],
+            });
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let work_dir = std::env::temp_dir().join(format!(
+            "netdxf_dwg_exchange_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&work_dir).map_err(|e| DrawingExchangeException {
+            message: format!("Failed to create DWG exchange temp dir: {e}"),
+            diagnostics: Vec::new(),
+        })?;
+
+        let input_path = work_dir.join("input.dwg");
+        let output_path = work_dir.join(format!("output.{}", config.output_extension));
+
+        let run_res = (|| -> Result<DxfDocument, DrawingExchangeException> {
+            std::fs::write(&input_path, dwg_bytes).map_err(|e| DrawingExchangeException {
+                message: format!("Failed to stage input DWG: {e}"),
+                diagnostics: Vec::new(),
+            })?;
+
+            let in_str = input_path.to_string_lossy();
+            let out_str = output_path.to_string_lossy();
+            let args: Vec<String> = config
+                .args_template
+                .iter()
+                .map(|a| a.replace("{input}", &in_str).replace("{output}", &out_str))
+                .collect();
+
+            let status = std::process::Command::new(&config.executable)
+                .args(&args)
+                .output()
+                .map_err(|e| DrawingExchangeException {
+                    message: format!(
+                        "Failed to launch DWG converter '{}': {e}",
+                        config.executable
+                    ),
+                    diagnostics: vec![DrawingExchangeDiagnostic {
+                        stage: "DwgConvert".into(),
+                        kind: "ConverterLaunchError".into(),
+                        message: e.to_string(),
+                    }],
+                })?;
+
+            if !status.status.success() {
+                let stderr = String::from_utf8_lossy(&status.stderr).trim().to_string();
+                return Err(DrawingExchangeException {
+                    message: format!(
+                        "DWG converter '{}' exited with status {}: {}",
+                        config.executable, status.status, stderr
+                    ),
+                    diagnostics: vec![DrawingExchangeDiagnostic {
+                        stage: "DwgConvert".into(),
+                        kind: "ConverterFailed".into(),
+                        message: stderr,
+                    }],
+                });
+            }
+
+            let dxf_bytes = std::fs::read(&output_path).map_err(|e| DrawingExchangeException {
+                message: format!("DWG converter did not produce expected DXF output: {e}"),
+                diagnostics: vec![DrawingExchangeDiagnostic {
+                    stage: "DwgConvert".into(),
+                    kind: "MissingOutput".into(),
+                    message: e.to_string(),
+                }],
+            })?;
+            self.load_dxf(&dxf_bytes)
+        })();
+
+        let _ = std::fs::remove_dir_all(&work_dir);
+        run_res
     }
 }
