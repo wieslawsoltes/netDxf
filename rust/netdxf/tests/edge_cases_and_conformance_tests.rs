@@ -277,3 +277,65 @@ fn malformed_and_truncated_inputs_return_err_without_panic() {
     assert!(DxfDocument::load_from_bytes(b"0\n").is_err());
     assert!(DxfDocument::load_from_bytes(b"AutoCAD Binary DXF\r\n\x1a\0\xFF").is_err());
 }
+
+#[test]
+fn opaque_object_with_non_hex_code5_handle_loads_cleanly() {
+    let dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n5\n100\n8\n0\n10\n0.0\n20\n0.0\n30\n0.0\n11\n10.0\n21\n5.0\n31\n0.0\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nACAMGFILTERDAT\n5\n2A0\n100\nAcDbObject\n5\n*\n1\nFILTER_EXPR\n",
+        "0\nXRECORD\n5\n2A1\n100\nAcDbXrecord\n5\n*\n1\nPAYLOAD\n",
+        "0\nENDSEC\n0\nEOF\n"
+    );
+    let doc = DxfDocument::load_from_bytes(dxf.as_bytes()).expect("opaque objects with code 5 '*' must load");
+    assert_eq!(doc.entities.lines().count(), 1);
+}
+
+#[test]
+fn pre_r2007_ansi_1250_codepage_decodes_polish_diacritics() {
+    // In Windows-1250 (ANSI_1250): 'ó' = 0xF3, 'ł' = 0xB3
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(
+        b"0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$DWGCODEPAGE\n3\nANSI_1250\n0\nENDSEC\n",
+    );
+    bytes.extend_from_slice(b"0\nSECTION\n2\nENTITIES\n0\nTEXT\n5\n200\n8\n0\n10\n0\n20\n0\n30\n0\n40\n2.5\n1\nD");
+    bytes.push(0xF3);
+    bytes.push(0xB3);
+    bytes.extend_from_slice(b":\n0\nENDSEC\n0\nEOF\n");
+
+    let doc = DxfDocument::load_from_bytes(&bytes).expect("ANSI_1250 AC1015 DXF should load");
+    assert_eq!(doc.entities.texts().count(), 1);
+    assert_eq!(doc.entities.texts().next().unwrap().value, "Dół:");
+}
+
+#[test]
+fn paper_space_entities_route_to_paper_space_block_and_layouts_associate() {
+    let dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nBLOCK_RECORD\n",
+        "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n",
+        "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n",
+        "0\nENDTAB\n0\nENDSEC\n",
+        "0\nSECTION\n2\nBLOCKS\n",
+        "0\nBLOCK\n5\n20\n8\n0\n2\n*Model_Space\n70\n0\n10\n0\n20\n0\n30\n0\n0\nENDBLK\n5\n21\n",
+        "0\nBLOCK\n5\n22\n8\n0\n2\n*Paper_Space\n70\n0\n10\n0\n20\n0\n30\n0\n0\nENDBLK\n5\n23\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n5\n100\n330\n1F\n67\n0\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n",
+        "0\nLINE\n5\n101\n330\n1B\n67\n1\n8\n0\n10\n0\n20\n0\n30\n0\n11\n5\n21\n5\n31\n0\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nLAYOUT\n5\n300\n100\nAcDbLayout\n1\nModel\n71\n0\n330\n1F\n",
+        "0\nLAYOUT\n5\n301\n100\nAcDbLayout\n1\nLayout1\n71\n1\n330\n1B\n",
+        "0\nENDSEC\n0\nEOF\n"
+    );
+    let doc = DxfDocument::load_from_bytes(dxf.as_bytes()).expect("paper space DXF should load");
+    assert_eq!(doc.entities.lines().count(), 1, "only model-space line belongs in doc.entities");
+    let ps = doc.blocks.get("*Paper_Space").expect("*Paper_Space block exists");
+    assert_eq!(ps.entities.len(), 1, "paper-space line must route into *Paper_Space block");
+    assert!(doc.layouts.contains("Layout1"), "LAYOUT object should be registered in doc.layouts");
+}

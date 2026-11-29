@@ -44,16 +44,18 @@ impl RenderCompiler {
         };
         let text_engine = ApproximateTextLayoutEngine;
         let mut items = Vec::with_capacity(scene.occurrences.len().min(options.maximum_items));
+        let mut scene_bounds = Bounds2::EMPTY;
         for occ in scene.occurrences.iter().take(options.maximum_items) {
             let compiled =
                 RenderGeometryCompiler::compile(&occ.geometry, &sample_opts, &text_engine);
             self.statistics.geometry_compilations += 1;
-            let text = occ
+            let cad_text = occ
                 .geometry
                 .texts
                 .first()
-                .map(|t| t.content.clone())
-                .filter(|s| !s.is_empty());
+                .filter(|t| !t.content.is_empty())
+                .cloned();
+            let text = cad_text.as_ref().map(|t| t.content.clone());
             let image = occ
                 .geometry
                 .images
@@ -62,10 +64,11 @@ impl RenderCompiler {
                 .map(|img| img.file_name.clone())
                 .filter(|s| !s.is_empty());
             let item_bounds = if !compiled.bounds.is_empty() {
-                compiled.bounds.union(occ.bounds)
+                compiled.bounds
             } else {
                 occ.bounds
             };
+            scene_bounds = scene_bounds.union(item_bounds);
             items.push(RenderItem {
                 key: occ.key.clone(),
                 entity: occ.entity.clone(),
@@ -85,6 +88,7 @@ impl RenderCompiler {
                 stroke_groups: compiled.strokes,
                 filled: occ.geometry.filled,
                 text,
+                cad_text,
                 text_layout: compiled.text_layout,
                 image,
                 bounds: item_bounds,
@@ -100,7 +104,11 @@ impl RenderCompiler {
             layout: scene.layout.clone(),
             items,
             diagnostics: Vec::new(),
-            bounds: scene.bounds,
+            bounds: if !scene_bounds.is_empty() {
+                scene_bounds
+            } else {
+                scene.bounds
+            },
         }
     }
 }

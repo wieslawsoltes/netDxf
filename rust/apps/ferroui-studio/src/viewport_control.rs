@@ -13,14 +13,14 @@ use ferroui_base::layout::{HorizontalAlignment, LayoutableImpl, Orientation, Ver
 use ferroui_base::media::imaging::WriteableBitmap;
 use ferroui_base::media::immutable::{ImmutableDashStyle, ImmutablePen, ImmutableSolidColorBrush};
 use ferroui_base::media::{
-    Color, DrawingContext, FlowDirection, FormattedText, Geometry, IBrush, IImmutableBrush, IPen,
-    PenLineCap, PenLineJoin, StreamGeometry, Typeface,
+    Color, DrawingContext, FillRule, FlowDirection, FormattedText, Geometry, IBrush,
+    IImmutableBrush, IPen, PenLineCap, PenLineJoin, StreamGeometry, Typeface,
 };
 use ferroui_base::platform::{AlphaFormat, IGeometryContext, PixelFormat};
 use ferroui_base::utilities::locale;
 use ferroui_base::{
-    ferro_class, ferro_class_info, ferro_impl_classes, instantiate, FerroObjectImpl, PixelSize,
-    Point, Rect, Ref, StyledElementImpl, Thickness, Vector, VisualImpl,
+    ferro_class, ferro_class_info, ferro_impl_classes, instantiate, FerroObjectImpl, Matrix,
+    PixelSize, Point, Rect, Ref, StyledElementImpl, Thickness, Vector, VisualImpl,
 };
 use ferroui_controls::{Control, ControlImpl};
 use ferroui_view::prelude::*;
@@ -244,7 +244,7 @@ impl VisualImpl for CadViewportControl {
             let rgba = state.controller.borrow_mut().render_active_rgba8(rw, rh);
             draw_rgba_bitmap(this, context, rw, rh, &rgba, clip_rect);
         } else {
-            draw_vector_scene(context, &frame);
+            draw_vector_scene(context, &frame, w, h);
         }
 
         // 4. Topology Graph Overlay (when enabled)
@@ -505,11 +505,24 @@ fn draw_grid(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h:
     }
 }
 
-fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData) {
+fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h: f64) {
     let vp = frame.viewport;
     let show_lwt = frame.aids.lineweight_display;
 
     for item in &frame.scene.items {
+        // Fast viewport frustum culling for large drawings (10k+ entities)
+        if !item.bounds.is_empty() {
+            let s0 = vp.world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.min_y));
+            let s1 = vp.world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.max_y));
+            let sx_min = s0.x.min(s1.x);
+            let sx_max = s0.x.max(s1.x);
+            let sy_min = s0.y.min(s1.y);
+            let sy_max = s0.y.max(s1.y);
+            if sx_max < -16.0 || sx_min > w + 16.0 || sy_max < -16.0 || sy_min > h + 16.0 {
+                continue;
+            }
+        }
+
         let is_selected = frame.selection.contains(&item.entity);
         let is_hover = frame.hover_highlight_id.as_ref() == Some(&item.entity);
         let is_diff_added = frame.diff_added.contains(&item.entity);
@@ -529,26 +542,34 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData) {
             ensure_dark_bg_contrast(item.paint.argb)
         };
         let stroke_width = if is_hover || is_diff_changed || is_diff_added || is_diff_removed {
-            2.8
+            2.6
         } else if is_selected {
-            2.5
+            2.4
         } else if show_lwt {
-            item.paint.lineweight.clamp(1.0, 4.0)
+            (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0)
         } else {
-            1.15
+            1.0
         };
 
-        // 1. Filled regions (Hatches / Solids)
+        // 1. Filled regions (Hatches / Solids / Wide Polylines) — joint multi-contour geometry preserves islands/holes!
         for region in &item.regions {
-            let fill_argb = region.argb.unwrap_or(stroke_argb);
+            if region.contours.is_empty() {
+                continue;
+            }
+            let fill_argb = ensure_dark_bg_contrast(region.argb.unwrap_or(stroke_argb));
             let fill_brush = make_brush(fill_argb);
-            for c in &region.contours {
-                if c.points.len() < 3 {
-                    continue;
-                }
-                let geom = StreamGeometry::new();
-                {
-                    let mut gctx = geom.open();
+            let geom = StreamGeometry::new();
+            let mut has_fig = false;
+            {
+                let mut gctx = geom.open();
+                gctx.set_fill_rule(match region.fill_rule {
+                    netdxf_shadow_geometry::CadFillRule::NonZero => FillRule::NonZero,
+                    netdxf_shadow_geometry::CadFillRule::EvenOdd => FillRule::EvenOdd,
+                });
+                for c in &region.contours {
+                    if c.points.len() < 3 {
+                        continue;
+                    }
                     let p0 = vp.world_to_screen(c.points[0]);
                     gctx.begin_figure(Point::new(p0.x, p0.y), true);
                     for &pt in &c.points[1..] {
@@ -556,29 +577,36 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData) {
                         gctx.line_to(Point::new(s.x, s.y), true);
                     }
                     gctx.end_figure(true);
+                    has_fig = true;
                 }
+            }
+            if has_fig {
                 let base_geom: &Ref<Geometry> = geom.upcast_ref();
                 context.draw_geometry(Some(&fill_brush), None, base_geom);
             }
         }
 
-        // 2. Dashed / solid stroke pen
-        let dash = item.paint.pattern.as_ref().and_then(|pat| {
-            if pat.dashes.len() >= 2 {
-                let intervals: Vec<f64> = pat
-                    .dashes
-                    .iter()
-                    .map(|&d| (d.abs() * vp.zoom).clamp(2.0, 24.0))
-                    .collect();
-                Some(Rc::new(ImmutableDashStyle::new(Some(&intervals), pat.phase)))
-            } else {
-                None
-            }
-        });
-        let pen = make_pen(stroke_argb, stroke_width, dash);
+        // 2. Analytic DXF Linetype dash splitting + crisp strokes & dots
+        let pen = make_pen(stroke_argb, stroke_width, None);
+        let dot_brush = make_brush(stroke_argb);
+        let dot_r = (stroke_width * 0.75).max(1.0);
 
         for c in item.contours.iter().chain(item.strokes.iter()) {
-            draw_contour(context, &pen, c, vp);
+            if let Some(ref pat) = item.paint.pattern
+                && !pat.dashes.is_empty()
+            {
+                // Apply analytic DXF dash pattern only when pattern period is visually discernible (>2px)
+                let period_px: f64 = pat.dashes.iter().map(|d| d.abs() * vp.zoom).sum();
+                if period_px >= 2.5 {
+                    for styled in pat.apply(c) {
+                        draw_contour(context, &pen, &dot_brush, dot_r, &styled, vp);
+                    }
+                } else {
+                    draw_contour(context, &pen, &dot_brush, dot_r, c, vp);
+                }
+            } else {
+                draw_contour(context, &pen, &dot_brush, dot_r, c, vp);
+            }
         }
 
         for grp in &item.stroke_groups {
@@ -588,13 +616,60 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData) {
                 ensure_dark_bg_contrast(grp.argb.unwrap_or(item.paint.argb))
             };
             let g_pen = make_pen(g_argb, stroke_width, None);
+            let g_dot = make_brush(g_argb);
             for c in &grp.contours {
-                draw_contour(context, &g_pen, c, vp);
+                draw_contour(context, &g_pen, &g_dot, dot_r, c, vp);
             }
         }
 
-        // 3. Entity text labels (Text / MText / Attribute)
-        if let Some(ref text) = item.text
+        // 3. CAD-accurate RichText / Text / MText / Attribute rendering (true scale, rotation, alignment, multiline)
+        if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
+            let y_scale = ct.y_axis.length().max(1e-6);
+            let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
+            let has_rot = angle_rad.abs() > 1e-3;
+            for run in &layout.runs {
+                if run.text.is_empty() {
+                    continue;
+                }
+                let font_px = run.style.height * y_scale * vp.zoom;
+                if font_px < 1.4 {
+                    continue; // skip sub-pixel unreadable labels when zoomed far out
+                }
+                let draw_px = font_px.clamp(1.5, 256.0);
+                // Baseline point in world space -> screen space; top-left of text sits ~0.88*draw_px above baseline
+                let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
+                let s = vp.world_to_screen(world_base);
+                let run_argb = if is_selected || is_hover {
+                    stroke_argb
+                } else {
+                    ensure_dark_bg_contrast(run.style.argb.unwrap_or(item.paint.argb))
+                };
+                if has_rot {
+                    let pushed = context.push_transform(Matrix::create_rotation_at(
+                        angle_rad,
+                        Point::new(s.x, s.y),
+                    ));
+                    draw_cad_text_run(context, &run.text, s.x, s.y - draw_px * 0.92, draw_px, run_argb);
+                    context.pop(pushed);
+                } else {
+                    draw_cad_text_run(context, &run.text, s.x, s.y - draw_px * 0.92, draw_px, run_argb);
+                }
+            }
+            for rule in &layout.rules {
+                let p0 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1);
+                let p1 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2);
+                if (p1.x - p0.x).hypot(p1.y - p0.y) < 1.5 {
+                    continue;
+                }
+                let r_argb = if is_selected || is_hover {
+                    stroke_argb
+                } else {
+                    ensure_dark_bg_contrast(rule.color.unwrap_or(item.paint.argb))
+                };
+                let r_pen = make_pen(r_argb, (rule.thickness * y_scale * vp.zoom).clamp(0.75, 3.0), None);
+                context.draw_line(&r_pen, Point::new(p0.x, p0.y), Point::new(p1.x, p1.y));
+            }
+        } else if let Some(ref text) = item.text
             && !text.trim().is_empty()
         {
             let origin = if !item.bounds.is_empty() {
@@ -603,13 +678,15 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData) {
                 item.source_to_world.point(Vec3::ZERO)
             };
             let s = vp.world_to_screen(origin);
-            let world_h = if !item.bounds.is_empty() && item.bounds.height() > 0.1 {
+            let world_h = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
                 item.bounds.height()
             } else {
-                3.5
+                2.5
             };
-            let font_px = (world_h * vp.zoom).clamp(10.0, 32.0);
-            draw_label(context, text, s.x, s.y, font_px, stroke_argb);
+            let font_px = world_h * vp.zoom;
+            if font_px >= 1.4 {
+                draw_cad_text_run(context, text, s.x, s.y, font_px.clamp(1.5, 256.0), stroke_argb);
+            }
         }
     }
 }
@@ -617,10 +694,23 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData) {
 fn draw_contour(
     context: &mut DrawingContext,
     pen: &Rc<dyn IPen>,
+    dot_brush: &Rc<dyn IBrush>,
+    dot_r: f64,
     c: &netdxf_shadow_rendering::RenderContour,
     vp: netdxf_shadow_rendering::Viewport,
 ) {
-    if c.points.len() < 2 {
+    if c.points.is_empty() {
+        return;
+    }
+    if c.points.len() == 1
+        || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+    {
+        let s = vp.world_to_screen(c.points[0]);
+        context.draw_ellipse(
+            Some(dot_brush),
+            None,
+            Rect::new(s.x - dot_r, s.y - dot_r, dot_r * 2.0, dot_r * 2.0),
+        );
         return;
     }
     let mut prev = vp.world_to_screen(c.points[0]);
@@ -1076,13 +1166,18 @@ pub fn build_viewport_overlay_host(
 }
 
 fn ensure_dark_bg_contrast(argb: u32) -> u32 {
+    let a = if (argb >> 24) == 0 {
+        0xFF00_0000
+    } else {
+        argb & 0xFF00_0000
+    };
     let r = (argb >> 16) & 0xFF;
     let g = (argb >> 8) & 0xFF;
     let b = argb & 0xFF;
-    if r < 40 && g < 40 && b < 45 {
-        0xFFE2_E8F0
+    if r < 32 && g < 32 && b < 36 {
+        a | 0x00E4_E8EF
     } else {
-        argb | 0xFF00_0000
+        a | (argb & 0x00FF_FFFF)
     }
 }
 
@@ -1110,6 +1205,25 @@ fn make_pen(argb: u32, thickness: f64, dash: Option<Rc<ImmutableDashStyle>>) -> 
         PenLineJoin::Round,
         10.0,
     ))
+}
+
+fn draw_cad_text_run(
+    context: &mut DrawingContext,
+    text: &str,
+    x: f64,
+    y: f64,
+    size: f64,
+    argb: u32,
+) {
+    let ft = FormattedText::new(
+        text,
+        locale!("en-US"),
+        FlowDirection::LeftToRight,
+        Typeface::from_name("Arial"),
+        size,
+        Some(make_brush(argb)),
+    );
+    context.draw_text(&ft, Point::new(x, y));
 }
 
 fn draw_label(

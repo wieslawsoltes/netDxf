@@ -28,8 +28,8 @@ impl Default for HatchPatternOptions {
     fn default() -> Self {
         Self {
             boundary_tolerance: 0.01,
-            maximum_rows: 100_000,
-            maximum_segments: 500_000,
+            maximum_rows: 10_000,
+            maximum_segments: 100_000,
             maximum_boundary_points: 262_144,
             maximum_edge_visits: 1_000_000,
         }
@@ -55,35 +55,51 @@ impl DashPattern {
         Self::intervals(dashes, start, end)
     }
 
-    pub fn intervals(dashes: &[f64], start: f64, end: f64) -> Vec<DashInterval> {
-        if dashes.is_empty() || end <= start {
-            return if end > start {
-                vec![DashInterval { start, end }]
-            } else {
-                Vec::new()
-            };
+    /// Generates origin-anchored dash intervals clipped to `[start, end]`, matching DXF
+    /// signed dash definitions (`> 0` = dash, `< 0` = gap, `0` = dot).
+    pub fn intervals_anchored(
+        dashes: &[f64],
+        anchor: f64,
+        start: f64,
+        end: f64,
+    ) -> Vec<DashInterval> {
+        if end <= start {
+            return Vec::new();
+        }
+        if dashes.is_empty() {
+            return vec![DashInterval { start, end }];
         }
         let period: f64 = dashes.iter().map(|d| d.abs()).sum();
         if period <= 1e-12 {
             return vec![DashInterval { start, end }];
         }
+        let k0 = ((start - anchor) / period).floor();
+        let mut pos = anchor + k0 * period;
         let mut out = Vec::new();
-        let mut pos = start;
-        let mut idx = 0usize;
-        while pos < end && out.len() < 100_000 {
-            let d = dashes[idx % dashes.len()];
-            let step = d.abs().max(1e-9);
-            let next = (pos + step).min(end);
-            if d >= 0.0 {
-                out.push(DashInterval {
-                    start: pos,
-                    end: next,
-                });
+        let mut guard = 0usize;
+        while pos < end && guard < 10_000 {
+            guard += 1;
+            for &d in dashes {
+                let len = d.abs();
+                let seg_end = pos + len;
+                if d >= 0.0 && seg_end >= start && pos <= end {
+                    let s = pos.max(start);
+                    let e = seg_end.min(end);
+                    if e >= s {
+                        out.push(DashInterval { start: s, end: e });
+                    }
+                }
+                pos = seg_end;
+                if pos >= end {
+                    break;
+                }
             }
-            pos = next;
-            idx += 1;
         }
         out
+    }
+
+    pub fn intervals(dashes: &[f64], start: f64, end: f64) -> Vec<DashInterval> {
+        Self::intervals_anchored(dashes, start, start, end)
     }
 }
 
@@ -113,7 +129,6 @@ impl HatchPatternGenerator {
         let normal = Vec3::xy(-sin_a, cos_a);
         let origin = Vec3::xy(pattern.origin.x, pattern.origin.y);
 
-        // Project all 4 bounding box corners onto dir (u) and normal (v) relative to pattern origin.
         let corners = [
             Vec3::xy(bounds.min_x, bounds.min_y),
             Vec3::xy(bounds.max_x, bounds.min_y),
@@ -126,42 +141,167 @@ impl HatchPatternGenerator {
         let mut v_max = f64::NEG_INFINITY;
         for c in corners {
             let rel = c - origin;
-            let u = rel.x * dir.x + rel.y * dir.y;
-            let v = rel.x * normal.x + rel.y * normal.y;
+            let u = Vec3::dot(rel, dir);
+            let v = Vec3::dot(rel, normal);
             u_min = u_min.min(u);
             u_max = u_max.max(u);
             v_min = v_min.min(v);
             v_max = v_max.max(v);
         }
 
-        let start_row = (v_min / spacing).floor() as i64;
-        let end_row = (v_max / spacing).ceil() as i64;
-        let total_rows = (end_row - start_row + 1).max(0) as usize;
-        let clamped_rows = total_rows.min(options.maximum_rows);
-        let mut out = Vec::with_capacity(clamped_rows);
-
-        for offset in 0..clamped_rows {
-            let r = start_row + offset as i64;
-            let v = r as f64 * spacing;
-            if v > v_max + options.boundary_tolerance {
+        let row_start = (v_min / spacing).floor() as i64;
+        let row_end = (v_max / spacing).ceil() as i64;
+        if row_end - row_start > options.maximum_rows as i64 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for (rows, row_idx) in (row_start..=row_end).enumerate() {
+            if rows >= options.maximum_rows || out.len() >= options.maximum_segments {
                 break;
             }
-            let row_base = origin + normal * v;
+            let v = row_idx as f64 * spacing;
+            let stagger = row_idx as f64 * pattern.delta.x;
+            let base = origin + normal * v;
             if pattern.dashes.is_empty() {
-                out.push((row_base + dir * u_min, row_base + dir * u_max));
+                out.push((base + dir * u_min, base + dir * u_max));
             } else {
-                let stagger = r as f64 * pattern.delta.x;
-                let intervals =
-                    DashPattern::intervals(&pattern.dashes, u_min - stagger, u_max - stagger);
-                for iv in intervals.into_iter().take(options.maximum_segments) {
-                    out.push((
-                        row_base + dir * (iv.start + stagger),
-                        row_base + dir * (iv.end + stagger),
-                    ));
+                for iv in DashPattern::intervals_anchored(&pattern.dashes, stagger, u_min, u_max) {
+                    if out.len() >= options.maximum_segments {
+                        break;
+                    }
+                    out.push((base + dir * iv.start, base + dir * iv.end));
                 }
             }
         }
         out
     }
-}
 
+    /// Generates pattern hatch segments clipped accurately against closed 2D OCS boundary loops
+    /// using scanline intersection in the pattern's rotated `(u, v)` coordinate frame, preserving
+    /// even-odd islands/holes!
+    pub fn generate_clipped(
+        loops: &[Vec<Vec3>],
+        pattern: &CadPatternLine,
+        elevation: f64,
+        options: &HatchPatternOptions,
+    ) -> Vec<(Vec3, Vec3)> {
+        if loops.is_empty() {
+            return Vec::new();
+        }
+        let spacing = pattern.delta.y.abs();
+        if !spacing.is_finite() || spacing <= 1e-9 {
+            return Vec::new();
+        }
+        let rad = pattern.angle.to_radians();
+        let (sin_a, cos_a) = rad.sin_cos();
+        let dir = Vec3::xy(cos_a, sin_a);
+        let normal = Vec3::xy(-sin_a, cos_a);
+        let origin = Vec3::xy(pattern.origin.x, pattern.origin.y);
+
+        // Transform all boundary edges into pattern-aligned (u, v) space
+        let mut edges_uv: Vec<((f64, f64), (f64, f64))> = Vec::new();
+        let mut v_min = f64::INFINITY;
+        let mut v_max = f64::NEG_INFINITY;
+        for lp in loops {
+            if lp.len() < 3 {
+                continue;
+            }
+            let n = lp.len();
+            for i in 0..n {
+                let a = lp[i];
+                let b = lp[(i + 1) % n];
+                let ra = Vec3::xy(a.x - origin.x, a.y - origin.y);
+                let rb = Vec3::xy(b.x - origin.x, b.y - origin.y);
+                let ua = ra.x * cos_a + ra.y * sin_a;
+                let va = -ra.x * sin_a + ra.y * cos_a;
+                let ub = rb.x * cos_a + rb.y * sin_a;
+                let vb = -rb.x * sin_a + rb.y * cos_a;
+                v_min = v_min.min(va).min(vb);
+                v_max = v_max.max(va).max(vb);
+                if (va - vb).abs() > 1e-12 {
+                    edges_uv.push(((ua, va), (ub, vb)));
+                }
+            }
+        }
+        if edges_uv.is_empty() || !v_min.is_finite() || !v_max.is_finite() {
+            return Vec::new();
+        }
+
+        let row_start = (v_min / spacing).floor() as i64;
+        let row_end = (v_max / spacing).ceil() as i64;
+        let total_rows = (row_end - row_start + 1).max(0) as usize;
+        // Guard against pathological micro-scale hatches (e.g., scale=0.0001 on a 1000-unit sheet)
+        let row_step: i64 = if total_rows > options.maximum_rows.min(2000) {
+            ((total_rows as f64) / 2000.0).ceil().max(1.0) as i64
+        } else {
+            1
+        };
+
+        let mut out = Vec::new();
+        let mut crossings: Vec<f64> = Vec::new();
+        let mut row_idx = row_start;
+        while row_idx <= row_end {
+            if out.len() >= options.maximum_segments {
+                break;
+            }
+            let v = row_idx as f64 * spacing;
+            crossings.clear();
+            for &((u0, v0), (u1, v1)) in &edges_uv {
+                if (v0 <= v && v1 > v) || (v1 <= v && v0 > v) {
+                    let t = (v - v0) / (v1 - v0);
+                    crossings.push(u0 + t * (u1 - u0));
+                }
+            }
+            if crossings.len() >= 2 {
+                crossings.sort_by(|a, b| a.total_cmp(b));
+                let stagger = row_idx as f64 * pattern.delta.x;
+                let base = Vec3::new(
+                    origin.x + normal.x * v,
+                    origin.y + normal.y * v,
+                    elevation,
+                );
+                for pair in crossings.chunks_exact(2) {
+                    let u_start = pair[0];
+                    let u_end = pair[1];
+                    if u_end - u_start <= 1e-9 {
+                        continue;
+                    }
+                    if pattern.dashes.is_empty() {
+                        out.push((
+                            Vec3::new(base.x + dir.x * u_start, base.y + dir.y * u_start, elevation),
+                            Vec3::new(base.x + dir.x * u_end, base.y + dir.y * u_end, elevation),
+                        ));
+                    } else {
+                        for iv in DashPattern::intervals_anchored(
+                            &pattern.dashes,
+                            stagger,
+                            u_start,
+                            u_end,
+                        ) {
+                            if out.len() >= options.maximum_segments {
+                                break;
+                            }
+                            out.push((
+                                Vec3::new(
+                                    base.x + dir.x * iv.start,
+                                    base.y + dir.y * iv.start,
+                                    elevation,
+                                ),
+                                Vec3::new(
+                                    base.x + dir.x * iv.end,
+                                    base.y + dir.y * iv.end,
+                                    elevation,
+                                ),
+                            ));
+                        }
+                    }
+                    if out.len() >= options.maximum_segments {
+                        break;
+                    }
+                }
+            }
+            row_idx += row_step;
+        }
+        out
+    }
+}

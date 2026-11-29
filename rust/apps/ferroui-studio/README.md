@@ -1,6 +1,6 @@
-# netDxf · Shadow CAD Studio (Native FerroUI + FerroRibbon Desktop App)
+# netDxf · Shadow CAD Studio (Native FerroUI + FerroRibbon + FerroDock Desktop App)
 
-Full native Rust desktop CAD studio matching the original `netDxf.Shadow.Studio.Web` graphite UX/UI design, powered by **netDxf**, **netDxf.Shadow**, **FerroUI** (`external/FerroUI` git submodule), **FerroRibbon**, and the reusable **`ferroui-cad-controls`** crate (`rust/apps/ferroui-cad-controls/`).
+Full native Rust desktop CAD studio matching the original `netDxf.Shadow.Studio.Web` graphite UX/UI design, powered by **netDxf**, **netDxf.Shadow**, **FerroUI** (`external/FerroUI` git submodule), **FerroRibbon**, **FerroDock**, and the reusable **`ferroui-cad-controls`** crate (`rust/apps/ferroui-cad-controls/`).
 
 ## Architecture & Highlights
 
@@ -14,11 +14,11 @@ Full native Rust desktop CAD studio matching the original `netDxf.Shadow.Studio.
   - **9 Permanent Ribbon Tabs** (`Home`, `Insert`, `Annotate`, `Graph`, `View`, `Manage`, `Output`, `Modules`, `Agents`) + **4 Reactive Contextual Tabs** (`Selection`, `Block Editor`, `Hatch Creation`, `Text Editor`), `RibbonApplicationMenu`, `RibbonSplitButton`s, `RibbonGroup::slide_out_items()`, and inline Current Layer `RibbonComboBox`.
   - Shadow Studio **Document Bar** (`#drawing-list` switcher, `#3F4855`/`#63B8EE` document tabs, `+` New, dedicated `Agents` launcher badge, `Workspaces`, `Dock`, Palettes toggle, and Clean Screen toggle).
   - Native **`RibbonStatusBar`** + **`RibbonZoomControl`** with 8 SVG drafting aid toggles, **9-mode OSNAP `MenuFlyout`**, **4-bit `LOCKUI` `MenuFlyout`**, Status Bar Customize `MenuFlyout`, and green `Local` status badge.
-- **Draggable Resizable Workspace & Independent Shadow Agent Dock**:
-  - Live horizontal & vertical **`GridSplitter`**s between palettes, viewport, command bar, and the independent right-docked **Shadow Agent Workspace** (`#202630`, `420px ↔ 620px` expandable, `+` New Thread, `Chat`, `MCP (22)`, `Local RPC`, `Context`, `Settings`).
-  - Authentic `27px` `#3C434D` palette dock titlebar with SVG chrome controls, **`28px` Auto-Hide Edge Rails**, and bottom `#20242A` `.pd-tabs` strip with `#62BBF5` active indicator across all 14 dockable palettes (`Expander` in Properties, `CheckBox` + ACI swatches + `3px` current-layer accent in Layers, `TreeView` grouped by Layer in Explorer, `CadSchematicCanvas` in Graph / References / Edit Previews).
-- **Interactive CAD Viewport (`CadViewportControl`) & 110+ Commands**:
-  - Vector rendering via FerroUI Skia `DrawingContext` + live `SkiaRaster` (`WriteableBitmap`) and SVG export modes.
+- **Native `FerroDock` Workspace & Independent Shadow Agent Dock**:
+  - Real `FerroDock` `DockControl` (`DockFluentTheme` `Compact` + Shadow Studio graphite tokens, `ControlRecycling`, and `ManagedHostWindow` in-window floating) supporting drag-and-drop docking, directional splitting, tab reordering, native Auto-Hide pinning, proportional splitters, and JSON layout export/import (`WorkspaceTransfer`).
+  - All 13 CAD palettes (`Properties`, `Layers`, `Blocks`, `Symbols`, `Explorer`, `Graph`, `References`, `Health`, `Modules`, `Workspaces`, `Edit Previews`, `Workflows`, `Diagnostics`) plus an independent toggleable **Shadow Agent** `ToolDock` (`#202630`, `+ New`, `Chat`, `MCP (22)`, `Local RPC`, `Context`, `Settings`).
+- **Interactive CAD Viewport (`CadViewportControl`) & Real-World DXF Rendering Parity**:
+  - Frustum-culled vector rendering via FerroUI Skia `DrawingContext` (multi-contour `EvenOdd`/`NonZero` solid hatches, scanline-clipped pattern hatches, analytic `StrokePattern` dashes, mm-to-96dpi lineweights, rotated world-scaled `RichTextLayout` with `%%u`/`%%o`/`%%k` rules, OCS `Normal` transforms, `ByLayer`/`ByBlock` style inheritance, and anonymous `*D` dimension block expansion) + live `SkiaRaster` (`WriteableBitmap`) and SVG export modes.
   - Full-viewport crosshair + pickbox, all **9 AutoCAD OSNAP modes**, `OTRACK` alignment guides, translucent Block/Symbol insertion ghost preview, full rubber-band previews, Edit Preview colored diff overlays, and modal managers (`LayerFilters`, `LinetypeManager`, `TextStyleManager`, `AnnotationScale`, `CUI`, `BlockManager`, `Preferences`, `Shortcuts`, etc.).
 
 ## Prerequisites

@@ -1413,6 +1413,19 @@ fn build_home_tab(
     )));
     let lay_slide = RibbonStackPanel::new();
     lay_slide.items().add(Some(action_btn(
+        "lay.filters",
+        "Layer Filters...",
+        None,
+        "Filter and search drawing layers (LAYERFILTER).",
+        cad_icons::LAYERS,
+        RibbonItemSize::Small,
+        "LF",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::LayerFilters)
+        },
+    )));
+    lay_slide.items().add(Some(action_btn(
         "lay.las",
         "Layer States & LAS...",
         None,
@@ -1427,6 +1440,49 @@ fn build_home_tab(
     )));
     layers.slide_out_items().add(Some(lay_slide.upcast()));
     tab.groups().add(Some(layers));
+
+    // 4b. Properties Group (matching original Shadow Studio Home -> Properties)
+    let props_grp = make_group("home.properties", "Properties", 45, cad_icons::PROPERTIES);
+    props_grp.items().add(Some(action_btn(
+        "prop.linetypes",
+        "Linetypes",
+        None,
+        "Manage global LTSCALE and drawing linetypes (LINETYPE).",
+        cad_icons::POLYLINE,
+        RibbonItemSize::Small,
+        "LT",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::LinetypeManager)
+        },
+    )));
+    props_grp.items().add(Some(action_btn(
+        "prop.textstyles",
+        "Text Styles",
+        None,
+        "Configure default text style height and drafting string (STYLE).",
+        cad_icons::TEXT,
+        RibbonItemSize::Small,
+        "TS",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::TextStyleManager)
+        },
+    )));
+    props_grp.items().add(Some(action_btn(
+        "prop.annoscale",
+        "Anno Scale",
+        None,
+        "Set active annotation scale (CANNOSCALE).",
+        cad_icons::DIMENSION,
+        RibbonItemSize::Small,
+        "AS",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::AnnotationScale)
+        },
+    )));
+    tab.groups().add(Some(props_grp));
 
     // 5. Block Group
     let blk = make_group("home.block", "Block", 50, cad_icons::BLOCK);
@@ -2136,7 +2192,16 @@ fn dispatch_btn(
     target: &'static str,
 ) -> Ref<Control> {
     action_btn(id, label, shortcut, desc, icon_spec, size, key_tip, move || {
+        if target.eq_ignore_ascii_case("AGENTS") {
+            state.toggle_agent_dock();
+            return;
+        }
+        let prev_pal = state.controller.borrow().active_palette;
         state.controller.borrow_mut().dispatch_catalog_target(target, "");
+        let next_pal = state.controller.borrow().active_palette;
+        if next_pal != prev_pal {
+            state.sync_dock_active_palette();
+        }
         state.refresh();
     })
 }

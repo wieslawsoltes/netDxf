@@ -319,7 +319,34 @@ impl SkiaRenderBackend {
                 }
             }
 
-            if let Some(ref text) = item.text {
+            if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
+                let y_scale = ct.y_axis.length().max(1e-6);
+                let angle_deg = (-ct.x_axis.y).atan2(ct.x_axis.x).to_degrees() as f32;
+                for run in &layout.runs {
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                    let font_px = (run.style.height * y_scale * frame.viewport.zoom) as f32;
+                    if font_px < 1.2 {
+                        continue;
+                    }
+                    let mut text_paint = Paint::default();
+                    text_paint.set_anti_alias(true);
+                    text_paint.set_color(Color::new(run.style.argb.unwrap_or(item.paint.argb)));
+                    let mut font = Font::default();
+                    font.set_size(font_px.clamp(1.5, 256.0));
+                    let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
+                    let s = frame.viewport.world_to_screen(world_base);
+                    if angle_deg.abs() > 0.05 {
+                        canvas.save();
+                        canvas.rotate(angle_deg, Some((s.x as f32, s.y as f32).into()));
+                        canvas.draw_str(&run.text, (s.x as f32, s.y as f32), &font, &text_paint);
+                        canvas.restore();
+                    } else {
+                        canvas.draw_str(&run.text, (s.x as f32, s.y as f32), &font, &text_paint);
+                    }
+                }
+            } else if let Some(ref text) = item.text {
                 let mut text_paint = Paint::default();
                 text_paint.set_anti_alias(true);
                 text_paint.set_color(Color::new(item.paint.argb));

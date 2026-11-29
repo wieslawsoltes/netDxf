@@ -35,7 +35,14 @@ pub struct DxfReader;
 impl DxfReader {
     /// Checks whether a stream is binary DXF and extracts `$ACADVER`.
     /// Always restores the stream position to its original offset.
-    pub fn check_version<R: Read + Seek>(mut stream: R) -> Result<(DxfVersion, bool)> {
+    pub fn check_version<R: Read + Seek>(stream: R) -> Result<(DxfVersion, bool)> {
+        let (ver, is_bin, _) = Self::check_version_and_code_page(stream)?;
+        Ok((ver, is_bin))
+    }
+
+    fn check_version_and_code_page<R: Read + Seek>(
+        mut stream: R,
+    ) -> Result<(DxfVersion, bool, Option<String>)> {
         let start_pos = stream.stream_position()?;
         let mut sentinel = [0u8; 22];
         let is_binary = match stream.read_exact(&mut sentinel) {
@@ -44,36 +51,46 @@ impl DxfReader {
         };
         stream.seek(SeekFrom::Start(start_pos))?;
 
-        let version_res = {
+        let probe_res = {
             let buf = BufReader::new(&mut stream);
             if is_binary {
                 match BinaryCodeValueReader::new(buf, WINDOWS_1252, false) {
                     Ok(mut reader) => {
                         reader.set_skip_comments(true);
-                        Self::scan_version(&mut reader)
+                        Self::scan_header_probe(&mut reader)
                     }
-                    Err(_) => Ok(DxfVersion::Unknown),
+                    Err(_) => Ok((DxfVersion::Unknown, None)),
                 }
             } else {
                 let mut reader = TextCodeValueReader::new(buf, WINDOWS_1252);
                 reader.set_skip_comments(true);
-                Self::scan_version(&mut reader)
+                Self::scan_header_probe(&mut reader)
             }
         };
 
         stream.seek(SeekFrom::Start(start_pos))?;
-        match version_res {
-            Ok(version) => Ok((version, is_binary)),
-            Err(_) => Ok((DxfVersion::Unknown, false)),
+        match probe_res {
+            Ok((version, cp)) => Ok((version, is_binary, cp)),
+            Err(_) => Ok((DxfVersion::Unknown, false, None)),
         }
     }
 
-    fn scan_version(reader: &mut dyn ICodeValueReader) -> Result<DxfVersion> {
+    fn scan_header_probe(reader: &mut dyn ICodeValueReader) -> Result<(DxfVersion, Option<String>)> {
         let mut version = DxfVersion::Unknown;
+        let mut code_page: Option<String> = None;
         let mut in_section = false;
         let mut in_header = false;
         let mut expect_section_name = false;
-        while reader.next()? {
+        while match reader.next() {
+            Ok(true) => true,
+            Ok(false) => false,
+            Err(e) => {
+                if version != DxfVersion::Unknown {
+                    return Ok((version, code_page));
+                }
+                return Err(e);
+            }
+        } {
             let code = reader.code();
             if expect_section_name {
                 expect_section_name = false;
@@ -102,26 +119,39 @@ impl DxfReader {
                 } else if s.eq_ignore_ascii_case(DxfObjectCode::END_OF_FILE) {
                     break;
                 }
-            } else if in_header
-                && code == 9
-                && reader
-                    .value()
-                    .as_str()
-                    .eq_ignore_ascii_case(HeaderVariableCode::ACAD_VER)
-            {
-                if reader.next()? && reader.code() == 1 {
-                    version = DxfVersion::from_code(reader.value().as_str());
+            } else if in_header && code == 9 {
+                let var_name = reader.value().as_str();
+                if var_name.eq_ignore_ascii_case(HeaderVariableCode::ACAD_VER) {
+                    if reader.next()? && reader.code() == 1 {
+                        version = DxfVersion::from_code(reader.value().as_str());
+                    }
+                    if version.uses_utf8() {
+                        break;
+                    }
+                } else if var_name.eq_ignore_ascii_case(HeaderVariableCode::DWG_CODE_PAGE)
+                    && reader.next()?
+                    && reader.code() == 3
+                {
+                    code_page = Some(reader.value().as_str().to_string());
                 }
-                break;
+                if version != DxfVersion::Unknown && code_page.is_some() {
+                    break;
+                }
             }
         }
-        Ok(version)
+        Ok((version, code_page))
     }
 
     /// Reads an entire DXF document from any seekable reader (ASCII or Binary).
     pub fn read<R: Read + Seek>(mut stream: R) -> Result<DxfDocument> {
-        let (version, is_binary) = Self::check_version(&mut stream)?;
-        let encoding: &'static Encoding = if version.uses_utf8() { UTF_8 } else { WINDOWS_1252 };
+        let (version, is_binary, code_page) = Self::check_version_and_code_page(&mut stream)?;
+        let encoding: &'static Encoding = if version.uses_utf8() {
+            UTF_8
+        } else if let Some(ref cp) = code_page {
+            crate::io::DxfR12Codec::resolve_encoding(cp)
+        } else {
+            WINDOWS_1252
+        };
 
         let buf = BufReader::with_capacity(64 * 1024, stream);
         if is_binary {
@@ -499,6 +529,7 @@ impl DxfReader {
                     DxfObjectCode::UCS_TABLE => Self::read_ucs_table(reader, doc)?,
                     DxfObjectCode::VIEW_TABLE => Self::read_views_table(reader, doc)?,
                     DxfObjectCode::VPORT_TABLE => Self::read_vports_table(reader, doc)?,
+                    DxfObjectCode::BLOCK_RECORD_TABLE => Self::read_block_records_table(reader, doc)?,
                     _ => Self::skip_table(reader)?,
                 }
             }
@@ -1025,6 +1056,66 @@ impl DxfReader {
         Ok(())
     }
 
+    fn read_block_records_table(reader: &mut dyn ICodeValueReader, doc: &mut DxfDocument) -> Result<()> {
+        if !reader.next()? {
+            return Ok(());
+        }
+        while !reader.is_eof() {
+            if reader.code() == 0 {
+                let s = reader.value().as_str().to_ascii_uppercase();
+                if s == DxfObjectCode::END_TABLE {
+                    return Ok(());
+                }
+                if s == DxfObjectCode::BLOCK_RECORD {
+                    let mut name = String::new();
+                    let mut handle = None;
+                    let mut units: Option<DrawingUnits> = None;
+                    let mut allow_exploding = true;
+                    let mut scale_uniformly = false;
+                    while reader.next()? {
+                        if reader.code() == 0 {
+                            break;
+                        }
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            5 => handle = Some(reader.value().as_str().to_string()),
+                            70 => units = DrawingUnits::from_i16(reader.value().as_i16()),
+                            280 => allow_exploding = reader.value().as_i16() != 0,
+                            281 => scale_uniformly = reader.value().as_i16() != 0,
+                            _ => {}
+                        }
+                    }
+                    if !name.is_empty() {
+                        if let Some(existing) = doc.blocks.get_mut(&name) {
+                            existing.record.object.handle = handle;
+                            if let Some(u) = units {
+                                existing.record.units = u;
+                            }
+                            existing.record.allow_exploding = allow_exploding;
+                            existing.record.scale_uniformly = scale_uniformly;
+                        } else {
+                            let reserved = name.eq_ignore_ascii_case(Block::MODEL_SPACE_NAME)
+                                || name.eq_ignore_ascii_case(Block::PAPER_SPACE_NAME);
+                            let mut blk = Block::new_unchecked(&name, reserved);
+                            blk.record.object.handle = handle;
+                            if let Some(u) = units {
+                                blk.record.units = u;
+                            }
+                            blk.record.allow_exploding = allow_exploding;
+                            blk.record.scale_uniformly = scale_uniformly;
+                            doc.blocks.insert(blk);
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !reader.next()? {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn read_blocks(reader: &mut dyn ICodeValueReader, doc: &mut DxfDocument) -> Result<()> {
         if !reader.next()? {
             return Ok(());
@@ -1119,6 +1210,9 @@ impl DxfReader {
                 }
 
                 if !name.is_empty() {
+                    if let Some(existing) = doc.blocks.get(&name) {
+                        block.record = existing.record.clone();
+                    }
                     doc.blocks.insert(block);
                 }
                 continue;
@@ -1134,10 +1228,52 @@ impl DxfReader {
         if !reader.next()? {
             return Ok(());
         }
+        let mut handle_to_block: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for blk in doc.blocks.iter() {
+            if let Some(ref h) = blk.record.object.handle {
+                handle_to_block.insert(h.to_ascii_uppercase(), blk.table.name.clone());
+            }
+        }
         while !Self::at_section_end(reader) {
             if reader.code() == 0 {
                 if let Some(ent) = Self::read_entity(reader)? {
-                    doc.entities.add(ent);
+                    let owner_block = ent
+                        .common()
+                        .object
+                        .owner_handle
+                        .as_deref()
+                        .and_then(|h| handle_to_block.get(&h.to_ascii_uppercase()))
+                        .cloned();
+                    let target_paper_block = if let Some(ref bname) = owner_block {
+                        if bname.to_ascii_uppercase().starts_with("*PAPER_SPACE") {
+                            Some(bname.clone())
+                        } else if bname.eq_ignore_ascii_case(Block::MODEL_SPACE_NAME) {
+                            None
+                        } else if ent.common().is_paper_space {
+                            Some(Block::PAPER_SPACE_NAME.to_string())
+                        } else {
+                            None
+                        }
+                    } else if ent.common().is_paper_space {
+                        Some(Block::PAPER_SPACE_NAME.to_string())
+                    } else {
+                        None
+                    };
+                    if let Some(pb_name) = target_paper_block {
+                        if let Some(blk) = doc.blocks.get_mut(&pb_name) {
+                            blk.entities.push(ent);
+                        } else {
+                            let mut blk = Block::new_unchecked(
+                                &pb_name,
+                                pb_name.eq_ignore_ascii_case(Block::PAPER_SPACE_NAME),
+                            );
+                            blk.entities.push(ent);
+                            doc.blocks.insert(blk);
+                        }
+                    } else {
+                        doc.entities.add(ent);
+                    }
                     continue;
                 }
             }
@@ -1578,12 +1714,119 @@ impl DxfReader {
                         );
                         continue;
                     }
+                    DxfObjectCode::LAYOUT => {
+                        let mut handle: Option<String> = None;
+                        let mut name = String::new();
+                        let mut tab_order: i16 = 0;
+                        let mut block_record_handle: Option<String> = None;
+                        let mut viewport_handle: Option<String> = None;
+                        let mut min_limit = Vector2::new(-20.0, -7.5);
+                        let mut max_limit = Vector2::new(277.0, 202.5);
+                        let mut min_extents = Vector3::ZERO;
+                        let mut max_extents = Vector3::ZERO;
+                        let mut base_point = Vector3::ZERO;
+                        let mut elevation = 0.0;
+                        let mut origin = Vector3::ZERO;
+                        let mut x_axis = Vector3::UNIT_X;
+                        let mut y_axis = Vector3::UNIT_Y;
+                        let mut in_layout_subclass = false;
+                        while reader.next()? {
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            match reader.code() {
+                                5 => handle = Some(reader.value().as_str().to_string()),
+                                100 => {
+                                    in_layout_subclass = reader
+                                        .value()
+                                        .as_str()
+                                        .eq_ignore_ascii_case("AcDbLayout");
+                                }
+                                1 if in_layout_subclass => {
+                                    name = reader.value().as_str().to_string();
+                                }
+                                71 if in_layout_subclass => tab_order = reader.value().as_i16(),
+                                10 if in_layout_subclass => min_limit.x = reader.value().as_f64(),
+                                20 if in_layout_subclass => min_limit.y = reader.value().as_f64(),
+                                11 if in_layout_subclass => max_limit.x = reader.value().as_f64(),
+                                21 if in_layout_subclass => max_limit.y = reader.value().as_f64(),
+                                12 if in_layout_subclass => base_point.x = reader.value().as_f64(),
+                                22 if in_layout_subclass => base_point.y = reader.value().as_f64(),
+                                32 if in_layout_subclass => base_point.z = reader.value().as_f64(),
+                                14 if in_layout_subclass => min_extents.x = reader.value().as_f64(),
+                                24 if in_layout_subclass => min_extents.y = reader.value().as_f64(),
+                                34 if in_layout_subclass => min_extents.z = reader.value().as_f64(),
+                                15 if in_layout_subclass => max_extents.x = reader.value().as_f64(),
+                                25 if in_layout_subclass => max_extents.y = reader.value().as_f64(),
+                                35 if in_layout_subclass => max_extents.z = reader.value().as_f64(),
+                                146 if in_layout_subclass => elevation = reader.value().as_f64(),
+                                13 if in_layout_subclass => origin.x = reader.value().as_f64(),
+                                23 if in_layout_subclass => origin.y = reader.value().as_f64(),
+                                33 if in_layout_subclass => origin.z = reader.value().as_f64(),
+                                16 if in_layout_subclass => x_axis.x = reader.value().as_f64(),
+                                26 if in_layout_subclass => x_axis.y = reader.value().as_f64(),
+                                36 if in_layout_subclass => x_axis.z = reader.value().as_f64(),
+                                17 if in_layout_subclass => y_axis.x = reader.value().as_f64(),
+                                27 if in_layout_subclass => y_axis.y = reader.value().as_f64(),
+                                37 if in_layout_subclass => y_axis.z = reader.value().as_f64(),
+                                330 if in_layout_subclass => {
+                                    block_record_handle = Some(reader.value().as_str().to_string());
+                                }
+                                331 if in_layout_subclass => {
+                                    viewport_handle = Some(reader.value().as_str().to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                        if !name.is_empty() {
+                            let is_model = name.eq_ignore_ascii_case(Layout::MODEL_SPACE_NAME);
+                            let mut layout = if is_model {
+                                Layout::model_space()
+                            } else {
+                                Layout::new(&name).unwrap_or_else(|_| {
+                                    let mut l = Layout::model_space();
+                                    l.table.name = name.clone();
+                                    l.table.is_reserved = false;
+                                    l.is_paper_space = true;
+                                    l
+                                })
+                            };
+                            layout.table.object.handle = handle;
+                            layout.tab_order = tab_order;
+                            layout.min_limit = min_limit;
+                            layout.max_limit = max_limit;
+                            layout.min_extents = min_extents;
+                            layout.max_extents = max_extents;
+                            layout.base_point = base_point;
+                            layout.elevation = elevation;
+                            layout.origin = origin;
+                            layout.x_axis = x_axis;
+                            layout.y_axis = y_axis;
+                            layout.viewport_handle = viewport_handle;
+                            if let Some(ref brh) = block_record_handle {
+                                if let Some(blk) = doc.blocks.iter().find(|b| {
+                                    b.record
+                                        .object
+                                        .handle
+                                        .as_deref()
+                                        .is_some_and(|h| h.eq_ignore_ascii_case(brh))
+                                }) {
+                                    layout.associated_block_name = blk.table.name.clone();
+                                }
+                            }
+                            doc.layouts.insert(layout);
+                        }
+                        continue;
+                    }
                     "XRECORD" => {
                         let mut xr = XRecord::new();
                         let mut handle: Option<String> = None;
                         let mut in_payload = false;
                         while reader.next()? {
-                            if reader.code() == 0 { break; }
+                            if reader.code() == 0 {
+                                reader.set_code5_is_string(false);
+                                break;
+                            }
                             let code = reader.code();
                             if !in_payload {
                                 match code {
@@ -1591,6 +1834,7 @@ impl DxfReader {
                                     280 => xr.cloning_flags = reader.value().as_i16(),
                                     100 if reader.value().as_str().eq_ignore_ascii_case("AcDbXrecord") => {
                                         in_payload = true;
+                                        reader.set_code5_is_string(true);
                                     }
                                     _ => {}
                                 }
@@ -1611,6 +1855,7 @@ impl DxfReader {
                                 xr.entries.push(DxfTag::new(code, text_val));
                             }
                         }
+                        reader.set_code5_is_string(false);
                         xr.object.handle = handle.clone();
                         let root = doc.object_database.root_handle().to_string();
                         let _ = doc.object_database.register(
@@ -1621,11 +1866,15 @@ impl DxfReader {
                         continue;
                     }
                     _ => {
+                        // Opaque/application-specific OBJECTS payloads (e.g. ACAMGFILTERDAT)
+                        // may store arbitrary non-hex strings in group code 5.
+                        reader.set_code5_is_string(true);
                         while reader.next()? {
                             if reader.code() == 0 {
                                 break;
                             }
                         }
+                        reader.set_code5_is_string(false);
                         continue;
                     }
                 }
@@ -1667,6 +1916,7 @@ impl DxfReader {
             6 => common.linetype = reader.value().as_str().to_string(),
             48 => common.linetype_scale = reader.value().as_f64(),
             60 => common.is_visible = reader.value().as_i16() == 0,
+            67 => common.is_paper_space = reader.value().as_i16() != 0,
             62 => common.color = AciColor::from_cad_index(reader.value().as_i16()),
             420 => common.color = AciColor::from_true_color(reader.value().as_i32()),
             370 => {
@@ -2903,23 +3153,70 @@ impl DxfReader {
                     .eq_ignore_ascii_case(DxfObjectCode::ATTRIBUTE)
             {
                 let mut att = Attribute::new("", "");
+                let mut first_pt = Vector3::ZERO;
+                let mut second_pt = Vector3::ZERO;
+                let mut has_second = false;
+                let mut h_align = 0i16;
+                let mut v_align = 0i16;
                 while reader.next()? {
                     if reader.code() == 0 { break; }
                     match reader.code() {
                         5 => att.object.handle = Some(reader.value().as_str().to_string()),
                         1 => att.value = reader.value().as_str().to_string(),
                         2 => att.tag = reader.value().as_str().to_string(),
+                        6 => att.linetype = reader.value().as_str().to_string(),
                         7 => att.style = reader.value().as_str().to_string(),
                         8 => att.layer = reader.value().as_str().to_string(),
-                        10 => att.position.x = reader.value().as_f64(),
-                        20 => att.position.y = reader.value().as_f64(),
-                        30 => att.position.z = reader.value().as_f64(),
-                        40 => att.height = reader.value().as_f64(),
+                        10 => first_pt.x = reader.value().as_f64(),
+                        20 => first_pt.y = reader.value().as_f64(),
+                        30 => first_pt.z = reader.value().as_f64(),
+                        11 => { second_pt.x = reader.value().as_f64(); has_second = true; }
+                        21 => second_pt.y = reader.value().as_f64(),
+                        31 => second_pt.z = reader.value().as_f64(),
+                        40 => att.height = reader.value().as_f64().abs().max(f64::EPSILON),
+                        41 => att.width_factor = reader.value().as_f64(),
+                        48 => att.linetype_scale_value = reader.value().as_f64(),
                         50 => att.rotation = reader.value().as_f64(),
-                        70 => att.flags = AttributeFlags::from_bits_truncate(reader.value().as_i16()),
+                        51 => att.oblique_angle = reader.value().as_f64(),
+                        60 => {
+                            if reader.value().as_i16() != 0 {
+                                att.flags |= AttributeFlags::HIDDEN;
+                            }
+                        }
+                        62 => att.color = AciColor::from_cad_index(reader.value().as_i16()),
+                        420 => att.color = AciColor::from_true_color(reader.value().as_i32()),
+                        70 => att.flags |= AttributeFlags::from_bits_truncate(reader.value().as_i16()),
+                        71 => {
+                            let g = reader.value().as_i16();
+                            att.is_backward = (g & 2) != 0;
+                            att.is_upside_down = (g & 4) != 0;
+                        }
+                        72 => h_align = reader.value().as_i16(),
+                        74 => v_align = reader.value().as_i16(),
+                        210 => att.normal.x = reader.value().as_f64(),
+                        220 => att.normal.y = reader.value().as_f64(),
+                        230 => att.normal.z = reader.value().as_f64(),
+                        370 => {
+                            if let Some(lw) = Lineweight::from_i16(reader.value().as_i16()) {
+                                att.lineweight = lw;
+                            }
+                        }
+                        440 => att.transparency = Transparency::from_alpha_value(reader.value().as_i32()),
                         _ => {}
                     }
                 }
+                att.alignment = TextAlignment::from_dxf_codes(h_align, v_align);
+                let att_ocs = if has_second && att.alignment != TextAlignment::BaselineLeft {
+                    second_pt
+                } else {
+                    first_pt
+                };
+                att.position = MathHelper::transform_3d(
+                    att_ocs,
+                    att.normal,
+                    crate::coordinate_system::CoordinateSystem::Object,
+                    crate::coordinate_system::CoordinateSystem::World,
+                );
                 ins.attributes.push(att);
             }
             if reader.code() == 0
@@ -2938,6 +3235,11 @@ impl DxfReader {
 
     fn read_attdef(reader: &mut dyn ICodeValueReader) -> Result<AttributeDefinition> {
         let mut ad = AttributeDefinition::new("");
+        let mut first_pt = Vector3::ZERO;
+        let mut second_pt = Vector3::ZERO;
+        let mut has_second = false;
+        let mut h_align = 0i16;
+        let mut v_align = 0i16;
         while reader.next()? {
             if reader.code() == 0 { break; }
             match reader.code() {
@@ -2945,17 +3247,59 @@ impl DxfReader {
                 1 => ad.value = reader.value().as_str().to_string(),
                 2 => ad.tag = reader.value().as_str().to_string(),
                 3 => ad.prompt = reader.value().as_str().to_string(),
+                6 => ad.linetype = reader.value().as_str().to_string(),
                 7 => ad.style = reader.value().as_str().to_string(),
                 8 => ad.layer = reader.value().as_str().to_string(),
-                10 => ad.position.x = reader.value().as_f64(),
-                20 => ad.position.y = reader.value().as_f64(),
-                30 => ad.position.z = reader.value().as_f64(),
-                40 => ad.height = reader.value().as_f64(),
+                10 => first_pt.x = reader.value().as_f64(),
+                20 => first_pt.y = reader.value().as_f64(),
+                30 => first_pt.z = reader.value().as_f64(),
+                11 => { second_pt.x = reader.value().as_f64(); has_second = true; }
+                21 => second_pt.y = reader.value().as_f64(),
+                31 => second_pt.z = reader.value().as_f64(),
+                40 => ad.height = reader.value().as_f64().abs().max(f64::EPSILON),
+                41 => ad.width_factor = reader.value().as_f64(),
+                48 => ad.linetype_scale_value = reader.value().as_f64(),
                 50 => ad.rotation = reader.value().as_f64(),
-                70 => ad.flags = AttributeFlags::from_bits_truncate(reader.value().as_i16()),
+                51 => ad.oblique_angle = reader.value().as_f64(),
+                60 => {
+                    if reader.value().as_i16() != 0 {
+                        ad.flags |= AttributeFlags::HIDDEN;
+                    }
+                }
+                62 => ad.color = AciColor::from_cad_index(reader.value().as_i16()),
+                420 => ad.color = AciColor::from_true_color(reader.value().as_i32()),
+                70 => ad.flags |= AttributeFlags::from_bits_truncate(reader.value().as_i16()),
+                71 => {
+                    let g = reader.value().as_i16();
+                    ad.is_backward = (g & 2) != 0;
+                    ad.is_upside_down = (g & 4) != 0;
+                }
+                72 => h_align = reader.value().as_i16(),
+                74 => v_align = reader.value().as_i16(),
+                210 => ad.normal.x = reader.value().as_f64(),
+                220 => ad.normal.y = reader.value().as_f64(),
+                230 => ad.normal.z = reader.value().as_f64(),
+                370 => {
+                    if let Some(lw) = Lineweight::from_i16(reader.value().as_i16()) {
+                        ad.lineweight = lw;
+                    }
+                }
+                440 => ad.transparency = Transparency::from_alpha_value(reader.value().as_i32()),
                 _ => {}
             }
         }
+        ad.alignment = TextAlignment::from_dxf_codes(h_align, v_align);
+        let ad_ocs = if has_second && ad.alignment != TextAlignment::BaselineLeft {
+            second_pt
+        } else {
+            first_pt
+        };
+        ad.position = MathHelper::transform_3d(
+            ad_ocs,
+            ad.normal,
+            crate::coordinate_system::CoordinateSystem::Object,
+            crate::coordinate_system::CoordinateSystem::World,
+        );
         Ok(ad)
     }
 

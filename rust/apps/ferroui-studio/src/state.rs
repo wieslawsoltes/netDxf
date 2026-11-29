@@ -1,4 +1,5 @@
 use crate::viewport_control::CadViewportControl;
+use ferrodock_model::core::IFactory;
 use ferroribbon::controls::Ribbon;
 use ferroui_base::media::immutable::ImmutableSolidColorBrush;
 use ferroui_base::media::{Color, IBrush};
@@ -70,14 +71,13 @@ pub struct StudioAppState {
     pub status_show_coords: Signal<bool>,
     pub lock_ui_mask: Signal<u8>,
     pub agent_dock_open: Signal<bool>,
-    pub agent_dock_expanded: Signal<bool>,
-    pub left_auto_hide: Signal<bool>,
     pub right_auto_hide: Signal<bool>,
     pub linetype_scale: Signal<f64>,
     pub annotation_scale: Signal<f64>,
     pub window: RefCell<Option<Ref<Window>>>,
     pub viewport_control: RefCell<Option<Ref<CadViewportControl>>>,
     pub ribbon_control: RefCell<Option<Ref<Ribbon>>>,
+    pub dock_host: RefCell<Option<Rc<crate::dock_workspace::StudioDockHost>>>,
 }
 
 impl StudioAppState {
@@ -126,14 +126,13 @@ impl StudioAppState {
             status_show_coords: signal(true),
             lock_ui_mask: signal(0u8),
             agent_dock_open: signal(false),
-            agent_dock_expanded: signal(false),
-            left_auto_hide: signal(false),
             right_auto_hide: signal(false),
             linetype_scale: signal(1.0),
             annotation_scale: signal(1.0),
             window: RefCell::new(None),
             viewport_control: RefCell::new(None),
             ribbon_control: RefCell::new(None),
+            dock_host: RefCell::new(None),
         })
     }
 
@@ -142,6 +141,71 @@ impl StudioAppState {
         self.rev.update(|r| *r += 1);
         self.invalidate_viewport();
         self.update_window_title();
+    }
+
+    /// Activates the current controller `active_palette` tab inside `FerroDock`.
+    pub fn sync_dock_active_palette(&self) {
+        let pid = self.controller.borrow().active_palette;
+        if let Some(ref host) = *self.dock_host.borrow() {
+            host.activate_palette(pid);
+        }
+    }
+
+    /// Rebuilds the `FerroDock` workspace to reflect dock side (`Left`/`Right`/`Dual`) and
+    /// independent Shadow Agent open state.
+    pub fn sync_dock_layout(&self) {
+        let (pid, side, pal_open, clean) = {
+            let c = self.controller.borrow();
+            (c.active_palette, c.palette_dock, c.palette_open, c.clean_screen)
+        };
+        let agent_open = self.agent_dock_open.get_untracked() && !clean;
+        if let Some(ref host) = *self.dock_host.borrow() {
+            if !pal_open || clean {
+                host.rebuild_layout(pid, side, agent_open);
+                if !pal_open || clean {
+                    for p in [
+                        netdxf_shadow_studio_ui::PaletteId::Properties,
+                        netdxf_shadow_studio_ui::PaletteId::Layers,
+                        netdxf_shadow_studio_ui::PaletteId::Blocks,
+                        netdxf_shadow_studio_ui::PaletteId::Symbols,
+                        netdxf_shadow_studio_ui::PaletteId::Explorer,
+                        netdxf_shadow_studio_ui::PaletteId::Graph,
+                        netdxf_shadow_studio_ui::PaletteId::References,
+                        netdxf_shadow_studio_ui::PaletteId::Health,
+                        netdxf_shadow_studio_ui::PaletteId::Modules,
+                        netdxf_shadow_studio_ui::PaletteId::Workspaces,
+                        netdxf_shadow_studio_ui::PaletteId::EditPreviews,
+                        netdxf_shadow_studio_ui::PaletteId::Workflows,
+                        netdxf_shadow_studio_ui::PaletteId::Diagnostics,
+                    ] {
+                        host.factory
+                            .hide_dockable_by_id(crate::dock_workspace::palette_tool_id(p).to_string());
+                    }
+                }
+            } else {
+                host.rebuild_layout(pid, side, agent_open);
+            }
+        }
+    }
+
+    /// Toggles the independent Shadow Agent `FerroDock` pane.
+    pub fn toggle_agent_dock(&self) {
+        self.agent_dock_open.update(|v| *v = !*v);
+        self.sync_dock_layout();
+        self.refresh();
+    }
+
+    /// Resets `FerroDock` back to the default CAD workspace layout.
+    pub fn reset_dock_layout(&self) {
+        {
+            let mut c = self.controller.borrow_mut();
+            c.palette_open = true;
+            c.clean_screen = false;
+            c.palette_dock = netdxf_shadow_studio_ui::PaletteDockSide::Right;
+            c.log_info("Reset FerroDock workspace layout to defaults.");
+        }
+        self.sync_dock_layout();
+        self.refresh();
     }
 
     /// Repaints the CAD viewport canvas without rebuilding the chrome/palette tree.
@@ -169,11 +233,19 @@ impl StudioAppState {
     pub fn execute_command(&self, raw: &str) {
         let upper = raw.trim().to_ascii_uppercase();
         if upper == "AGENTS" {
-            self.agent_dock_open.update(|v| *v = !*v);
-            self.refresh();
+            self.toggle_agent_dock();
             return;
         }
+        if upper == "DOCKRESET" || upper == "RESETDOCK" {
+            self.reset_dock_layout();
+            return;
+        }
+        let prev_pal = self.controller.borrow().active_palette;
         self.controller.borrow_mut().execute_command_line(raw);
+        let next_pal = self.controller.borrow().active_palette;
+        if next_pal != prev_pal {
+            self.sync_dock_active_palette();
+        }
         self.refresh();
     }
 
@@ -229,14 +301,6 @@ pub fn brush_bg_card() -> Rc<dyn IBrush> {
     theme::brush_rgb(theme::COLOR_CARD)
 }
 
-pub fn brush_bg_dock_title() -> Rc<dyn IBrush> {
-    theme::brush_rgb(theme::COLOR_DOCK_TITLE)
-}
-
-pub fn brush_bg_dock_tabs() -> Rc<dyn IBrush> {
-    theme::brush_rgb(theme::COLOR_DOCK_TAB_STRIP)
-}
-
 pub fn brush_bg_cmd() -> Rc<dyn IBrush> {
     theme::brush_rgb(theme::COLOR_CMD_BG)
 }
@@ -267,10 +331,6 @@ pub fn brush_border() -> Rc<dyn IBrush> {
 
 pub fn brush_border_subtle() -> Rc<dyn IBrush> {
     theme::brush_rgb(theme::COLOR_BORDER_SUBTLE)
-}
-
-pub fn brush_border_dock() -> Rc<dyn IBrush> {
-    theme::brush_rgb(theme::COLOR_BORDER_DOCK)
 }
 
 pub fn brush_splitter() -> Rc<dyn IBrush> {

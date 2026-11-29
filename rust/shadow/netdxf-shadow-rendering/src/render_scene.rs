@@ -55,6 +55,7 @@ pub struct RenderItem {
     pub image_clip: Option<RenderClip>,
     pub style: Option<String>,
     pub text: Option<String>,
+    pub cad_text: Option<netdxf_shadow_geometry::CadText>,
     pub text_clip: Option<RenderClip>,
     pub text_layout: Option<RichTextLayoutResult>,
     pub source_to_world: Affine3,

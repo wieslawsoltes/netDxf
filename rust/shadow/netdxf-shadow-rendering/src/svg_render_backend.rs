@@ -192,7 +192,35 @@ impl SvgRenderBackend {
                 }
             }
 
-            if let Some(ref text) = item.text {
+            if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
+                let angle_deg = (-ct.x_axis.y).atan2(ct.x_axis.x).to_degrees();
+                for run in &layout.runs {
+                    if run.text.is_empty() {
+                        continue;
+                    }
+                    let world_pt = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
+                    let s = frame.viewport.world_to_screen(world_pt);
+                    let font_size = (run.style.height * ct.y_axis.length() * frame.viewport.zoom)
+                        .clamp(1.0, 256.0);
+                    let r_rgb = run.style.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
+                    let escaped = run
+                        .text
+                        .replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    if angle_deg.abs() > 0.05 {
+                        svg.push_str(&format!(
+                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"sans-serif\" transform=\"rotate({angle_deg:.2},{:.2},{:.2})\">{escaped}</text>\n",
+                            s.x, s.y, s.x, s.y
+                        ));
+                    } else {
+                        svg.push_str(&format!(
+                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"sans-serif\">{escaped}</text>\n",
+                            s.x, s.y
+                        ));
+                    }
+                }
+            } else if let Some(ref text) = item.text {
                 if !text.is_empty() {
                     let origin = if !item.bounds.is_empty() {
                         Vec3::xy(item.bounds.min_x, item.bounds.min_y)
@@ -200,7 +228,7 @@ impl SvgRenderBackend {
                         item.source_to_world.point(Vec3::ZERO)
                     };
                     let s = frame.viewport.world_to_screen(origin);
-                    let font_size = (frame.viewport.zoom * 2.5).clamp(8.0, 48.0);
+                    let font_size = (frame.viewport.zoom * 2.5).clamp(2.0, 48.0);
                     let escaped = text
                         .replace('&', "&amp;")
                         .replace('<', "&lt;")

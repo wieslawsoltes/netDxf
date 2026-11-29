@@ -992,39 +992,29 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
 }
 
 
-/// Independent Shadow Studio Agent Dock (`440px` / `640px` expanded, `#202630` bg, `#272F3B` cards,
-/// `#7BCBFF` accent, `38px` gradient header with `agent_icon("agent")`, status dot, New `+`,
-/// Expand, and Close `×` — matching `agents/workspace.mjs` & `agents/agents.css`).
+/// Independent Shadow Studio Agent Dock body hosted inside a native `FerroDock` `ToolDock`
+/// (`#202630` bg, `#272F3B` cards, `#7BCBFF` accent — matching `agents/workspace.mjs` & `agents/agents.css`).
 pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
     let s = Rc::clone(&state);
     dynamic(move || -> Element {
         let _ = s.rev.get();
-        let expanded = s.agent_dock_expanded.get();
         let s_new = Rc::clone(&s);
-        let s_exp = Rc::clone(&s);
-        let s_close = Rc::clone(&s);
 
-        let header = border()
-            .height(38.0)
+        let toolbar = border()
+            .height(30.0)
             .background(Some(theme::brush_linear_v(0x283241, 0x202630)))
             .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
             .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
             .padding(Thickness::new(10.0, 0.0, 8.0, 0.0))
             .child(
                 grid()
-                    .column_definitions("Auto,*,Auto,Auto,Auto")
+                    .column_definitions("Auto,*,Auto")
                     .child(
                         stack_panel()
                             .orientation(Orientation::Horizontal)
-                            .spacing(7.0)
+                            .spacing(6.0)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .child(agent_icon("agent", 19.0, theme::COLOR_AGENT_ACCENT))
-                            .child(
-                                text_block()
-                                    .text("Shadow Agent")
-                                    .font_size(12.5)
-                                    .foreground(Some(brush_text_bright())),
-                            )
+                            .child(agent_icon("agent", 15.0, theme::COLOR_AGENT_ACCENT))
                             .child(
                                 border()
                                     .width(7.0)
@@ -1032,13 +1022,18 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                                     .background(Some(theme::brush_rgb(theme::COLOR_STATUS_LOCAL)))
                                     .corner_radius(ferroui_base::CornerRadius::uniform(4.0)),
                             )
+                            .child(
+                                text_block()
+                                    .text("Local CAD Workspace · Ready")
+                                    .font_size(10.5)
+                                    .foreground(Some(brush_text_muted())),
+                            )
                             .grid_column(0),
                     )
                     .child(
                         button()
-                            .width(26.0)
-                            .height(26.0)
-                            .padding(Thickness::uniform(4.0))
+                            .height(22.0)
+                            .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
                             .background(Some(brush_bg_agent_panel()))
                             .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
                             .border_thickness(Thickness::uniform(1.0))
@@ -1050,55 +1045,29 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                                 s_new.controller.borrow_mut().clear_agent_references();
                                 s_new.refresh();
                             })
-                            .child(agent_icon("plus", 14.0, theme::COLOR_AGENT_TEXT))
+                            .child(
+                                stack_panel()
+                                    .orientation(Orientation::Horizontal)
+                                    .spacing(4.0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .child(agent_icon("plus", 12.0, theme::COLOR_AGENT_TEXT))
+                                    .child(
+                                        text_block()
+                                            .text("New")
+                                            .font_size(10.5)
+                                            .foreground(Some(brush_text_bright())),
+                                    ),
+                            )
                             .grid_column(2),
-                    )
-                    .child(
-                        button()
-                            .width(26.0)
-                            .height(26.0)
-                            .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
-                            .padding(Thickness::uniform(4.0))
-                            .background(Some(brush_bg_agent_panel()))
-                            .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
-                            .border_thickness(Thickness::uniform(1.0))
-                            .tool_tip_tip(Some(
-                                Rc::new(
-                                    if expanded { "Collapse Width" } else { "Expand Width" }
-                                        .to_string(),
-                                ) as ferroui_base::BoxedValue,
-                            ))
-                            .on_click(move |_| s_exp.agent_dock_expanded.update(|v| *v = !*v))
-                            .child(agent_icon("expand", 14.0, theme::COLOR_AGENT_TEXT))
-                            .grid_column(3),
-                    )
-                    .child(
-                        button()
-                            .width(26.0)
-                            .height(26.0)
-                            .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
-                            .padding(Thickness::uniform(4.0))
-                            .background(Some(brush_bg_agent_panel()))
-                            .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
-                            .border_thickness(Thickness::uniform(1.0))
-                            .tool_tip_tip(Some(
-                                Rc::new("Close Shadow Agent Dock (Ctrl+Shift+A)".to_string())
-                                    as ferroui_base::BoxedValue,
-                            ))
-                            .on_click(move |_| s_close.agent_dock_open.set(false))
-                            .child(agent_icon("close", 14.0, theme::COLOR_AGENT_TEXT))
-                            .grid_column(4),
                     ),
             );
 
         border()
             .background(Some(brush_bg_agent()))
-            .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
-            .border_thickness(Thickness::new(1.0, 0.0, 0.0, 0.0))
             .child(
                 grid()
                     .row_definitions("Auto,*")
-                    .child(header.grid_row(0))
+                    .child(toolbar.grid_row(0))
                     .child(
                         scroll_viewer()
                             .grid_row(1)

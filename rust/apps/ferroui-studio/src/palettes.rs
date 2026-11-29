@@ -5,13 +5,12 @@ use crate::palettes_extra::{
     build_workspaces_tab_enhanced,
 };
 use crate::state::{
-    brush_accent, brush_accent_line, brush_bg_card, brush_bg_dock_tabs, brush_bg_dock_title,
-    brush_bg_panel, brush_border, brush_border_dock, brush_border_subtle, brush_text_accent,
-    brush_text_bright, brush_text_muted, brush_text_primary, StudioAppState, StudioModal,
+    brush_accent, brush_accent_line, brush_bg_card, brush_bg_panel, brush_border,
+    brush_border_subtle, brush_text_accent, brush_text_bright, brush_text_muted,
+    brush_text_primary, StudioAppState, StudioModal,
 };
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::{CornerRadius, Thickness};
-use ferroui_cad_controls::icons::{cad_icon, dock_icon};
 use ferroui_cad_controls::schematic::{
     CadSchematicCanvas, SchematicEdge, SchematicModel, SchematicNode,
 };
@@ -20,25 +19,6 @@ use ferroui_view::prelude::*;
 use netdxf_shadow_studio_ui::{ActiveTool, PaletteId};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-
-fn palette_icon_name(pid: PaletteId) -> &'static str {
-    match pid {
-        PaletteId::Properties => "properties",
-        PaletteId::Layers => "layers",
-        PaletteId::Blocks => "blocks",
-        PaletteId::Symbols => "INSERT",
-        PaletteId::Explorer => "explorer",
-        PaletteId::Graph => "graph",
-        PaletteId::References => "workspaces",
-        PaletteId::Health => "diagnostics",
-        PaletteId::Modules => "BLOCK",
-        PaletteId::Workspaces => "workspaces",
-        PaletteId::EditPreviews => "edit-previews",
-        PaletteId::Workflows => "workflows",
-        PaletteId::Diagnostics => "diagnostics",
-        PaletteId::Agents => "agent",
-    }
-}
 
 fn aci_preview_hex(aci: i16) -> u32 {
     match aci.abs() {
@@ -55,291 +35,33 @@ fn aci_preview_hex(aci: i16) -> u32 {
     }
 }
 
-/// Shadow Studio `28px` Auto-Hide Vertical Edge Rail (`palette-docking.css:54-62`).
-pub fn build_auto_hide_rail(state: Rc<StudioAppState>, is_left: bool) -> Element {
-    let s = Rc::clone(&state);
-    dynamic(move || -> Element {
-        let _ = s.rev.get();
-        let active = if is_left {
-            s.controller.borrow().secondary_palette
-        } else {
-            s.controller.borrow().active_palette
-        };
-        let mut col = stack_panel()
-            .orientation(Orientation::Vertical)
-            .spacing(4.0)
-            .margin(Thickness::new(2.0, 6.0, 2.0, 6.0))
-            .horizontal_alignment(HorizontalAlignment::Center);
-
-        for pid in [
-            PaletteId::Properties,
-            PaletteId::Layers,
-            PaletteId::Blocks,
-            PaletteId::Explorer,
-            PaletteId::Graph,
-            PaletteId::References,
-            PaletteId::Health,
-            PaletteId::Modules,
-        ] {
-            let s_p = Rc::clone(&s);
-            let is_cur = pid == active;
-            col = col.child(
-                button()
-                    .width(24.0)
-                    .height(28.0)
-                    .padding(Thickness::new(3.0, 4.0, 3.0, 4.0))
-                    .background(Some(theme::brush_rgb(if is_cur {
-                        theme::COLOR_RAIL_ACTIVE
-                    } else {
-                        theme::COLOR_RAIL_BTN
-                    })))
-                    .border_brush(Some(theme::brush_rgb(if is_cur {
-                        theme::COLOR_ACCENT
-                    } else {
-                        0x4C5663
-                    })))
-                    .border_thickness(Thickness::new(if is_left { 2.0 } else { 1.0 }, 1.0, if is_left { 1.0 } else { 2.0 }, 1.0))
-                    .tool_tip_tip(Some(
-                        Rc::new(format!("Restore {} Palette", pid.title())) as ferroui_base::BoxedValue,
-                    ))
-                    .on_click(move |_| {
-                        {
-                            let mut ctrl = s_p.controller.borrow_mut();
-                            ctrl.palette_open = true;
-                            if is_left {
-                                ctrl.secondary_palette = pid;
-                            } else {
-                                ctrl.active_palette = pid;
-                            }
-                        }
-                        if is_left {
-                            s_p.left_auto_hide.set(false);
-                        } else {
-                            s_p.right_auto_hide.set(false);
-                        }
-                        s_p.refresh();
-                    })
-                    .child(cad_icon(palette_icon_name(pid), 14.0)),
-            );
-        }
-
-        border()
-            .width(28.0)
-            .background(Some(theme::brush_rgb(theme::COLOR_RAIL_BG)))
-            .border_brush(Some(brush_border_subtle()))
-            .border_thickness(Thickness::new(
-                if is_left { 0.0 } else { 1.0 },
-                0.0,
-                if is_left { 1.0 } else { 0.0 },
-                0.0,
-            ))
-            .child(col)
-            .into()
-    })
-}
-
-/// Builds an authentic Shadow Studio Dockable Palette Window (`#2B3037`, `27px` `#3C434D` titlebar
-/// with move grip, icon, dock/pin/close buttons, scrollable body, and bottom `.pd-tabs` strip
-/// `#20242A` with `2px #62BBF5` active bottom bar).
-pub fn build_palette_sidebar(state: Rc<StudioAppState>, is_secondary: bool) -> Element {
+/// Renders the reactive body of a single CAD palette inside a `FerroDock` `Tool` tab.
+pub fn build_palette_body_for_dock(state: Rc<StudioAppState>, pid: PaletteId) -> Element {
     let s_dyn = Rc::clone(&state);
-    dynamic(move || -> Element {
-        let _ = s_dyn.rev.get();
-        let active = {
-            let ctrl = s_dyn.controller.borrow();
-            if is_secondary {
-                ctrl.secondary_palette
-            } else {
-                ctrl.active_palette
-            }
-        };
-
-        let s_dock = Rc::clone(&s_dyn);
-        let s_pin = Rc::clone(&s_dyn);
-        let s_close = Rc::clone(&s_dyn);
-        let title_icon_btn = |name: &'static str, tip: &'static str, cb: Box<dyn Fn()>| {
-            button()
-                .width(22.0)
-                .height(21.0)
-                .padding(Thickness::new(3.0, 2.0, 3.0, 2.0))
-                .background(Some(theme::brush_argb(0, 0)))
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
-                .tool_tip_tip(Some(Rc::new(tip.to_string()) as ferroui_base::BoxedValue))
-                .on_click(move |_| cb())
-                .child(dock_icon(name, 13.0, theme::COLOR_TEXT_PRIMARY))
-        };
-
-        let header = border()
-            .height(27.0)
-            .background(Some(brush_bg_dock_title()))
-            .border_brush(Some(brush_border()))
-            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-            .padding(Thickness::new(6.0, 0.0, 4.0, 0.0))
-            .child(
-                grid()
-                    .column_definitions("Auto,Auto,*,Auto,Auto,Auto")
-                    .child(
-                        border()
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .margin(Thickness::new(0.0, 0.0, 5.0, 0.0))
-                            .child(dock_icon("move", 13.0, theme::COLOR_TEXT_MUTED))
-                            .grid_column(0),
-                    )
-                    .child(
-                        border()
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .margin(Thickness::new(0.0, 0.0, 6.0, 0.0))
-                            .child(cad_icon(palette_icon_name(active), 14.0))
-                            .grid_column(1),
-                    )
-                    .child(
-                        text_block()
-                            .grid_column(2)
-                            .text(active.title())
-                            .font_size(11.0)
-                            .foreground(Some(brush_text_bright()))
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )
-                    .child(
-                        title_icon_btn(
-                            "dock",
-                            "Switch Dock Side (Right / Left / Dual)",
-                            Box::new(move || {
-                                s_dock.controller.borrow_mut().toggle_palette_dock();
-                                s_dock.refresh();
-                            }),
-                        )
-                        .grid_column(3),
-                    )
-                    .child(
-                        title_icon_btn(
-                            "pin",
-                            "Auto-Hide to Edge Rail",
-                            Box::new(move || {
-                                if is_secondary {
-                                    s_pin.left_auto_hide.set(true);
-                                } else {
-                                    s_pin.right_auto_hide.set(true);
-                                }
-                            }),
-                        )
-                        .grid_column(4),
-                    )
-                    .child(
-                        title_icon_btn(
-                            "close",
-                            "Close Palette Dock",
-                            Box::new(move || {
-                                s_close.controller.borrow_mut().palette_open = false;
-                                s_close.refresh();
-                            }),
-                        )
-                        .grid_column(5),
-                    ),
-            );
-
-        // Authentic bottom `.pd-tabs` strip (`#20242A`, `2px #62BBF5` bottom accent bar)
-        let mut tabs_wrap = wrap_panel();
-        for pid in PaletteId::ALL {
-            if pid == PaletteId::Agents {
-                continue; // Agents has its own dedicated Shadow Agent Dock!
-            }
-            let s_t = Rc::clone(&s_dyn);
-            let is_sel = pid == active;
-            tabs_wrap = tabs_wrap.child(
-                border()
-                    .background(Some(theme::brush_rgb(if is_sel {
-                        theme::COLOR_DOCK_TAB_ACTIVE
-                    } else {
-                        theme::COLOR_DOCK_TAB_STRIP
-                    })))
-                    .border_brush(Some(if is_sel {
-                        theme::brush_rgb(theme::COLOR_DOCK_TAB_ACCENT)
-                    } else {
-                        brush_border()
-                    }))
-                    .border_thickness(Thickness::new(0.0, 0.0, 1.0, if is_sel { 2.0 } else { 0.0 }))
-                    .child(
-                        button()
-                            .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
-                            .background(Some(theme::brush_argb(0, 0)))
-                            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
-                            .tool_tip_tip(Some(
-                                Rc::new(pid.title().to_string()) as ferroui_base::BoxedValue,
-                            ))
-                            .on_click(move |_| {
-                                let mut ctrl = s_t.controller.borrow_mut();
-                                if is_secondary {
-                                    ctrl.secondary_palette = pid;
-                                } else {
-                                    ctrl.active_palette = pid;
-                                }
-                                drop(ctrl);
-                                s_t.refresh();
-                            })
-                            .child(
-                                stack_panel()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(3.0)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .child(cad_icon(palette_icon_name(pid), 11.0))
-                                    .child(
-                                        text_block()
-                                            .text(pid.short_label())
-                                            .font_size(10.0)
-                                            .foreground(Some(if is_sel {
-                                                brush_text_bright()
-                                            } else {
-                                                brush_text_muted()
-                                            })),
-                                    ),
-                            ),
-                    ),
-            );
-        }
-
-        let bottom_tabs = border()
-            .background(Some(brush_bg_dock_tabs()))
-            .border_brush(Some(brush_border()))
-            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-            .padding(Thickness::new(2.0, 2.0, 2.0, 2.0))
-            .child(tabs_wrap);
-
-        let body = match active {
-            PaletteId::Properties => build_properties_tab(Rc::clone(&s_dyn)),
-            PaletteId::Layers => build_layers_tab(Rc::clone(&s_dyn)),
-            PaletteId::Blocks => build_blocks_tab(Rc::clone(&s_dyn)),
-            PaletteId::Symbols => build_symbols_tab(Rc::clone(&s_dyn)),
-            PaletteId::Explorer => build_explorer_tab(Rc::clone(&s_dyn)),
-            PaletteId::Graph => build_graph_tab(Rc::clone(&s_dyn)),
-            PaletteId::References => build_references_tab(Rc::clone(&s_dyn)),
-            PaletteId::Health => build_health_tab(Rc::clone(&s_dyn)),
-            PaletteId::Modules => build_modules_tab_enhanced(Rc::clone(&s_dyn)),
-            PaletteId::Workspaces => build_workspaces_tab_enhanced(Rc::clone(&s_dyn)),
-            PaletteId::EditPreviews => build_edit_previews_tab(Rc::clone(&s_dyn)),
-            PaletteId::Workflows => build_workflows_tab(Rc::clone(&s_dyn)),
-            PaletteId::Diagnostics => build_diagnostics_tab(Rc::clone(&s_dyn)),
-            PaletteId::Agents => build_agents_tab_enhanced(Rc::clone(&s_dyn)),
-        };
-
-        border()
-            .background(Some(brush_bg_panel()))
-            .border_brush(Some(brush_border_dock()))
-            .border_thickness(Thickness::uniform(1.0))
-            .child(
-                grid()
-                    .row_definitions("Auto,*,Auto")
-                    .child(header.grid_row(0))
-                    .child(
-                        scroll_viewer()
-                            .grid_row(1)
-                            .padding(Thickness::uniform(8.0))
-                            .child(body),
-                    )
-                    .child(bottom_tabs.grid_row(2)),
-            )
-            .into()
-    })
+    border()
+        .background(Some(brush_bg_panel()))
+        .child(
+            scroll_viewer().padding(Thickness::uniform(8.0)).child(dynamic(move || -> Element {
+                let _ = s_dyn.rev.get();
+                match pid {
+                    PaletteId::Properties => build_properties_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Layers => build_layers_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Blocks => build_blocks_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Symbols => build_symbols_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Explorer => build_explorer_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Graph => build_graph_tab(Rc::clone(&s_dyn)),
+                    PaletteId::References => build_references_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Health => build_health_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Modules => build_modules_tab_enhanced(Rc::clone(&s_dyn)),
+                    PaletteId::Workspaces => build_workspaces_tab_enhanced(Rc::clone(&s_dyn)),
+                    PaletteId::EditPreviews => build_edit_previews_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Workflows => build_workflows_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Diagnostics => build_diagnostics_tab(Rc::clone(&s_dyn)),
+                    PaletteId::Agents => build_agents_tab_enhanced(Rc::clone(&s_dyn)),
+                }
+            })),
+        )
+        .into()
 }
 
 fn build_properties_tab(state: Rc<StudioAppState>) -> Element {

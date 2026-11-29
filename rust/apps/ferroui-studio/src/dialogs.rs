@@ -582,15 +582,15 @@ fn build_las_dialog(state: Rc<StudioAppState>) -> Element {
 fn build_workspace_transfer_dialog(state: Rc<StudioAppState>) -> Element {
     let s_exp = Rc::clone(&state);
     let s_imp = Rc::clone(&state);
+    let s_dexp = Rc::clone(&state);
+    let s_dimp = Rc::clone(&state);
     stack_panel()
         .spacing(8.0)
-        .child(muted_header("UI Workspace Profiles JSON"))
+        .child(muted_header("UI Workspace Profiles / FerroDock Layout JSON"))
         .child(text_box().height(220.0).text(state.transfer_json_input.two_way()))
         .child(
-            stack_panel()
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .child(chrome_btn("Refresh Export", move || {
+            wrap_panel()
+                .child(chrome_btn("Export Profiles", move || {
                     let json = s_exp.controller.borrow().export_ui_workspaces_json();
                     s_exp.transfer_json_input.set(json);
                 }))
@@ -604,6 +604,30 @@ fn build_workspace_transfer_dialog(state: Rc<StudioAppState>) -> Element {
                         s_imp.modal.set(StudioModal::None);
                     }
                     s_imp.refresh();
+                }))
+                .child(chrome_btn("Export Dock JSON", move || {
+                    let json = s_dexp
+                        .dock_host
+                        .borrow()
+                        .as_ref()
+                        .and_then(|h| h.export_layout_json())
+                        .unwrap_or_default();
+                    s_dexp.transfer_json_input.set(json);
+                }))
+                .child(chrome_btn("Load Dock JSON", move || {
+                    let raw = s_dimp.transfer_json_input.get();
+                    let ok = s_dimp
+                        .dock_host
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|h| h.load_layout_json(&raw));
+                    if ok {
+                        s_dimp.controller.borrow_mut().log_info("FerroDock layout restored from JSON");
+                        s_dimp.modal.set(StudioModal::None);
+                    } else {
+                        s_dimp.controller.borrow_mut().log_error("Invalid FerroDock layout JSON");
+                    }
+                    s_dimp.refresh();
                 })),
         )
         .into()

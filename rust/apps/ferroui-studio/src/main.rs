@@ -20,6 +20,7 @@ mod cad_icons;
 mod chrome;
 mod command_bar;
 mod dialogs;
+mod dock_workspace;
 mod palettes;
 mod palettes_extra;
 mod ribbon;
@@ -29,11 +30,13 @@ mod viewport_control;
 use crate::chrome::{build_classic_menubar, build_document_tabs};
 use crate::command_bar::{build_command_bar, build_layout_bar, build_status_bar};
 use crate::dialogs::build_modal_overlay;
-use crate::palettes::{build_auto_hide_rail, build_palette_sidebar};
-use crate::palettes_extra::build_independent_agent_dock;
+use crate::dock_workspace::{
+    install_dock_theme, register_dock_templates, StudioDockHost,
+};
 use crate::ribbon::{build_native_ribbon_chrome, install_ribbon_theme, ribbon_font_options};
 use crate::state::{brush_bg_root, brush_splitter, StudioAppState, StudioModal};
 use crate::viewport_control::{build_viewport_overlay_host, CadViewportControl};
+use ferrodock_settings::AppBuilderExtensions as DockAppBuilderExtensions;
 use ferroui_base::input::{InputElement, Key, KeyModifiers};
 use ferroui_base::media::imaging::{
     BitmapEncoderOptions, PngBitmapEncoderOptions, RenderTargetBitmap,
@@ -44,7 +47,7 @@ use ferroui_base::{PixelSize, Ref, Vector, Visual};
 use ferroui_controls::{AppBuilder, Application, GridResizeDirection, Window};
 use ferroui_desktop::AppBuilderDesktopExtensions;
 use ferroui_view::prelude::*;
-use netdxf_shadow_studio_ui::{PaletteDockSide, PaletteId};
+use netdxf_shadow_studio_ui::PaletteId;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -66,7 +69,7 @@ fn build_center_area(state: Rc<StudioAppState>, vp_ctrl: Ref<CadViewportControl>
         .into()
 }
 
-fn build_studio_shell(state: Rc<StudioAppState>) -> Element {
+fn build_studio_shell(state: Rc<StudioAppState>, app: &Ref<Application>) -> Element {
     let vp_ctrl: Ref<CadViewportControl> = CadViewportControl::with_state(Rc::clone(&state));
     *state.viewport_control.borrow_mut() = Some(vp_ctrl.clone());
 
@@ -75,137 +78,32 @@ fn build_studio_shell(state: Rc<StudioAppState>) -> Element {
     let menubar = build_classic_menubar(Rc::clone(&state));
     let doc_tabs = build_document_tabs(Rc::clone(&state));
 
-    // Center drawing area mounted ONCE in a fixed Grid column so rev/dock changes NEVER re-parent it
-    let center_area = build_center_area(Rc::clone(&state), vp_ctrl);
+    // Pre-mount center CAD drawing area ONCE via mount_root() + ControlRecycling so FerroDock
+    // dragging/splitting/floating preserves live CadViewportControl state without reparenting panics.
+    let (center_ctrl, center_owner) = build_center_area(Rc::clone(&state), vp_ctrl).mount_root();
+    register_dock_templates(app, Rc::clone(&state), center_ctrl);
 
-    // Reactive layout state memos so normal drawing/selection updates never rebuild outer dock slots
-    let s_l = Rc::clone(&state);
-    let left_mode = memo(move |_| {
-        let _ = s_l.rev.get();
-        let left_hidden = s_l.left_auto_hide.get();
-        let ctrl = s_l.controller.borrow();
-        let open = ctrl.palette_open && !ctrl.clean_screen;
-        let has_left = matches!(ctrl.palette_dock, PaletteDockSide::Left | PaletteDockSide::Dual);
-        if !open || !has_left {
-            (0u8, false, 320i32)
-        } else if left_hidden {
-            (1u8, false, 28i32)
-        } else {
-            (
-                2u8,
-                ctrl.palette_dock == PaletteDockSide::Dual,
-                ctrl.palette_width.clamp(260.0, 520.0).round() as i32,
-            )
-        }
+    let initial_palette = state.controller.borrow().active_palette;
+    let initial_agent = state.agent_dock_open.get_untracked();
+    let dock_host = StudioDockHost::new(
+        Rc::clone(&state),
+        center_owner,
+        initial_palette,
+        initial_agent,
+    );
+    let dock_ctrl = dock_host.dock_control.clone();
+    *state.dock_host.borrow_mut() = Some(dock_host);
+
+    let workspace = border().with(move |b| {
+        b.set_child(Some(dock_ctrl.clone().upcast()));
     });
-
-    let s_r = Rc::clone(&state);
-    let right_mode = memo(move |_| {
-        let _ = s_r.rev.get();
-        let right_hidden = s_r.right_auto_hide.get();
-        let ctrl = s_r.controller.borrow();
-        let open = ctrl.palette_open && !ctrl.clean_screen;
-        let has_right = matches!(ctrl.palette_dock, PaletteDockSide::Right | PaletteDockSide::Dual);
-        if !open || !has_right {
-            (0u8, 320i32)
-        } else if right_hidden {
-            (1u8, 28i32)
-        } else {
-            (2u8, ctrl.palette_width.clamp(260.0, 520.0).round() as i32)
-        }
-    });
-
-    let s_a = Rc::clone(&state);
-    let agent_mode = memo(move |_| {
-        if !s_a.agent_dock_open.get() {
-            0i32
-        } else if s_a.agent_dock_expanded.get() {
-            620i32
-        } else {
-            420i32
-        }
-    });
-
-    let s_left_slot = Rc::clone(&state);
-    let left_slot = dynamic(move || -> Element {
-        let (mode, is_dual, w) = left_mode.get();
-        match mode {
-            1 => border()
-                .width(28.0)
-                .child(build_auto_hide_rail(Rc::clone(&s_left_slot), true))
-                .into(),
-            2 => border()
-                .width(w as f64)
-                .child(build_palette_sidebar(Rc::clone(&s_left_slot), is_dual))
-                .into(),
-            _ => border().width(0.0).is_visible(false).into(),
-        }
-    });
-
-    let left_splitter = grid_splitter()
-        .width(5.0)
-        .resize_direction(GridResizeDirection::Columns)
-        .background(Some(brush_splitter()))
-        .is_visible(move || left_mode.get().0 == 2);
-
-    let right_splitter = grid_splitter()
-        .width(5.0)
-        .resize_direction(GridResizeDirection::Columns)
-        .background(Some(brush_splitter()))
-        .is_visible(move || right_mode.get().0 == 2);
-
-    let s_right_slot = Rc::clone(&state);
-    let right_slot = dynamic(move || -> Element {
-        let (mode, w) = right_mode.get();
-        match mode {
-            1 => border()
-                .width(28.0)
-                .child(build_auto_hide_rail(Rc::clone(&s_right_slot), false))
-                .into(),
-            2 => border()
-                .width(w as f64)
-                .child(build_palette_sidebar(Rc::clone(&s_right_slot), false))
-                .into(),
-            _ => border().width(0.0).is_visible(false).into(),
-        }
-    });
-
-    let agent_splitter = grid_splitter()
-        .width(5.0)
-        .resize_direction(GridResizeDirection::Columns)
-        .background(Some(brush_splitter()))
-        .is_visible(move || agent_mode.get() > 0);
-
-    let s_agent_slot = Rc::clone(&state);
-    let agent_slot = dynamic(move || -> Element {
-        let w = agent_mode.get();
-        if w > 0 {
-            border()
-                .width(w as f64)
-                .child(build_independent_agent_dock(Rc::clone(&s_agent_slot)))
-                .into()
-        } else {
-            border().width(0.0).is_visible(false).into()
-        }
-    });
-
-    // Fixed 7-column workspace: Left Dock | Left Splitter | Center (*) | Right Splitter | Right Dock | Agent Splitter | Agent Dock
-    let workspace = grid()
-        .column_definitions("Auto,Auto,*,Auto,Auto,Auto,Auto")
-        .child(border().grid_column(0).child(left_slot))
-        .child(border().grid_column(1).child(left_splitter))
-        .child(border().grid_column(2).child(center_area))
-        .child(border().grid_column(3).child(right_splitter))
-        .child(border().grid_column(4).child(right_slot))
-        .child(border().grid_column(5).child(agent_splitter))
-        .child(border().grid_column(6).child(agent_slot));
 
     let status_bar = build_status_bar(Rc::clone(&state));
     let modal_overlay = build_modal_overlay(Rc::clone(&state));
 
     // Authentic Shadow Studio vertical shell:
     // Row 0: RibbonTitleBar | Row 1: Classic MenuBar (MENUBAR=1) | Row 2: FerroRibbon |
-    // Row 3: Document Bar | Row 4: Workspace (*) | Row 5: RibbonStatusBar
+    // Row 3: Document Bar | Row 4: Native FerroDock Workspace (*) | Row 5: RibbonStatusBar
     let main_layout = border()
         .background(Some(brush_bg_root()))
         .child(
@@ -450,11 +348,16 @@ fn main() {
     AppBuilder::configure::<Application>()
         .with(Rc::new(ribbon_font_options()))
         .use_platform_detect()
+        .show_dockable_preview_on_drag(true)
+        .set_drag_preview_opacity(0.6)
+        .close_floating_windows_on_main_window_close(true)
+        .use_managed_windows(true)
         .start(
             move |app, _| {
                 app.styles()
                     .add(ferroui_themes_winui::WinUITheme::new().as_style());
                 install_ribbon_theme(app);
+                install_dock_theme(app);
 
                 let state_holder: Rc<std::cell::RefCell<Option<Rc<StudioAppState>>>> =
                     Rc::new(std::cell::RefCell::new(None));
@@ -462,6 +365,7 @@ fn main() {
                 let sample_c = sample.clone();
                 let open_c = open_file.clone();
                 let pal_c = initial_palette.clone();
+                let app_for_view = app.clone();
 
                 let window = ferroui_view::mount_window(move || {
                     let state = StudioAppState::new(&sample_c, open_c.as_deref());
@@ -487,11 +391,11 @@ fn main() {
                     }
                     *holder_for_view.borrow_mut() = Some(Rc::clone(&state));
                     window()
-                        .title("netDxf Shadow Studio — FerroUI + FerroRibbon")
+                        .title("netDxf Shadow Studio — FerroUI + FerroRibbon + FerroDock")
                         .width(1480.0)
                         .height(920.0)
                         .requested_theme_variant(Some(ThemeVariant::dark()))
-                        .child(build_studio_shell(state))
+                        .child(build_studio_shell(state, &app_for_view))
                         .into()
                 });
 

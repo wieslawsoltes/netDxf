@@ -446,7 +446,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                         as BoxedValue,
                 ))
                 .on_click(move |_| {
-                    s_ag.agent_dock_open.update(|v| *v = !*v);
+                    s_ag.toggle_agent_dock();
                 })
                 .child(
                     stack_panel()
@@ -504,6 +504,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                 "Cycle Palette Dock Side (Right / Left / Dual)",
                 move || {
                     s_dock.controller.borrow_mut().toggle_palette_dock();
+                    s_dock.sync_dock_layout();
                     s_dock.refresh();
                 },
             ))
@@ -515,6 +516,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                     let mut c = s_pal.controller.borrow_mut();
                     c.palette_open = !c.palette_open;
                     drop(c);
+                    s_pal.sync_dock_layout();
                     s_pal.refresh();
                 },
             ))
@@ -524,6 +526,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                 "Clean Screen (Ctrl+0)",
                 move || {
                     s_clean.controller.borrow_mut().toggle_clean_screen();
+                    s_clean.sync_dock_layout();
                     s_clean.refresh();
                 },
             ));

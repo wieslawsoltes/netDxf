@@ -273,6 +273,18 @@ impl RichText {
                                         }
                                     }
                                 }
+                                'W' => {
+                                    if let Ok(w) = arg.parse::<f64>() {
+                                        if w > 0.0 {
+                                            cur_style.width_factor = w;
+                                        }
+                                    }
+                                }
+                                'Q' => {
+                                    if let Ok(q) = arg.parse::<f64>() {
+                                        cur_style.oblique_degrees = q;
+                                    }
+                                }
                                 _ => {}
                             }
                             i = if end < chars.len() { end + 1 } else { end };
@@ -298,6 +310,49 @@ impl RichText {
                             buf.push('±');
                             i += 3;
                         }
+                        '%' => {
+                            buf.push('%');
+                            i += 3;
+                        }
+                        'u' | 'U' => {
+                            flush(&mut buf, &cur_style, &mut inlines);
+                            cur_style.decoration = if cur_style.decoration == TextDecoration::Underline {
+                                TextDecoration::None
+                            } else {
+                                TextDecoration::Underline
+                            };
+                            i += 3;
+                        }
+                        'o' | 'O' => {
+                            flush(&mut buf, &cur_style, &mut inlines);
+                            cur_style.decoration = if cur_style.decoration == TextDecoration::Overline {
+                                TextDecoration::None
+                            } else {
+                                TextDecoration::Overline
+                            };
+                            i += 3;
+                        }
+                        'k' | 'K' => {
+                            flush(&mut buf, &cur_style, &mut inlines);
+                            cur_style.decoration = if cur_style.decoration == TextDecoration::StrikeThrough {
+                                TextDecoration::None
+                            } else {
+                                TextDecoration::StrikeThrough
+                            };
+                            i += 3;
+                        }
+                        d if d.is_ascii_digit() && i + 4 < chars.len() && chars[i + 3].is_ascii_digit() && chars[i + 4].is_ascii_digit() => {
+                            let digits: String = chars[i + 2..i + 5].iter().collect();
+                            if let Ok(code) = digits.parse::<u32>() {
+                                if let Some(ch) = char::from_u32(code) {
+                                    buf.push(ch);
+                                    i += 5;
+                                    continue;
+                                }
+                            }
+                            buf.push('%');
+                            i += 1;
+                        }
                         _ => {
                             buf.push('%');
                             i += 1;
@@ -317,6 +372,38 @@ impl RichText {
             paragraph_style: RichTextParagraphStyle::default(),
             diagnostics,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_underline_overline_strikethrough_percent_and_mtext_width_codes() {
+        let doc = RichText::parse(
+            r"%%uFLOOR PLAN%%u %%oTOP%%o %%kOLD%%k %%% %%065 \W0.8;\Q15;NOTE",
+            RichTextStyle::default(),
+            &RichTextParseOptions::default(),
+        );
+        let plain: String = doc.inlines.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(plain, "FLOOR PLAN TOP OLD % A NOTE");
+        assert!(doc
+            .inlines
+            .iter()
+            .any(|r| r.text == "FLOOR PLAN" && r.style.decoration == TextDecoration::Underline));
+        assert!(doc
+            .inlines
+            .iter()
+            .any(|r| r.text == "TOP" && r.style.decoration == TextDecoration::Overline));
+        assert!(doc
+            .inlines
+            .iter()
+            .any(|r| r.text == "OLD" && r.style.decoration == TextDecoration::StrikeThrough));
+        assert!(doc
+            .inlines
+            .iter()
+            .any(|r| r.text == "NOTE" && (r.style.width_factor - 0.8).abs() < 1e-6));
     }
 }
 

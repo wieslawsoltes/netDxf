@@ -53,17 +53,35 @@ impl RenderGeometryCompiler {
                 let doc = crate::RichText::parse(
                     &text.content,
                     crate::RichTextStyle {
+                        font: if text.font.is_empty() {
+                            "Arial".into()
+                        } else {
+                            text.font.clone()
+                        },
+                        font_family: if text.font_family.is_empty() {
+                            "Arial".into()
+                        } else {
+                            text.font_family.clone()
+                        },
                         height: text.height,
+                        width_factor: text.width_factor.max(1e-3),
+                        oblique_degrees: text.oblique_angle,
                         ..Default::default()
                     },
                     &crate::RichTextParseOptions::default(),
                 );
-                let layout = text_engine.layout(&doc, text.line_spacing.factor);
+                let layout = crate::RichTextLayout::layout_aligned(
+                    &doc,
+                    text_engine,
+                    text.line_spacing.factor,
+                    text.width,
+                    &text.alignment,
+                );
                 if !layout.bounds.is_empty() {
                     let b = layout.bounds;
                     for x in [b.min_x, b.max_x] {
                         for y in [b.min_y, b.max_y] {
-                            let pt = text.origin + text.x_axis * x - text.y_axis * y;
+                            let pt = text.origin + text.x_axis * x + text.y_axis * y;
                             bounds = bounds.include(pt);
                         }
                     }

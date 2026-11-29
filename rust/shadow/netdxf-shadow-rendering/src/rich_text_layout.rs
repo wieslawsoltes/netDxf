@@ -103,45 +103,203 @@ impl RichTextLayout {
         engine: &dyn ITextLayoutEngine,
         line_spacing: f64,
     ) -> RichTextLayoutResult {
+        Self::layout_aligned(doc, engine, line_spacing, 0.0, "TopLeft")
+    }
+
+    /// Full CAD-accurate layout with word wrapping (`wrap_width > 0`), horizontal alignment
+    /// (`Left` / `Center` / `Right`), and AutoCAD vertical anchor alignment
+    /// (`Top*` / `Middle*` / `Bottom*` / `Baseline*`).
+    ///
+    /// Coordinates are in local text space where `+X` is along `text.x_axis` and `+Y` is upward
+    /// along `text.y_axis`; each `PositionedTextRun`'s `(x, y)` is the run's **baseline left**
+    /// point!
+    pub fn layout_aligned(
+        doc: &RichTextDocument,
+        engine: &dyn ITextLayoutEngine,
+        line_spacing: f64,
+        wrap_width: f64,
+        alignment: &str,
+    ) -> RichTextLayoutResult {
         let mut lines: Vec<RichTextLine> = vec![RichTextLine::default()];
         let mut cur_x = 0.0;
-        let mut cur_y = 0.0;
+        let max_w = if wrap_width > 1e-6 { wrap_width } else { f64::INFINITY };
+        let spacing_mult = (line_spacing.max(0.25)) * 1.35;
+
+        let push_run = |text: &str,
+                        style: &RichTextStyle,
+                        lines: &mut Vec<RichTextLine>,
+                        cur_x: &mut f64| {
+            let metrics = engine.measure_run(text, style);
+            if *cur_x > 1e-6 && (*cur_x + metrics.width) > max_w {
+                lines.push(RichTextLine::default());
+                *cur_x = 0.0;
+            }
+            let line = lines.last_mut().unwrap();
+            let trimmed_start = if *cur_x <= 1e-6 {
+                text.trim_start_matches(' ')
+            } else {
+                text
+            };
+            if trimmed_start.is_empty() {
+                return;
+            }
+            let m = if trimmed_start.len() == text.len() {
+                metrics
+            } else {
+                engine.measure_run(trimmed_start, style)
+            };
+            line.runs.push(PositionedTextRun {
+                text: trimmed_start.to_string(),
+                origin: Vec3::xy(*cur_x, 0.0),
+                x: *cur_x,
+                y: 0.0,
+                advance: m.width,
+                style: style.clone(),
+                metrics: m,
+            });
+            *cur_x += m.width;
+            line.width = *cur_x;
+            line.height = line.height.max(style.height.max(m.ascent + m.descent));
+        };
 
         for inline in &doc.inlines {
             for (seg_idx, segment) in inline.text.split('\n').enumerate() {
                 if seg_idx > 0 {
-                    let prev_h = lines.last().map_or(inline.style.height, |l| l.height.max(inline.style.height));
-                    cur_y -= prev_h * line_spacing.max(0.5);
+                    if let Some(last) = lines.last_mut() {
+                        if last.height <= 0.0 {
+                            last.height = inline.style.height;
+                        }
+                        last.is_paragraph_end = true;
+                    }
                     cur_x = 0.0;
                     lines.push(RichTextLine::default());
                 }
                 if segment.is_empty() {
                     continue;
                 }
-                let metrics = engine.measure_run(segment, &inline.style);
-                let line = lines.last_mut().unwrap();
-                line.runs.push(PositionedTextRun {
-                    text: segment.to_string(),
-                    origin: Vec3::xy(cur_x, cur_y),
-                    x: cur_x,
-                    y: cur_y,
-                    advance: metrics.width,
-                    style: inline.style.clone(),
-                    metrics,
-                });
-                cur_x += metrics.width;
-                line.width = cur_x;
-                line.height = line.height.max(metrics.ascent + metrics.descent);
+                if max_w.is_finite() {
+                    // Word-wrap segment preserving spaces
+                    let mut word_buf = String::new();
+                    for ch in segment.chars() {
+                        word_buf.push(ch);
+                        if ch == ' ' {
+                            push_run(&word_buf, &inline.style, &mut lines, &mut cur_x);
+                            word_buf.clear();
+                        }
+                    }
+                    if !word_buf.is_empty() {
+                        push_run(&word_buf, &inline.style, &mut lines, &mut cur_x);
+                    }
+                } else {
+                    push_run(segment, &inline.style, &mut lines, &mut cur_x);
+                }
             }
         }
 
-        let total_width = lines.iter().map(|l| l.width).fold(0.0_f64, f64::max);
-        let total_height: f64 = lines.iter().map(|l| l.height).sum();
+        // Compute vertical baseline positions starting from top = 0 going downward (-Y)
+        let default_h = doc
+            .inlines
+            .first()
+            .map_or(2.5, |i| i.style.height.max(1e-6));
+        let mut cursor_top = 0.0;
+        let mut total_width = 0.0_f64;
+        for (idx, line) in lines.iter_mut().enumerate() {
+            let lh = if line.height > 1e-9 {
+                line.height
+            } else {
+                default_h
+            };
+            line.height = lh;
+            line.line = idx;
+            // Ascent is ~0.8 * lh; baseline sits at cursor_top - lh
+            line.baseline = cursor_top - lh;
+            cursor_top -= lh * spacing_mult;
+            total_width = total_width.max(line.width);
+        }
+        let total_height = lines
+            .last()
+            .map_or(default_h, |l| (-l.baseline).max(default_h));
+
+        // Horizontal alignment & vertical anchor offset from AutoCAD alignment/attachment name
+        let align_lower = alignment.to_ascii_lowercase();
+        let h_factor = if align_lower.contains("center") || align_lower == "middle" {
+            0.5
+        } else if align_lower.contains("right") {
+            1.0
+        } else {
+            0.0
+        };
+        let y_shift = if align_lower.contains("top") {
+            0.0
+        } else if align_lower.contains("middle") {
+            total_height * 0.5
+        } else if align_lower.contains("bottom") || align_lower.contains("baseline") {
+            total_height
+        } else {
+            // Default single-line DXF Text is BaselineLeft -> baseline at y = 0
+            total_height
+        };
+
+        let ref_width = if max_w.is_finite() {
+            max_w.max(total_width)
+        } else {
+            total_width
+        };
+
+        let mut min_x = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+
+        for line in &mut lines {
+            let line_x_shift = -line.width * h_factor;
+            // For centered/right multi-line MText with RectangleWidth, anchor relative to ref_width
+            let effective_x_shift = if max_w.is_finite() && h_factor > 0.0 {
+                (ref_width - line.width) * h_factor - ref_width * h_factor
+            } else {
+                line_x_shift
+            };
+            line.left = effective_x_shift;
+            line.right = effective_x_shift + line.width;
+            line.baseline += y_shift;
+            for run in &mut line.runs {
+                run.x += effective_x_shift;
+                run.y = line.baseline;
+                run.origin = Vec3::xy(run.x, run.y);
+                min_x = min_x.min(run.x);
+                max_x = max_x.max(run.x + run.advance);
+                min_y = min_y.min(run.y);
+                max_y = max_y.max(run.y + run.style.height);
+                let rule_y = match run.style.decoration {
+                    TextDecoration::Underline => Some(run.y - run.style.height * 0.12),
+                    TextDecoration::Overline => Some(run.y + run.style.height * 1.08),
+                    TextDecoration::StrikeThrough => Some(run.y + run.style.height * 0.42),
+                    TextDecoration::None => None,
+                };
+                if let Some(ry) = rule_y {
+                    line.rules.push(TextRule {
+                        start: Vec3::xy(run.x, ry),
+                        end: Vec3::xy(run.x + run.advance, ry),
+                        x1: run.x,
+                        y1: ry,
+                        x2: run.x + run.advance,
+                        y2: ry,
+                        color: run.style.argb,
+                        thickness: (run.style.height * 0.06).max(0.05),
+                    });
+                }
+            }
+        }
+
         let all_runs: Vec<PositionedTextRun> =
             lines.iter().flat_map(|l| l.runs.iter().cloned()).collect();
         let all_rules: Vec<TextRule> =
             lines.iter().flat_map(|l| l.rules.iter().copied()).collect();
-        let bounds = Bounds2::new(0.0, -total_height, total_width, 0.0);
+        let bounds = if min_x.is_finite() {
+            Bounds2::new(min_x, min_y, max_x, max_y)
+        } else {
+            Bounds2::EMPTY
+        };
         RichTextLayoutResult {
             lines,
             runs: all_runs,
