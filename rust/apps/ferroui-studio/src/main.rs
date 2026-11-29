@@ -75,116 +75,130 @@ fn build_studio_shell(state: Rc<StudioAppState>) -> Element {
     let menubar = build_classic_menubar(Rc::clone(&state));
     let doc_tabs = build_document_tabs(Rc::clone(&state));
 
-    // Mount center drawing area once so switching docks/agent never recreates the viewport canvas
-    let center_mounted = build_center_area(Rc::clone(&state), vp_ctrl).mount();
+    // Center drawing area mounted ONCE in a fixed Grid column so rev/dock changes NEVER re-parent it
+    let center_area = build_center_area(Rc::clone(&state), vp_ctrl);
 
-    // Workspace horizontal row with draggable vertical GridSplitters, Auto-Hide Rails & Agent Dock
-    let s_ws = Rc::clone(&state);
-    let workspace = dynamic(move || -> Element {
-        let _ = s_ws.rev.get();
-        let left_hidden = s_ws.left_auto_hide.get();
-        let right_hidden = s_ws.right_auto_hide.get();
-        let agent_open = s_ws.agent_dock_open.get();
-        let agent_exp = s_ws.agent_dock_expanded.get();
-        let (pal_open, dock_side, pal_w) = {
-            let ctrl = s_ws.controller.borrow();
+    // Reactive layout state memos so normal drawing/selection updates never rebuild outer dock slots
+    let s_l = Rc::clone(&state);
+    let left_mode = memo(move |_| {
+        let _ = s_l.rev.get();
+        let left_hidden = s_l.left_auto_hide.get();
+        let ctrl = s_l.controller.borrow();
+        let open = ctrl.palette_open && !ctrl.clean_screen;
+        let has_left = matches!(ctrl.palette_dock, PaletteDockSide::Left | PaletteDockSide::Dual);
+        if !open || !has_left {
+            (0u8, false, 320i32)
+        } else if left_hidden {
+            (1u8, false, 28i32)
+        } else {
             (
-                ctrl.palette_open && !ctrl.clean_screen,
-                ctrl.palette_dock,
-                ctrl.palette_width.clamp(260.0, 520.0),
+                2u8,
+                ctrl.palette_dock == PaletteDockSide::Dual,
+                ctrl.palette_width.clamp(260.0, 520.0).round() as i32,
             )
-        };
-
-        let show_left_panel = pal_open
-            && !left_hidden
-            && matches!(dock_side, PaletteDockSide::Left | PaletteDockSide::Dual);
-        let show_left_rail = pal_open
-            && left_hidden
-            && matches!(dock_side, PaletteDockSide::Left | PaletteDockSide::Dual);
-        let show_right_panel = pal_open
-            && !right_hidden
-            && matches!(dock_side, PaletteDockSide::Right | PaletteDockSide::Dual);
-        let show_right_rail = pal_open
-            && right_hidden
-            && matches!(dock_side, PaletteDockSide::Right | PaletteDockSide::Dual);
-
-        let agent_w = if agent_exp { 620.0 } else { 420.0 };
-
-        let mut col_defs = Vec::new();
-        let mut children: Vec<(usize, Element)> = Vec::new();
-        let mut col_idx = 0usize;
-
-        if show_left_rail {
-            col_defs.push("28".to_string());
-            children.push((col_idx, build_auto_hide_rail(Rc::clone(&s_ws), true)));
-            col_idx += 1;
         }
-        if show_left_panel {
-            col_defs.push(format!("{pal_w:.0}"));
-            children.push((
-                col_idx,
-                build_palette_sidebar(Rc::clone(&s_ws), dock_side == PaletteDockSide::Dual),
-            ));
-            col_idx += 1;
-            col_defs.push("5".to_string());
-            children.push((
-                col_idx,
-                grid_splitter()
-                    .width(5.0)
-                    .resize_direction(GridResizeDirection::Columns)
-                    .background(Some(brush_splitter()))
-                    .into(),
-            ));
-            col_idx += 1;
-        }
-
-        // Center drawing area (*)
-        col_defs.push("*".to_string());
-        children.push((col_idx, center_mounted.clone().into_element()));
-        col_idx += 1;
-
-        if show_right_panel {
-            col_defs.push("5".to_string());
-            children.push((
-                col_idx,
-                grid_splitter()
-                    .width(5.0)
-                    .resize_direction(GridResizeDirection::Columns)
-                    .background(Some(brush_splitter()))
-                    .into(),
-            ));
-            col_idx += 1;
-            col_defs.push(format!("{pal_w:.0}"));
-            children.push((col_idx, build_palette_sidebar(Rc::clone(&s_ws), false)));
-            col_idx += 1;
-        }
-        if show_right_rail {
-            col_defs.push("28".to_string());
-            children.push((col_idx, build_auto_hide_rail(Rc::clone(&s_ws), false)));
-            col_idx += 1;
-        }
-
-        if agent_open {
-            col_defs.push("5".to_string());
-            children.push((
-                col_idx,
-                grid_splitter()
-                    .width(5.0)
-                    .resize_direction(GridResizeDirection::Columns)
-                    .background(Some(brush_splitter()))
-                    .into(),
-            ));
-            col_idx += 1;
-            col_defs.push(format!("{agent_w:.0}"));
-            children.push((col_idx, build_independent_agent_dock(Rc::clone(&s_ws))));
-        }
-
-        let mut g = grid().column_definitions(col_defs.join(","));
-        for (c, el) in children {
-            g = g.child(border().grid_column(c as i32).child(el));
-        }
-        g.into()
     });
+
+    let s_r = Rc::clone(&state);
+    let right_mode = memo(move |_| {
+        let _ = s_r.rev.get();
+        let right_hidden = s_r.right_auto_hide.get();
+        let ctrl = s_r.controller.borrow();
+        let open = ctrl.palette_open && !ctrl.clean_screen;
+        let has_right = matches!(ctrl.palette_dock, PaletteDockSide::Right | PaletteDockSide::Dual);
+        if !open || !has_right {
+            (0u8, 320i32)
+        } else if right_hidden {
+            (1u8, 28i32)
+        } else {
+            (2u8, ctrl.palette_width.clamp(260.0, 520.0).round() as i32)
+        }
+    });
+
+    let s_a = Rc::clone(&state);
+    let agent_mode = memo(move |_| {
+        if !s_a.agent_dock_open.get() {
+            0i32
+        } else if s_a.agent_dock_expanded.get() {
+            620i32
+        } else {
+            420i32
+        }
+    });
+
+    let s_left_slot = Rc::clone(&state);
+    let left_slot = dynamic(move || -> Element {
+        let (mode, is_dual, w) = left_mode.get();
+        match mode {
+            1 => border()
+                .width(28.0)
+                .child(build_auto_hide_rail(Rc::clone(&s_left_slot), true))
+                .into(),
+            2 => border()
+                .width(w as f64)
+                .child(build_palette_sidebar(Rc::clone(&s_left_slot), is_dual))
+                .into(),
+            _ => border().width(0.0).is_visible(false).into(),
+        }
+    });
+
+    let left_splitter = grid_splitter()
+        .width(5.0)
+        .resize_direction(GridResizeDirection::Columns)
+        .background(Some(brush_splitter()))
+        .is_visible(move || left_mode.get().0 == 2);
+
+    let right_splitter = grid_splitter()
+        .width(5.0)
+        .resize_direction(GridResizeDirection::Columns)
+        .background(Some(brush_splitter()))
+        .is_visible(move || right_mode.get().0 == 2);
+
+    let s_right_slot = Rc::clone(&state);
+    let right_slot = dynamic(move || -> Element {
+        let (mode, w) = right_mode.get();
+        match mode {
+            1 => border()
+                .width(28.0)
+                .child(build_auto_hide_rail(Rc::clone(&s_right_slot), false))
+                .into(),
+            2 => border()
+                .width(w as f64)
+                .child(build_palette_sidebar(Rc::clone(&s_right_slot), false))
+                .into(),
+            _ => border().width(0.0).is_visible(false).into(),
+        }
+    });
+
+    let agent_splitter = grid_splitter()
+        .width(5.0)
+        .resize_direction(GridResizeDirection::Columns)
+        .background(Some(brush_splitter()))
+        .is_visible(move || agent_mode.get() > 0);
+
+    let s_agent_slot = Rc::clone(&state);
+    let agent_slot = dynamic(move || -> Element {
+        let w = agent_mode.get();
+        if w > 0 {
+            border()
+                .width(w as f64)
+                .child(build_independent_agent_dock(Rc::clone(&s_agent_slot)))
+                .into()
+        } else {
+            border().width(0.0).is_visible(false).into()
+        }
+    });
+
+    // Fixed 7-column workspace: Left Dock | Left Splitter | Center (*) | Right Splitter | Right Dock | Agent Splitter | Agent Dock
+    let workspace = grid()
+        .column_definitions("Auto,Auto,*,Auto,Auto,Auto,Auto")
+        .child(border().grid_column(0).child(left_slot))
+        .child(border().grid_column(1).child(left_splitter))
+        .child(border().grid_column(2).child(center_area))
+        .child(border().grid_column(3).child(right_splitter))
+        .child(border().grid_column(4).child(right_slot))
+        .child(border().grid_column(5).child(agent_splitter))
+        .child(border().grid_column(6).child(agent_slot));
 
     let status_bar = build_status_bar(Rc::clone(&state));
     let modal_overlay = build_modal_overlay(Rc::clone(&state));
