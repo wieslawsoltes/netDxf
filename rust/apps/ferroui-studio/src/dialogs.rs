@@ -124,11 +124,11 @@ fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
                 }))
                 .child(accent_btn("Open Drawing", move || {
                     let path_str = s_open.file_path_input.get();
-                    if let Err(e) = s_open
+                    let res = s_open
                         .controller
                         .borrow_mut()
-                        .open_file_path(Path::new(&path_str))
-                    {
+                        .open_file_path(Path::new(&path_str));
+                    if let Err(e) = res {
                         s_open.controller.borrow_mut().log_error(e);
                     } else {
                         s_open.modal.set(StudioModal::None);
@@ -137,11 +137,11 @@ fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
                 }))
                 .child(chrome_btn("Load SHX Font", move || {
                     let path_str = s_font.file_path_input.get();
-                    if let Err(e) = s_font
+                    let res = s_font
                         .controller
                         .borrow_mut()
-                        .load_shx_font_file(Path::new(&path_str))
-                    {
+                        .load_shx_font_file(Path::new(&path_str));
+                    if let Err(e) = res {
                         s_font.controller.borrow_mut().log_error(e);
                     } else {
                         s_font.modal.set(StudioModal::None);
@@ -185,11 +185,12 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
             wrap_panel()
                 .child(accent_btn("DXF ASCII (2018)", move || {
                     let p = s_ascii.file_path_input.get();
-                    if let Err(e) = s_ascii.controller.borrow_mut().save_active_file(
+                    let res = s_ascii.controller.borrow_mut().save_active_file(
                         Path::new(&p),
                         DrawingEncoding::DxfAscii,
                         Some(DxfVersion::AutoCad2018),
-                    ) {
+                    );
+                    if let Err(e) = res {
                         s_ascii.controller.borrow_mut().log_error(e);
                     } else {
                         s_ascii.modal.set(StudioModal::None);
@@ -198,11 +199,12 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                 }))
                 .child(chrome_btn("DXF Binary (2018)", move || {
                     let p = s_bin.file_path_input.get();
-                    if let Err(e) = s_bin.controller.borrow_mut().save_active_file(
+                    let res = s_bin.controller.borrow_mut().save_active_file(
                         Path::new(&p),
                         DrawingEncoding::DxfBinary,
                         Some(DxfVersion::AutoCad2018),
-                    ) {
+                    );
+                    if let Err(e) = res {
                         s_bin.controller.borrow_mut().log_error(e);
                     } else {
                         s_bin.modal.set(StudioModal::None);
@@ -211,11 +213,12 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                 }))
                 .child(chrome_btn("AutoCAD R12 DXF", move || {
                     let p = s_r12.file_path_input.get();
-                    if let Err(e) = s_r12.controller.borrow_mut().save_active_file(
+                    let res = s_r12.controller.borrow_mut().save_active_file(
                         Path::new(&p),
                         DrawingEncoding::DxfAscii,
                         Some(DxfVersion::AutoCad12),
-                    ) {
+                    );
+                    if let Err(e) = res {
                         s_r12.controller.borrow_mut().log_error(e);
                     } else {
                         s_r12.modal.set(StudioModal::None);
@@ -233,7 +236,8 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
             wrap_panel()
                 .child(chrome_btn("Export SVG", move || {
                     let p = s_svg.file_path_input.get();
-                    if let Err(e) = s_svg.controller.borrow_mut().export_active_svg(Path::new(&p)) {
+                    let res = s_svg.controller.borrow_mut().export_active_svg(Path::new(&p));
+                    if let Err(e) = res {
                         s_svg.controller.borrow_mut().log_error(e);
                     } else {
                         s_svg.modal.set(StudioModal::None);
@@ -243,11 +247,11 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                 .child(chrome_btn("Export PNG (1600×1000)", move || {
                     let p = s_png.file_path_input.get();
                     let png_path = if p.ends_with(".png") { p } else { format!("{p}.png") };
-                    if let Err(e) = s_png
+                    let res = s_png
                         .controller
                         .borrow_mut()
-                        .export_active_png(Path::new(&png_path), 1600, 1000)
-                    {
+                        .export_active_png(Path::new(&png_path), 1600, 1000);
+                    if let Err(e) = res {
                         s_png.controller.borrow_mut().log_error(e);
                     } else {
                         s_png.modal.set(StudioModal::None);
@@ -257,11 +261,11 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                 .child(chrome_btn("Export Snapshot JSON", move || {
                     let p = s_json.file_path_input.get();
                     let jp = if p.ends_with(".json") { p } else { format!("{p}.json") };
-                    if let Err(e) = s_json
+                    let res = s_json
                         .controller
                         .borrow()
-                        .export_active_snapshot_json(Path::new(&jp))
-                    {
+                        .export_active_snapshot_json(Path::new(&jp));
+                    if let Err(e) = res {
                         s_json.controller.borrow_mut().log_error(e);
                     } else {
                         s_json.modal.set(StudioModal::None);
@@ -592,7 +596,8 @@ fn build_workspace_transfer_dialog(state: Rc<StudioAppState>) -> Element {
                 }))
                 .child(accent_btn("Import Profiles", move || {
                     let raw = s_imp.transfer_json_input.get();
-                    if let Err(e) = s_imp.controller.borrow_mut().import_ui_workspaces_json(&raw) {
+                    let res = s_imp.controller.borrow_mut().import_ui_workspaces_json(&raw);
+                    if let Err(e) = res {
                         s_imp.controller.borrow_mut().log_error(e);
                     } else {
                         s_imp.persist_preferences();

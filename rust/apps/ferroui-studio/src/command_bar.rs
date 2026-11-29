@@ -156,16 +156,15 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                     e.set_handled(true);
                 }
                 Key::Up => {
-                    if let Some(prev) = s_enter.controller.borrow_mut().recall_command_history(true)
-                    {
+                    let prev = s_enter.controller.borrow_mut().recall_command_history(true);
+                    if let Some(prev) = prev {
                         s_enter.cmd_input.set(prev);
                     }
                     e.set_handled(true);
                 }
                 Key::Down => {
-                    if let Some(next) =
-                        s_enter.controller.borrow_mut().recall_command_history(false)
-                    {
+                    let next = s_enter.controller.borrow_mut().recall_command_history(false);
+                    if let Some(next) = next {
                         s_enter.cmd_input.set(next);
                     }
                     e.set_handled(true);
