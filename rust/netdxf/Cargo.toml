@@ -16,6 +16,10 @@ path = "src/bin/netdxf_field_audit.rs"
 name = "test-dxf-document"
 path = "src/bin/test_dxf_document.rs"
 
+[[bench]]
+name = "dxf_benchmarks"
+harness = false
+
 [lints]
 workspace = true
 
