@@ -11,6 +11,9 @@ pub mod shadow_json;
 pub mod shadow_mcp_context;
 pub mod shadow_mcp_server;
 pub mod shadow_mcp_tools;
+pub mod shadow_mcp_tools_drawing;
+pub mod shadow_mcp_tools_editing;
+pub mod shadow_mcp_tools_graph;
 
 pub use drawing_references::*;
 pub use dxf_type_catalog::*;
@@ -21,3 +24,6 @@ pub use shadow_json::*;
 pub use shadow_mcp_context::*;
 pub use shadow_mcp_server::*;
 pub use shadow_mcp_tools::*;
+pub use shadow_mcp_tools_drawing::*;
+pub use shadow_mcp_tools_editing::*;
+pub use shadow_mcp_tools_graph::*;

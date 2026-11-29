@@ -1,4 +1,5 @@
 use crate::shadow_capture::ShadowCaptureOptions;
+use crate::shadow_source_validation_mode::ShadowSourceValidationMode;
 use netdxf::entities::EntityObject;
 use netdxf::{DxfDocument, Vector3};
 use netdxf_shadow::{
@@ -6,18 +7,8 @@ use netdxf_shadow::{
     ShadowMemoryStore, ShadowObject, ShadowObjectKind, ShadowResult, ShadowSnapshot, ShadowValue,
     Vec3,
 };
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub enum ShadowSourceValidationMode {
-    #[default]
-    Strict,
-    Permissive,
-    EditedProperties,
-    FullGraph,
-}
 
 fn to_v3(v: Vector3) -> Vec3 {
     Vec3::new(v.x, v.y, v.z)

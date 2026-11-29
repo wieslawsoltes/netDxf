@@ -24,6 +24,16 @@ impl ShadowMcpTools {
             "shadow.object.incoming",
             "shadow.object.inline",
             "shadow.objects.ordered",
+            "shadow.drawing.layers",
+            "shadow.drawing.blocks",
+            "shadow.drawing.layouts",
+            "shadow.drawing.stats",
+            "shadow.graph.neighborhood",
+            "shadow.graph.path",
+            "shadow.graph.orphans",
+            "shadow.edit.preview_property",
+            "shadow.edit.validate_patch",
+            "shadow.edit.diff_objects",
             "dxf.types.list",
             "dxf.types.describe",
         ]
@@ -86,6 +96,67 @@ impl ShadowMcpTools {
             "shadow.objects.ordered" => {
                 let ids: Vec<String> = Self::ordered(ctx).into_iter().map(|o| o.0).collect();
                 Ok(serde_json::json!({ "objects": ids }))
+            }
+            "shadow.drawing.layers" => Ok(ShadowMcpToolsDrawing::list_layers(ctx)),
+            "shadow.drawing.blocks" => Ok(ShadowMcpToolsDrawing::list_blocks(ctx)),
+            "shadow.drawing.layouts" => Ok(ShadowMcpToolsDrawing::list_layouts(ctx)),
+            "shadow.drawing.stats" => Ok(ShadowMcpToolsDrawing::entity_stats(ctx)),
+            "shadow.graph.neighborhood" => {
+                let id_str = args
+                    .get("objectId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing objectId".to_string())?;
+                let depth = args.get("depth").and_then(Value::as_u64).unwrap_or(2) as usize;
+                Ok(ShadowMcpToolsGraph::neighborhood(
+                    ctx,
+                    &ObjectId::new(id_str),
+                    depth.min(8),
+                ))
+            }
+            "shadow.graph.path" => {
+                let from = args
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing from".to_string())?;
+                let to = args
+                    .get("to")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing to".to_string())?;
+                Ok(ShadowMcpToolsGraph::shortest_path(
+                    ctx,
+                    &ObjectId::new(from),
+                    &ObjectId::new(to),
+                ))
+            }
+            "shadow.graph.orphans" => Ok(ShadowMcpToolsGraph::orphans(ctx)),
+            "shadow.edit.preview_property" => {
+                let id_str = args
+                    .get("objectId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing objectId".to_string())?;
+                let prop = args
+                    .get("property")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing property".to_string())?;
+                let value = args.get("value").cloned().unwrap_or(Value::Null);
+                ShadowMcpToolsEditing::preview_property_edit(
+                    ctx,
+                    &ObjectId::new(id_str),
+                    prop,
+                    &value,
+                )
+            }
+            "shadow.edit.validate_patch" => Ok(ShadowMcpToolsEditing::validate_patch(ctx, args)),
+            "shadow.edit.diff_objects" => {
+                let left = args
+                    .get("left")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing left".to_string())?;
+                let right = args
+                    .get("right")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing right".to_string())?;
+                ShadowMcpToolsEditing::diff_objects(ctx, &ObjectId::new(left), &ObjectId::new(right))
             }
             "dxf.types.list" => {
                 let types: Vec<&str> = DxfTypeCatalog::types().iter().map(|t| t.full_name).collect();
