@@ -11,6 +11,7 @@
 //!   Workflows, Render Diagnostics, and Agent MCP/Efficiency tables.
 
 use ferroui_base::collections::FerroList;
+use ferroui_base::layout::{HorizontalAlignment, VerticalAlignment};
 use ferroui_base::media::Color;
 use ferroui_base::metadata::from_markup_value;
 use ferroui_base::styling::{IStyle, Selectors, Setter, Style};
@@ -519,11 +520,15 @@ pub fn build_health_treedatagrid(
             let b = Border::new();
             b.set_background(Some(theme::brush_rgb(bg)));
             b.set_corner_radius(CornerRadius::uniform(3.0));
-            b.set_padding(Thickness::new(5.0, 1.0, 5.0, 1.0));
-            b.set_margin(Thickness::new(2.0, 2.0, 2.0, 2.0));
+            b.set_padding(Thickness::new(6.0, 2.0, 6.0, 2.0));
+            b.set_margin(Thickness::new(4.0, 0.0, 2.0, 0.0));
+            b.set_horizontal_alignment(HorizontalAlignment::Left);
+            b.set_vertical_alignment(VerticalAlignment::Center);
             let tb = TextBlock::new();
             tb.set_text(Some(row.severity.as_str()));
             tb.set_font_size(10.0);
+            tb.set_horizontal_alignment(HorizontalAlignment::Center);
+            tb.set_vertical_alignment(VerticalAlignment::Center);
             tb.set_foreground(Some(theme::brush_rgb(fg)));
             b.set_child(Some(tb.upcast()));
             Some(b.upcast::<Control>())

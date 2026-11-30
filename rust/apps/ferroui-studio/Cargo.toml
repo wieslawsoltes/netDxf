@@ -19,7 +19,7 @@ netdxf-shadow-studio-core = { path = "../../shadow/netdxf-shadow-studio-core" }
 netdxf-shadow-studio-ui = { path = "../../shadow/netdxf-shadow-studio-ui" }
 ferroui-cad-controls = { path = "../ferroui-cad-controls" }
 serde_json = "1"
-ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base" }
+ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base", features = ["type-tables"] }
 ferroui-system = { path = "../../../external/FerroUI/src/FerroUI.System" }
 ferroui-markup-xaml = { path = "../../../external/FerroUI/src/Markup/FerroUI.Markup.Xaml" }
 ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }

@@ -198,6 +198,10 @@ fn studio_controller_all_ten_palettes_multi_doc_and_file_roundtrip() {
     // 4. Symbols palette (P&ID, Electrical, Piping)
     let syms = ctrl.symbol_catalog_rows("");
     assert!(!syms.is_empty());
+    assert_eq!(ctrl.symbol_catalog_rows("all").len(), syms.len());
+    assert!(!ctrl.symbol_catalog_rows("pid").is_empty());
+    assert!(!ctrl.symbol_catalog_rows("electrical").is_empty());
+    assert!(!ctrl.symbol_catalog_rows("piping").is_empty());
     let placed = ctrl.insert_symbol_at(&syms[0].id, Vec3::new(200.0, 100.0, 0.0));
     assert!(placed >= 1);
 

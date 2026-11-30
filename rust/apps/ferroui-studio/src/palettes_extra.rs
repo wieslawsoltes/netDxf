@@ -18,7 +18,7 @@ use ferroui_base::interactivity::RoutingStrategies;
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::media::TextWrapping;
 use ferroui_base::{BoxedValue, CornerRadius, Thickness};
-use ferroui_cad_controls::icons::agent_icon;
+use ferroui_cad_controls::icons::{agent_icon, cad_icon};
 use ferroui_cad_controls::schematic::{
     CadSchematicCanvas, SchematicEdge, SchematicModel, SchematicNode, SchematicSegment,
 };
@@ -47,7 +47,7 @@ pub fn build_references_tab(state: Rc<StudioAppState>) -> Element {
         .child(dynamic(move || -> Element {
             let _ = s_ops.rev.get();
             let active_op = s_ops.controller.borrow().active_ref_operation.clone();
-            let mut op_row = wrap_panel().item_spacing(4.0);
+            let mut op_row = wrap_panel().item_spacing(4.0).line_spacing(4.0);
             for (op, label) in [
                 ("explore", "Explore"),
                 ("impact", "Impact"),
@@ -526,7 +526,7 @@ pub fn build_modules_tab_enhanced(state: Rc<StudioAppState>) -> Element {
             )
         };
 
-        let mut disc_row = wrap_panel().item_spacing(4.0);
+        let mut disc_row = wrap_panel().item_spacing(4.0).line_spacing(4.0);
         for m in &modules {
             let s = Rc::clone(&s_hdr);
             let s_tog = Rc::clone(&s_hdr);
@@ -559,7 +559,7 @@ pub fn build_modules_tab_enhanced(state: Rc<StudioAppState>) -> Element {
             }));
         }
 
-        let mut sub_row = wrap_panel().item_spacing(4.0);
+        let mut sub_row = wrap_panel().item_spacing(4.0).line_spacing(4.0);
         for (key, label) in [
             ("schedules", "Schedules"),
             ("validation", "Validation"),
@@ -912,7 +912,7 @@ fn format_agent_body_readable(raw: &str) -> String {
 }
 
 fn agent_action_card(
-    badge: &str,
+    icon: Element,
     title: &str,
     subtitle: &str,
     on_click: impl Fn() + 'static,
@@ -920,7 +920,9 @@ fn agent_action_card(
     button()
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
-        .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
+        .vertical_content_alignment(VerticalAlignment::Center)
+        .min_height(0.0)
+        .padding(Thickness::new(9.0, 8.0, 10.0, 8.0))
         .class("cad-chrome-btn")
         .border_thickness(Thickness::uniform(1.0))
         .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
@@ -928,35 +930,31 @@ fn agent_action_card(
         .child(
             grid()
                 .column_definitions("Auto,*")
+                .horizontal_alignment(HorizontalAlignment::Stretch)
                 .child(
                     border()
                         .grid_column(0)
-                        .width(26.0)
-                        .height(26.0)
-                        .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                        .width(28.0)
+                        .height(28.0)
+                        .margin(Thickness::new(0.0, 0.0, 9.0, 0.0))
                         .background(Some(theme::brush_rgb(0x1E2F42)))
                         .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
                         .vertical_alignment(VerticalAlignment::Center)
-                        .child(
-                            text_block()
-                                .text(badge.to_string())
-                                .font_size(11.5)
-                                .foreground(Some(brush_text_accent()))
-                                .horizontal_alignment(HorizontalAlignment::Center)
-                                .vertical_alignment(VerticalAlignment::Center),
-                        ),
+                        .child(icon),
                 )
                 .child(
                     stack_panel()
                         .grid_column(1)
-                        .spacing(1.5)
+                        .spacing(2.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
                         .vertical_alignment(VerticalAlignment::Center)
                         .child(
                             text_block()
                                 .text(title.to_string())
                                 .font_size(11.0)
+                                .text_wrapping(TextWrapping::Wrap)
                                 .foreground(Some(brush_text_bright())),
                         )
                         .child(
@@ -1008,12 +1006,12 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         } else {
                             theme::brush_argb(0, 0)
                         }))
-                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, if is_on { 2.0 } else { 0.0 }))
+                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 2.0))
                         .child(
                             button()
                                 .height(26.0)
                                 .min_height(0.0)
-                                .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                                .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
                                 .horizontal_content_alignment(HorizontalAlignment::Center)
                                 .vertical_content_alignment(VerticalAlignment::Center)
                                 .class("cad-icon-btn")
@@ -1202,11 +1200,18 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         }
                     })
                     .child(
-                        text_block()
-                            .text("Send ↑")
-                            .font_size(10.5)
+                        stack_panel()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(4.0)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .foreground(Some(brush_text_bright())),
+                            .child(
+                                text_block()
+                                    .text("Send")
+                                    .font_size(10.5)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .foreground(Some(brush_text_bright())),
+                            )
+                            .child(agent_icon("send", 11.0, theme::COLOR_TEXT_BRIGHT)),
                     ),
             )
             .into()
@@ -1225,6 +1230,10 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 .spacing(6.0)
                 .child(
                     text_box()
+                        .min_height(32.0)
+                        .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
+                        .vertical_content_alignment(VerticalAlignment::Center)
+                        .text_wrapping(TextWrapping::Wrap)
                         .placeholder_text("Ask about drawing, layers, or /tool …")
                         .font_size(11.0)
                         .background(Some(theme::brush_rgb(0x1B2027)))
@@ -1274,7 +1283,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
             doc_stats,
         ) = {
             let ctrl = s_body.controller.borrow();
-            let tr: Vec<(String, String)> = ctrl
+            let tr: Vec<(String, String, String)> = ctrl
                 .agent_session
                 .transcript()
                 .iter()
@@ -1282,20 +1291,38 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 .take(24)
                 .rev()
                 .map(|e| {
+                    let has_tool = e.content.iter().any(|c| c.name.is_some());
+                    let tool_name = e
+                        .content
+                        .iter()
+                        .find_map(|c| c.name.clone())
+                        .unwrap_or_default();
                     let body = e
                         .content
                         .iter()
-                        .map(|c| {
-                            if let Some(ref tool) = c.name {
-                                let formatted = format_agent_body_readable(&c.text);
-                                format!("Tool: {tool}\n{formatted}")
-                            } else {
-                                format_agent_body_readable(&c.text)
-                            }
-                        })
+                        .map(|c| format_agent_body_readable(&c.text))
+                        .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                         .join("\n");
-                    (e.role.clone(), body)
+                    let kind = if has_tool {
+                        if body.is_empty() && !e.role.eq_ignore_ascii_case("user") {
+                            "tool_call".to_string()
+                        } else {
+                            "tool_result".to_string()
+                        }
+                    } else if e.role.eq_ignore_ascii_case("user") {
+                        "user".to_string()
+                    } else if e.role.eq_ignore_ascii_case("tool") {
+                        "tool_result".to_string()
+                    } else {
+                        "assistant".to_string()
+                    };
+                    let display_body = if body.is_empty() && !tool_name.is_empty() {
+                        format!("Invoked {tool_name}")
+                    } else {
+                        body
+                    };
+                    (kind, tool_name, display_body)
                 })
                 .collect();
             let apps: Vec<(String, String)> = ctrl
@@ -1335,10 +1362,22 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 let s_run = Rc::clone(&s_body);
                 let s_pick = Rc::clone(&s_body);
                 let mut header = stack_panel()
-                    .spacing(4.0)
+                    .spacing(5.0)
                     .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
-                    .child(text_box().height(24.0).font_size(11.0).text(s_body.mcp_tool_name.two_way()))
-                    .child(text_box().height(24.0).font_size(11.0).text(s_body.mcp_args_input.two_way()))
+                    .child(
+                        text_box()
+                            .height(26.0)
+                            .font_size(11.0)
+                            .placeholder_text("MCP tool name (e.g. cad.document.summary)")
+                            .text(s_body.mcp_tool_name.two_way()),
+                    )
+                    .child(
+                        text_box()
+                            .height(26.0)
+                            .font_size(11.0)
+                            .placeholder_text("JSON arguments (e.g. {})")
+                            .text(s_body.mcp_args_input.two_way()),
+                    )
                     .child(accent_btn("Run MCP Tool", move || {
                         let tool = s_run.mcp_tool_name.get_untracked();
                         let args_s = s_run.mcp_args_input.get_untracked();
@@ -1419,14 +1458,30 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     .child(
                         stack_panel()
                             .grid_row(0)
-                            .spacing(4.0)
+                            .spacing(5.0)
                             .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
                             .child(muted_header("Agent Workspace Files & CAD Reports"))
-                            .child(text_box().height(24.0).font_size(11.0).text(s_body.agent_file_path.two_way()))
-                            .child(text_box().height(92.0).font_size(10.5).text(s_body.agent_file_content.two_way()))
+                            .child(
+                                text_box()
+                                    .height(26.0)
+                                    .font_size(11.0)
+                                    .placeholder_text("Workspace path (e.g. reports/drawing-audit.md)")
+                                    .text(s_body.agent_file_path.two_way()),
+                            )
+                            .child(
+                                text_box()
+                                    .height(92.0)
+                                    .font_size(10.5)
+                                    .class("cad-multiline")
+                                    .accepts_return(true)
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .placeholder_text("Markdown or JSON report content…")
+                                    .text(s_body.agent_file_content.two_way()),
+                            )
                             .child(
                                 wrap_panel()
                                     .item_spacing(4.0)
+                                    .line_spacing(4.0)
                                     .child(accent_btn("Save File", move || {
                                         let p = s_save.agent_file_path.get_untracked();
                                         let c = s_save.agent_file_content.get_untracked();
@@ -1524,7 +1579,13 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                                     ),
                             ),
                     )
-                    .child(text_box().text(s_body.external_host_path.two_way()))
+                    .child(
+                        text_box()
+                            .height(26.0)
+                            .font_size(11.0)
+                            .placeholder_text("Path to stdio JSON-RPC agent host binary…")
+                            .text(s_body.external_host_path.two_way()),
+                    )
                     .child(
                         stack_panel()
                             .orientation(Orientation::Horizontal)
@@ -1627,12 +1688,15 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 let s_back = Rc::clone(&s_body);
                 let mut col = stack_panel()
                     .spacing(6.0)
+                    .margin(Thickness::new(0.0, 0.0, 4.0, 4.0))
                     .child(
                         grid()
                             .column_definitions("*,Auto")
                             .child(
-                                muted_header("Agent Permissions & Safety")
-                                    .grid_column(0),
+                                border()
+                                    .grid_column(0)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .child(muted_header("Agent Permissions & Safety")),
                             )
                             .child(
                                 chrome_btn("← Chat", move || {
@@ -1666,7 +1730,9 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     col = col.child(
                         button()
                             .horizontal_alignment(HorizontalAlignment::Stretch)
-                            .horizontal_content_alignment(HorizontalAlignment::Left)
+                            .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                            .vertical_content_alignment(VerticalAlignment::Center)
+                            .min_height(0.0)
                             .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
                             .class(if is_on { "cad-accent-btn" } else { "cad-chrome-btn" })
                             .border_thickness(Thickness::uniform(1.0))
@@ -1680,10 +1746,12 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             .child(
                                 stack_panel()
                                     .spacing(2.0)
+                                    .horizontal_alignment(HorizontalAlignment::Stretch)
                                     .child(
                                         text_block()
                                             .text(label)
                                             .font_size(11.0)
+                                            .text_wrapping(TextWrapping::Wrap)
                                             .foreground(Some(brush_text_bright())),
                                     )
                                     .child(
@@ -1700,14 +1768,16 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             ),
                     );
                 }
-                col.into()
+                scroll_viewer().child(col).into()
             }
             _ => {
-                let mut col = stack_panel().spacing(8.0);
+                let mut col = stack_panel()
+                    .spacing(8.0)
+                    .margin(Thickness::new(0.0, 0.0, 4.0, 4.0));
 
                 // Attached @Ref pills strip (when present)
                 if !ref_chips.is_empty() {
-                    let mut chip_row = wrap_panel().item_spacing(4.0);
+                    let mut chip_row = wrap_panel().item_spacing(4.0).line_spacing(4.0);
                     for (oid, label, stale) in ref_chips {
                         let s_rm = Rc::clone(&s_body);
                         chip_row = chip_row.child(chrome_btn(
@@ -1811,67 +1881,98 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     // Rich Fluent WinUI 3 Welcome Hero & Structured CAD Action Cards
                     let (doc_title, ent_cnt, lay_cnt, sel_cnt) = doc_stats;
                     let hero = border()
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
                         .background(Some(theme::brush_linear_v(0x262F3D, 0x202630)))
                         .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
-                        .padding(Thickness::uniform(12.0))
+                        .padding(Thickness::new(10.0, 10.0, 10.0, 10.0))
                         .child(
                             stack_panel()
-                                .spacing(6.0)
+                                .spacing(8.0)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
                                 .child(
-                                    stack_panel()
-                                        .orientation(Orientation::Horizontal)
-                                        .spacing(8.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .child(agent_icon("agent", 20.0, theme::COLOR_AGENT_ACCENT))
+                                    grid()
+                                        .column_definitions("Auto,*")
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                                        .child(
+                                            border()
+                                                .grid_column(0)
+                                                .width(30.0)
+                                                .height(30.0)
+                                                .margin(Thickness::new(0.0, 0.0, 9.0, 0.0))
+                                                .background(Some(theme::brush_rgb(0x1E2F42)))
+                                                .border_brush(Some(theme::brush_rgb(
+                                                    theme::COLOR_AGENT_EDGE,
+                                                )))
+                                                .border_thickness(Thickness::uniform(1.0))
+                                                .corner_radius(CornerRadius::uniform(
+                                                    theme::RADIUS_MD,
+                                                ))
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .child(agent_icon(
+                                                    "agent",
+                                                    17.0,
+                                                    theme::COLOR_AGENT_ACCENT,
+                                                )),
+                                        )
                                         .child(
                                             stack_panel()
-                                                .spacing(1.0)
+                                                .grid_column(1)
+                                                .spacing(2.0)
+                                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                                .vertical_alignment(VerticalAlignment::Center)
                                                 .child(
                                                     text_block()
                                                         .text("Shadow CAD Assistant")
-                                                        .font_size(13.0)
+                                                        .font_size(12.5)
+                                                        .text_wrapping(TextWrapping::Wrap)
                                                         .foreground(Some(brush_text_bright())),
                                                 )
                                                 .child(
                                                     text_block()
                                                         .text("22 MCP CAD tools · Non-destructive diff previews")
                                                         .font_size(10.0)
+                                                        .text_wrapping(TextWrapping::Wrap)
                                                         .foreground(Some(brush_text_muted())),
                                                 ),
                                         ),
                                 )
                                 .child(
                                     wrap_panel()
-                                        .item_spacing(4.0)
+                                        .item_spacing(5.0)
+                                        .line_spacing(4.0)
                                         .child(
                                             border()
+                                                .height(20.0)
                                                 .background(Some(theme::brush_rgb(0x1B232E)))
                                                 .border_brush(Some(theme::brush_rgb(0x334155)))
                                                 .border_thickness(Thickness::uniform(1.0))
                                                 .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
-                                                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                                                .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
                                                 .child(
                                                     text_block()
                                                         .text(doc_title)
                                                         .font_size(10.0)
+                                                        .vertical_alignment(VerticalAlignment::Center)
                                                         .foreground(Some(brush_text_accent())),
                                                 ),
                                         )
                                         .child(
                                             border()
+                                                .height(20.0)
                                                 .background(Some(theme::brush_rgb(0x1B232E)))
                                                 .border_brush(Some(theme::brush_rgb(0x334155)))
                                                 .border_thickness(Thickness::uniform(1.0))
                                                 .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
-                                                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                                                .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
                                                 .child(
                                                     text_block()
                                                         .text(format!(
                                                             "{ent_cnt} ents · {lay_cnt} layers · {sel_cnt} sel"
                                                         ))
                                                         .font_size(10.0)
+                                                        .vertical_alignment(VerticalAlignment::Center)
                                                         .foreground(Some(brush_text_primary())),
                                                 ),
                                         ),
@@ -1886,7 +1987,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     col = col
                         .child(muted_header("Suggested CAD Actions"))
                         .child(agent_action_card(
-                            "∑",
+                            cad_icon("diagnostics", 14.0),
                             "Drawing Summary & Stats",
                             "Inspect entity counts, bounding extents, layers, and blocks.",
                             move || {
@@ -1897,7 +1998,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             },
                         ))
                         .child(agent_action_card(
-                            "✓",
+                            cad_icon("mod-validate", 14.0),
                             "Health & Purge Audit",
                             "Detect tiny gaps, zero-length geometry, orphans, and unused layers.",
                             move || {
@@ -1908,7 +2009,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             },
                         ))
                         .child(agent_action_card(
-                            "▤",
+                            cad_icon("layers", 14.0),
                             "Layer & Block Inventory",
                             "Review active layer standards, visibility flags, and block definitions.",
                             move || {
@@ -1919,7 +2020,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             },
                         ))
                         .child(agent_action_card(
-                            "✎",
+                            agent_icon("file", 14.0, theme::COLOR_ACCENT),
                             "Generate Markdown Audit Report",
                             "Build a structured CAD review report in the Agent Files workspace.",
                             move || {
@@ -1935,33 +2036,40 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             },
                         ));
                 } else {
-                    for (role, text) in transcript {
-                        let is_user = role.eq_ignore_ascii_case("user");
-                        let is_tool = role.eq_ignore_ascii_case("tool");
-                        let (bubble_bg, accent_bar, role_label, badge_fg) = if is_user {
-                            (
+                    for (kind, tool_name, text) in transcript {
+                        let (bubble_bg, accent_bar, role_label, badge_fg) = match kind.as_str() {
+                            "user" => (
                                 theme::brush_rgb(0x1F3A54),
                                 theme::brush_rgb(theme::COLOR_ACCENT),
-                                "YOU",
+                                "YOU".to_string(),
                                 brush_text_accent(),
-                            )
-                        } else if is_tool {
-                            (
-                                theme::brush_rgb(0x1C262B),
+                            ),
+                            "tool_call" => (
+                                theme::brush_rgb(0x212936),
+                                theme::brush_rgb(0x5B9BD5),
+                                format!("TOOL CALL · {tool_name}"),
+                                theme::brush_rgb(0x7CC4FA),
+                            ),
+                            "tool_result" => (
+                                theme::brush_rgb(0x192826),
                                 theme::brush_rgb(theme::COLOR_STATUS_LOCAL),
-                                "MCP TOOL",
+                                if tool_name.is_empty() {
+                                    "MCP RESULT".to_string()
+                                } else {
+                                    format!("MCP RESULT · {tool_name}")
+                                },
                                 theme::brush_rgb(theme::COLOR_STATUS_LOCAL),
-                            )
-                        } else {
-                            (
+                            ),
+                            _ => (
                                 brush_bg_card(),
                                 theme::brush_rgb(0x64748B),
-                                "SHADOW AGENT",
+                                "SHADOW AGENT".to_string(),
                                 brush_text_bright(),
-                            )
+                            ),
                         };
                         col = col.child(
                             border()
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
                                 .background(Some(bubble_bg))
                                 .border_brush(Some(accent_bar))
                                 .border_thickness(Thickness::new(3.0, 1.0, 1.0, 1.0))
@@ -1970,10 +2078,12 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                                 .child(
                                     stack_panel()
                                         .spacing(3.0)
+                                        .horizontal_alignment(HorizontalAlignment::Stretch)
                                         .child(
                                             text_block()
                                                 .text(role_label)
-                                                .font_size(9.0)
+                                                .font_size(9.5)
+                                                .text_wrapping(TextWrapping::Wrap)
                                                 .foreground(Some(badge_fg)),
                                         )
                                         .child(
@@ -2025,6 +2135,7 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                             border()
                                 .width(7.0)
                                 .height(7.0)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .background(Some(theme::brush_rgb(theme::COLOR_STATUS_LOCAL)))
                                 .corner_radius(CornerRadius::uniform(4.0)),
                         )
@@ -2032,6 +2143,7 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                             text_block()
                                 .text("CAD Copilot · Local MCP")
                                 .font_size(10.5)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_bright())),
                         )
                         .grid_column(0),
@@ -2063,13 +2175,7 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                             }
                             s_set.refresh();
                         })
-                        .child(
-                            text_block()
-                                .text("⚙")
-                                .font_size(11.5)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .foreground(Some(brush_text_primary())),
-                        )
+                        .child(agent_icon("settings", 12.5, theme::COLOR_TEXT_PRIMARY))
                         .grid_column(2),
                 )
                 .child(

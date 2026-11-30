@@ -313,6 +313,8 @@ fn stroke_svg_viewbox(
     vb_ctrl.set_width(size);
     vb_ctrl.set_height(size);
     vb_ctrl.set_stretch(Stretch::Uniform);
+    vb_ctrl.set_horizontal_alignment(ferroui_base::layout::HorizontalAlignment::Center);
+    vb_ctrl.set_vertical_alignment(ferroui_base::layout::VerticalAlignment::Center);
     vb_ctrl.set_child(Some(inner));
     vb_ctrl.into_element()
 }

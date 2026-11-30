@@ -1785,7 +1785,8 @@ impl StudioController {
     // -------------------------------------------------------------------------
 
     pub fn symbol_catalog_rows(&self, discipline_filter: &str) -> Vec<SymbolRow> {
-        let needle = discipline_filter.trim().to_ascii_lowercase();
+        let needle = discipline_filter.trim().to_ascii_lowercase().replace('&', "");
+        let show_all = needle.is_empty() || needle == "all";
         let mut out = Vec::new();
         let sources: [(&str, Vec<netdxf_shadow_symbols::SymbolDefinition>); 3] = [
             ("P&ID", PidSymbols::catalog()),
@@ -1793,9 +1794,10 @@ impl StudioController {
             ("Piping", PipingSymbols::catalog()),
         ];
         for (disc, syms) in sources {
+            let disc_norm = disc.to_ascii_lowercase().replace('&', "");
             for s in syms {
-                if !needle.is_empty()
-                    && !disc.to_ascii_lowercase().contains(&needle)
+                if !show_all
+                    && !disc_norm.contains(&needle)
                     && !s.name.to_ascii_lowercase().contains(&needle)
                     && !s.id.to_ascii_lowercase().contains(&needle)
                     && !s.category.to_ascii_lowercase().contains(&needle)

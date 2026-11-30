@@ -7,9 +7,9 @@ use ferroui_base::media::immutable::{
 };
 use ferroui_base::media::{Color, FontFamily, GradientSpreadMethod, IBrush, Typeface};
 use ferroui_base::styling::{Selectors, Setter, Style};
-use ferroui_base::{BoxedValue, CornerRadius, Ref, RelativePoint, RelativeUnit};
+use ferroui_base::{BoxedValue, CornerRadius, Ref, RelativePoint, RelativeUnit, Thickness};
 use ferroui_controls::primitives::TemplatedControl;
-use ferroui_controls::{Application, Button, ContentControl};
+use ferroui_controls::{Application, Button, ContentControl, TextBox};
 use std::rc::Rc;
 
 // Unified Fluent WinUI 3 Corner Radii & Typography Scale
@@ -306,6 +306,32 @@ pub fn install_fluent_cad_styles(app: &Ref<Application>) {
         Some(brush_rgb(COLOR_STATUS_BTN_ON_BORDER)),
         Some(brush_rgb(COLOR_ACCENT)),
     );
+
+    // Compact vertically centered Fluent TextBox defaults so 22-26px CAD inputs never clip text
+    let tb_base = Style::with_selector(Selectors::of_type::<TextBox>());
+    tb_base
+        .setters()
+        .add(Setter::new(Layoutable::min_height_property(), 0.0_f64));
+    tb_base.setters().add(Setter::new(
+        TextBox::vertical_content_alignment_property(),
+        VerticalAlignment::Center,
+    ));
+    tb_base.setters().add(Setter::new(
+        TemplatedControl::padding_property(),
+        Thickness::new(7.0, 2.0, 7.0, 2.0),
+    ));
+    app.styles().add(tb_base);
+
+    let tb_multi = Style::with_selector(Selectors::of_type::<TextBox>().class("cad-multiline"));
+    tb_multi.setters().add(Setter::new(
+        TextBox::vertical_content_alignment_property(),
+        VerticalAlignment::Top,
+    ));
+    tb_multi.setters().add(Setter::new(
+        TemplatedControl::padding_property(),
+        Thickness::new(7.0, 5.0, 7.0, 5.0),
+    ));
+    app.styles().add(tb_multi);
 }
 
 #[inline]

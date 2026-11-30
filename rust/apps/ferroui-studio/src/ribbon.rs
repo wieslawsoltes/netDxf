@@ -1705,7 +1705,7 @@ fn build_home_tab(
     lwt_combo.set_id(Some("prop.lineweight".into()));
     lwt_combo.set_label(Some("Lineweight".into()));
     lwt_combo.set_is_editable(false);
-    lwt_combo.set_input_width(104.0);
+    lwt_combo.set_input_width(114.0);
     lwt_combo.set_text(Some("ByLayer".into()));
     for &(lw, _) in netdxf_shadow_studio_ui::StudioController::all_lineweight_options() {
         lwt_combo.items().add_native(Some(Rc::new(lw.to_string())));
@@ -1735,7 +1735,7 @@ fn build_home_tab(
     lt_combo.set_id(Some("prop.linetype.combo".into()));
     lt_combo.set_label(Some("Linetype".into()));
     lt_combo.set_is_editable(false);
-    lt_combo.set_input_width(104.0);
+    lt_combo.set_input_width(114.0);
     lt_combo.set_text(Some("ByLayer".into()));
     for lt in state.controller.borrow().all_linetype_names() {
         lt_combo.items().add_native(Some(Rc::new(lt)));

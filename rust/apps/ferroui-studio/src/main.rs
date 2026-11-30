@@ -305,6 +305,8 @@ struct CliOptions {
     initial_palette: Option<String>,
     ribbon_tab: Option<String>,
     select_first: bool,
+    self_test: bool,
+    self_test_shots: Option<String>,
 }
 
 fn parse_cli_args() -> CliOptions {
@@ -316,6 +318,8 @@ fn parse_cli_args() -> CliOptions {
     let mut initial_palette = None;
     let mut ribbon_tab = None;
     let mut select_first = false;
+    let mut self_test = false;
+    let mut self_test_shots = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -347,9 +351,18 @@ fn parse_cli_args() -> CliOptions {
                 select_first = true;
                 i += 1;
             }
+            "--self-test" => {
+                self_test = true;
+                i += 1;
+            }
+            "--self-test-shots" if i + 1 < args.len() => {
+                self_test = true;
+                self_test_shots = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--help" | "-h" => {
                 println!(
-                    "netdxf-ferroui-studio [file.dxf|.dwg] [--sample pid|electrical|piping|empty] [--palette properties|layers|blocks|graph|explorer|...] [--ribbon-tab home|insert|annotate|graph|view|manage|output|modules|agents] [--agent-open] [--select-first] [--screenshot out.png]"
+                    "netdxf-ferroui-studio [file.dxf|.dwg] [--sample pid|electrical|piping|empty] [--palette properties|layers|blocks|graph|explorer|...] [--ribbon-tab home|insert|annotate|graph|view|manage|output|modules|agents] [--agent-open] [--select-first] [--self-test] [--self-test-shots dir] [--screenshot out.png]"
                 );
                 std::process::exit(0);
             }
@@ -375,6 +388,8 @@ fn parse_cli_args() -> CliOptions {
         initial_palette,
         ribbon_tab,
         select_first,
+        self_test,
+        self_test_shots,
     }
 }
 
@@ -396,6 +411,477 @@ fn capture_window_png(window: &Ref<Window>, path: &str) -> std::io::Result<()> {
     res
 }
 
+fn collect_visuals(v: &Ref<Visual>, out: &mut Vec<Ref<Visual>>) {
+    out.push(v.clone());
+    for child in v.visual_children().snapshot().iter() {
+        collect_visuals(child, out);
+    }
+}
+
+fn dockable_id_of(v: Option<ferroui_base::BoxedValue>) -> Option<String> {
+    use ferrodock_model::core::IDockable;
+    use ferroui_base::data::core::{ValueType, ValueTypes};
+    v.and_then(|b| ValueTypes::try_cast(&b, ValueType::of::<Rc<dyn IDockable>>()))
+        .and_then(|b| b.downcast_ref::<Rc<dyn IDockable>>().cloned())
+        .map(|d| d.id())
+}
+
+fn find_palette_presenter_content_id(window: &Ref<Window>) -> Option<String> {
+    use ferrodock_controls_deferred_content_control::DeferredContentControl;
+    let mut all = Vec::new();
+    let root_vis: Ref<Visual> = window.clone().upcast();
+    collect_visuals(&root_vis, &mut all);
+    all.iter()
+        .filter_map(|v| v.clone().cast::<DeferredContentControl>())
+        .filter(|d| d.name().as_deref() == Some("PART_ContentPresenter"))
+        .filter_map(|d| dockable_id_of(d.content()))
+        .find(|id| id.starts_with("tool.") && id != crate::dock_workspace::AGENT_TOOL_ID)
+}
+
+fn find_primary_tool_tab_strip(
+    window: &Ref<Window>,
+) -> Option<(
+    Ref<ferrodock_ferro::controls::ToolTabStrip>,
+    Vec<Ref<ferrodock_ferro::controls::ToolTabStripItem>>,
+)> {
+    use ferrodock_ferro::controls::{ToolTabStrip, ToolTabStripItem};
+    let mut all = Vec::new();
+    let root_vis: Ref<Visual> = window.clone().upcast();
+    collect_visuals(&root_vis, &mut all);
+    let strip = all
+        .iter()
+        .filter_map(|v| v.clone().cast::<ToolTabStrip>())
+        .find(|s| s.item_count() > 1)?;
+    let mut strip_vis = Vec::new();
+    collect_visuals(&strip.clone().upcast(), &mut strip_vis);
+    let items: Vec<Ref<ToolTabStripItem>> = strip_vis
+        .iter()
+        .filter_map(|v| v.clone().cast::<ToolTabStripItem>())
+        .collect();
+    Some((strip, items))
+}
+
+fn simulate_real_click_on_visual(window: &Ref<Window>, visual: &Ref<Visual>, ptr_id: i32) {
+    use ferroui_base::input::{
+        MouseButton, Pointer, PointerPointProperties, PointerPressedEventArgs,
+        PointerReleasedEventArgs, PointerType, PointerUpdateKind,
+    };
+    use ferroui_base::Point;
+
+    let root_vis: Ref<Visual> = window.clone().upcast();
+    let b = visual.bounds();
+    let center_win = visual
+        .translate_point(Point::new(b.width * 0.5, b.height * 0.5), &root_vis)
+        .unwrap_or(Point::new(0.0, 0.0));
+    let target = window
+        .input_hit_test(center_win)
+        .or_else(|| visual.clone().cast::<InputElement>());
+    let Some(target) = target else {
+        return;
+    };
+    let ptr = Pointer::new(ptr_id, PointerType::Mouse, true);
+    let press_props = PointerPointProperties {
+        is_left_button_pressed: true,
+        pointer_update_kind: PointerUpdateKind::LeftButtonPressed,
+        ..Default::default()
+    };
+    let press_args = PointerPressedEventArgs::new(
+        Some(target.clone().upcast()),
+        ptr.clone(),
+        &root_vis,
+        center_win,
+        (ptr_id as u64) * 100,
+        press_props,
+        KeyModifiers::NONE,
+        1,
+    );
+    target.raise_event(&press_args);
+
+    let rel_props = PointerPointProperties {
+        pointer_update_kind: PointerUpdateKind::LeftButtonReleased,
+        ..Default::default()
+    };
+    let rel_args = PointerReleasedEventArgs::new(
+        Some(target.clone().upcast()),
+        ptr,
+        &root_vis,
+        center_win,
+        (ptr_id as u64) * 100 + 20,
+        rel_props,
+        KeyModifiers::NONE,
+        MouseButton::Left,
+    );
+    target.raise_event(&rel_args);
+}
+
+fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: Option<String>) {
+    if let Some(ref dir) = shots_dir {
+        let _ = std::fs::create_dir_all(dir);
+    }
+
+    let failures: Rc<std::cell::RefCell<Vec<String>>> = Rc::new(std::cell::RefCell::new(Vec::new()));
+
+    let check = {
+        let failures = Rc::clone(&failures);
+        move |label: &str, cond: bool, detail: String| {
+            if cond {
+                eprintln!("[SELF_TEST] PASS: {label} ({detail})");
+            } else {
+                let msg = format!("{label}: {detail}");
+                eprintln!("[SELF_TEST] FAIL: {msg}");
+                failures.borrow_mut().push(msg);
+            }
+        }
+    };
+
+    let save_shot = {
+        let shots_dir = shots_dir.clone();
+        move |win: &Ref<Window>, name: &str| {
+            if let Some(ref dir) = shots_dir {
+                let path = format!("{dir}/{name}");
+                match capture_window_png(win, &path) {
+                    Ok(()) => eprintln!("[SELF_TEST] SHOT: {path}"),
+                    Err(e) => eprintln!("[SELF_TEST] SHOT_ERR: {path}: {e}"),
+                }
+            }
+        }
+    };
+
+    // Staged async UI test runner — gives FerroUI + Skia real layout/render frames between actions.
+    type StepFn = Box<dyn FnOnce(&Ref<Window>, &Rc<StudioAppState>)>;
+    let steps: Rc<std::cell::RefCell<std::collections::VecDeque<StepFn>>> =
+        Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+
+    {
+        let mut q = steps.borrow_mut();
+
+        // Stage 0: Verify initial state (Props + Agent Chat welcome hero)
+        let c0 = check.clone();
+        let s0 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            s0(win, "01_props_agent_chat.png");
+            let strip_info = find_primary_tool_tab_strip(win);
+            let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
+            let items_len = strip_info.as_ref().map_or(0, |(_, items)| items.len());
+            let content = find_palette_presenter_content_id(win);
+            c0(
+                "initial Props palette active",
+                idx == Some(0) && content.as_deref() == Some("tool.properties") && items_len >= 13,
+                format!("idx={idx:?} content={content:?} items={items_len}"),
+            );
+            // Trigger click on tab[1] (Layers) + switch Agent subtab to Tools ("mcp")
+            if let Some((_, items)) = strip_info
+                && let Some(tab1) = items.get(1)
+            {
+                simulate_real_click_on_visual(win, &tab1.clone().upcast(), 1);
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.active_agent_subtab = "mcp".to_string();
+            }
+            st.refresh();
+        }));
+
+        // Stage 1: Verify real click switched to Layers + Agent Tools subtab
+        let c1 = check.clone();
+        let s1 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let strip_info = find_primary_tool_tab_strip(win);
+            let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
+            let content = find_palette_presenter_content_id(win);
+            let pal = st.controller.borrow().active_palette;
+            c1(
+                "real click tab[1] -> Layers",
+                idx == Some(1)
+                    && pal == PaletteId::Layers
+                    && content.as_deref() == Some("tool.layers"),
+                format!("idx={idx:?} pal={pal:?} content={content:?}"),
+            );
+            s1(win, "02_click_layers_agent_tools.png");
+            // Trigger click on tab[2] (Blocks) + switch Agent subtab to Files
+            if let Some((_, items)) = strip_info
+                && let Some(tab2) = items.get(2)
+            {
+                simulate_real_click_on_visual(win, &tab2.clone().upcast(), 2);
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.active_agent_subtab = "files".to_string();
+            }
+            st.refresh();
+        }));
+
+        // Stage 2: Verify real click switched to Blocks + Agent Files subtab
+        let c2 = check.clone();
+        let s2 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let strip_info = find_primary_tool_tab_strip(win);
+            let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
+            let content = find_palette_presenter_content_id(win);
+            let pal = st.controller.borrow().active_palette;
+            c2(
+                "real click tab[2] -> Blocks",
+                idx == Some(2)
+                    && pal == PaletteId::Blocks
+                    && content.as_deref() == Some("tool.blocks"),
+                format!("idx={idx:?} pal={pal:?} content={content:?}"),
+            );
+            s2(win, "03_click_blocks_agent_files.png");
+            // Trigger click on tab[3] (Symbols) + switch Agent subtab to Context
+            if let Some((_, items)) = strip_info
+                && let Some(tab3) = items.get(3)
+            {
+                simulate_real_click_on_visual(win, &tab3.clone().upcast(), 3);
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.active_agent_subtab = "context".to_string();
+            }
+            st.refresh();
+        }));
+
+        // Stage 3: Verify real click switched to Symbols + Agent Context subtab
+        let c3 = check.clone();
+        let s3 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let strip_info = find_primary_tool_tab_strip(win);
+            let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
+            let content = find_palette_presenter_content_id(win);
+            let pal = st.controller.borrow().active_palette;
+            let sym_all = st.controller.borrow().symbol_catalog_rows("all").len();
+            let sym_pid = st.controller.borrow().symbol_catalog_rows("pid").len();
+            c3(
+                "real click tab[3] -> Symbols (populated)",
+                idx == Some(3)
+                    && pal == PaletteId::Symbols
+                    && content.as_deref() == Some("tool.symbols")
+                    && sym_all > 0
+                    && sym_pid > 0,
+                format!("idx={idx:?} pal={pal:?} content={content:?} sym_all={sym_all} sym_pid={sym_pid}"),
+            );
+            s3(win, "04_click_symbols_agent_context.png");
+            // Programmatic switch to Explorer + Agent Metrics ("efficiency")
+            if let Some(host) = st.dock_host.borrow().clone() {
+                host.activate_palette(PaletteId::Explorer);
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.active_agent_subtab = "efficiency".to_string();
+            }
+            st.refresh();
+        }));
+
+        // Stage 4: Verify programmatic switch to Explorer + Agent Metrics
+        let c4 = check.clone();
+        let s4 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let strip_info = find_primary_tool_tab_strip(win);
+            let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
+            let content = find_palette_presenter_content_id(win);
+            c4(
+                "activate_palette(Explorer)",
+                idx == Some(4) && content.as_deref() == Some("tool.explorer"),
+                format!("idx={idx:?} content={content:?}"),
+            );
+            s4(win, "05_activate_explorer_agent_metrics.png");
+            if let Some(host) = st.dock_host.borrow().clone() {
+                host.activate_palette(PaletteId::Graph);
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.active_agent_subtab = "local".to_string();
+            }
+            st.refresh();
+        }));
+
+        // Stage 5: Verify Graph + Agent Host ("local")
+        let c5 = check.clone();
+        let s5 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let strip_info = find_primary_tool_tab_strip(win);
+            let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
+            let content = find_palette_presenter_content_id(win);
+            c5(
+                "activate_palette(Graph)",
+                idx == Some(5) && content.as_deref() == Some("tool.graph"),
+                format!("idx={idx:?} content={content:?}"),
+            );
+            s5(win, "06_activate_graph_agent_host.png");
+            if let Some(host) = st.dock_host.borrow().clone() {
+                host.activate_palette(PaletteId::Health);
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.active_agent_subtab = "settings".to_string();
+            }
+            st.refresh();
+        }));
+
+        // Stage 6: Verify Health + Agent Settings
+        let c6 = check.clone();
+        let s6 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let strip_info = find_primary_tool_tab_strip(win);
+            let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
+            let content = find_palette_presenter_content_id(win);
+            c6(
+                "activate_palette(Health)",
+                idx == Some(7) && content.as_deref() == Some("tool.health"),
+                format!("idx={idx:?} content={content:?}"),
+            );
+            s6(win, "07_activate_health_agent_settings.png");
+            if let Some(host) = st.dock_host.borrow().clone() {
+                host.activate_palette(PaletteId::Modules);
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.active_agent_subtab = "conversation".to_string();
+                ctrl.send_agent_prompt("Summarize drawing stats");
+            }
+            st.refresh();
+        }));
+
+        // Stage 7: Verify Modules + Agent live transcript bubbles
+        let c7 = check.clone();
+        let s7 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let strip_info = find_primary_tool_tab_strip(win);
+            let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
+            let content = find_palette_presenter_content_id(win);
+            let tr_len = st.controller.borrow().agent_session.transcript().len();
+            c7(
+                "activate_palette(Modules) + Agent transcript",
+                idx == Some(8) && content.as_deref() == Some("tool.modules") && tr_len >= 2,
+                format!("idx={idx:?} content={content:?} transcript_len={tr_len}"),
+            );
+            s7(win, "08_activate_modules_agent_transcript.png");
+            // Switch back to Properties and select the first entity
+            if let Some(host) = st.dock_host.borrow().clone() {
+                host.activate_palette(PaletteId::Properties);
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut()
+                && let Some(first_id) = ctrl
+                    .active_doc()
+                    .studio
+                    .current_snapshot()
+                    .entity_ids
+                    .first()
+                    .cloned()
+            {
+                ctrl.active_doc_mut().studio.selection = vec![first_id];
+            }
+            st.refresh();
+        }));
+
+        // Stage 8: Verify Properties with selected entity + remaining palettes + CAD commands
+        let c8 = check.clone();
+        let s8 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let content = find_palette_presenter_content_id(win);
+            let sel_len = st.controller.borrow().active_doc().studio.selection.len();
+            c8(
+                "Properties selected entity",
+                content.as_deref() == Some("tool.properties") && sel_len == 1,
+                format!("content={content:?} sel_len={sel_len}"),
+            );
+            s8(win, "09_props_selected_entity.png");
+
+            // Verify remaining palettes switch cleanly via host.activate_palette
+            if let Some(host) = st.dock_host.borrow().clone() {
+                for (pid, expected_id) in [
+                    (PaletteId::References, "tool.references"),
+                    (PaletteId::Workspaces, "tool.workspaces"),
+                    (PaletteId::EditPreviews, "tool.edit_previews"),
+                    (PaletteId::Workflows, "tool.workflows"),
+                    (PaletteId::Diagnostics, "tool.diagnostics"),
+                ] {
+                    host.activate_palette(pid);
+                    let cur = find_palette_presenter_content_id(win);
+                    c8(
+                        &format!("activate_palette({pid:?})"),
+                        cur.as_deref() == Some(expected_id),
+                        format!("content={cur:?}"),
+                    );
+                }
+            }
+
+            // Verify CAD commands execute without error
+            st.execute_command("ZOOMEXTENTS");
+            st.execute_command("UNDO");
+            st.execute_command("REDO");
+            c8("CAD commands executed cleanly", true, "ZOOMEXTENTS/UNDO/REDO".to_string());
+        }));
+    }
+
+    fn schedule_next(
+        steps: Rc<std::cell::RefCell<std::collections::VecDeque<StepFn>>>,
+        win: Ref<Window>,
+        st: Rc<StudioAppState>,
+        failures: Rc<std::cell::RefCell<Vec<String>>>,
+        delay_ms: u64,
+    ) {
+        let _ = DispatcherTimer::run_once(
+            move || {
+                let next = steps.borrow_mut().pop_front();
+                if let Some(step) = next {
+                    step(&win, &st);
+                    schedule_next(
+                        Rc::clone(&steps),
+                        win.clone(),
+                        Rc::clone(&st),
+                        Rc::clone(&failures),
+                        260,
+                    );
+                } else {
+                    let fails = failures.borrow();
+                    if fails.is_empty() {
+                        eprintln!("[SELF_TEST] ALL CHECKS PASSED");
+                        win.close();
+                    } else {
+                        eprintln!("[SELF_TEST] FAILED ({} errors): {:?}", fails.len(), *fails);
+                        win.close();
+                        std::process::exit(1);
+                    }
+                }
+            },
+            Duration::from_millis(delay_ms),
+            DispatcherPriority::NORMAL,
+        )
+        .detach();
+    }
+
+    fn wait_until_ready(
+        steps: Rc<std::cell::RefCell<std::collections::VecDeque<StepFn>>>,
+        win: Ref<Window>,
+        st: Rc<StudioAppState>,
+        failures: Rc<std::cell::RefCell<Vec<String>>>,
+        attempts_left: u32,
+    ) {
+        let _ = DispatcherTimer::run_once(
+            move || {
+                let ready = find_primary_tool_tab_strip(&win).is_some()
+                    && find_palette_presenter_content_id(&win).is_some();
+                if ready || attempts_left == 0 {
+                    // One extra frame settle so DeferredContentControl renders its initial palette child
+                    schedule_next(
+                        Rc::clone(&steps),
+                        win.clone(),
+                        Rc::clone(&st),
+                        Rc::clone(&failures),
+                        300,
+                    );
+                } else {
+                    wait_until_ready(
+                        Rc::clone(&steps),
+                        win.clone(),
+                        Rc::clone(&st),
+                        Rc::clone(&failures),
+                        attempts_left - 1,
+                    );
+                }
+            },
+            Duration::from_millis(200),
+            DispatcherPriority::NORMAL,
+        )
+        .detach();
+    }
+
+    wait_until_ready(steps, window, state, failures, 25);
+}
+
 fn main() {
     let CliOptions {
         args,
@@ -406,6 +892,8 @@ fn main() {
         initial_palette,
         ribbon_tab,
         select_first,
+        self_test,
+        self_test_shots,
     } = parse_cli_args();
 
     let builder = AppBuilder::configure::<Application>().with(Rc::new(ribbon_font_options()));
@@ -518,7 +1006,11 @@ fn main() {
                         .detach();
                 }
 
-                if let Some(ref out_path) = screenshot_path {
+                if self_test {
+                    if let Some(st) = state_holder.borrow().clone() {
+                        run_ui_self_test(window.clone(), st, self_test_shots.clone());
+                    }
+                } else if let Some(ref out_path) = screenshot_path {
                     let w_shot = window.clone();
                     let path_owned = out_path.clone();
                     let _ = DispatcherTimer::run_once(

@@ -1109,6 +1109,7 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
         .child(
             wrap_panel()
                 .item_spacing(4.0)
+                .line_spacing(4.0)
                 .child(chrome_btn("Set Current", move || {
                     let name = sel_cur.get_untracked();
                     if !name.is_empty() {
@@ -1202,7 +1203,7 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
         )
         .child(dynamic(move || -> Element {
             let cur_preset = s_presets.layer_filter_preset.get();
-            let mut row = wrap_panel().item_spacing(3.0);
+            let mut row = wrap_panel().item_spacing(3.0).line_spacing(3.0);
             for preset in ["All", "Used", "Unused", "Frozen", "Locked"] {
                 let s_p = Rc::clone(&s_presets);
                 let active = cur_preset == preset;
@@ -1488,6 +1489,7 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
         .child(
             wrap_panel()
                 .item_spacing(4.0)
+                .line_spacing(4.0)
                 .child(accent_btn("Insert", move || {
                     let name = sb_ins.get_untracked();
                     if !name.is_empty() {
@@ -1628,7 +1630,7 @@ fn build_symbols_palette(state: Rc<StudioAppState>) -> Element {
 
     let disc_bar = border().grid_row(0).child(dynamic(move || -> Element {
         let active_disc = s_disc.symbol_discipline_filter.get();
-        let mut bar = wrap_panel().item_spacing(4.0);
+        let mut bar = wrap_panel().item_spacing(4.0).line_spacing(4.0);
         for d in ["all", "pid", "electrical", "piping"] {
             let sd = Rc::clone(&s_disc);
             let label = match d {
@@ -1667,6 +1669,7 @@ fn build_symbols_palette(state: Rc<StudioAppState>) -> Element {
         .child(
             wrap_panel()
                 .item_spacing(4.0)
+                .line_spacing(4.0)
                 .child(chrome_btn("Scale ×1.5", move || {
                     if let Ok(mut ctrl) = s_sc.controller.try_borrow_mut() {
                         ctrl.aids.insert_scale = (ctrl.aids.insert_scale * 1.5).min(20.0);
@@ -1962,6 +1965,7 @@ fn build_graph_palette(state: Rc<StudioAppState>) -> Element {
         .child(
             wrap_panel()
                 .item_spacing(4.0)
+                .line_spacing(4.0)
                 .child(accent_btn("Analyze", move || {
                     if let Ok(mut ctrl) = s_an.controller.try_borrow_mut() {
                         ctrl.refresh_graph_summary();
@@ -2105,11 +2109,12 @@ fn build_health_palette(state: Rc<StudioAppState>) -> Element {
 
     let toolbar = stack_panel()
         .grid_row(0)
-        .spacing(4.0)
-        .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+        .spacing(5.0)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 5.0))
         .child(
             wrap_panel()
                 .item_spacing(4.0)
+                .line_spacing(4.0)
                 .child(accent_btn("Run Audit", move || {
                     if let Ok(mut ctrl) = s_audit.controller.try_borrow_mut() {
                         ctrl.run_health_audit();
@@ -2135,7 +2140,7 @@ fn build_health_palette(state: Rc<StudioAppState>) -> Element {
                     let i = all.len().saturating_sub(e + w);
                     (all.len(), e, w, i)
                 };
-                let mut pills = wrap_panel().item_spacing(4.0);
+                let mut pills = wrap_panel().item_spacing(4.0).line_spacing(4.0);
                 for (k, lbl) in [
                     ("all", format!("All ({tot})")),
                     ("error", format!("Errors ({errs})")),
