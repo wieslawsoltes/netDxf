@@ -37,7 +37,7 @@ use ferroui_base::controls::{resource_provider_ptr_eq, IResourceProvider, Resour
 use ferroui_base::data::core::ValueTypes;
 use ferroui_base::input::{Cursor, ICommand, InputElement, KeyboardNavigation, StandardCursorType};
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
-use ferroui_base::media::{Color, FontFamily, FontManagerOptions};
+use ferroui_base::media::{Color, FontFamily, FontManagerOptions, TextTrimming};
 use ferroui_base::metadata::MarkupDelegate;
 use ferroui_base::reactive::{Disposable, IDisposable};
 use ferroui_base::styling::{Selectors, Setter, Style};
@@ -45,7 +45,10 @@ use ferroui_base::threading::{Dispatcher, DispatcherPriority};
 use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness, Visual, WeakRef};
 use ferroui_controls::automation::AutomationProperties;
 use ferroui_controls::primitives::{FlyoutBase, TemplatedControl};
-use ferroui_controls::{Application, Border, Button, Control, Flyout, MenuFlyout, PlacementMode, TextBox};
+use ferroui_controls::{
+    Application, Border, Button, Control, Flyout, Grid, MenuFlyout, PlacementMode, TextBlock,
+    TextBox,
+};
 use ferroui_view::prelude::*;
 use netdxf_shadow_agents::AgentPermissionMode;
 use netdxf_shadow_studio_ui::{ActiveTool, PaletteId, StudioCommandCatalog};
@@ -183,7 +186,8 @@ pub fn install_ribbon_theme(app: &Application) {
 }
 
 /// Configures a `RibbonComboBox` as a vertically centered, strictly non-editable/non-selectable
-/// CAD dropdown where clicking anywhere on the control opens/closes its popup.
+/// CAD dropdown where text renders via a vertically centered `TextBlock` (zero `TextBox` hit/caret)
+/// and clicking anywhere on the control opens/closes its popup.
 fn configure_readonly_ribbon_combo(combo: &Ref<RibbonComboBox>) {
     combo.set_is_editable(false);
     // Override RibbonControlBase's default VerticalAlignment::Top so the control centers cleanly
@@ -192,19 +196,63 @@ fn configure_readonly_ribbon_combo(combo: &Ref<RibbonComboBox>) {
     combo.set_cursor(Some(Cursor::new(StandardCursorType::Arrow)));
     combo.classes().add("cad-readonly-combo");
 
-    let _ = combo.add_handler(TemplatedControl::template_applied_event(), |_, e| {
+    let display_label: Rc<RefCell<Option<Ref<TextBlock>>>> = Rc::new(RefCell::new(None));
+
+    // Keep our pure TextBlock label synced whenever RibbonComboBox::Text changes
+    {
+        let lbl_slot = Rc::clone(&display_label);
+        let c_weak = combo.downgrade();
+        combo.add_property_changed_handler(Rc::new(move |e| {
+            if e.property() == RibbonComboBox::text_property().as_property()
+                && let Some(c) = c_weak.upgrade()
+                && let Some(lbl) = lbl_slot.borrow().as_ref()
+            {
+                let txt = c.text().unwrap_or_default();
+                if lbl.text().as_deref() != Some(txt.as_str()) {
+                    lbl.set_text(Some(txt.as_str()));
+                }
+            }
+        }));
+    }
+
+    let lbl_slot_tpl = Rc::clone(&display_label);
+    let c_weak_tpl = combo.downgrade();
+    let _ = combo.add_handler(TemplatedControl::template_applied_event(), move |_, e| {
         if let Some(tb) = e.name_scope().find_as::<TextBox>("PART_TextBox") {
+            tb.set_is_visible(false);
             tb.set_is_read_only(true);
             tb.set_is_hit_test_visible(false);
             tb.set_focusable(false);
             KeyboardNavigation::set_is_tab_stop(&tb, false);
-            tb.set_vertical_alignment(VerticalAlignment::Stretch);
-            tb.set_vertical_content_alignment(VerticalAlignment::Center);
-            tb.set_padding(Thickness::new(7.0, 0.0, 2.0, 0.0));
-            tb.set_cursor(Some(Cursor::new(StandardCursorType::Arrow)));
+        }
+        if let Some(btn) = e.name_scope().find_as::<Button>("PART_DropDownButton") {
+            btn.set_vertical_alignment(VerticalAlignment::Stretch);
+            btn.set_vertical_content_alignment(VerticalAlignment::Center);
+            btn.set_cursor(Some(Cursor::new(StandardCursorType::Arrow)));
         }
         if let Some(b) = e.name_scope().find_as::<Border>("PART_InputBorder") {
             b.set_cursor(Some(Cursor::new(StandardCursorType::Arrow)));
+            if let Some(inner_grid) = b.child().and_then(|ch| ch.cast::<Grid>()) {
+                let lbl = TextBlock::new();
+                lbl.set_name(Some("PART_CadReadOnlyText".into()));
+                let initial = c_weak_tpl
+                    .upgrade()
+                    .and_then(|c| c.text())
+                    .unwrap_or_default();
+                lbl.set_text(Some(initial.as_str()));
+                lbl.set_font_size(12.0);
+                lbl.set_foreground(Some(brush_text_primary()));
+                lbl.set_vertical_alignment(VerticalAlignment::Center);
+                lbl.set_horizontal_alignment(HorizontalAlignment::Stretch);
+                lbl.set_text_trimming(<dyn TextTrimming>::character_ellipsis());
+                // Compensate for asymmetric font descender metrics so cap-height centers optically
+                // with both the input border and the dropdown chevron.
+                lbl.set_margin(Thickness::new(7.0, 1.5, 2.0, 0.0));
+                lbl.set_is_hit_test_visible(false);
+                Grid::set_column(&lbl, 0);
+                inner_grid.children().add(&lbl);
+                *lbl_slot_tpl.borrow_mut() = Some(lbl);
+            }
         }
     });
 

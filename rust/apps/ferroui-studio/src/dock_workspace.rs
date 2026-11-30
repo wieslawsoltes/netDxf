@@ -16,8 +16,8 @@ use ferrodock_controls_proportional_stack_panel::ProportionalStackPanel;
 use ferrodock_controls_recycling::{ControlRecycling, ControlRecyclingDataTemplate};
 use ferrodock_ferro::controls::{
     DockControl, DockTarget, DockTargetBase, DocumentTabStrip, DragPreviewControl,
-    GlobalDockTarget, MdiDocumentWindow, ToolChromeControl, ToolControl, ToolPinItemControl,
-    ToolPinnedControl, ToolTabStrip, ToolTabStripItem,
+    GlobalDockTarget, MdiDocumentWindow, PinnedDockControl, ToolChromeControl, ToolControl,
+    ToolPinItemControl, ToolPinnedControl, ToolTabStrip, ToolTabStripItem,
 };
 use ferrodock_ferro::themes::{DockDensityStyle, IDockThemeManager};
 use ferrodock_ferro_themes_fluent::{DockFluentTheme, DockFluentThemeManager};
@@ -487,6 +487,38 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     ));
     app.styles().add(chrome_grip);
 
+    // Generous auto-hide expanded flyout minimum dimensions (PinnedDockControl)
+    let pinned_dock_style = Style::with_selector(Selectors::of_type::<PinnedDockControl>());
+    pinned_dock_style.setters().add(Setter::new(
+        PinnedDockControl::minimum_pinned_width_property(),
+        340.0_f64,
+    ));
+    pinned_dock_style.setters().add(Setter::new(
+        PinnedDockControl::minimum_pinned_height_property(),
+        260.0_f64,
+    ));
+    app.styles().add(pinned_dock_style);
+
+    let pinned_dock_content = Style::with_selector(
+        Selectors::of_type::<PinnedDockControl>()
+            .template()
+            .of_type::<ferroui_controls::ContentControl>()
+            .name("PART_PinnedDock"),
+    );
+    pinned_dock_content.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x242A33)),
+    ));
+    pinned_dock_content.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(0x4B5B70)),
+    ));
+    pinned_dock_content.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::uniform(1.0),
+    ));
+    app.styles().add(pinned_dock_content);
+
     // Sleek vertical auto-hide edge pinned rail (ToolPinnedControl + ToolPinItemControl template borders)
     let pinned_rail_panel = Style::with_selector(
         Selectors::of_type::<ToolPinnedControl>()
@@ -523,7 +555,15 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     ));
     pin_item_border.setters().add(Setter::new(
         ferroui_controls::Decorator::padding_property(),
-        Thickness::new(4.0, 2.0, 4.0, 2.0),
+        Thickness::new(10.0, 5.0, 10.0, 5.0),
+    ));
+    pin_item_border.setters().add(Setter::new(
+        Layoutable::min_width_property(),
+        76.0_f64,
+    ));
+    pin_item_border.setters().add(Setter::new(
+        Layoutable::min_height_property(),
+        28.0_f64,
     ));
     app.styles().add(pin_item_border);
 
@@ -546,11 +586,11 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     let pin_item = Style::with_selector(Selectors::of_type::<ToolPinItemControl>());
     pin_item.setters().add(Setter::new(
         Layoutable::margin_property(),
-        Thickness::new(2.0, 3.0, 2.0, 3.0),
+        Thickness::new(3.0, 4.0, 3.0, 4.0),
     ));
     pin_item.setters().add(Setter::new(
         TemplatedControl::font_size_property(),
-        11.0,
+        12.0,
     ));
     pin_item.setters().add(Setter::new(
         TemplatedControl::foreground_property(),
@@ -598,7 +638,7 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     ));
     app.styles().add(drag_preview_border);
 
-    // Crisp border highlight for floating CAD tool windows (MdiDocumentWindow)
+    // Crisp border highlight + comfortable minimum sizes for floating & minimized CAD tool windows
     let mdi_style = Style::with_selector(Selectors::of_type::<MdiDocumentWindow>());
     mdi_style.setters().add(Setter::new(
         TemplatedControl::border_brush_property(),
@@ -608,7 +648,23 @@ pub fn install_dock_theme(app: &Ref<Application>) {
         TemplatedControl::border_thickness_property(),
         Thickness::uniform(1.5),
     ));
+    mdi_style
+        .setters()
+        .add(Setter::new(Layoutable::min_width_property(), 340.0_f64));
+    mdi_style
+        .setters()
+        .add(Setter::new(Layoutable::min_height_property(), 260.0_f64));
     app.styles().add(mdi_style);
+
+    let mdi_min_style =
+        Style::with_selector(Selectors::of_type::<MdiDocumentWindow>().class(":minimized"));
+    mdi_min_style
+        .setters()
+        .add(Setter::new(Layoutable::min_width_property(), 260.0_f64));
+    mdi_min_style
+        .setters()
+        .add(Setter::new(Layoutable::min_height_property(), 34.0_f64));
+    app.styles().add(mdi_min_style);
 
     let mdi_active_style =
         Style::with_selector(Selectors::of_type::<MdiDocumentWindow>().class(":active"));
@@ -1096,7 +1152,12 @@ impl StudioDockHost {
         let root: Rc<dyn IRootDock> = root_dock;
         dock_control.set_layout(Some(root.clone()));
         for tool in to_pin {
-            factory.pin_dockable(Some(tool));
+            factory.pin_dockable(Some(tool.clone()));
+            let (_, _, pw, ph) = tool.get_pinned_bounds();
+            if !pw.is_finite() || pw < 340.0 || !ph.is_finite() || ph < 260.0 {
+                let default_w = if tool.id() == AGENT_TOOL_ID { 420.0 } else { 390.0 };
+                tool.set_pinned_bounds(0.0, 0.0, default_w, 320.0);
+            }
         }
 
         // Sync active palette selection back into StudioController when user clicks a FerroDock tab
@@ -1112,8 +1173,8 @@ impl StudioDockHost {
             }
         }));
 
-        // Ensure any newly floated tool window gets clean CAD palette proportions instead of
-        // inheriting full-height docked sidebar dimensions.
+        // Ensure any newly floated tool window gets spacious CAD palette proportions instead of
+        // inheriting cramped or full-height docked sidebar dimensions.
         let window_opened_sub = factory.window_opened(Rc::new(move |args| {
             if let Some(win) = args.window() {
                 let mut w = win.width();
@@ -1121,12 +1182,12 @@ impl StudioDockHost {
                 let mut x = win.x();
                 let mut y = win.y();
                 let mut adjusted = false;
-                if w.is_nan() || !(240.0..=520.0).contains(&w) {
-                    w = 320.0;
+                if w.is_nan() || !(340.0..=720.0).contains(&w) {
+                    w = 400.0;
                     adjusted = true;
                 }
-                if h.is_nan() || !(260.0..=540.0).contains(&h) {
-                    h = 460.0;
+                if h.is_nan() || !(320.0..=760.0).contains(&h) {
+                    h = 540.0;
                     adjusted = true;
                 }
                 if x.is_nan() || x < 24.0 {
@@ -1170,6 +1231,10 @@ impl StudioDockHost {
         t.set_can_drag(true);
         t.set_can_drop(true);
         t.set_can_dock_as_document(false);
+        let is_agent = id == AGENT_TOOL_ID;
+        t.set_min_width(if is_agent { 360.0 } else { 320.0 });
+        t.set_min_height(240.0);
+        t.set_pinned_bounds(0.0, 0.0, if is_agent { 420.0 } else { 390.0 }, 320.0);
         t
     }
 
@@ -1240,8 +1305,9 @@ impl StudioDockHost {
 
         let palette_dock = ToolDock::new();
         palette_dock.set_id("CadPalettesDock".to_string());
-        palette_dock.set_proportion(if agent_open { 0.225 } else { 0.23 });
-        palette_dock.set_min_width(260.0);
+        palette_dock.set_proportion(if agent_open { 0.255 } else { 0.275 });
+        palette_dock.set_min_width(340.0);
+        palette_dock.set_min_height(240.0);
         palette_dock.set_alignment(match dock_side {
             PaletteDockSide::Left => Alignment::Left,
             _ => Alignment::Right,
@@ -1258,7 +1324,9 @@ impl StudioDockHost {
         let agent_tool = Self::make_tool(AGENT_TOOL_ID, "Shadow Agent");
         let agent_dock = ToolDock::new();
         agent_dock.set_id("ShadowAgentDock".to_string());
-        agent_dock.set_proportion(0.26);
+        agent_dock.set_proportion(0.285);
+        agent_dock.set_min_width(360.0);
+        agent_dock.set_min_height(260.0);
         agent_dock.set_alignment(Alignment::Right);
         agent_dock.set_grip_mode(GripMode::Visible);
         agent_dock.set_auto_hide(true);
@@ -1292,7 +1360,9 @@ impl StudioDockHost {
                 };
                 let left_dock = ToolDock::new();
                 left_dock.set_id("LeftPalettesDock".to_string());
-                left_dock.set_proportion(0.21);
+                left_dock.set_proportion(0.24);
+                left_dock.set_min_width(320.0);
+                left_dock.set_min_height(240.0);
                 left_dock.set_alignment(Alignment::Left);
                 left_dock.set_grip_mode(GripMode::Visible);
                 left_dock.set_auto_hide(true);
@@ -1459,7 +1529,7 @@ impl StudioDockHost {
             let y = 44.0 + existing_windows * 28.0;
             if let Some(owner_dock) = dockable.owner().and_then(|o| o.as_dock()) {
                 self.factory
-                    .split_to_window(Some(owner_dock), Some(dockable.clone()), x, y, 320.0, 460.0);
+                    .split_to_window(Some(owner_dock), Some(dockable.clone()), x, y, 400.0, 540.0);
             } else {
                 self.factory.float_dockable(Some(dockable.clone()));
             }
@@ -1511,7 +1581,12 @@ impl StudioDockHost {
         *self.root.borrow_mut() = next.clone();
         self.dock_control.set_layout(Some(next));
         for tool in to_pin {
-            self.factory.pin_dockable(Some(tool));
+            self.factory.pin_dockable(Some(tool.clone()));
+            let (_, _, pw, ph) = tool.get_pinned_bounds();
+            if !pw.is_finite() || pw < 340.0 || !ph.is_finite() || ph < 260.0 {
+                let default_w = if tool.id() == AGENT_TOOL_ID { 420.0 } else { 390.0 };
+                tool.set_pinned_bounds(0.0, 0.0, default_w, 320.0);
+            }
         }
     }
 

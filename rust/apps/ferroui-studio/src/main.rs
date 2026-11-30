@@ -718,8 +718,46 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
                     "idx={idx:?} content={content:?} items={items_len} pinned={pinned_count}"
                 ),
             );
+            // Expand the first pinned edge tab (Explorer) to verify auto-hide flyout size
+            if let Some(host) = st.dock_host.borrow().clone()
+                && let Some(first_pinned) = host
+                    .root
+                    .borrow()
+                    .left_pinned_dockables()
+                    .and_then(|l| l.iter().flatten().next())
+            {
+                use ferrodock_model::core::IFactory;
+                host.factory.preview_pinned_dockable(Some(first_pinned));
+            }
+            st.refresh();
+        }));
+
+        // Stage 0b: Verify expanded pinned flyout width >= 340px, then dismiss & click Layers tab
+        let c0b = check.clone();
+        let s0b = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let mut all = Vec::new();
+            let root_vis: Ref<Visual> = win.clone().upcast();
+            collect_visuals(&root_vis, &mut all);
+            let pinned_w = all
+                .iter()
+                .filter_map(|v| v.clone().cast::<ferroui_controls::ContentControl>())
+                .find(|c| c.name().as_deref() == Some("PART_PinnedDock"))
+                .map(|c| c.bounds().width)
+                .unwrap_or(0.0);
+            c0b(
+                "expanded pinned flyout panel width >= 340px",
+                pinned_w >= 340.0,
+                format!("pinned_flyout_width={pinned_w:.1}"),
+            );
+            s0b(win, "01b_pinned_explorer_expanded.png");
+            if let Some(host) = st.dock_host.borrow().clone() {
+                use ferrodock_model::core::IFactory;
+                let root_ref = host.root.borrow().clone();
+                host.factory.hide_previewing_dockables(Some(root_ref));
+            }
             // Trigger click on tab[1] (Layers) + switch Agent subtab to Tools ("mcp")
-            if let Some((_, items)) = strip_info
+            if let Some((_, items)) = find_primary_tool_tab_strip(win)
                 && let Some(tab1) = items.get(1)
             {
                 simulate_real_click_on_visual(win, &tab1.clone().upcast(), 1);
@@ -974,7 +1012,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
                 .collect();
             let size_ok = float_wins.first().is_some_and(|w| {
                 let b = w.bounds();
-                (260.0..=420.0).contains(&b.width) && (360.0..=540.0).contains(&b.height)
+                (340.0..=520.0).contains(&b.width) && (440.0..=620.0).contains(&b.height)
             });
             let bounds_desc = float_wins
                 .first()
