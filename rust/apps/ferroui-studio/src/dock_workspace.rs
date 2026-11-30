@@ -16,7 +16,8 @@ use ferrodock_controls_proportional_stack_panel::ProportionalStackPanel;
 use ferrodock_controls_recycling::{ControlRecycling, ControlRecyclingDataTemplate};
 use ferrodock_ferro::controls::{
     DockControl, DockTarget, DockTargetBase, DocumentTabStrip, DragPreviewControl,
-    GlobalDockTarget, MdiDocumentWindow,
+    GlobalDockTarget, MdiDocumentWindow, ToolControl, ToolPinItemControl, ToolPinnedControl,
+    ToolTabStrip, ToolTabStripItem,
 };
 use ferrodock_ferro::themes::{DockDensityStyle, IDockThemeManager};
 use ferrodock_ferro_themes_fluent::{DockFluentTheme, DockFluentThemeManager};
@@ -34,15 +35,20 @@ use ferrodock_settings::{DockProperties, DockSettings};
 use ferroui_base::controls::ResourceKey;
 use ferroui_base::data::core::{ValueType, ValueTypes};
 use ferroui_base::data::TemplateBinding;
-use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
-use ferroui_base::media::{Color, Geometry, PenLineCap, PenLineJoin, Stretch};
+use ferroui_base::layout::{HorizontalAlignment, Layoutable, Orientation, VerticalAlignment};
+use ferroui_base::media::{Color, FontWeight, Geometry, PenLineCap, PenLineJoin, Stretch};
 use ferroui_base::styling::{ControlTheme, Selectors, Setter, Style, ThemeVariant};
 use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness, Visual};
+use ferroui_cad_controls::icons::{cad_icon_path, icon_tone_color};
 use ferroui_cad_controls::theme;
 use ferroui_controls::primitives::TemplatedControl;
 use ferroui_controls::shapes::Path as ShapePath;
-use ferroui_controls::templates::{FuncControlTemplate, FuncDataTemplate, IControlTemplate};
-use ferroui_controls::{Application, Border, Canvas, Control, Grid, Panel, Viewbox};
+use ferroui_controls::templates::{
+    FuncControlTemplate, FuncDataTemplate, IControlTemplate, IDataTemplate,
+};
+use ferroui_controls::{
+    Application, Border, Canvas, Control, Grid, Panel, StackPanel, TextBlock, Viewbox,
+};
 use ferroui_view::{ComponentHost, Element};
 use netdxf_shadow_studio_ui::{PaletteDockSide, PaletteId};
 use std::cell::RefCell;
@@ -88,6 +94,97 @@ pub fn tool_id_to_palette(id: &str) -> Option<PaletteId> {
         "tool.diagnostics" => Some(PaletteId::Diagnostics),
         AGENT_TOOL_ID => Some(PaletteId::Agents),
         _ => None,
+    }
+}
+
+pub fn palette_tab_title(pid: PaletteId) -> &'static str {
+    match pid {
+        PaletteId::Properties => "Properties",
+        PaletteId::Layers => "Layers",
+        PaletteId::Blocks => "Blocks",
+        PaletteId::Symbols => "Symbols",
+        PaletteId::Explorer => "Explorer",
+        PaletteId::Graph => "Graph",
+        PaletteId::References => "Xrefs",
+        PaletteId::Health => "Health",
+        PaletteId::Modules => "Modules",
+        PaletteId::Workspaces => "Workspaces",
+        PaletteId::EditPreviews => "Diffs",
+        PaletteId::Workflows => "Workflows",
+        PaletteId::Diagnostics => "Diag",
+        PaletteId::Agents => "Shadow Agent",
+    }
+}
+
+fn palette_icon_key(id: &str) -> &'static str {
+    match id {
+        "tool.properties" => "properties",
+        "tool.layers" => "layers",
+        "tool.blocks" => "BLOCK",
+        "tool.symbols" => "blocks",
+        "tool.explorer" => "ui-palettes",
+        "tool.graph" => "graph",
+        "tool.references" => "attach-ref",
+        "tool.health" => "diagnostics",
+        "tool.modules" => "mod-pid",
+        "tool.workspaces" => "workspaces",
+        "tool.edit_previews" => "diff-apply",
+        "tool.workflows" => "mcp-catalog",
+        "tool.diagnostics" => "diagnostics",
+        AGENT_TOOL_ID => "agent",
+        _ => "properties",
+    }
+}
+
+/// Per-workspace pro CAD palette organization: curated primary docked tabs (3–4 clean tabs)
+/// plus edge auto-hide pinned tool strips so every workspace stays focused and uncluttered.
+struct WorkspaceDockPlan {
+    primary: &'static [PaletteId],
+    pinned_edge: &'static [PaletteId],
+}
+
+fn workspace_dock_plan(workspace_name: &str) -> WorkspaceDockPlan {
+    if workspace_name.eq_ignore_ascii_case("Graph Analysis") {
+        WorkspaceDockPlan {
+            primary: &[
+                PaletteId::Graph,
+                PaletteId::Explorer,
+                PaletteId::Properties,
+                PaletteId::Diagnostics,
+            ],
+            pinned_edge: &[PaletteId::Layers, PaletteId::Health],
+        }
+    } else if workspace_name.eq_ignore_ascii_case("Discipline Analysis") {
+        WorkspaceDockPlan {
+            primary: &[
+                PaletteId::Modules,
+                PaletteId::Health,
+                PaletteId::Diagnostics,
+                PaletteId::Properties,
+            ],
+            pinned_edge: &[PaletteId::Layers, PaletteId::Symbols, PaletteId::References],
+        }
+    } else if workspace_name.eq_ignore_ascii_case("Agents & Automation") {
+        WorkspaceDockPlan {
+            primary: &[
+                PaletteId::Properties,
+                PaletteId::EditPreviews,
+                PaletteId::Workflows,
+                PaletteId::Layers,
+            ],
+            pinned_edge: &[PaletteId::Explorer, PaletteId::Diagnostics],
+        }
+    } else {
+        // Default: Drafting & Annotation
+        WorkspaceDockPlan {
+            primary: &[
+                PaletteId::Properties,
+                PaletteId::Layers,
+                PaletteId::Blocks,
+                PaletteId::Symbols,
+            ],
+            pinned_edge: &[PaletteId::Explorer, PaletteId::References],
+        }
     }
 }
 
@@ -144,52 +241,86 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     set_color("RegionColor", theme::COLOR_BG_ROOT);
     set_brush("DockThemeBackgroundBrush", theme::COLOR_PANEL);
     set_brush("DockSurfaceWorkbenchBrush", theme::COLOR_BG_ROOT);
-    set_brush("DockSurfaceSidebarBrush", theme::COLOR_PANEL);
-    set_brush("DockSurfacePanelBrush", theme::COLOR_PANEL);
+    set_brush("DockSurfaceSidebarBrush", 0x191E25);
+    set_brush("DockSurfacePanelBrush", 0x242A33);
     set_brush("DockSurfaceEditorBrush", theme::COLOR_VIEWPORT_BG);
-    set_brush("DockSurfaceHeaderBrush", theme::COLOR_DOCK_TITLE);
-    set_brush("DockSurfaceHeaderActiveBrush", theme::COLOR_DOCK_TITLE_ACTIVE);
-    set_brush("DockBorderSubtleBrush", theme::COLOR_BORDER_SUBTLE);
-    set_brush("DockBorderStrongBrush", theme::COLOR_BORDER_DOCK);
+    set_brush("DockSurfaceHeaderBrush", 0x2B323E);
+    set_brush("DockSurfaceHeaderActiveBrush", 0x263B50);
+
+    // Borders, separators & splitters
+    set_brush("DockBorderSubtleBrush", 0x3E4857);
+    set_brush("DockBorderStrongBrush", 0x526074);
+    set_brush("DockSeparatorBrush", 0x3D4757);
     set_brush("DockSplitterIdleBrush", theme::COLOR_SPLITTER);
     set_brush("DockSplitterHoverBrush", theme::COLOR_ACCENT);
     set_brush("DockSplitterDragBrush", theme::COLOR_ACCENT_STRONG);
+
+    // FerroDock tab strip & tab item design tokens (recessed graphite trough + luminous active tab)
+    set_brush("DockTabBackgroundBrush", 0x181D24);
+    set_brush("DockTabHoverBackgroundBrush", 0x28313E);
+    set_brush("DockTabActiveBackgroundBrush", 0x2A323F);
     set_brush("DockTabActiveIndicatorBrush", theme::COLOR_DOCK_TAB_ACCENT);
-    set_brush("DockTabForegroundBrush", theme::COLOR_TEXT_MUTED);
+    set_brush("DockTabForegroundBrush", 0x97A4B6);
     set_brush("DockTabSelectedForegroundBrush", theme::COLOR_TEXT_BRIGHT);
     set_brush("DockTabActiveForegroundBrush", theme::COLOR_TEXT_BRIGHT);
     set_brush("DockDocumentTabStripBackgroundBrush", theme::COLOR_DOCK_TAB_STRIP);
 
+    // Tool Chrome header & action button design tokens
+    set_brush("DockToolChromeIconBrush", 0xB8C4D4);
+    set_brush("DockChromeButtonForegroundBrush", 0xB8C4D4);
+    set_brush("DockChromeButtonHoverBackgroundBrush", 0x3A4557);
+    set_brush("DockChromeButtonPressedBackgroundBrush", 0x212730);
+    set_brush("DockChromeButtonDangerHoverBrush", 0xC42B1C);
+
+    // FerroDock metric & spacing design tokens
+    let set_f64 = |key: &str, v: f64| {
+        res.set(key.to_string(), Some(Rc::new(v) as BoxedValue));
+    };
+    let set_thick = |key: &str, v: Thickness| {
+        res.set(key.to_string(), Some(Rc::new(v) as BoxedValue));
+    };
+    set_f64("DockFontSizeNormal", 11.0);
+    set_f64("DockHeaderHeight", 26.0);
+    set_f64("DockTabHeight", 28.0);
+    set_f64("DockTabHorizontalPadding", 7.0);
+    set_f64("DockToolTabItemMinHeight", 27.0);
+    set_f64("DockTabItemMinHeight", 27.0);
+    set_f64("DockIconSizeSmall", 11.0);
+    set_f64("DockIconSizeNormal", 12.0);
+    set_f64("DockCornerRadiusSmall", 3.0);
+    set_f64("DockTabContentSpacing", 4.0);
+    set_thick("DockTabContentMargin", Thickness::new(0.0, 0.0, 0.0, 0.0));
+    set_thick("DockHeaderContentPadding", Thickness::new(0.0, 0.0, 0.0, 0.0));
+    set_thick("DockToolTabItemPadding", Thickness::new(6.5, 4.0, 6.5, 4.0));
+    set_thick("DockToolTabItemSelectedPadding", Thickness::new(6.5, 4.0, 6.5, 2.0));
+    set_thick("DockToolChromeHeaderMargin", Thickness::new(8.0, 2.0, 5.0, 2.0));
+    set_thick("DockToolChromeTitleMargin", Thickness::new(0.0, 4.0, 8.0, 4.0));
+    set_thick("DockToolChromeMenuIconMargin", Thickness::uniform(2.0));
+    set_f64("DockToolChromeDividerThickness", 1.0);
+    set_f64("DockChromeButtonWidth", 20.0);
+    set_f64("DockChromeButtonHeight", 18.0);
+    set_thick("DockChromeButtonPadding", Thickness::uniform(3.0));
+    set_thick("DockChromeButtonMargin", Thickness::new(2.0, 0.0, 0.0, 0.0));
+    set_f64("DockChromeGripHeight", 4.0);
+    set_thick("DockChromeGripMargin", Thickness::new(0.0, 0.0, 4.0, 0.0));
+
     // Drag Preview & Floating Panel Fluent dark graphite tokens
-    set_brush("DockTabActiveBackgroundBrush", 0x2B3442);
     res.set(
         "DockTargetIndicatorBrush".to_string(),
         Some(Rc::new(theme::brush_argb(0x7A, 0x38BDF8)) as BoxedValue),
     );
-    res.set(
-        "DockTargetSelectorSize".to_string(),
-        Some(Rc::new(38.0_f64) as BoxedValue),
-    );
-    res.set(
-        "DockTargetSelectorGridMaxSize".to_string(),
-        Some(Rc::new(128.0_f64) as BoxedValue),
-    );
+    set_f64("DockTargetSelectorSize", 38.0);
+    set_f64("DockTargetSelectorGridMaxSize", 128.0);
     res.set(
         "DockDragPreviewCornerRadius".to_string(),
         Some(Rc::new(CornerRadius::uniform(6.0)) as BoxedValue),
     );
-    res.set(
-        "DockDragPreviewHeaderPadding".to_string(),
-        Some(Rc::new(Thickness::new(8.0, 5.0, 8.0, 5.0)) as BoxedValue),
+    set_thick(
+        "DockDragPreviewHeaderPadding",
+        Thickness::new(8.0, 5.0, 8.0, 5.0),
     );
-    res.set(
-        "DockDragPreviewFontSize".to_string(),
-        Some(Rc::new(11.0_f64) as BoxedValue),
-    );
-    res.set(
-        "DockDragPreviewStatusIconSize".to_string(),
-        Some(Rc::new(12.0_f64) as BoxedValue),
-    );
+    set_f64("DockDragPreviewFontSize", 11.0);
+    set_f64("DockDragPreviewStatusIconSize", 12.0);
 
     // Ensure managed floating & drag preview settings are active before DockControl layout init
     DockSettings::set_use_managed_windows(true);
@@ -207,6 +338,208 @@ pub fn install_dock_theme(app: &Ref<Application>) {
         ResourceKey::Type(GlobalDockTarget::TYPE),
         Some(Rc::new(build_vector_global_dock_target_theme()) as BoxedValue),
     );
+
+    // Vector icon + crisp label header template for every FerroDock ToolControl tab
+    let tab_header_template: Rc<dyn IDataTemplate> = FuncDataTemplate::new(
+        |_| true,
+        |data, _| {
+            let dockable = data
+                .as_ref()
+                .and_then(|v| ValueTypes::try_cast(v, ValueType::of::<Rc<dyn IDockable>>()))
+                .and_then(|v| v.downcast_ref::<Rc<dyn IDockable>>().cloned());
+            let (id, title) = match dockable {
+                Some(d) => (d.id(), d.title()),
+                None => (String::new(), "Tool".to_string()),
+            };
+            let row = StackPanel::new();
+            row.set_orientation(Orientation::Horizontal);
+            row.set_spacing(4.0);
+            row.set_vertical_alignment(VerticalAlignment::Center);
+
+            let icon_key = palette_icon_key(&id);
+            let icon_canvas = Canvas::new();
+            icon_canvas.set_width(24.0);
+            icon_canvas.set_height(24.0);
+            let icon_path = ShapePath::new();
+            icon_path.set_data(Geometry::parse(cad_icon_path(icon_key)).ok());
+            icon_path.set_stroke(Some(theme::brush_rgb(icon_tone_color(icon_key))));
+            icon_path.set_stroke_thickness(1.6);
+            icon_path.set_stroke_line_cap(PenLineCap::Round);
+            icon_path.set_stroke_join(PenLineJoin::Round);
+            icon_path.set_stretch(Stretch::None);
+            icon_canvas.children().add(&icon_path);
+            let icon_vb = Viewbox::new();
+            icon_vb.set_width(12.0);
+            icon_vb.set_height(12.0);
+            icon_vb.set_stretch(Stretch::Uniform);
+            icon_vb.set_vertical_alignment(VerticalAlignment::Center);
+            icon_vb.set_child(Some(icon_canvas.upcast()));
+            row.children().add(&icon_vb);
+
+            let lbl = TextBlock::new();
+            lbl.set_text(Some(&title));
+            lbl.set_vertical_alignment(VerticalAlignment::Center);
+            row.children().add(&lbl);
+            Some(row.upcast())
+        },
+        false,
+    );
+    let tool_ctrl_style = Style::with_selector(Selectors::of_type::<ToolControl>());
+    tool_ctrl_style.setters().add(Setter::new(
+        ToolControl::header_template_property(),
+        Some(tab_header_template),
+    ));
+    app.styles().add(tool_ctrl_style);
+
+    // Recessed CAD ToolTabStrip trough with subtle top hairline separator
+    let tab_strip_style = Style::with_selector(Selectors::of_type::<ToolTabStrip>());
+    tab_strip_style.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x181D24)),
+    ));
+    tab_strip_style.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(0x36404F)),
+    ));
+    tab_strip_style.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::new(0.0, 1.0, 0.0, 0.0),
+    ));
+    tab_strip_style.setters().add(Setter::new(
+        TemplatedControl::padding_property(),
+        Thickness::new(3.0, 0.0, 3.0, 0.0),
+    ));
+    app.styles().add(tab_strip_style);
+
+    // Pro CAD ToolTabStripItem states: clean spacing, subtle hover, luminous 2px cyan active bar
+    let tab_item_base = Style::with_selector(Selectors::of_type::<ToolTabStripItem>());
+    tab_item_base.setters().add(Setter::new(
+        Layoutable::margin_property(),
+        Thickness::new(0.0, 0.0, 2.0, 0.0),
+    ));
+    tab_item_base.setters().add(Setter::new(
+        Layoutable::min_height_property(),
+        28.0,
+    ));
+    app.styles().add(tab_item_base);
+
+    let tab_item_hover =
+        Style::with_selector(Selectors::of_type::<ToolTabStripItem>().class(":pointerover"));
+    tab_item_hover.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x28313E)),
+    ));
+    tab_item_hover.setters().add(Setter::new(
+        TemplatedControl::foreground_property(),
+        Some(theme::brush_rgb(0xE6EDF6)),
+    ));
+    app.styles().add(tab_item_hover);
+
+    let tab_item_sel =
+        Style::with_selector(Selectors::of_type::<ToolTabStripItem>().class(":selected"));
+    tab_item_sel.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x252D38)),
+    ));
+    tab_item_sel.setters().add(Setter::new(
+        TemplatedControl::foreground_property(),
+        Some(theme::brush_rgb(theme::COLOR_TEXT_BRIGHT)),
+    ));
+    tab_item_sel.setters().add(Setter::new(
+        TemplatedControl::font_weight_property(),
+        FontWeight::SemiBold,
+    ));
+    tab_item_sel.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    tab_item_sel.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::new(0.0, 0.0, 0.0, 2.0),
+    ));
+    app.styles().add(tab_item_sel);
+
+    let tab_item_sel_hover = Style::with_selector(
+        Selectors::of_type::<ToolTabStripItem>()
+            .class(":selected")
+            .class(":pointerover"),
+    );
+    tab_item_sel_hover.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x2C3645)),
+    ));
+    tab_item_sel_hover.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    app.styles().add(tab_item_sel_hover);
+
+    // Sleek vertical auto-hide edge pinned rail (ToolPinnedControl + ToolPinItemControl)
+    let pinned_rail = Style::with_selector(Selectors::of_type::<ToolPinnedControl>());
+    pinned_rail.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x181D24)),
+    ));
+    pinned_rail.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(0x36404F)),
+    ));
+    pinned_rail.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::new(0.0, 0.0, 1.0, 0.0),
+    ));
+    pinned_rail.setters().add(Setter::new(
+        TemplatedControl::padding_property(),
+        Thickness::new(2.0, 6.0, 2.0, 6.0),
+    ));
+    app.styles().add(pinned_rail);
+
+    let pin_item = Style::with_selector(Selectors::of_type::<ToolPinItemControl>());
+    pin_item.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x222933)),
+    ));
+    pin_item.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(0x3A4556)),
+    ));
+    pin_item.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::uniform(1.0),
+    ));
+    pin_item.setters().add(Setter::new(
+        TemplatedControl::corner_radius_property(),
+        CornerRadius::uniform(3.0),
+    ));
+    pin_item.setters().add(Setter::new(
+        Layoutable::margin_property(),
+        Thickness::new(0.0, 3.0, 0.0, 3.0),
+    ));
+    pin_item.setters().add(Setter::new(
+        TemplatedControl::font_size_property(),
+        11.0,
+    ));
+    pin_item.setters().add(Setter::new(
+        TemplatedControl::foreground_property(),
+        Some(theme::brush_rgb(0xB4C0D1)),
+    ));
+    app.styles().add(pin_item);
+
+    let pin_item_hover =
+        Style::with_selector(Selectors::of_type::<ToolPinItemControl>().class(":pointerover"));
+    pin_item_hover.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x2B384A)),
+    ));
+    pin_item_hover.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    pin_item_hover.setters().add(Setter::new(
+        TemplatedControl::foreground_property(),
+        Some(theme::brush_rgb(theme::COLOR_TEXT_BRIGHT)),
+    ));
+    app.styles().add(pin_item_hover);
 
     // Hover highlight for our vector dock selector tiles
     let sel_hover = Style::with_selector(
@@ -720,14 +1053,22 @@ impl StudioDockHost {
             Some(ControlRecycling::as_recycling(recycling.clone())),
         );
 
-        let initial_dock_side = state.controller.borrow().palette_dock;
-        let root: Rc<dyn IRootDock> = Self::build_default_root(
+        let (initial_dock_side, initial_workspace) = {
+            let c = state.controller.borrow();
+            (c.palette_dock, c.active_workspace_name.clone())
+        };
+        let (root_dock, to_pin) = Self::build_workspace_root(
             &factory,
+            &initial_workspace,
             initial_palette,
             initial_dock_side,
             initial_agent_open,
         );
+        let root: Rc<dyn IRootDock> = root_dock;
         dock_control.set_layout(Some(root.clone()));
+        for tool in to_pin {
+            factory.pin_dockable(Some(tool));
+        }
 
         // Sync active palette selection back into StudioController when user clicks a FerroDock tab
         let s_sync = Rc::clone(&state);
@@ -803,12 +1144,13 @@ impl StudioDockHost {
         t
     }
 
-    fn build_default_root(
+    fn build_workspace_root(
         factory: &Rc<Factory>,
+        workspace_name: &str,
         active_palette: PaletteId,
         dock_side: PaletteDockSide,
         agent_open: bool,
-    ) -> Rc<RootDock> {
+    ) -> (Rc<RootDock>, Vec<Rc<dyn IDockable>>) {
         // Center CAD Viewport DocumentDock
         let canvas_doc = Document::new();
         canvas_doc.set_id(CANVAS_DOC_ID.to_string());
@@ -827,36 +1169,41 @@ impl StudioDockHost {
         ));
         document_dock.set_active_dockable(Some(canvas_doc));
 
-        // All 13 CAD Palettes as real draggable/pinnable/floatable FerroDock Tools
-        let palette_ids = [
-            PaletteId::Properties,
-            PaletteId::Layers,
-            PaletteId::Blocks,
-            PaletteId::Symbols,
-            PaletteId::Explorer,
-            PaletteId::Graph,
-            PaletteId::References,
-            PaletteId::Health,
-            PaletteId::Modules,
-            PaletteId::Workspaces,
-            PaletteId::EditPreviews,
-            PaletteId::Workflows,
-            PaletteId::Diagnostics,
-        ];
-        let mut tool_list: Vec<Option<Rc<dyn IDockable>>> = Vec::with_capacity(palette_ids.len());
+        // Curated per-workspace CAD palettes: 3–4 focused primary tabs + auto-hide pinned edge strip
+        let plan = workspace_dock_plan(workspace_name);
+        let mut primary_ids: Vec<PaletteId> = plan.primary.to_vec();
+        if active_palette != PaletteId::Agents && !primary_ids.contains(&active_palette) {
+            primary_ids.push(active_palette);
+        }
+
+        let mut tool_list: Vec<Option<Rc<dyn IDockable>>> = Vec::new();
         let mut active_tool: Option<Rc<dyn IDockable>> = None;
-        for pid in palette_ids {
-            // In Dual mode, Layers & Explorer live exclusively in LeftPalettesDock so every tool ID stays unique.
+        for pid in &primary_ids {
             if dock_side == PaletteDockSide::Dual
                 && matches!(pid, PaletteId::Layers | PaletteId::Explorer)
             {
                 continue;
             }
-            let t = Self::make_tool(palette_tool_id(pid), pid.short_label());
-            if pid == active_palette {
+            let t = Self::make_tool(palette_tool_id(*pid), palette_tab_title(*pid));
+            if *pid == active_palette {
                 active_tool = Some(t.clone());
             }
             tool_list.push(Some(t));
+        }
+        // Include edge auto-hide tools in the primary dock initially so `init_layout` wires their
+        // `owner` and `factory`, then immediately pin them onto the edge rail right after layout init.
+        let mut to_pin: Vec<Rc<dyn IDockable>> = Vec::new();
+        for pid in plan.pinned_edge {
+            if primary_ids.contains(pid)
+                || (dock_side == PaletteDockSide::Dual
+                    && matches!(pid, PaletteId::Layers | PaletteId::Explorer))
+            {
+                continue;
+            }
+            let t = Self::make_tool(palette_tool_id(*pid), palette_tab_title(*pid));
+            let t_dyn: Rc<dyn IDockable> = t.clone();
+            tool_list.push(Some(t_dyn.clone()));
+            to_pin.push(t_dyn);
         }
         if active_tool.is_none() {
             active_tool = tool_list.first().and_then(|t| t.clone());
@@ -864,8 +1211,8 @@ impl StudioDockHost {
 
         let palette_dock = ToolDock::new();
         palette_dock.set_id("CadPalettesDock".to_string());
-        palette_dock.set_proportion(if agent_open { 0.20 } else { 0.205 });
-        palette_dock.set_min_width(230.0);
+        palette_dock.set_proportion(if agent_open { 0.225 } else { 0.23 });
+        palette_dock.set_min_width(260.0);
         palette_dock.set_alignment(match dock_side {
             PaletteDockSide::Left => Alignment::Left,
             _ => Alignment::Right,
@@ -901,8 +1248,14 @@ impl StudioDockHost {
             }
             PaletteDockSide::Dual => {
                 // Split primary tools right & Layers/Explorer left (unique IDs, no duplication)
-                let layers_tool = Self::make_tool(palette_tool_id(PaletteId::Layers), PaletteId::Layers.short_label());
-                let explorer_tool = Self::make_tool(palette_tool_id(PaletteId::Explorer), PaletteId::Explorer.short_label());
+                let layers_tool = Self::make_tool(
+                    palette_tool_id(PaletteId::Layers),
+                    palette_tab_title(PaletteId::Layers),
+                );
+                let explorer_tool = Self::make_tool(
+                    palette_tool_id(PaletteId::Explorer),
+                    palette_tab_title(PaletteId::Explorer),
+                );
                 let left_active: Rc<dyn IDockable> = if active_palette == PaletteId::Explorer {
                     explorer_tool.clone()
                 } else {
@@ -910,7 +1263,7 @@ impl StudioDockHost {
                 };
                 let left_dock = ToolDock::new();
                 left_dock.set_id("LeftPalettesDock".to_string());
-                left_dock.set_proportion(0.20);
+                left_dock.set_proportion(0.21);
                 left_dock.set_alignment(Alignment::Left);
                 left_dock.set_grip_mode(GripMode::Visible);
                 left_dock.set_auto_hide(true);
@@ -958,15 +1311,46 @@ impl StudioDockHost {
         root.set_right_pinned_dockables(Some(factory.create_list(Vec::new())));
         root.set_top_pinned_dockables(Some(factory.create_list(Vec::new())));
         root.set_bottom_pinned_dockables(Some(factory.create_list(Vec::new())));
-        root
+        (root, to_pin)
     }
 
-    /// Activates (or restores if closed/hidden) the FerroDock `Tool` for `pid`.
+    /// Finds a pinned dockable by ID across all four edge auto-hide rails on the root dock.
+    fn find_pinned_by_id(root: &Rc<dyn IRootDock>, target_id: &str) -> Option<Rc<dyn IDockable>> {
+        for list in [
+            root.left_pinned_dockables(),
+            root.right_pinned_dockables(),
+            root.top_pinned_dockables(),
+            root.bottom_pinned_dockables(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for item in list.iter().flatten() {
+                if item.id() == target_id {
+                    return Some(item);
+                }
+            }
+        }
+        None
+    }
+
+    /// Activates the FerroDock `Tool` for `pid`: unpins if auto-hidden on an edge rail,
+    /// focuses if already docked, restores if closed, or docks on-demand into `CadPalettesDock`.
     pub fn activate_palette(&self, pid: PaletteId) {
         let target_id = palette_tool_id(pid).to_string();
-        let root_dyn: Rc<dyn IDock> = self.root.borrow().clone();
+        let root_ref = self.root.borrow().clone();
+
+        // 1. If auto-hidden in an edge pinned rail, unpin back into its dock & focus it
+        if let Some(pinned) = Self::find_pinned_by_id(&root_ref, &target_id) {
+            self.factory.pin_dockable(Some(pinned.clone()));
+            self.factory.set_active_dockable(Some(pinned));
+            return;
+        }
+
+        // 2. If already present in the live dock tree, focus it directly
+        let root_dyn: Rc<dyn IDock> = root_ref.clone();
         let found = self.factory.find_dockable(
-            Some(root_dyn),
+            Some(root_dyn.clone()),
             Some(Rc::new({
                 let tid = target_id.clone();
                 move |d: Option<Rc<dyn IDockable>>| d.is_some_and(|x| x.id() == tid)
@@ -974,8 +1358,37 @@ impl StudioDockHost {
         );
         if let Some(dockable) = found {
             self.factory.set_active_dockable(Some(dockable));
-        } else {
-            let _ = self.factory.restore_dockable_by_id(target_id);
+            return;
+        }
+
+        // 3. If previously closed/hidden, restore it
+        if self.factory.restore_dockable_by_id(target_id.clone()).is_some() {
+            if let Some(restored) = self.factory.find_dockable(
+                Some(root_dyn.clone()),
+                Some(Rc::new({
+                    let tid = target_id.clone();
+                    move |d: Option<Rc<dyn IDockable>>| d.is_some_and(|x| x.id() == tid)
+                })),
+            ) {
+                self.factory.set_active_dockable(Some(restored));
+            }
+            return;
+        }
+
+        // 4. On-demand palette not in this workspace's initial curated set: add cleanly to CadPalettesDock
+        let cad_dock = self
+            .factory
+            .find_dockable(
+                Some(root_dyn),
+                Some(Rc::new(|d: Option<Rc<dyn IDockable>>| {
+                    d.is_some_and(|x| x.id() == "CadPalettesDock")
+                })),
+            )
+            .and_then(|d| d.as_dock());
+        if let Some(dock) = cad_dock {
+            let tool: Rc<dyn IDockable> = Self::make_tool(&target_id, palette_tab_title(pid));
+            self.factory.add_dockable(Some(dock), Some(tool.clone()));
+            self.factory.set_active_dockable(Some(tool));
         }
     }
 
@@ -983,6 +1396,23 @@ impl StudioDockHost {
     /// positioned cleanly over the drafting canvas with crisp CAD palette proportions.
     pub fn float_palette(&self, pid: PaletteId) {
         let target_id = palette_tool_id(pid).to_string();
+        let root_ref = self.root.borrow().clone();
+        // If the palette is currently pinned on an edge rail or not yet docked in this workspace,
+        // bring it into the active dock first so splitting to a floating window always succeeds.
+        if Self::find_pinned_by_id(&root_ref, &target_id).is_some()
+            || self
+                .factory
+                .find_dockable(
+                    Some(root_ref.clone() as Rc<dyn IDock>),
+                    Some(Rc::new({
+                        let tid = target_id.clone();
+                        move |d: Option<Rc<dyn IDockable>>| d.is_some_and(|x| x.id() == tid)
+                    })),
+                )
+                .is_none()
+        {
+            self.activate_palette(pid);
+        }
         let root_ref = self.root.borrow().clone();
         let existing_windows = root_ref
             .windows()
@@ -1030,20 +1460,30 @@ impl StudioDockHost {
         root.set_root_dock_capability_policy(Some(policy_dyn));
     }
 
-    /// Rebuilds the FerroDock layout with the chosen side / agent open state after clearing
-    /// stale recycled controls so no control is ever attached to two ContentPresenters.
+    /// Rebuilds the FerroDock layout for the active workspace, dock side, and agent open state
+    /// after clearing stale recycled controls so no control is ever attached to two presenters.
     pub fn rebuild_layout(
         &self,
+        workspace_name: &str,
         active_palette: PaletteId,
         dock_side: PaletteDockSide,
         agent_open: bool,
     ) {
         self.dock_control.set_layout(None);
         self.recycling.clear();
-        let next: Rc<dyn IRootDock> =
-            Self::build_default_root(&self.factory, active_palette, dock_side, agent_open);
+        let (next_root, to_pin) = Self::build_workspace_root(
+            &self.factory,
+            workspace_name,
+            active_palette,
+            dock_side,
+            agent_open,
+        );
+        let next: Rc<dyn IRootDock> = next_root;
         *self.root.borrow_mut() = next.clone();
         self.dock_control.set_layout(Some(next));
+        for tool in to_pin {
+            self.factory.pin_dockable(Some(tool));
+        }
     }
 
     /// Serializes the active FerroDock layout to JSON.

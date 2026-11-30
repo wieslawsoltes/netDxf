@@ -262,19 +262,28 @@ impl StudioAppState {
         }
     }
 
-    /// Rebuilds the `FerroDock` workspace to reflect dock side (`Left`/`Right`/`Dual`) and
-    /// independent Shadow Agent open state.
+    /// Rebuilds the `FerroDock` workspace to reflect active workspace profile, dock side
+    /// (`Left`/`Right`/`Dual`), and independent Shadow Agent open state.
     pub fn sync_dock_layout(&self) {
-        let (pid, side, pal_open, clean) = {
+        let (ws_name, pid, side, pal_open, clean) = {
             let c = self.controller.borrow();
-            (c.active_palette, c.palette_dock, c.palette_open, c.clean_screen)
+            (
+                c.active_workspace_name.clone(),
+                c.active_palette,
+                c.palette_dock,
+                c.palette_open,
+                c.clean_screen,
+            )
         };
+        if ws_name.eq_ignore_ascii_case("Agents & Automation") && !clean {
+            self.agent_dock_open.set(true);
+        }
         let agent_open = self.agent_dock_open.get_untracked() && !clean;
         let lock_mask = self.lock_ui_mask.get_untracked();
         let host = self.dock_host.borrow().clone();
         if let Some(host) = host {
             if !pal_open || clean {
-                host.rebuild_layout(pid, side, agent_open);
+                host.rebuild_layout(&ws_name, pid, side, agent_open);
                 for p in [
                     netdxf_shadow_studio_ui::PaletteId::Properties,
                     netdxf_shadow_studio_ui::PaletteId::Layers,
@@ -294,7 +303,7 @@ impl StudioAppState {
                         .hide_dockable_by_id(crate::dock_workspace::palette_tool_id(p).to_string());
                 }
             } else {
-                host.rebuild_layout(pid, side, agent_open);
+                host.rebuild_layout(&ws_name, pid, side, agent_open);
             }
             host.set_lock_policy(lock_mask);
         }

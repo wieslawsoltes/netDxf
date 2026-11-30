@@ -283,6 +283,16 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
                 s_w2.sync_dock_layout();
                 s_w2.refresh();
             }))
+            .child(fn_menu_item("Workspace: Discipline Analysis", {
+                let s_w4 = Rc::clone(&s);
+                move || {
+                    s_w4.controller
+                        .borrow_mut()
+                        .apply_workspace_profile("Discipline Analysis");
+                    s_w4.sync_dock_layout();
+                    s_w4.refresh();
+                }
+            }))
             .child(fn_menu_item("Workspace: Agents & Automation", move || {
                 s_w3.controller
                     .borrow_mut()

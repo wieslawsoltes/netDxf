@@ -555,7 +555,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
     {
         let mut q = steps.borrow_mut();
 
-        // Stage 0: Verify initial state (Props + Agent Chat welcome hero)
+        // Stage 0: Verify initial state (curated 4-tab Drafting & Annotation dock + left pinned auto-hide rail)
         let c0 = check.clone();
         let s0 = save_shot.clone();
         q.push_back(Box::new(move |win, st| {
@@ -564,10 +564,21 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             let idx = strip_info.as_ref().map(|(s, _)| s.selected_index());
             let items_len = strip_info.as_ref().map_or(0, |(_, items)| items.len());
             let content = find_palette_presenter_content_id(win);
+            let pinned_count = st
+                .dock_host
+                .borrow()
+                .as_ref()
+                .and_then(|h| h.root.borrow().left_pinned_dockables())
+                .map_or(0, |l| l.count());
             c0(
-                "initial Props palette active",
-                idx == Some(0) && content.as_deref() == Some("tool.properties") && items_len >= 13,
-                format!("idx={idx:?} content={content:?} items={items_len}"),
+                "initial Props palette active (curated 4 tabs + 2 pinned edge rail)",
+                idx == Some(0)
+                    && content.as_deref() == Some("tool.properties")
+                    && items_len == 4
+                    && pinned_count == 2,
+                format!(
+                    "idx={idx:?} content={content:?} items={items_len} pinned={pinned_count}"
+                ),
             );
             // Trigger click on tab[1] (Layers) + switch Agent subtab to Tools ("mcp")
             if let Some((_, items)) = strip_info
@@ -667,7 +678,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             st.refresh();
         }));
 
-        // Stage 4: Verify programmatic switch to Explorer + Agent Metrics
+        // Stage 4: Verify unpin/activate Explorer + Agent Metrics
         let c4 = check.clone();
         let s4 = save_shot.clone();
         q.push_back(Box::new(move |win, st| {
@@ -676,7 +687,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             let content = find_palette_presenter_content_id(win);
             c4(
                 "activate_palette(Explorer)",
-                idx == Some(4) && content.as_deref() == Some("tool.explorer"),
+                content.as_deref() == Some("tool.explorer"),
                 format!("idx={idx:?} content={content:?}"),
             );
             s4(win, "05_activate_explorer_agent_metrics.png");
@@ -689,7 +700,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             st.refresh();
         }));
 
-        // Stage 5: Verify Graph + Agent Host ("local")
+        // Stage 5: Verify on-demand Graph + Agent Host ("local")
         let c5 = check.clone();
         let s5 = save_shot.clone();
         q.push_back(Box::new(move |win, st| {
@@ -698,7 +709,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             let content = find_palette_presenter_content_id(win);
             c5(
                 "activate_palette(Graph)",
-                idx == Some(5) && content.as_deref() == Some("tool.graph"),
+                content.as_deref() == Some("tool.graph"),
                 format!("idx={idx:?} content={content:?}"),
             );
             s5(win, "06_activate_graph_agent_host.png");
@@ -711,7 +722,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             st.refresh();
         }));
 
-        // Stage 6: Verify Health + Agent Settings
+        // Stage 6: Verify on-demand Health + Agent Settings
         let c6 = check.clone();
         let s6 = save_shot.clone();
         q.push_back(Box::new(move |win, st| {
@@ -720,7 +731,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             let content = find_palette_presenter_content_id(win);
             c6(
                 "activate_palette(Health)",
-                idx == Some(7) && content.as_deref() == Some("tool.health"),
+                content.as_deref() == Some("tool.health"),
                 format!("idx={idx:?} content={content:?}"),
             );
             s6(win, "07_activate_health_agent_settings.png");
@@ -734,7 +745,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             st.refresh();
         }));
 
-        // Stage 7: Verify Modules + Agent live transcript bubbles
+        // Stage 7: Verify on-demand Modules + Agent live transcript bubbles
         let c7 = check.clone();
         let s7 = save_shot.clone();
         q.push_back(Box::new(move |win, st| {
@@ -744,7 +755,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             let tr_len = st.controller.borrow().agent_session.transcript().len();
             c7(
                 "activate_palette(Modules) + Agent transcript",
-                idx == Some(8) && content.as_deref() == Some("tool.modules") && tr_len >= 2,
+                content.as_deref() == Some("tool.modules") && tr_len >= 2,
                 format!("idx={idx:?} content={content:?} transcript_len={tr_len}"),
             );
             s7(win, "08_activate_modules_agent_transcript.png");
@@ -905,10 +916,41 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             st.refresh();
         }));
 
-        // Stage 12: Capture vector DockTarget compass & DragPreviewControl
+        // Stage 12: Capture vector DockTarget compass & DragPreviewControl, then switch to Graph Analysis workspace
         let s12 = save_shot.clone();
-        q.push_back(Box::new(move |win, _st| {
+        q.push_back(Box::new(move |win, st| {
             s12(win, "13_vector_dock_target_and_preview.png");
+            let mut all = Vec::new();
+            let root_vis: Ref<Visual> = win.clone().upcast();
+            collect_visuals(&root_vis, &mut all);
+            if let Some(layer) = all
+                .iter()
+                .find_map(|v| v.clone().cast::<ferrodock_ferro::controls::ManagedWindowLayer>())
+            {
+                layer.hide_overlay("self_test_dock_target");
+                layer.hide_overlay("self_test_drag_preview");
+            }
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.pointer_leave();
+                ctrl.apply_workspace_profile("Graph Analysis");
+            }
+            st.sync_dock_layout();
+            st.refresh();
+        }));
+
+        // Stage 13: Verify Graph Analysis workspace curated 4-tab layout + pinned edge rail
+        let c13 = check.clone();
+        let s13 = save_shot.clone();
+        q.push_back(Box::new(move |win, _st| {
+            let strip_info = find_primary_tool_tab_strip(win);
+            let items_len = strip_info.as_ref().map_or(0, |(_, items)| items.len());
+            let content = find_palette_presenter_content_id(win);
+            c13(
+                "Graph Analysis workspace layout (curated 4 tabs, Graph active)",
+                items_len == 4 && content.as_deref() == Some("tool.graph"),
+                format!("items={items_len} content={content:?}"),
+            );
+            s13(win, "14_workspace_graph_analysis.png");
         }));
     }
 
@@ -1038,6 +1080,12 @@ fn main() {
 
                 let window = ferroui_view::mount_window(move || {
                     let state = StudioAppState::new(&sample_c, open_c.as_deref());
+                    if self_test {
+                        state
+                            .controller
+                            .borrow_mut()
+                            .apply_workspace_profile("Drafting & Annotation");
+                    }
                     if agent_open {
                         state.agent_dock_open.set(true);
                     }
@@ -1105,9 +1153,12 @@ fn main() {
                     }
                     wire_global_shortcuts(&window, Rc::clone(&state));
                     let s_close = Rc::clone(&state);
+                    let persist_on_close = !self_test;
                     window
                         .closed(move || {
-                            s_close.persist_preferences();
+                            if persist_on_close {
+                                s_close.persist_preferences();
+                            }
                             s_close.clear_ui_handles();
                         })
                         .detach();
