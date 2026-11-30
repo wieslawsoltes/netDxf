@@ -7,7 +7,7 @@ use ferroui_base::platform::storage::{
     FilePickerFileType, FilePickerOpenOptions, FilePickerSaveOptions, IStorageItem,
 };
 use ferroui_base::threading::Dispatcher;
-use ferroui_base::Ref;
+use ferroui_base::{Ref, WeakRef};
 use ferroui_cad_controls::theme;
 use ferroui_controls::Window;
 use ferroui_view::prelude::*;
@@ -139,8 +139,10 @@ pub struct StudioAppState {
     pub linetype_scale: Signal<f64>,
     pub annotation_scale: Signal<f64>,
     pub zoom_syncing: Cell<bool>,
+    pub shutting_down: Cell<bool>,
     pub window: RefCell<Option<Ref<Window>>>,
     pub viewport_control: RefCell<Option<Ref<CadViewportControl>>>,
+    pub viewport_controls: RefCell<Vec<WeakRef<CadViewportControl>>>,
     pub ribbon_control: RefCell<Option<Ref<Ribbon>>>,
     pub title_bar_control: RefCell<Option<Ref<RibbonTitleBar>>>,
     pub zoom_control: RefCell<Option<Ref<RibbonZoomControl>>>,
@@ -243,8 +245,10 @@ impl StudioAppState {
             linetype_scale: signal(1.0),
             annotation_scale: signal(1.0),
             zoom_syncing: Cell::new(false),
+            shutting_down: Cell::new(false),
             window: RefCell::new(None),
             viewport_control: RefCell::new(None),
+            viewport_controls: RefCell::new(Vec::new()),
             ribbon_control: RefCell::new(None),
             title_bar_control: RefCell::new(None),
             zoom_control: RefCell::new(None),
@@ -256,6 +260,9 @@ impl StudioAppState {
 
     /// Triggers a reactive UI refresh AND invalidates the custom CAD viewport canvas.
     pub fn refresh(&self) {
+        if self.shutting_down.get() {
+            return;
+        }
         let (menu_bar_vis, cmd_vis) = {
             let c = self.controller.borrow();
             (c.aids.show_menu_bar, c.command_line_visible)
@@ -267,9 +274,31 @@ impl StudioAppState {
             self.cmd_line_visible.set(cmd_vis);
         }
         self.rev.update(|r| *r += 1);
+        self.sync_dock_documents();
         self.invalidate_viewport();
         self.sync_zoom_control();
         self.update_window_title();
+    }
+
+    /// Synchronizes open CAD drawings (`StudioController::documents`) with live FerroDock
+    /// `Document` tabs without disturbing floating or split document windows.
+    pub fn sync_dock_documents(&self) {
+        if self.shutting_down.get() {
+            return;
+        }
+        let host = self.dock_host.borrow().clone();
+        if let Some(host) = host {
+            host.sync_documents(self);
+        }
+    }
+
+    /// Registers a live `CadViewportControl` so multi-document split/floating viewports all repaint.
+    pub fn register_viewport(&self, vp: &Ref<CadViewportControl>) {
+        let mut list = self.viewport_controls.borrow_mut();
+        list.retain(|w| w.upgrade().is_some());
+        if !list.iter().any(|w| w.upgrade().is_some_and(|existing| existing == *vp)) {
+            list.push(vp.downgrade());
+        }
     }
 
     /// Safely mutates the `StudioController` without panicking on re-entrant UI callbacks.
@@ -382,12 +411,21 @@ impl StudioAppState {
         self.refresh();
     }
 
-    /// Repaints the CAD viewport canvas without rebuilding the chrome/palette tree.
+    /// Repaints all live CAD viewport canvases (docked, split, and floating) without rebuilding chrome.
     pub fn invalidate_viewport(&self) {
         let vp = self.viewport_control.borrow().clone();
         if let Some(vp) = vp {
             vp.invalidate_visual();
         }
+        let mut list = self.viewport_controls.borrow_mut();
+        list.retain(|w| {
+            if let Some(ctrl) = w.upgrade() {
+                ctrl.invalidate_visual();
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn update_cursor_hud(&self) {
@@ -1028,11 +1066,13 @@ impl StudioAppState {
 
     /// Breaks Rc/Ref reference cycles cleanly on window shutdown.
     pub fn clear_ui_handles(&self) {
+        self.shutting_down.set(true);
         if let Some(tb) = self.title_bar_control.borrow_mut().take() {
             tb.detach_from_window();
         }
         *self.window.borrow_mut() = None;
         *self.viewport_control.borrow_mut() = None;
+        self.viewport_controls.borrow_mut().clear();
         *self.ribbon_control.borrow_mut() = None;
         *self.zoom_control.borrow_mut() = None;
         *self.dock_host.borrow_mut() = None;

@@ -81,10 +81,11 @@ fn build_studio_shell(state: Rc<StudioAppState>, app: &Ref<Application>) -> Elem
     let doc_tabs = build_document_tabs(Rc::clone(&state));
 
     // Construct a fresh CAD center area per FerroDock Document template request so layout
-    // rebuilds, dock-side switches, and floating/redocking never reparent an attached Grid.
+    // rebuilds, dock-side switches, split drawings, and floating/redocking never reparent an
+    // attached Grid and every open drawing renders independently.
     let s_center = Rc::clone(&state);
-    let make_center: Rc<dyn Fn() -> Element> = Rc::new(move || {
-        let vp_ctrl = CadViewportControl::with_state(Rc::clone(&s_center));
+    let make_center: Rc<dyn Fn(Option<String>) -> Element> = Rc::new(move |doc_id| {
+        let vp_ctrl = CadViewportControl::with_state_and_doc(Rc::clone(&s_center), doc_id);
         *s_center.viewport_control.borrow_mut() = Some(vp_ctrl.clone());
         build_center_area(Rc::clone(&s_center), vp_ctrl)
     });
@@ -597,6 +598,142 @@ fn find_primary_tool_tab_strip(
         .filter_map(|v| v.clone().cast::<ToolTabStripItem>())
         .collect();
     Some((strip, items))
+}
+
+struct RealDragSession {
+    pointer: Rc<ferroui_base::input::Pointer>,
+    root_vis: Ref<Visual>,
+    ts: u64,
+    last_point: ferroui_base::Point,
+}
+
+impl RealDragSession {
+    /// Begins a real pointer press using the exact implicit-capture + hit-test semantics of
+    /// `FerroUI.Base::MouseDevice::mouse_down`.
+    fn press_at(
+        window: &Ref<Window>,
+        win_pt: ferroui_base::Point,
+        ptr_id: i32,
+    ) -> Option<Self> {
+        use ferroui_base::input::{
+            CaptureSource, Pointer, PointerPointProperties, PointerPressedEventArgs, PointerType,
+            PointerUpdateKind,
+        };
+        let root_vis: Ref<Visual> = window.clone().upcast();
+        let source = window.input_hit_test(win_pt)?;
+        let pointer = Pointer::new(ptr_id, PointerType::Mouse, true);
+        pointer.capture_with_source(Some(&source), CaptureSource::Implicit);
+        let props = PointerPointProperties {
+            is_left_button_pressed: true,
+            pointer_update_kind: PointerUpdateKind::LeftButtonPressed,
+            ..Default::default()
+        };
+        let ts = (ptr_id as u64) * 1000;
+        let args = PointerPressedEventArgs::new(
+            Some(source.clone().upcast()),
+            pointer.clone(),
+            &root_vis,
+            win_pt,
+            ts,
+            props,
+            KeyModifiers::NONE,
+            1,
+        );
+        source.raise_event(&args);
+        Some(Self {
+            pointer,
+            root_vis,
+            ts,
+            last_point: win_pt,
+        })
+    }
+
+    fn move_to(&mut self, window: &Ref<Window>, win_pt: ferroui_base::Point) {
+        use ferroui_base::input::{
+            IPointer, PointerEventArgs, PointerPointProperties, PointerUpdateKind,
+        };
+        self.ts += 16;
+        self.last_point = win_pt;
+        let source = self
+            .pointer
+            .captured()
+            .or_else(|| window.input_hit_test(win_pt));
+        let Some(source) = source else {
+            return;
+        };
+        let props = PointerPointProperties {
+            is_left_button_pressed: true,
+            pointer_update_kind: PointerUpdateKind::Other,
+            ..Default::default()
+        };
+        let args = PointerEventArgs::new(
+            Some(InputElement::pointer_moved_event()),
+            &source,
+            self.pointer.clone(),
+            Some(&self.root_vis),
+            win_pt,
+            self.ts,
+            props,
+            KeyModifiers::NONE,
+        );
+        source.raise_event(&args);
+    }
+
+    fn move_steps(
+        &mut self,
+        window: &Ref<Window>,
+        to: ferroui_base::Point,
+        steps: usize,
+    ) {
+        let from = self.last_point;
+        let n = steps.max(1);
+        for i in 1..=n {
+            let t = i as f64 / n as f64;
+            let p = ferroui_base::Point::new(
+                from.x + (to.x - from.x) * t,
+                from.y + (to.y - from.y) * t,
+            );
+            self.move_to(window, p);
+        }
+    }
+
+    fn release(mut self, window: &Ref<Window>) {
+        use ferroui_base::input::{
+            IPointer, MouseButton, PointerPointProperties, PointerReleasedEventArgs,
+            PointerUpdateKind,
+        };
+        self.ts += 16;
+        let source = self
+            .pointer
+            .captured()
+            .or_else(|| window.input_hit_test(self.last_point));
+        if let Some(source) = source {
+            let props = PointerPointProperties {
+                pointer_update_kind: PointerUpdateKind::LeftButtonReleased,
+                ..Default::default()
+            };
+            let args = PointerReleasedEventArgs::new(
+                Some(source.clone().upcast()),
+                self.pointer.clone(),
+                &self.root_vis,
+                self.last_point,
+                self.ts,
+                props,
+                KeyModifiers::NONE,
+                MouseButton::Left,
+            );
+            source.raise_event(&args);
+        }
+        self.pointer.capture(None);
+    }
+}
+
+fn visual_center_in_window(window: &Ref<Window>, visual: &Ref<Visual>) -> ferroui_base::Point {
+    let root_vis: Ref<Visual> = window.clone().upcast();
+    let b = visual.bounds();
+    visual
+        .translate_point(ferroui_base::Point::new(b.width * 0.5, b.height * 0.5), &root_vis)
+        .unwrap_or(ferroui_base::Point::new(0.0, 0.0))
 }
 
 fn simulate_real_click_on_visual(window: &Ref<Window>, visual: &Ref<Visual>, ptr_id: i32) {
@@ -1203,12 +1340,337 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             st.refresh();
         }));
 
-        // Stage 15: Capture Quick Select modal, then close cleanly
+        // Stage 15: Capture Quick Select modal, close modal, then verify real drag/tear-off/float/re-dock
         let s15 = save_shot.clone();
         q.push_back(Box::new(move |win, st| {
             s15(win, "16_qselect_modal.png");
             st.modal.set(StudioModal::None);
             st.refresh();
+        }));
+
+        // Stages 16-20: Real pointer drag verification for BOTH Tools and Documents
+        let active_drag: Rc<std::cell::RefCell<Option<RealDragSession>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let prev_float_center: Rc<std::cell::Cell<f64>> = Rc::new(std::cell::Cell::new(0.0));
+
+        // Stage 16a: Start real drag of Layers ToolTabStripItem out over the viewport
+        let d16 = Rc::clone(&active_drag);
+        q.push_back(Box::new(move |win, _st| {
+            if let Some((_, items)) = find_primary_tool_tab_strip(win)
+                && let Some(tab1) = items.get(1)
+            {
+                let start = visual_center_in_window(win, &tab1.clone().upcast());
+                if let Some(mut sess) = RealDragSession::press_at(win, start, 910) {
+                    sess.move_steps(win, ferroui_base::Point::new(620.0, 440.0), 14);
+                    *d16.borrow_mut() = Some(sess);
+                }
+            }
+        }));
+
+        // Stage 16b: Verify live DragPreviewControl positioned at cursor + vector DockTarget overlays, then release to float
+        let c16 = check.clone();
+        let s16 = save_shot.clone();
+        let d16b = Rc::clone(&active_drag);
+        q.push_back(Box::new(move |win, _st| {
+            let mut all = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all);
+            let dp = all
+                .iter()
+                .find_map(|v| (*v).clone().cast::<ferrodock_ferro::controls::DragPreviewControl>());
+            let dt_cnt = all
+                .iter()
+                .filter(|v| (**v).clone().cast::<ferrodock_ferro::controls::DockTarget>().is_some())
+                .count();
+            let gdt_cnt = all
+                .iter()
+                .filter(|v| {
+                    (**v)
+                        .clone()
+                        .cast::<ferrodock_ferro::controls::GlobalDockTarget>()
+                        .is_some()
+                })
+                .count();
+            let preview_ok = dp.as_ref().is_some_and(|p| {
+                let left = ferroui_controls::Canvas::get_left(p);
+                let top = ferroui_controls::Canvas::get_top(p);
+                let b = p.bounds();
+                left > 200.0 && top > 80.0 && b.width >= 240.0 && b.height >= 160.0
+            });
+            let dp_desc = dp
+                .as_ref()
+                .map(|p| {
+                    let b = p.bounds();
+                    format!(
+                        "left={:.0} top={:.0} size={:.0}x{:.0} status={:?}",
+                        ferroui_controls::Canvas::get_left(p),
+                        ferroui_controls::Canvas::get_top(p),
+                        b.width,
+                        b.height,
+                        p.status()
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+            c16(
+                "real tool tab drag shows live DragPreviewControl at cursor + DockTarget overlays",
+                preview_ok && dt_cnt >= 1 && gdt_cnt >= 1,
+                format!("{dp_desc} dt={dt_cnt} gdt={gdt_cnt}"),
+            );
+            s16(win, "17_real_tool_drag_preview.png");
+            if let Some(sess) = d16b.borrow_mut().take() {
+                sess.release(win);
+            }
+        }));
+
+        // Stage 17a: Verify Layers tore off (3 tabs left) & floated, then drag floated window by its title +220px
+        let c17 = check.clone();
+        let s17 = save_shot.clone();
+        let d17 = Rc::clone(&active_drag);
+        let fc17 = Rc::clone(&prev_float_center);
+        q.push_back(Box::new(move |win, _st| {
+            let mut all = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all);
+            let mdis: Vec<_> = all
+                .iter()
+                .filter_map(|v| {
+                    (*v).clone()
+                        .cast::<ferrodock_ferro::controls::MdiDocumentWindow>()
+                })
+                .collect();
+            let tabs_left = find_primary_tool_tab_strip(win).map(|(_, i)| i.len());
+            c17(
+                "real tool tab release tears off Layers (3 tabs left) & floats MdiDocumentWindow",
+                mdis.len() == 1 && tabs_left == Some(3),
+                format!("mdis={} tabs_left={tabs_left:?}", mdis.len()),
+            );
+            s17(win, "18_real_tool_floated.png");
+            if let Some(mdi) = mdis.first() {
+                let start_cx = visual_center_in_window(win, &mdi.clone().upcast()).x;
+                fc17.set(start_cx);
+                let root_vis: Ref<Visual> = win.clone().upcast();
+                let title_pt = mdi
+                    .translate_point(ferroui_base::Point::new(40.0, 12.0), &root_vis)
+                    .unwrap_or_default();
+                if let Some(mut sess) = RealDragSession::press_at(win, title_pt, 911) {
+                    sess.move_steps(
+                        win,
+                        ferroui_base::Point::new(title_pt.x + 220.0, title_pt.y + 40.0),
+                        12,
+                    );
+                    *d17.borrow_mut() = Some(sess);
+                }
+            }
+        }));
+
+        // Stage 17b: Release moved floating window, verify position delta >= 180px, then drag to Right GlobalDockTarget
+        let c17b = check.clone();
+        let s17b = save_shot.clone();
+        let d17b = Rc::clone(&active_drag);
+        let d18 = Rc::clone(&active_drag);
+        let fc17b = Rc::clone(&prev_float_center);
+        q.push_back(Box::new(move |win, _st| {
+            if let Some(sess) = d17b.borrow_mut().take() {
+                sess.release(win);
+            }
+            let mut all = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all);
+            let mdi = all.iter().find_map(|v| {
+                (*v).clone()
+                    .cast::<ferrodock_ferro::controls::MdiDocumentWindow>()
+            });
+            let new_cx = mdi
+                .as_ref()
+                .map(|m| visual_center_in_window(win, &m.clone().upcast()).x)
+                .unwrap_or(0.0);
+            let dx = new_cx - fc17b.get();
+            c17b(
+                "real floating tool window moves smoothly when dragged by title bar",
+                dx >= 180.0,
+                format!("dx={dx:.1} (start_cx={:.1} -> new_cx={new_cx:.1})", fc17b.get()),
+            );
+            s17b(win, "19_real_tool_float_moved.png");
+
+            if let Some(mdi) = mdi {
+                let root_vis: Ref<Visual> = win.clone().upcast();
+                let title_pt = mdi
+                    .translate_point(ferroui_base::Point::new(40.0, 12.0), &root_vis)
+                    .unwrap_or_default();
+                if let Some(mut sess) = RealDragSession::press_at(win, title_pt, 912) {
+                    sess.move_steps(win, ferroui_base::Point::new(1450.0, 540.0), 14);
+                    *d18.borrow_mut() = Some(sess);
+                }
+            }
+        }));
+
+        // Stage 18a: Release onto Right GlobalDockTarget to re-dock
+        let d18b = Rc::clone(&active_drag);
+        q.push_back(Box::new(move |win, _st| {
+            if let Some(sess) = d18b.borrow_mut().take() {
+                sess.release(win);
+            }
+        }));
+
+        // Stage 18b: Verify Layers re-docked cleanly on Right (0 floating windows), then create Drawing2
+        let c18 = check.clone();
+        let s18 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let mut all = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all);
+            let mdi_cnt = all
+                .iter()
+                .filter(|v| {
+                    (**v)
+                        .clone()
+                        .cast::<ferrodock_ferro::controls::MdiDocumentWindow>()
+                        .is_some()
+                })
+                .count();
+            c18(
+                "real floating tool window re-docks onto Right GlobalDockTarget",
+                mdi_cnt == 0,
+                format!("mdi_windows_after_redock={mdi_cnt}"),
+            );
+            s18(win, "20_real_tool_redocked_right.png");
+            st.controller.borrow_mut().new_blank_document();
+            st.refresh();
+        }));
+
+        // Stage 19a: Verify 2 live DocumentTabStripItems, then start real drag of Drawing2 out over viewport
+        let c19a = check.clone();
+        let d19 = Rc::clone(&active_drag);
+        q.push_back(Box::new(move |win, _st| {
+            let mut all = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all);
+            let doc_tabs: Vec<_> = all
+                .iter()
+                .filter_map(|v| {
+                    (*v).clone()
+                        .cast::<ferrodock_ferro::controls::DocumentTabStripItem>()
+                })
+                .collect();
+            c19a(
+                "native DocumentTabStrip shows 2 draggable CAD drawing tabs",
+                doc_tabs.len() == 2,
+                format!("doc_tabs={}", doc_tabs.len()),
+            );
+            if let Some(tab) = doc_tabs.get(1) {
+                let start = visual_center_in_window(win, &tab.clone().upcast());
+                if let Some(mut sess) = RealDragSession::press_at(win, start, 913) {
+                    sess.move_steps(win, ferroui_base::Point::new(720.0, 480.0), 14);
+                    *d19.borrow_mut() = Some(sess);
+                }
+            }
+        }));
+
+        // Stage 19b: Verify crisp live DragPreviewControl for Drawing2 (full card size, not squished), then release to float
+        let c19b = check.clone();
+        let s19b = save_shot.clone();
+        let d19b = Rc::clone(&active_drag);
+        q.push_back(Box::new(move |win, _st| {
+            let mut all = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all);
+            let dp = all
+                .iter()
+                .find_map(|v| (*v).clone().cast::<ferrodock_ferro::controls::DragPreviewControl>());
+            let doc_preview_ok = dp.as_ref().is_some_and(|p| {
+                let left = ferroui_controls::Canvas::get_left(p);
+                let top = ferroui_controls::Canvas::get_top(p);
+                let b = p.bounds();
+                left > 200.0 && top > 80.0 && b.width >= 240.0 && b.height >= 160.0
+            });
+            let dp_desc = dp
+                .as_ref()
+                .map(|p| {
+                    let b = p.bounds();
+                    format!(
+                        "left={:.0} top={:.0} size={:.0}x{:.0} status={:?}",
+                        ferroui_controls::Canvas::get_left(p),
+                        ferroui_controls::Canvas::get_top(p),
+                        b.width,
+                        b.height,
+                        p.status()
+                    )
+                })
+                .unwrap_or_else(|| "none".to_string());
+            c19b(
+                "real document tab drag shows crisp live DragPreviewControl at cursor",
+                doc_preview_ok,
+                dp_desc,
+            );
+            s19b(win, "21_real_doc_drag_preview.png");
+            if let Some(sess) = d19b.borrow_mut().take() {
+                sess.release(win);
+            }
+        }));
+
+        // Stage 20a: Verify Drawing2 tore off & floated as its own MdiDocumentWindow, then move it left -140px
+        let c20a = check.clone();
+        let s20a = save_shot.clone();
+        let d20 = Rc::clone(&active_drag);
+        let fc20 = Rc::clone(&prev_float_center);
+        q.push_back(Box::new(move |win, _st| {
+            let mut all = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all);
+            let mdis: Vec<_> = all
+                .iter()
+                .filter_map(|v| {
+                    (*v).clone()
+                        .cast::<ferrodock_ferro::controls::MdiDocumentWindow>()
+                })
+                .collect();
+            let doc_float_ok = mdis.first().is_some_and(|m| {
+                let b = m.bounds();
+                b.width >= 480.0 && b.height >= 340.0
+            });
+            c20a(
+                "real document tab release tears off Drawing2 & floats MdiDocumentWindow",
+                mdis.len() == 1 && doc_float_ok,
+                format!("mdis={} bounds={:?}", mdis.len(), mdis.first().map(|m| m.bounds())),
+            );
+            s20a(win, "22_real_doc_floated.png");
+            if let Some(mdi) = mdis.first() {
+                let start_cx = visual_center_in_window(win, &mdi.clone().upcast()).x;
+                fc20.set(start_cx);
+                let root_vis: Ref<Visual> = win.clone().upcast();
+                let title_pt = mdi
+                    .translate_point(ferroui_base::Point::new(40.0, 12.0), &root_vis)
+                    .unwrap_or_default();
+                if let Some(mut sess) = RealDragSession::press_at(win, title_pt, 914) {
+                    sess.move_steps(
+                        win,
+                        ferroui_base::Point::new(title_pt.x - 160.0, title_pt.y - 30.0),
+                        12,
+                    );
+                    *d20.borrow_mut() = Some(sess);
+                }
+            }
+        }));
+
+        // Stage 20b: Release moved floating Drawing2 window & verify it moved cleanly
+        let c20b = check.clone();
+        let s20b = save_shot.clone();
+        let d20b = Rc::clone(&active_drag);
+        let fc20b = Rc::clone(&prev_float_center);
+        q.push_back(Box::new(move |win, _st| {
+            if let Some(sess) = d20b.borrow_mut().take() {
+                sess.release(win);
+            }
+            let mut all = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all);
+            let new_cx = all
+                .iter()
+                .find_map(|v| {
+                    (*v).clone()
+                        .cast::<ferrodock_ferro::controls::MdiDocumentWindow>()
+                })
+                .map(|m| visual_center_in_window(win, &m.upcast()).x)
+                .unwrap_or(0.0);
+            let dx = new_cx - fc20b.get();
+            c20b(
+                "real floating Drawing2 window moves smoothly when dragged by title bar",
+                dx <= -120.0,
+                format!("dx={dx:.1} (start_cx={:.1} -> new_cx={new_cx:.1})", fc20b.get()),
+            );
+            s20b(win, "23_real_doc_float_moved.png");
         }));
     }
 
@@ -1410,10 +1872,17 @@ fn main() {
                         rb.select_tab_id(tab_id.as_str());
                     }
                     wire_global_shortcuts(&window, Rc::clone(&state));
+                    let s_closing = Rc::clone(&state);
+                    window
+                        .closing(move |_| {
+                            s_closing.shutting_down.set(true);
+                        })
+                        .detach();
                     let s_close = Rc::clone(&state);
                     let persist_on_close = !self_test;
                     window
                         .closed(move || {
+                            s_close.shutting_down.set(true);
                             if persist_on_close {
                                 s_close.persist_preferences();
                             }

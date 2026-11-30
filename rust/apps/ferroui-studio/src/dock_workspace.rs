@@ -15,13 +15,14 @@ use ferrodock_controls_deferred_content_control::DeferredContentPresentationSett
 use ferrodock_controls_proportional_stack_panel::ProportionalStackPanel;
 use ferrodock_controls_recycling::{ControlRecycling, ControlRecyclingDataTemplate};
 use ferrodock_ferro::controls::{
-    DockControl, DockTarget, DockTargetBase, DocumentTabStrip, DragPreviewControl,
-    GlobalDockTarget, MdiDocumentWindow, PinnedDockControl, ToolChromeControl, ToolControl,
-    ToolPinItemControl, ToolPinnedControl, ToolTabStrip, ToolTabStripItem,
+    DockControl, DockTarget, DockTargetBase, DocumentControl, DocumentTabStrip,
+    DocumentTabStripItem, DragPreviewControl, GlobalDockTarget, ManagedWindowLayer,
+    MdiDocumentWindow, PinnedDockControl, ToolChromeControl, ToolControl, ToolPinItemControl,
+    ToolPinnedControl, ToolTabStrip, ToolTabStripItem,
 };
 use ferrodock_ferro::themes::{DockDensityStyle, IDockThemeManager};
 use ferrodock_ferro_themes_fluent::{DockFluentTheme, DockFluentThemeManager};
-use ferrodock_model::controls::IRootDock;
+use ferrodock_model::controls::{IDocumentDock, IRootDock};
 use ferrodock_model::core::{
     Alignment, DockCapabilityPolicy, DockCapabilityPolicyImpl, DockFloatingWindowHostMode,
     DockOperation, GripMode, IDock, IDockSerializer, IDockable, IFactory, IFactoryEvents,
@@ -35,6 +36,8 @@ use ferrodock_settings::{DockProperties, DockSettings};
 use ferroui_base::controls::ResourceKey;
 use ferroui_base::data::core::{ValueType, ValueTypes};
 use ferroui_base::data::TemplateBinding;
+use ferroui_base::input::{Cursor, InputElement, StandardCursorType};
+use ferroui_base::interactivity::RoutingStrategies;
 use ferroui_base::layout::{HorizontalAlignment, Layoutable, Orientation, VerticalAlignment};
 use ferroui_base::media::{Color, FontWeight, Geometry, PenLineCap, PenLineJoin, Stretch};
 use ferroui_base::styling::{ControlTheme, Selectors, Setter, Style, ThemeVariant};
@@ -51,12 +54,21 @@ use ferroui_controls::{
 };
 use ferroui_view::{ComponentHost, Element};
 use netdxf_shadow_studio_ui::{PaletteDockSide, PaletteId};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
 pub const CANVAS_DOC_ID: &str = "cad.viewport";
+pub const DOC_ID_PREFIX: &str = "doc.";
 pub const AGENT_TOOL_ID: &str = "tool.agents";
+
+pub fn doc_dock_id(doc_id: &str) -> String {
+    format!("{DOC_ID_PREFIX}{doc_id}")
+}
+
+pub fn dock_id_to_doc_id(id: &str) -> Option<&str> {
+    id.strip_prefix(DOC_ID_PREFIX)
+}
 
 pub fn palette_tool_id(pid: PaletteId) -> &'static str {
     match pid {
@@ -211,13 +223,147 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     dock_theme.set_cache_document_tab_content(true);
     app.styles().add(dock_theme.as_style());
 
-    // Hide the redundant single-tab DocumentTabStrip since Shadow Studio renders its own
-    // multi-drawing Document Bar right above the FerroDock workspace.
-    let hide_doc_tabs = Style::with_selector(Selectors::of_type::<DocumentTabStrip>());
-    hide_doc_tabs
-        .setters()
-        .add(Setter::new(Visual::is_visible_property(), false));
-    app.styles().add(hide_doc_tabs);
+    // Style FerroDock's live DocumentTabStrip & DocumentTabStripItem in Shadow Studio graphite so
+    // every open CAD drawing tab can be reordered, split side-by-side, torn off, and floated.
+    let doc_strip_style = Style::with_selector(Selectors::of_type::<DocumentTabStrip>());
+    doc_strip_style.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x181D24)),
+    ));
+    doc_strip_style.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(0x36404F)),
+    ));
+    doc_strip_style.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::new(0.0, 0.0, 0.0, 1.0),
+    ));
+    doc_strip_style.setters().add(Setter::new(
+        Layoutable::min_height_property(),
+        29.0_f64,
+    ));
+    app.styles().add(doc_strip_style);
+
+    let doc_tab_base = Style::with_selector(Selectors::of_type::<DocumentTabStripItem>());
+    doc_tab_base.setters().add(Setter::new(
+        Layoutable::min_height_property(),
+        28.0_f64,
+    ));
+    doc_tab_base.setters().add(Setter::new(
+        Layoutable::margin_property(),
+        Thickness::new(0.0, 2.0, 2.0, 0.0),
+    ));
+    doc_tab_base.setters().add(Setter::new(
+        TemplatedControl::padding_property(),
+        Thickness::new(10.0, 3.0, 6.0, 3.0),
+    ));
+    doc_tab_base.setters().add(Setter::new(
+        TemplatedControl::corner_radius_property(),
+        CornerRadius::new(4.0, 4.0, 0.0, 0.0),
+    ));
+    doc_tab_base.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x1E242D)),
+    ));
+    doc_tab_base.setters().add(Setter::new(
+        TemplatedControl::foreground_property(),
+        Some(theme::brush_rgb(0x9AA8BA)),
+    ));
+    doc_tab_base.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(0x303947)),
+    ));
+    doc_tab_base.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::new(1.0, 1.0, 1.0, 0.0),
+    ));
+    app.styles().add(doc_tab_base);
+
+    let doc_tab_hover = Style::with_selector(
+        Selectors::of_type::<DocumentTabStripItem>().class(":pointerover"),
+    );
+    doc_tab_hover.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x28313F)),
+    ));
+    doc_tab_hover.setters().add(Setter::new(
+        TemplatedControl::foreground_property(),
+        Some(theme::brush_rgb(0xE8EFF7)),
+    ));
+    app.styles().add(doc_tab_hover);
+
+    let doc_tab_sel =
+        Style::with_selector(Selectors::of_type::<DocumentTabStripItem>().class(":selected"));
+    doc_tab_sel.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x252E3A)),
+    ));
+    doc_tab_sel.setters().add(Setter::new(
+        TemplatedControl::foreground_property(),
+        Some(theme::brush_rgb(theme::COLOR_TEXT_BRIGHT)),
+    ));
+    doc_tab_sel.setters().add(Setter::new(
+        TemplatedControl::font_weight_property(),
+        FontWeight::SemiBold,
+    ));
+    doc_tab_sel.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    doc_tab_sel.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::new(1.0, 2.0, 1.0, 0.0),
+    ));
+    app.styles().add(doc_tab_sel);
+
+    let doc_ctrl_header = Style::with_selector(Selectors::of_type::<DocumentControl>());
+    let doc_header_tpl: Rc<dyn IDataTemplate> = FuncDataTemplate::new(
+        |_| true,
+        |data, _| {
+            let dockable = data
+                .as_ref()
+                .and_then(|v| ValueTypes::try_cast(v, ValueType::of::<Rc<dyn IDockable>>()))
+                .and_then(|v| v.downcast_ref::<Rc<dyn IDockable>>().cloned());
+            let title = dockable
+                .map(|d| d.title())
+                .unwrap_or_else(|| "Drawing".to_string());
+            let row = StackPanel::new();
+            row.set_orientation(Orientation::Horizontal);
+            row.set_spacing(5.0);
+            row.set_vertical_alignment(VerticalAlignment::Center);
+
+            let icon_canvas = Canvas::new();
+            icon_canvas.set_width(24.0);
+            icon_canvas.set_height(24.0);
+            let icon_path = ShapePath::new();
+            icon_path.set_data(Geometry::parse(cad_icon_path("NEW")).ok());
+            icon_path.set_stroke(Some(theme::brush_rgb(theme::COLOR_ACCENT)));
+            icon_path.set_stroke_thickness(1.6);
+            icon_path.set_stroke_line_cap(PenLineCap::Round);
+            icon_path.set_stroke_join(PenLineJoin::Round);
+            icon_path.set_stretch(Stretch::None);
+            icon_canvas.children().add(&icon_path);
+            let icon_vb = Viewbox::new();
+            icon_vb.set_width(12.0);
+            icon_vb.set_height(12.0);
+            icon_vb.set_stretch(Stretch::Uniform);
+            icon_vb.set_vertical_alignment(VerticalAlignment::Center);
+            icon_vb.set_child(Some(icon_canvas.upcast()));
+            row.children().add(&icon_vb);
+
+            let lbl = TextBlock::new();
+            lbl.set_text(Some(&title));
+            lbl.set_vertical_alignment(VerticalAlignment::Center);
+            row.children().add(&lbl);
+            Some(row.upcast())
+        },
+        false,
+    );
+    doc_ctrl_header.setters().add(Setter::new(
+        DocumentControl::header_template_property(),
+        Some(doc_header_tpl),
+    ));
+    app.styles().add(doc_ctrl_header);
 
     // Start from VsCodeDark preset (index 2), then apply Shadow Studio graphite color tokens
     let mgr = DockFluentThemeManager::new();
@@ -317,8 +463,10 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     );
     set_thick(
         "DockDragPreviewHeaderPadding",
-        Thickness::new(8.0, 5.0, 8.0, 5.0),
+        Thickness::new(10.0, 6.0, 10.0, 6.0),
     );
+    set_f64("DockDragPreviewHeaderSpacing", 12.0);
+    set_f64("DockDragPreviewStatusSpacing", 5.0);
     set_f64("DockDragPreviewFontSize", 11.0);
     set_f64("DockDragPreviewStatusIconSize", 12.0);
 
@@ -327,7 +475,14 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     DockSettings::set_floating_window_host_mode(DockFloatingWindowHostMode::Managed);
     DockSettings::set_use_floating_dock_adorner(true);
     DockSettings::set_show_dockable_preview_on_drag(true);
-    DockSettings::set_drag_preview_opacity(0.76);
+    DockSettings::set_drag_preview_opacity(0.82);
+    DockSettings::set_global_docking_proportion(0.28);
+    if std::env::var("DOCK_DIAG").is_ok() {
+        DockSettings::set_enable_diagnostics_logging(true);
+        DockSettings::set_diagnostics_log_handler(Some(std::sync::Arc::new(|msg| {
+            eprintln!("[DOCK_DIAG] {msg}");
+        })));
+    }
 
     // Install crisp vector CAD DockTarget & GlobalDockTarget ControlThemes (shadows raster PNG defaults)
     res.set(
@@ -622,7 +777,18 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     ));
     app.styles().add(sel_hover);
 
-    // Crisp luminous cyan outline on floating DragPreviewControl card's inner template Border
+    // Crisp luminous cyan outline + compact floating ghost sizing on DragPreviewControl
+    let drag_preview_host = Style::with_selector(Selectors::of_type::<DragPreviewControl>());
+    drag_preview_host.setters().add(Setter::new(
+        Layoutable::max_width_property(),
+        310.0_f64,
+    ));
+    drag_preview_host.setters().add(Setter::new(
+        Layoutable::max_height_property(),
+        235.0_f64,
+    ));
+    app.styles().add(drag_preview_host);
+
     let drag_preview_border = Style::with_selector(
         Selectors::of_type::<DragPreviewControl>()
             .template()
@@ -638,7 +804,7 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     ));
     app.styles().add(drag_preview_border);
 
-    // Crisp border highlight + comfortable minimum sizes for floating & minimized CAD tool windows
+    // Crisp border highlight + comfortable minimum sizes for floating & minimized CAD windows
     let mdi_style = Style::with_selector(Selectors::of_type::<MdiDocumentWindow>());
     mdi_style.setters().add(Setter::new(
         TemplatedControl::border_brush_property(),
@@ -655,6 +821,44 @@ pub fn install_dock_theme(app: &Ref<Application>) {
         .setters()
         .add(Setter::new(Layoutable::min_height_property(), 260.0_f64));
     app.styles().add(mdi_style);
+
+    // Make the entire MdiDocumentWindow title bar (including the title text inside PART_DragHandle)
+    // move the floating window smoothly AND trigger live dock targets for re-docking.
+    let mdi_drag_handle = Style::with_selector(
+        Selectors::of_type::<MdiDocumentWindow>()
+            .template()
+            .of_type::<Border>()
+            .name("PART_DragHandle"),
+    );
+    mdi_drag_handle.setters().add(Setter::new(
+        InputElement::is_hit_test_visible_property(),
+        false,
+    ));
+    app.styles().add(mdi_drag_handle);
+
+    let mdi_header_style = Style::with_selector(
+        Selectors::of_type::<MdiDocumentWindow>()
+            .template()
+            .of_type::<Border>()
+            .name("PART_Header"),
+    );
+    mdi_header_style.setters().add(Setter::new(
+        InputElement::cursor_property(),
+        Some(Cursor::new(StandardCursorType::SizeAll)),
+    ));
+    app.styles().add(mdi_header_style);
+
+    let mdi_grip_grid = Style::with_selector(
+        Selectors::of_type::<MdiDocumentWindow>()
+            .template()
+            .of_type::<Grid>()
+            .name("PART_Grid"),
+    );
+    mdi_grip_grid.setters().add(Setter::new(
+        ferroui_controls::Panel::background_property(),
+        Some(theme::brush_argb(0, 0)),
+    ));
+    app.styles().add(mdi_grip_grid);
 
     let mdi_min_style =
         Style::with_selector(Selectors::of_type::<MdiDocumentWindow>().class(":minimized"));
@@ -1059,15 +1263,15 @@ fn build_vector_global_dock_target_theme() -> Ref<ControlTheme> {
 }
 
 /// Registers the application-wide `FuncDataTemplate` resolving FerroDock `Document` and `Tool`
-/// dockables into live FerroUI controls (`CadViewportControl` center + reactive CAD palettes).
+/// dockables into live FerroUI controls (`CadViewportControl` per drawing + reactive CAD palettes).
 ///
 /// Each invocation constructs a fresh `ComponentHost` so FerroDock layout rebuilds, side switches,
-/// floating/redocking, and fallback builds never attempt to attach a control that already has a
-/// visual parent `ContentPresenter`.
+/// document splits, floating/redocking, and drag previews never attempt to attach a control that
+/// already has a visual parent `ContentPresenter`.
 pub fn register_dock_templates(
     app: &Ref<Application>,
     state: Rc<StudioAppState>,
-    make_center: Rc<dyn Fn() -> Element>,
+    make_doc_center: Rc<dyn Fn(Option<String>) -> Element>,
 ) {
     let template = FuncDataTemplate::new(
         |data| {
@@ -1082,8 +1286,14 @@ pub fn register_dock_templates(
                 .and_then(|v| v.downcast_ref::<Rc<dyn IDockable>>().cloned())?;
             let id = dockable.id();
             if id == CANVAS_DOC_ID {
-                let mc = Rc::clone(&make_center);
-                let host = ComponentHost::with_view(move || mc());
+                let mc = Rc::clone(&make_doc_center);
+                let host = ComponentHost::with_view(move || mc(None));
+                return Some(host.upcast());
+            }
+            if let Some(doc_id) = dock_id_to_doc_id(&id) {
+                let mc = Rc::clone(&make_doc_center);
+                let did = doc_id.to_string();
+                let host = ComponentHost::with_view(move || mc(Some(did.clone())));
                 return Some(host.upcast());
             }
             if id == AGENT_TOOL_ID {
@@ -1107,13 +1317,28 @@ pub fn register_dock_templates(
     app.data_templates().add(template);
 }
 
+fn find_visual_descendant<T: ferroui_base::ObjectType>(root: &Ref<Visual>) -> Option<Ref<T>> {
+    if let Some(found) = root.clone().cast::<T>() {
+        return Some(found);
+    }
+    for child in root.visual_children().snapshot().iter() {
+        if let Some(found) = find_visual_descendant::<T>(child) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 /// Live `FerroDock` workspace controller owned by `StudioAppState`.
 pub struct StudioDockHost {
     pub dock_control: Ref<DockControl>,
     pub factory: Rc<Factory>,
     pub root: RefCell<Rc<dyn IRootDock>>,
+    state_weak: std::rc::Weak<StudioAppState>,
     recycling: Ref<ControlRecycling>,
+    syncing_docs: Rc<Cell<bool>>,
     _active_sub: Rc<dyn ferroui_system::IDisposable>,
+    _closed_sub: Rc<dyn ferroui_system::IDisposable>,
     _window_opened_sub: Rc<dyn ferroui_system::IDisposable>,
 }
 
@@ -1138,12 +1363,73 @@ impl StudioDockHost {
             Some(ControlRecycling::as_recycling(recycling.clone())),
         );
 
+        let syncing_docs = Rc::new(Cell::new(false));
+        let last_drag_layer_pos: Rc<Cell<Option<ferroui_base::Point>>> = Rc::new(Cell::new(None));
+
+        // Live cursor tracking for DragPreviewControl on ManagedWindowLayer:
+        // Ensures the translucent floating preview card glides smoothly right under the cursor
+        // at compact ghost dimensions across all tool & document drags.
+        let dc_drag = dock_control.downgrade();
+        let drag_pos_move = Rc::clone(&last_drag_layer_pos);
+        let _ = dock_control.add_handler_with(
+            InputElement::pointer_moved_event(),
+            move |_, e| {
+                let Some(dc) = dc_drag.upgrade() else {
+                    return;
+                };
+                if !dc.is_dragging_dock() {
+                    return;
+                }
+                let dc_vis: Ref<Visual> = dc.upcast();
+                let Some(layer) = find_visual_descendant::<ManagedWindowLayer>(&dc_vis) else {
+                    return;
+                };
+                let pos = e.get_position(Some(&layer));
+                drag_pos_move.set(Some(pos));
+                let layer_vis: Ref<Visual> = layer.clone().upcast();
+                if let Some(dp) = find_visual_descendant::<DragPreviewControl>(&layer_vis) {
+                    let preview_w = 276.0_f64;
+                    let preview_h = 176.0_f64;
+                    let card_w = 284.0_f64;
+                    let card_h = 214.0_f64;
+                    if (dp.preview_content_width() - preview_w).abs() > 1.0
+                        || !dp.preview_content_width().is_finite()
+                    {
+                        dp.set_preview_content_width(preview_w);
+                    }
+                    if (dp.preview_content_height() - preview_h).abs() > 1.0
+                        || !dp.preview_content_height().is_finite()
+                    {
+                        dp.set_preview_content_height(preview_h);
+                    }
+                    if !dp.width().is_finite() || (dp.width() - card_w).abs() > 1.0 {
+                        dp.set_width(card_w);
+                    }
+                    if !dp.height().is_finite() || (dp.height() - card_h).abs() > 1.0 {
+                        dp.set_height(card_h);
+                    }
+                    let lb = layer.bounds();
+                    let max_x = (lb.width - card_w - 6.0).max(4.0);
+                    let max_y = (lb.height - card_h - 6.0).max(4.0);
+                    let px = (pos.x - 32.0).clamp(4.0, max_x);
+                    let py = (pos.y - 14.0).clamp(4.0, max_y);
+                    Canvas::set_left(&dp, px);
+                    Canvas::set_top(&dp, py);
+                }
+            },
+            RoutingStrategies::BUBBLE,
+            true,
+        );
+
         let (initial_dock_side, initial_workspace) = {
             let c = state.controller.borrow();
             (c.palette_dock, c.active_workspace_name.clone())
         };
+        let state_weak = Rc::downgrade(&state);
         let (root_dock, to_pin) = Self::build_workspace_root(
             &factory,
+            &state_weak,
+            &syncing_docs,
             &initial_workspace,
             initial_palette,
             initial_dock_side,
@@ -1160,53 +1446,132 @@ impl StudioDockHost {
             }
         }
 
-        // Sync active palette selection back into StudioController when user clicks a FerroDock tab
+        // Sync active palette & active drawing back into StudioController when user clicks a FerroDock tab
         let s_sync = Rc::clone(&state);
+        let syncing_active = Rc::clone(&syncing_docs);
         let active_sub = factory.active_dockable_changed(Rc::new(move |args| {
-            if let Some(d) = args.dockable()
-                && let Some(pid) = tool_id_to_palette(&d.id())
+            if syncing_active.get() || s_sync.shutting_down.get() {
+                return;
+            }
+            let Some(d) = args.dockable() else {
+                return;
+            };
+            let id = d.id();
+            if let Some(pid) = tool_id_to_palette(&id)
                 && pid != PaletteId::Agents
                 && let Ok(mut ctrl) = s_sync.controller.try_borrow_mut()
                 && ctrl.active_palette != pid
             {
                 ctrl.active_palette = pid;
+                return;
+            }
+            if let Some(doc_id) = dock_id_to_doc_id(&id) {
+                let mut switched = false;
+                if let Ok(mut ctrl) = s_sync.controller.try_borrow_mut()
+                    && ctrl.active_doc().id != doc_id
+                    && let Some(idx) = ctrl.documents.iter().position(|doc| doc.id == doc_id)
+                {
+                    ctrl.switch_document(idx);
+                    switched = true;
+                }
+                if switched {
+                    syncing_active.set(true);
+                    s_sync.refresh();
+                    syncing_active.set(false);
+                }
             }
         }));
 
-        // Ensure any newly floated tool window gets spacious CAD palette proportions instead of
-        // inheriting cramped or full-height docked sidebar dimensions.
+        // Sync user closing a FerroDock Document tab back into StudioController
+        let s_closed = Rc::clone(&state);
+        let syncing_close = Rc::clone(&syncing_docs);
+        let closed_sub = factory.dockable_closed(Rc::new(move |args| {
+            if syncing_close.get() || s_closed.shutting_down.get() {
+                return;
+            }
+            let Some(d) = args.dockable() else {
+                return;
+            };
+            let id = d.id();
+            if let Some(doc_id) = dock_id_to_doc_id(&id) {
+                let mut closed = false;
+                if let Ok(mut ctrl) = s_closed.controller.try_borrow_mut()
+                    && let Some(idx) = ctrl.documents.iter().position(|doc| doc.id == doc_id)
+                {
+                    ctrl.close_document(idx);
+                    closed = true;
+                }
+                if closed {
+                    s_closed.refresh();
+                }
+            }
+        }));
+
+        // Size & position newly floated Tool and Document windows cleanly right where dropped,
+        // preventing full-height sidebar inheritance or offscreen placement.
+        let dc_win = dock_control.downgrade();
+        let drag_pos_drop = Rc::clone(&last_drag_layer_pos);
         let window_opened_sub = factory.window_opened(Rc::new(move |args| {
-            if let Some(win) = args.window() {
-                let mut w = win.width();
-                let mut h = win.height();
-                let mut x = win.x();
-                let mut y = win.y();
-                let mut adjusted = false;
-                if w.is_nan() || !(340.0..=720.0).contains(&w) {
-                    w = 400.0;
-                    adjusted = true;
-                }
-                if h.is_nan() || !(320.0..=760.0).contains(&h) {
-                    h = 540.0;
-                    adjusted = true;
-                }
-                if x.is_nan() || x < 24.0 {
-                    x = 340.0;
-                    adjusted = true;
-                }
-                if y.is_nan() || y < 12.0 {
-                    y = 44.0;
-                    adjusted = true;
-                }
-                if adjusted {
-                    win.set_x(x);
-                    win.set_y(y);
-                    win.set_width(w);
-                    win.set_height(h);
-                    if let Some(host) = win.host() {
-                        host.set_position(x, y);
-                        host.set_size(w, h);
-                    }
+            let Some(win) = args.window() else {
+                return;
+            };
+            let is_doc_win = win
+                .layout()
+                .and_then(|l| l.active_dockable())
+                .is_some_and(|d| d.as_document_dock().is_some());
+            let (min_w, max_w, def_w, min_h, max_h, def_h) = if is_doc_win {
+                (480.0, 820.0, 660.0, 340.0, 560.0, 460.0)
+            } else {
+                (340.0, 520.0, 400.0, 320.0, 540.0, 500.0)
+            };
+            let mut w = win.width();
+            let mut h = win.height();
+            let mut x = win.x();
+            let mut y = win.y();
+            let mut adjusted = false;
+            if w.is_nan() || !(min_w..=max_w).contains(&w) {
+                w = def_w;
+                adjusted = true;
+            }
+            if h.is_nan() || !(min_h..=max_h).contains(&h) {
+                h = def_h;
+                adjusted = true;
+            }
+            if let Some(drop_pt) = drag_pos_drop.take() {
+                x = drop_pt.x - 32.0;
+                y = drop_pt.y - 14.0;
+                adjusted = true;
+            }
+            let (layer_w, layer_h) = dc_win
+                .upgrade()
+                .map(|dc| (dc.bounds().width.max(800.0), dc.bounds().height.max(520.0)))
+                .unwrap_or((1280.0, 680.0));
+            let max_x = (layer_w - w - 12.0).max(12.0);
+            let max_y = (layer_h - h - 8.0).max(8.0);
+            if x.is_nan() || x < 12.0 || x > max_x {
+                x = if x.is_nan() {
+                    320.0_f64.min(max_x)
+                } else {
+                    x.clamp(12.0, max_x)
+                };
+                adjusted = true;
+            }
+            if y.is_nan() || y < 8.0 || y > max_y {
+                y = if y.is_nan() {
+                    36.0_f64.min(max_y)
+                } else {
+                    y.clamp(8.0, max_y)
+                };
+                adjusted = true;
+            }
+            if adjusted {
+                win.set_x(x);
+                win.set_y(y);
+                win.set_width(w);
+                win.set_height(h);
+                if let Some(host) = win.host() {
+                    host.set_position(x, y);
+                    host.set_size(w, h);
                 }
             }
         }));
@@ -1215,10 +1580,26 @@ impl StudioDockHost {
             dock_control,
             factory,
             root: RefCell::new(root),
+            state_weak,
             recycling,
+            syncing_docs,
             _active_sub: active_sub,
+            _closed_sub: closed_sub,
             _window_opened_sub: window_opened_sub,
         })
+    }
+
+    fn make_document(doc_id: &str, title: &str, dirty: bool) -> Rc<Document> {
+        let d = Document::new();
+        d.set_id(doc_dock_id(doc_id));
+        d.set_title(title.to_string());
+        d.set_is_modified(dirty);
+        d.set_can_close(true);
+        d.set_can_float(true);
+        d.set_can_drag(true);
+        d.set_can_drop(true);
+        d.set_can_pin(false);
+        d
     }
 
     fn make_tool(id: &str, title: &str) -> Rc<Tool> {
@@ -1230,7 +1611,6 @@ impl StudioDockHost {
         t.set_can_float(true);
         t.set_can_drag(true);
         t.set_can_drop(true);
-        t.set_can_dock_as_document(false);
         let is_agent = id == AGENT_TOOL_ID;
         t.set_min_width(if is_agent { 360.0 } else { 320.0 });
         t.set_min_height(240.0);
@@ -1240,28 +1620,72 @@ impl StudioDockHost {
 
     fn build_workspace_root(
         factory: &Rc<Factory>,
+        state_weak: &std::rc::Weak<StudioAppState>,
+        syncing_docs: &Rc<Cell<bool>>,
         workspace_name: &str,
         active_palette: PaletteId,
         dock_side: PaletteDockSide,
         agent_open: bool,
     ) -> (Rc<RootDock>, Vec<Rc<dyn IDockable>>) {
-        // Center CAD Viewport DocumentDock
-        let canvas_doc = Document::new();
-        canvas_doc.set_id(CANVAS_DOC_ID.to_string());
-        canvas_doc.set_title("CAD Viewport".to_string());
-        canvas_doc.set_can_close(false);
-        canvas_doc.set_can_float(false);
-        canvas_doc.set_can_drag(false);
+        // Center CAD DocumentDock hosting all open CAD drawings as real draggable/floatable Documents
+        let mut doc_items: Vec<Option<Rc<dyn IDockable>>> = Vec::new();
+        let mut active_doc_item: Option<Rc<dyn IDockable>> = None;
+        if let Some(state) = state_weak.upgrade()
+            && let Ok(ctrl) = state.controller.try_borrow()
+        {
+            for (idx, doc) in ctrl.documents.iter().enumerate() {
+                let d = Self::make_document(&doc.id, &doc.title, doc.dirty);
+                if idx == ctrl.active_doc_index {
+                    active_doc_item = Some(d.clone());
+                }
+                doc_items.push(Some(d));
+            }
+        }
+        if doc_items.is_empty() {
+            let fallback = Document::new();
+            fallback.set_id(CANVAS_DOC_ID.to_string());
+            fallback.set_title("Drawing1".to_string());
+            fallback.set_can_close(false);
+            fallback.set_can_float(true);
+            fallback.set_can_drag(true);
+            fallback.set_can_drop(true);
+            active_doc_item = Some(fallback.clone());
+            doc_items.push(Some(fallback));
+        }
+        if active_doc_item.is_none() {
+            active_doc_item = doc_items.first().and_then(|d| d.clone());
+        }
 
         let document_dock = DocumentDock::new();
         document_dock.set_id("Documents".to_string());
+        document_dock.set_title("Drawings".to_string());
         document_dock.set_is_collapsable(false);
-        document_dock.set_can_create_document(false);
+        document_dock.set_can_create_document(true);
         document_dock.set_can_close(false);
-        document_dock.set_visible_dockables(Some(
-            factory.create_list::<Option<Rc<dyn IDockable>>>(vec![Some(canvas_doc.clone())]),
-        ));
-        document_dock.set_active_dockable(Some(canvas_doc));
+        document_dock.set_can_drag(true);
+        document_dock.set_can_drop(true);
+        document_dock.set_can_float(false);
+        document_dock.set_enable_window_drag(false);
+        let sw_create = state_weak.clone();
+        let sync_create = Rc::clone(syncing_docs);
+        document_dock.set_document_factory(Some(Rc::new(move || {
+            let state = sw_create.upgrade()?;
+            sync_create.set(true);
+            let created = state.controller.try_borrow_mut().ok().map(|mut ctrl| {
+                ctrl.new_blank_document();
+                let doc = ctrl.active_doc();
+                Self::make_document(&doc.id, &doc.title, doc.dirty) as Rc<dyn IDockable>
+            });
+            sync_create.set(false);
+            if created.is_some() {
+                state.refresh();
+            }
+            created
+        })));
+        document_dock.set_visible_dockables(Some(factory.create_list(doc_items)));
+        if let Some(ad) = active_doc_item {
+            document_dock.set_active_dockable(Some(ad));
+        }
 
         // Curated per-workspace CAD palettes: 3–4 focused primary tabs + auto-hide pinned edge strip
         let plan = workspace_dock_plan(workspace_name);
@@ -1305,6 +1729,10 @@ impl StudioDockHost {
 
         let palette_dock = ToolDock::new();
         palette_dock.set_id("CadPalettesDock".to_string());
+        palette_dock.set_title("Tool Palettes".to_string());
+        palette_dock.set_can_drag(true);
+        palette_dock.set_can_float(true);
+        palette_dock.set_can_drop(true);
         palette_dock.set_proportion(if agent_open { 0.255 } else { 0.275 });
         palette_dock.set_min_width(340.0);
         palette_dock.set_min_height(240.0);
@@ -1324,6 +1752,10 @@ impl StudioDockHost {
         let agent_tool = Self::make_tool(AGENT_TOOL_ID, "Shadow Agent");
         let agent_dock = ToolDock::new();
         agent_dock.set_id("ShadowAgentDock".to_string());
+        agent_dock.set_title("Shadow Agent".to_string());
+        agent_dock.set_can_drag(true);
+        agent_dock.set_can_float(true);
+        agent_dock.set_can_drop(true);
         agent_dock.set_proportion(0.285);
         agent_dock.set_min_width(360.0);
         agent_dock.set_min_height(260.0);
@@ -1360,6 +1792,10 @@ impl StudioDockHost {
                 };
                 let left_dock = ToolDock::new();
                 left_dock.set_id("LeftPalettesDock".to_string());
+                left_dock.set_title("Layers & Explorer".to_string());
+                left_dock.set_can_drag(true);
+                left_dock.set_can_float(true);
+                left_dock.set_can_drop(true);
                 left_dock.set_proportion(0.24);
                 left_dock.set_min_width(320.0);
                 left_dock.set_min_height(240.0);
@@ -1411,6 +1847,121 @@ impl StudioDockHost {
         root.set_top_pinned_dockables(Some(factory.create_list(Vec::new())));
         root.set_bottom_pinned_dockables(Some(factory.create_list(Vec::new())));
         (root, to_pin)
+    }
+
+    /// Recursively collects all FerroDock `Document`s across the main root AND all floating windows.
+    fn collect_all_doc_dockables(root: &Rc<dyn IRootDock>) -> Vec<Rc<dyn IDockable>> {
+        fn walk_dock(dock: &Rc<dyn IDock>, out: &mut Vec<Rc<dyn IDockable>>) {
+            if let Some(vis) = dock.visible_dockables() {
+                for item in vis.iter().flatten() {
+                    if item.clone().as_document().is_some()
+                        && dock_id_to_doc_id(&item.id()).is_some()
+                    {
+                        out.push(item.clone());
+                    }
+                    if let Some(sub) = item.as_dock() {
+                        walk_dock(&sub, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let root_dock: Rc<dyn IDock> = root.clone();
+        walk_dock(&root_dock, &mut out);
+        if let Some(wins) = root.windows() {
+            for win in wins.iter().flatten() {
+                if let Some(layout) = win.layout() {
+                    let sub_dock: Rc<dyn IDock> = layout;
+                    walk_dock(&sub_dock, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Finds the primary `IDocumentDock` in the main workspace root.
+    fn find_primary_document_dock(&self) -> Option<Rc<dyn IDocumentDock>> {
+        let root_dyn: Rc<dyn IDock> = self.root.borrow().clone();
+        self.factory
+            .find_dockable(
+                Some(root_dyn),
+                Some(Rc::new(|d: Option<Rc<dyn IDockable>>| {
+                    d.is_some_and(|x| x.as_document_dock().is_some())
+                })),
+            )
+            .and_then(|d| d.as_document_dock())
+    }
+
+    /// Incrementally synchronizes `StudioController::documents` with FerroDock `Document`s across
+    /// all docked, split, and floating windows without disturbing user layout changes.
+    pub fn sync_documents(&self, state: &StudioAppState) {
+        if self.syncing_docs.get() {
+            return;
+        }
+        let Ok(ctrl) = state.controller.try_borrow() else {
+            return;
+        };
+        let desired: Vec<(String, String, bool)> = ctrl
+            .documents
+            .iter()
+            .map(|d| (d.id.clone(), d.title.clone(), d.dirty))
+            .collect();
+        let active_doc_id = ctrl
+            .documents
+            .get(ctrl.active_doc_index)
+            .map(|d| doc_dock_id(&d.id));
+        drop(ctrl);
+
+        self.syncing_docs.set(true);
+        let root_ref = self.root.borrow().clone();
+        let existing = Self::collect_all_doc_dockables(&root_ref);
+
+        // 1. Remove closed documents that are no longer in StudioController
+        for item in &existing {
+            let keep = dock_id_to_doc_id(&item.id())
+                .is_some_and(|did| desired.iter().any(|(id, _, _)| id == did));
+            if !keep {
+                self.factory.remove_dockable(Some(item.clone()), false);
+            }
+        }
+
+        // 2. Update titles/modified flags for existing documents and add newly opened ones
+        let primary_dock = self.find_primary_document_dock();
+        let mut active_target: Option<Rc<dyn IDockable>> = None;
+        for (doc_id, title, dirty) in &desired {
+            let full_id = doc_dock_id(doc_id);
+            if let Some(found) = existing.iter().find(|d| d.id() == full_id) {
+                if found.title() != *title {
+                    found.set_title(title.clone());
+                }
+                if found.is_modified() != *dirty {
+                    found.set_is_modified(*dirty);
+                }
+                if active_doc_id.as_deref() == Some(full_id.as_str()) {
+                    active_target = Some(found.clone());
+                }
+            } else if let Some(ref dock) = primary_dock {
+                let doc: Rc<dyn IDockable> = Self::make_document(doc_id, title, *dirty);
+                let dock_dyn: Rc<dyn IDock> = dock.clone();
+                self.factory.add_dockable(Some(dock_dyn), Some(doc.clone()));
+                if active_doc_id.as_deref() == Some(full_id.as_str()) {
+                    active_target = Some(doc);
+                }
+            }
+        }
+
+        // 3. Ensure active drawing tab is selected in its owning DocumentDock
+        if let Some(target) = active_target {
+            let already_active = target
+                .owner()
+                .and_then(|o| o.as_dock())
+                .and_then(|d| d.active_dockable())
+                .is_some_and(|a| a.id() == target.id());
+            if !already_active {
+                self.factory.set_active_dockable(Some(target));
+            }
+        }
+        self.syncing_docs.set(false);
     }
 
     /// Finds a pinned dockable by ID across all four edge auto-hide rails on the root dock.
@@ -1572,6 +2123,8 @@ impl StudioDockHost {
         self.recycling.clear();
         let (next_root, to_pin) = Self::build_workspace_root(
             &self.factory,
+            &self.state_weak,
+            &self.syncing_docs,
             workspace_name,
             active_palette,
             dock_side,

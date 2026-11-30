@@ -47,6 +47,7 @@ use std::rc::Rc;
 pub struct CadViewportControl {
     base: Control,
     state: RefCell<Option<Rc<StudioAppState>>>,
+    doc_id: RefCell<Option<String>>,
     raster_bitmap: RefCell<Option<(u32, u32, WriteableBitmap)>>,
     active_cursor: std::cell::Cell<Option<StandardCursorType>>,
 }
@@ -66,6 +67,7 @@ impl CadViewportControl {
         Self {
             base: Control::construct(),
             state: RefCell::new(None),
+            doc_id: RefCell::new(None),
             raster_bitmap: RefCell::new(None),
             active_cursor: std::cell::Cell::new(None),
         }
@@ -77,16 +79,50 @@ impl CadViewportControl {
         this
     }
 
+    #[allow(dead_code)]
     pub fn with_state(state: Rc<StudioAppState>) -> Ref<Self> {
+        Self::with_state_and_doc(state, None)
+    }
+
+    pub fn with_state_and_doc(state: Rc<StudioAppState>, doc_id: Option<String>) -> Ref<Self> {
         let this = Self::new_empty();
-        *this.state.borrow_mut() = Some(state);
+        *this.state.borrow_mut() = Some(Rc::clone(&state));
+        *this.doc_id.borrow_mut() = doc_id;
+        state.register_viewport(&this);
         this
+    }
+
+    fn is_dock_dragging(state: &StudioAppState) -> bool {
+        state
+            .dock_host
+            .borrow()
+            .as_ref()
+            .is_some_and(|h| h.dock_control.is_dragging_dock())
+    }
+
+    fn activate_bound_doc_if_needed(&self, state: &StudioAppState) {
+        let Some(target_id) = self.doc_id.borrow().clone() else {
+            return;
+        };
+        if let Ok(mut ctrl) = state.controller.try_borrow_mut()
+            && ctrl.active_doc().id != target_id
+            && let Some(idx) = ctrl.documents.iter().position(|d| d.id == target_id)
+        {
+            ctrl.switch_document(idx);
+        }
     }
 
     fn sync_os_cursor(&self) {
         let Some(state) = self.state.borrow().clone() else {
             return;
         };
+        if Self::is_dock_dragging(&state) {
+            if self.active_cursor.get() != Some(StandardCursorType::Arrow) {
+                self.active_cursor.set(Some(StandardCursorType::Arrow));
+                self.set_cursor(Some(Cursor::new(StandardCursorType::Arrow)));
+            }
+            return;
+        }
         let Ok(ctrl) = state.controller.try_borrow() else {
             return;
         };
@@ -109,6 +145,10 @@ impl CadViewportControl {
 impl InputElementImpl for CadViewportControl {
     fn on_pointer_entered(this: &Self, e: &PointerEventArgs) {
         if let Some(state) = this.state.borrow().clone() {
+            if Self::is_dock_dragging(&state) {
+                this.sync_os_cursor();
+                return;
+            }
             let pos = e.get_position(Some(this));
             if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
                 ctrl.pointer_move(pos.x, pos.y);
@@ -133,6 +173,10 @@ impl InputElementImpl for CadViewportControl {
         let Some(state) = this.state.borrow().clone() else {
             return;
         };
+        if Self::is_dock_dragging(&state) {
+            return;
+        }
+        this.activate_bound_doc_if_needed(&state);
         let _ = this.focus();
         let pos = e.get_position(Some(this));
         let mb = e.properties().pointer_update_kind.get_mouse_button();
@@ -204,6 +248,10 @@ impl InputElementImpl for CadViewportControl {
         let Some(state) = this.state.borrow().clone() else {
             return;
         };
+        if Self::is_dock_dragging(&state) {
+            this.sync_os_cursor();
+            return;
+        }
         let pos = e.get_position(Some(this));
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
             ctrl.pointer_move(pos.x, pos.y);
@@ -217,6 +265,9 @@ impl InputElementImpl for CadViewportControl {
         let Some(state) = this.state.borrow().clone() else {
             return;
         };
+        if Self::is_dock_dragging(&state) {
+            return;
+        }
         e.pointer().capture(None);
         let pos = e.get_position(Some(this));
         let btn = match e.initial_press_mouse_button() {
@@ -431,8 +482,18 @@ impl VisualImpl for CadViewportControl {
             return;
         };
 
+        let bound_doc_id = this.doc_id.borrow().clone();
         let Ok((backend_mode, active_tool, is_panning, awaiting_pick, frame, rollover)) =
             state.controller.try_borrow_mut().map(|mut ctrl| {
+                let prev_idx = ctrl.active_doc_index;
+                let mut swapped = false;
+                if let Some(ref did) = bound_doc_id
+                    && ctrl.active_doc().id != *did
+                    && let Some(idx) = ctrl.documents.iter().position(|d| d.id == *did)
+                {
+                    ctrl.active_doc_index = idx;
+                    swapped = true;
+                }
                 let mode = ctrl.render_backend;
                 let tool = ctrl.active_tool;
                 let pan = ctrl.is_panning();
@@ -442,6 +503,9 @@ impl VisualImpl for CadViewportControl {
                     .hover_highlight_id
                     .as_ref()
                     .and_then(|eid| ctrl.rollover_entity_summary(eid));
+                if swapped {
+                    ctrl.active_doc_index = prev_idx;
+                }
                 (mode, tool, pan, pick, f, roll)
             })
         else {
