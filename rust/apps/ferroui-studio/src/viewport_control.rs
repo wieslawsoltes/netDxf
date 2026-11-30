@@ -551,6 +551,22 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData, w:
             1.0
         };
 
+        // Optional Paper Space viewport clipping rectangle
+        let item_clip_token = item
+            .clips
+            .first()
+            .or(item.clip.as_ref())
+            .filter(|c| !c.bounds.is_empty())
+            .map(|c| {
+                let c0 = vp.world_to_screen(Vec3::xy(c.bounds.min_x, c.bounds.min_y));
+                let c1 = vp.world_to_screen(Vec3::xy(c.bounds.max_x, c.bounds.max_y));
+                let cx0 = c0.x.min(c1.x);
+                let cy0 = c0.y.min(c1.y);
+                let cw = (c0.x - c1.x).abs().max(1.0);
+                let ch = (c0.y - c1.y).abs().max(1.0);
+                context.push_clip(Rect::new(cx0, cy0, cw, ch))
+            });
+
         // 1. Filled regions (Hatches / Solids / Wide Polylines) — joint multi-contour geometry preserves islands/holes!
         for region in &item.regions {
             if region.contours.is_empty() {
@@ -687,6 +703,9 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData, w:
             if font_px >= 1.4 {
                 draw_cad_text_run(context, text, s.x, s.y, font_px.clamp(1.5, 256.0), stroke_argb);
             }
+        }
+        if let Some(tok) = item_clip_token {
+            context.pop(tok);
         }
     }
 }
@@ -1166,19 +1185,14 @@ pub fn build_viewport_overlay_host(
 }
 
 fn ensure_dark_bg_contrast(argb: u32) -> u32 {
+    // CadSceneBuilder already maps neutral ACI index 7 to DEFAULT_NEUTRAL_ARGB (0xFFE4E8EF).
+    // Preserve explicit TrueColor blacks/darks (e.g. black ink over white hatch sheets) matching .NET SkiaRenderBackend.
     let a = if (argb >> 24) == 0 {
         0xFF00_0000
     } else {
         argb & 0xFF00_0000
     };
-    let r = (argb >> 16) & 0xFF;
-    let g = (argb >> 8) & 0xFF;
-    let b = argb & 0xFF;
-    if r < 32 && g < 32 && b < 36 {
-        a | 0x00E4_E8EF
-    } else {
-        a | (argb & 0x00FF_FFFF)
-    }
+    a | (argb & 0x00FF_FFFF)
 }
 
 fn argb_to_color(argb: u32) -> Color {

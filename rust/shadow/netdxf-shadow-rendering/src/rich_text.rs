@@ -113,6 +113,15 @@ impl RichText {
         base: RichTextStyle,
         options: &RichTextParseOptions,
     ) -> RichTextDocument {
+        Self::parse_with_mode(input, base, options, true)
+    }
+
+    pub fn parse_with_mode(
+        input: &str,
+        base: RichTextStyle,
+        options: &RichTextParseOptions,
+        multiline: bool,
+    ) -> RichTextDocument {
         let mut diagnostics = Vec::new();
         if input.len() > options.maximum_length {
             diagnostics.push(TextFormatDiagnostic {
@@ -147,21 +156,21 @@ impl RichText {
         let mut i = 0usize;
         while i < chars.len() {
             match chars[i] {
-                '{' => {
+                '{' if multiline => {
                     flush(&mut buf, &cur_style, &mut inlines);
                     if style_stack.len() < options.maximum_depth {
                         style_stack.push(cur_style.clone());
                     }
                     i += 1;
                 }
-                '}' => {
+                '}' if multiline => {
                     flush(&mut buf, &cur_style, &mut inlines);
                     if style_stack.len() > 1 {
                         cur_style = style_stack.pop().unwrap_or(cur_style);
                     }
                     i += 1;
                 }
-                '\\' if i + 1 < chars.len() => {
+                '\\' if i + 1 < chars.len() && (multiline || matches!(chars[i + 1], 'U' | 'u')) => {
                     let cmd = chars[i + 1];
                     match cmd {
                         'P' | 'N' => {

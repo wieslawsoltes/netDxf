@@ -1912,12 +1912,42 @@ impl DxfReader {
         match reader.code() {
             5 => common.object.handle = Some(reader.value().as_str().to_string()),
             330 => common.object.owner_handle = Some(reader.value().as_str().to_string()),
+            102 => {
+                // Skip application control groups like {ACAD_REACTORS ... } or {ACAD_XDICTIONARY ... }
+                // so nested 330 reactor pointers never overwrite common.object.owner_handle.
+                let tag = reader.value().as_str();
+                if tag.starts_with('{') {
+                    let mut depth = 1usize;
+                    while depth > 0 && reader.next()? {
+                        if reader.code() == 0 {
+                            return Ok(true);
+                        }
+                        if reader.code() == 102 {
+                            let s = reader.value().as_str();
+                            if s.starts_with('{') {
+                                depth += 1;
+                            } else if s == "}" {
+                                depth -= 1;
+                            }
+                        }
+                    }
+                }
+            }
             8 => common.layer = reader.value().as_str().to_string(),
             6 => common.linetype = reader.value().as_str().to_string(),
-            48 => common.linetype_scale = reader.value().as_f64(),
+            48 => {
+                let s = reader.value().as_f64();
+                if s > 0.0 {
+                    common.linetype_scale = s;
+                }
+            }
             60 => common.is_visible = reader.value().as_i16() == 0,
             67 => common.is_paper_space = reader.value().as_i16() != 0,
-            62 => common.color = AciColor::from_cad_index(reader.value().as_i16()),
+            62 => {
+                if !common.color.use_true_color {
+                    common.color = AciColor::from_cad_index(reader.value().as_i16());
+                }
+            }
             420 => common.color = AciColor::from_true_color(reader.value().as_i32()),
             370 => {
                 if let Some(lw) = Lineweight::from_i16(reader.value().as_i16()) {
@@ -1994,9 +2024,8 @@ impl DxfReader {
             DxfObjectCode::SPLINE => Self::read_spline(reader)?.into(),
             DxfObjectCode::HATCH => Self::read_hatch(reader)?.into(),
             DxfObjectCode::INSERT => Self::read_insert(reader)?.into(),
-            DxfObjectCode::DIMENSION | DxfObjectCode::ARC_DIMENSION => {
-                Self::read_dimension(reader)?.into()
-            }
+            DxfObjectCode::DIMENSION => Self::read_dimension(reader, false)?.into(),
+            DxfObjectCode::ARC_DIMENSION => Self::read_dimension(reader, true)?.into(),
             DxfObjectCode::LEADER => Self::read_leader(reader)?.into(),
             DxfObjectCode::MLINE => Self::read_mline(reader)?.into(),
             DxfObjectCode::MESH => Self::read_mesh(reader)?.into(),
@@ -2322,7 +2351,10 @@ impl DxfReader {
                 31 => second_pt.z = reader.value().as_f64(),
                 39 => t.thickness = reader.value().as_f64(),
                 40 => t.height = reader.value().as_f64().abs().max(f64::EPSILON),
-                41 => t.width_factor = reader.value().as_f64(),
+                41 => {
+                    let wf = reader.value().as_f64();
+                    t.width_factor = if (0.01..=100.0).contains(&wf) { wf } else { 1.0 };
+                }
                 50 => t.rotation = reader.value().as_f64(),
                 51 => t.oblique_angle = reader.value().as_f64(),
                 71 => {
@@ -2336,7 +2368,12 @@ impl DxfReader {
             }
         }
         t.alignment = TextAlignment::from_dxf_codes(h_align, v_align);
-        let ocs_pos = if has_second && t.alignment != TextAlignment::BaselineLeft {
+        let ocs_pos = if has_second
+            && !matches!(
+                t.alignment,
+                TextAlignment::BaselineLeft | TextAlignment::Aligned | TextAlignment::Fit
+            )
+        {
             second_pt
         } else {
             first_pt
@@ -2362,12 +2399,18 @@ impl DxfReader {
         let mut bg_transparency = Transparency::default();
         let mut has_bg = false;
         let mut x_axis_dir = Vector3::ZERO;
-        let mut has_x_axis_dir = false;
+        let mut use_x_axis_dir = false;
+        let mut in_mtext_subclass = false;
 
         while reader.next()? {
             if reader.code() == 0 { break; }
-            if !in_embedded && Self::apply_common_code(reader, &mut mt.common)? {
-                if reader.code() == 0 { break; }
+            let code = reader.code();
+            if !(in_embedded || (in_mtext_subclass && code == 48))
+                && Self::apply_common_code(reader, &mut mt.common)?
+            {
+                if reader.code() == 0 {
+                    break;
+                }
                 continue;
             }
             let code = reader.code();
@@ -2382,14 +2425,17 @@ impl DxfReader {
                 continue;
             }
             match code {
+                100 if reader.value().as_str().eq_ignore_ascii_case("AcDbMText") => {
+                    in_mtext_subclass = true;
+                }
                 3 | 1 => text_buf.push_str(reader.value().as_str()),
                 7 => mt.style = reader.value().as_str().to_string(),
                 10 => mt.position.x = reader.value().as_f64(),
                 20 => mt.position.y = reader.value().as_f64(),
                 30 => mt.position.z = reader.value().as_f64(),
-                11 => { x_axis_dir.x = reader.value().as_f64(); has_x_axis_dir = true; }
-                21 => { x_axis_dir.y = reader.value().as_f64(); has_x_axis_dir = true; }
-                31 => { x_axis_dir.z = reader.value().as_f64(); has_x_axis_dir = true; }
+                11 => { x_axis_dir.x = reader.value().as_f64(); use_x_axis_dir = true; }
+                21 => { x_axis_dir.y = reader.value().as_f64(); use_x_axis_dir = true; }
+                31 => { x_axis_dir.z = reader.value().as_f64(); use_x_axis_dir = true; }
                 40 => mt.height = reader.value().as_f64().abs().max(f64::EPSILON),
                 41 => mt.rectangle_width = reader.value().as_f64(),
                 44 => mt.line_spacing_factor = reader.value().as_f64(),
@@ -2409,6 +2455,7 @@ impl DxfReader {
                         direct_col_tags.push(IoDxfTag::new(code, reader.value().clone()));
                     } else {
                         mt.rotation = reader.value().as_f64();
+                        use_x_axis_dir = false;
                     }
                 }
                 63 => {
@@ -2451,7 +2498,7 @@ impl DxfReader {
                 _ => {}
             }
         }
-        if has_x_axis_dir && x_axis_dir.modulus() > f64::EPSILON {
+        if use_x_axis_dir && x_axis_dir.modulus() > f64::EPSILON {
             let (dir_ocs, _) = MathHelper::transform_wcs_to_ocs(x_axis_dir, mt.common.normal);
             if dir_ocs.modulus() > f64::EPSILON {
                 mt.rotation =
@@ -2583,6 +2630,8 @@ impl DxfReader {
         let mut density_n = 0i16;
         let mut elevation = 0.0;
         let mut thickness = 0.0;
+        let mut default_sw = 0.0;
+        let mut default_ew = 0.0;
 
         while reader.next()? {
             if reader.code() == 0 { break; }
@@ -2590,6 +2639,8 @@ impl DxfReader {
             match reader.code() {
                 30 => elevation = reader.value().as_f64(),
                 39 => thickness = reader.value().as_f64(),
+                40 => default_sw = reader.value().as_f64(),
+                41 => default_ew = reader.value().as_f64(),
                 70 => flags = PolylineTypeFlags::from_bits_truncate(reader.value().as_i16()),
                 71 => m = reader.value().as_i16(),
                 72 => n = reader.value().as_i16(),
@@ -2607,6 +2658,7 @@ impl DxfReader {
         let mut verts3d = Vec::new();
         let mut verts2d = Vec::new();
         let mut faces = Vec::new();
+        let is_spline_fit = flags.contains(PolylineTypeFlags::SPLINE_FIT);
 
         while !reader.is_eof()
             && reader.code() == 0
@@ -2617,19 +2669,28 @@ impl DxfReader {
         {
             let mut pos = Vector3::ZERO;
             let mut bulge = 0.0;
-            let mut sw = 0.0;
-            let mut ew = 0.0;
+            let mut sw = default_sw;
+            let mut ew = default_ew;
             let mut vflags = 0i16;
             let mut fidx = [0i16; 4];
+            let mut face_layer: Option<String> = None;
+            let mut face_color: Option<AciColor> = None;
             while reader.next()? {
                 if reader.code() == 0 { break; }
                 match reader.code() {
+                    8 => face_layer = Some(reader.value().as_str().to_string()),
                     10 => pos.x = reader.value().as_f64(),
                     20 => pos.y = reader.value().as_f64(),
                     30 => pos.z = reader.value().as_f64(),
                     40 => sw = reader.value().as_f64(),
                     41 => ew = reader.value().as_f64(),
                     42 => bulge = reader.value().as_f64(),
+                    62 => {
+                        if !face_color.is_some_and(|c| c.use_true_color) {
+                            face_color = Some(AciColor::from_cad_index(reader.value().as_i16()));
+                        }
+                    }
+                    420 => face_color = Some(AciColor::from_true_color(reader.value().as_i32())),
                     70 => vflags = reader.value().as_i16(),
                     71 => fidx[0] = reader.value().as_i16(),
                     72 => fidx[1] = reader.value().as_i16(),
@@ -2641,9 +2702,17 @@ impl DxfReader {
             if flags.contains(PolylineTypeFlags::POLYFACE_MESH) && (vflags & 128) != 0 && (vflags & 64) == 0 {
                 let idx_vec: Vec<i16> = fidx.into_iter().filter(|&x| x != 0).collect();
                 if !idx_vec.is_empty() {
-                    faces.push(PolyfaceMeshFace::new(idx_vec));
+                    let mut f = PolyfaceMeshFace::new(idx_vec);
+                    f.face_layer = face_layer;
+                    f.face_color = face_color;
+                    faces.push(f);
                 }
             } else {
+                // Skip spline control-frame vertices (bit 16) when spline-fitted vertices are present
+                // so control frame and fitted vertices don't interleave into zigzags.
+                if is_spline_fit && (vflags & 16) != 0 {
+                    continue;
+                }
                 verts3d.push(pos);
                 verts2d.push(Polyline2DVertex {
                     position: pos.to_vector2(),
@@ -2749,13 +2818,24 @@ impl DxfReader {
         }
         if let Some(p) = cur_ctrl { s.control_points.push(p); }
         if let Some(p) = cur_fit { s.fit_points.push(p); }
-        if s.weights.is_empty() && !s.control_points.is_empty() {
+        if s.weights.len() != s.control_points.len() && !s.control_points.is_empty() {
             s.weights = vec![1.0; s.control_points.len()];
         }
         if has_st { s.start_tangent = Some(start_t); }
         if has_et { s.end_tangent = Some(end_t); }
-        if s.control_points.is_empty() && !s.fit_points.is_empty() {
+        if s.flags.contains(SplineTypeFlags::FIT_POINT_CREATION_METHOD)
+            || (s.control_points.is_empty() && !s.fit_points.is_empty())
+        {
             s.creation_method = SplineCreationMethod::FitPoints;
+        }
+        if s.flags.contains(SplineTypeFlags::FIT_SQRT_CHORD) {
+            s.knot_parameterization = SplineKnotParameterization::FitSqrtChord;
+        } else if s.flags.contains(SplineTypeFlags::FIT_UNIFORM) {
+            s.knot_parameterization = SplineKnotParameterization::FitUniform;
+        } else if s.flags.contains(SplineTypeFlags::FIT_CUSTOM) {
+            s.knot_parameterization = SplineKnotParameterization::FitCustom;
+        } else {
+            s.knot_parameterization = SplineKnotParameterization::FitChord;
         }
         Ok(s)
     }
@@ -2763,6 +2843,14 @@ impl DxfReader {
     fn read_hatch(reader: &mut dyn ICodeValueReader) -> Result<Hatch> {
         let mut h = Hatch::new(HatchPattern::solid(), Vec::new());
         let mut num_paths = 0i32;
+        let mut raw_pattern_lines: Vec<HatchPatternLineDefinition> = Vec::new();
+        let mut is_gradient = false;
+        let mut grad_angle = 0.0;
+        let mut grad_shift = 0.0;
+        let mut grad_single_color = false;
+        let mut grad_tint = 0.0;
+        let mut grad_name = String::new();
+        let mut grad_colors: Vec<AciColor> = Vec::new();
         let mut advance = true;
         loop {
             if advance && !reader.next()? {
@@ -2782,6 +2870,7 @@ impl DxfReader {
             match reader.code() {
                 2 => h.pattern.name = reader.value().as_str().to_string(),
                 30 => h.elevation = reader.value().as_f64(),
+                47 => h.pixel_size = reader.value().as_f64(),
                 70 => {
                     h.pattern.fill = if reader.value().as_i16() == 1 {
                         HatchFillType::SolidFill
@@ -2798,13 +2887,13 @@ impl DxfReader {
                         }
                         for _ in 0..num_paths {
                             if reader.code() == 0 {
-                                return Ok(h);
+                                break;
                             }
                             if let Some(path) = Self::read_hatch_boundary_path(reader)? {
                                 h.boundary_paths.push(path);
                             }
                             if reader.code() == 0 {
-                                return Ok(h);
+                                break;
                             }
                         }
                         // read_hatch_boundary_path leaves reader positioned at the tag
@@ -2831,14 +2920,14 @@ impl DxfReader {
                 77 => h.pattern.is_double = reader.value().as_i16() != 0,
                 78 => {
                     let num_defs = reader.value().as_i16().max(0) as usize;
-                    h.pattern.line_definitions.clear();
+                    raw_pattern_lines.clear();
                     if num_defs > 0 {
                         if !reader.next()? {
                             break;
                         }
                         for _ in 0..num_defs {
                             if reader.code() == 0 {
-                                return Ok(h);
+                                break;
                             }
                             let mut def = HatchPatternLineDefinition {
                                 angle: 0.0,
@@ -2877,7 +2966,7 @@ impl DxfReader {
                                     break;
                                 }
                             }
-                            h.pattern.line_definitions.push(def);
+                            raw_pattern_lines.push(def);
                         }
                         advance = false;
                     }
@@ -2897,8 +2986,76 @@ impl DxfReader {
                         h.seed_points.push(Vector2::new(sx, sy));
                     }
                 }
+                450 => is_gradient = reader.value().as_i32() != 0,
+                460 => grad_angle = reader.value().as_f64() * MathHelper::RAD_TO_DEG,
+                461 => grad_shift = reader.value().as_f64(),
+                452 => grad_single_color = reader.value().as_i32() != 0,
+                462 => grad_tint = reader.value().as_f64(),
+                470 => grad_name = reader.value().as_str().to_string(),
+                63 => grad_colors.push(AciColor::from_cad_index(reader.value().as_i16())),
+                421 => {
+                    let tc = AciColor::from_true_color(reader.value().as_i32());
+                    if let Some(last) = grad_colors.last_mut() {
+                        *last = tc;
+                    } else {
+                        grad_colors.push(tc);
+                    }
+                }
                 _ => {}
             }
+        }
+        // Convert DXF global pattern definitions into PAT-local definitions (matching C# ToPatternLine).
+        if !raw_pattern_lines.is_empty() {
+            let scale = if h.pattern.scale.abs() > 1e-12 {
+                h.pattern.scale
+            } else {
+                1.0
+            };
+            let (sin_origin, cos_origin) = (h.pattern.angle * MathHelper::DEG_TO_RAD).sin_cos();
+            h.pattern.line_definitions = raw_pattern_lines
+                .into_iter()
+                .map(|raw| {
+                    let local_origin = Vector2::new(
+                        cos_origin * raw.origin.x / scale + sin_origin * raw.origin.y / scale,
+                        -sin_origin * raw.origin.x / scale + cos_origin * raw.origin.y / scale,
+                    );
+                    let (sin_delta, cos_delta) = (raw.angle * MathHelper::DEG_TO_RAD).sin_cos();
+                    let local_delta = Vector2::new(
+                        cos_delta * raw.delta.x / scale + sin_delta * raw.delta.y / scale,
+                        -sin_delta * raw.delta.x / scale + cos_delta * raw.delta.y / scale,
+                    );
+                    HatchPatternLineDefinition {
+                        angle: raw.angle - h.pattern.angle,
+                        origin: local_origin,
+                        delta: local_delta,
+                        dash_pattern: raw.dash_pattern.into_iter().map(|d| d / scale).collect(),
+                    }
+                })
+                .collect();
+        }
+        if is_gradient {
+            let gtype = match grad_name.to_ascii_uppercase().as_str() {
+                "CYLINDER" => HatchGradientPatternType::Cylinder,
+                "INVCYLINDER" => HatchGradientPatternType::InvCylinder,
+                "SPHERICAL" => HatchGradientPatternType::Spherical,
+                "INVSPHERICAL" => HatchGradientPatternType::InvSpherical,
+                "HEMISPHERICAL" => HatchGradientPatternType::Hemispherical,
+                "INVHEMISPHERICAL" => HatchGradientPatternType::InvHemispherical,
+                "CURVED" => HatchGradientPatternType::Curved,
+                "INVCURVED" => HatchGradientPatternType::InvCurved,
+                _ => HatchGradientPatternType::Linear,
+            };
+            let c1 = grad_colors.first().copied().unwrap_or(AciColor::BLUE);
+            let c2 = grad_colors.get(1).copied().unwrap_or(AciColor::YELLOW);
+            h.gradient = Some(HatchGradientPattern {
+                gradient_type: gtype,
+                color1: c1,
+                color2: c2,
+                single_color: grad_single_color,
+                tint: grad_tint,
+                angle: grad_angle,
+                centered: grad_shift.abs() < 0.5,
+            });
         }
         let _ = num_paths;
         Ok(h)
@@ -3042,7 +3199,8 @@ impl DxfReader {
                         });
                     }
                     4 => {
-                        // Spline
+                        // Spline — carefully avoid consuming the boundary path's own group 97
+                        // (number of source boundary object handles) after the last spline edge!
                         let mut degree = 3i32;
                         let mut is_rational = false;
                         let mut is_periodic = false;
@@ -3051,12 +3209,49 @@ impl DxfReader {
                         let mut fit_points: Vec<Vector2> = Vec::new();
                         let mut pending_cp_x: Option<f64> = None;
                         let mut pending_fit_x: Option<f64> = None;
+                        let mut expected_ctrl: Option<usize> = None;
+                        let mut seen_fit_count = false;
                         while has_tag {
                             match reader.code() {
                                 94 => degree = reader.value().as_i32(),
                                 73 => is_rational = reader.value().as_i16() != 0,
                                 74 => is_periodic = reader.value().as_i16() != 0,
-                                95..=97 => {}
+                                95 => {}
+                                96 => expected_ctrl = Some(reader.value().as_i32().max(0) as usize),
+                                97 => {
+                                    // If we have already seen spline fit-point count OR we haven't finished
+                                    // control points yet, stop so the boundary path reader handles path-level 97.
+                                    if seen_fit_count {
+                                        break;
+                                    }
+                                    let fit_n = reader.value().as_i32().max(0) as usize;
+                                    // Peek the next tag: if fit_n > 0 and next tag is 330 (source handle),
+                                    // then THIS 97 was actually the path-level source count (pre-R2010 DXF)!
+                                    // Otherwise if fit_n == 0 and next tag is NOT 97/72/11/12/13 (e.g. 92/75),
+                                    // it was also path-level 97=0 (already consumed with 0 source handles).
+                                    if !reader.next()? {
+                                        has_tag = false;
+                                        break;
+                                    }
+                                    if fit_n > 0 && reader.code() == 330 {
+                                        // Consume the fit_n source handles that belonged to path-level 97!
+                                        for _ in 0..fit_n {
+                                            if !reader.next()? {
+                                                has_tag = false;
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                    seen_fit_count = true;
+                                    if matches!(reader.code(), 11 | 21 | 12 | 22 | 13 | 23) {
+                                        continue;
+                                    } else {
+                                        // Next tag is path-level 97, next edge 72, next path 92, or hatch 75:
+                                        // leave reader positioned on it without advancing!
+                                        break;
+                                    }
+                                }
                                 40 => knots.push(reader.value().as_f64()),
                                 10 => pending_cp_x = Some(reader.value().as_f64()),
                                 20 => {
@@ -3076,6 +3271,7 @@ impl DxfReader {
                                 12 | 22 | 13 | 23 => {}
                                 _ => break,
                             }
+                            let _ = expected_ctrl;
                             has_tag = reader.next()?;
                         }
                         edges.push(HatchBoundaryPathEdge::Spline {
@@ -3131,8 +3327,8 @@ impl DxfReader {
                 43 => ins.scale.z = reader.value().as_f64(),
                 50 => ins.rotation = reader.value().as_f64(),
                 66 => has_attribs = reader.value().as_i16() != 0,
-                70 => ins.column_count = reader.value().as_i16(),
-                71 => ins.row_count = reader.value().as_i16(),
+                70 => ins.column_count = reader.value().as_i16().max(1),
+                71 => ins.row_count = reader.value().as_i16().max(1),
                 44 => ins.column_spacing = reader.value().as_f64(),
                 45 => ins.row_spacing = reader.value().as_f64(),
                 _ => {}
@@ -3303,8 +3499,13 @@ impl DxfReader {
         Ok(ad)
     }
 
-    fn read_dimension(reader: &mut dyn ICodeValueReader) -> Result<Dimension> {
+    fn read_dimension(reader: &mut dyn ICodeValueReader, is_arc_dim: bool) -> Result<Dimension> {
         let mut d = Dimension::linear(Vector2::ZERO, Vector2::ZERO, 0.0, 0.0);
+        if is_arc_dim {
+            d.dimension_type = DimensionType::ArcLength;
+        }
+        let mut has_pt16 = false;
+        let mut pt16 = Vector3::ZERO;
         while reader.next()? {
             if reader.code() == 0 { break; }
             if Self::apply_common_code(reader, &mut d.common)? { if reader.code() == 0 { break; } continue; }
@@ -3330,6 +3531,9 @@ impl DxfReader {
                 15 => d.arc_definition_point.x = reader.value().as_f64(),
                 25 => d.arc_definition_point.y = reader.value().as_f64(),
                 35 => d.arc_definition_point.z = reader.value().as_f64(),
+                16 => { pt16.x = reader.value().as_f64(); has_pt16 = true; }
+                26 => { pt16.y = reader.value().as_f64(); has_pt16 = true; }
+                36 => { pt16.z = reader.value().as_f64(); has_pt16 = true; }
                 40 => d.leader_length = reader.value().as_f64(),
                 41 => d.line_spacing_factor = reader.value().as_f64(),
                 42 => d.measurement = reader.value().as_f64(),
@@ -3337,9 +3541,18 @@ impl DxfReader {
                 52 => d.oblique_angle = reader.value().as_f64(),
                 53 => d.text_rotation = reader.value().as_f64(),
                 70 => {
-                    if let Some(dt) = DimensionType::from_i16(reader.value().as_i16()) {
-                        d.dimension_type = dt;
+                    let raw70 = reader.value().as_i16();
+                    if !is_arc_dim {
+                        if let Some(dt) = DimensionType::from_i16(raw70) {
+                            d.dimension_type = dt;
+                        }
                     }
+                    d.ordinate_axis = if (raw70 & 64) != 0 {
+                        OrdinateDimensionAxis::X
+                    } else {
+                        OrdinateDimensionAxis::Y
+                    };
+                    d.text_position_manually_set_flag = (raw70 & 128) != 0;
                 }
                 71 => {
                     if let Some(ap) = MTextAttachmentPoint::from_i16(reader.value().as_i16()) {
@@ -3354,6 +3567,14 @@ impl DxfReader {
                 _ => {}
             }
         }
+        if has_pt16 && matches!(d.dimension_type, DimensionType::Angular) {
+            d.arc_definition_point = MathHelper::transform_3d(
+                pt16,
+                d.common.normal,
+                crate::coordinate_system::CoordinateSystem::Object,
+                crate::coordinate_system::CoordinateSystem::World,
+            );
+        }
         if matches!(d.dimension_type, DimensionType::Radius | DimensionType::Diameter)
             && d.first_reference_point == Vector3::ZERO
             && d.arc_definition_point != Vector3::ZERO
@@ -3365,7 +3586,8 @@ impl DxfReader {
 
     fn read_leader(reader: &mut dyn ICodeValueReader) -> Result<Leader> {
         let mut l = Leader::new(Vec::new());
-        let mut cur: Option<Vector2> = None;
+        let mut raw_verts: Vec<Vector3> = Vec::new();
+        let mut cur: Option<Vector3> = None;
         while reader.next()? {
             if reader.code() == 0 { break; }
             if Self::apply_common_code(reader, &mut l.common)? { if reader.code() == 0 { break; } continue; }
@@ -3381,16 +3603,23 @@ impl DxfReader {
                 }
                 75 => l.has_hookline = reader.value().as_i16() != 0,
                 10 => {
-                    if let Some(v) = cur.take() { l.vertexes.push(v); }
-                    cur = Some(Vector2::new(reader.value().as_f64(), 0.0));
+                    if let Some(v) = cur.take() { raw_verts.push(v); }
+                    cur = Some(Vector3::new(reader.value().as_f64(), 0.0, 0.0));
                 }
                 20 => { if let Some(v) = &mut cur { v.y = reader.value().as_f64(); } }
-                30 => l.elevation = reader.value().as_f64(),
+                30 => { if let Some(v) = &mut cur { v.z = reader.value().as_f64(); } }
                 340 => l.annotation_handle = Some(reader.value().as_str().to_string()),
                 _ => {}
             }
         }
-        if let Some(v) = cur { l.vertexes.push(v); }
+        if let Some(v) = cur { raw_verts.push(v); }
+        for (i, v) in raw_verts.into_iter().enumerate() {
+            let (ocs, elev) = MathHelper::transform_wcs_to_ocs(v, l.common.normal);
+            if i == 0 {
+                l.elevation = elev;
+            }
+            l.vertexes.push(ocs);
+        }
         Ok(l)
     }
 
@@ -3476,6 +3705,9 @@ impl DxfReader {
                 30 => vp.center.z = reader.value().as_f64(),
                 40 => vp.width = reader.value().as_f64(),
                 41 => vp.height = reader.value().as_f64(),
+                43 => vp.front_clip_plane = reader.value().as_f64(),
+                44 => vp.back_clip_plane = reader.value().as_f64(),
+                50 => vp.snap_angle = reader.value().as_f64(),
                 68 => vp.stacking = reader.value().as_i16(),
                 69 => vp.id = reader.value().as_i16(),
                 12 => vp.view_center.x = reader.value().as_f64(),
@@ -3490,6 +3722,22 @@ impl DxfReader {
                 45 => vp.view_height = reader.value().as_f64(),
                 51 => vp.twist_angle = reader.value().as_f64(),
                 90 => vp.status = ViewportStatusFlags::from_bits_truncate(reader.value().as_i32()),
+                110 => vp.ucs_origin.x = reader.value().as_f64(),
+                120 => vp.ucs_origin.y = reader.value().as_f64(),
+                130 => vp.ucs_origin.z = reader.value().as_f64(),
+                146 => vp.elevation = reader.value().as_f64(),
+                331 => {
+                    let h = reader.value().as_str().trim().to_string();
+                    if !h.is_empty() {
+                        vp.frozen_layers.push(h);
+                    }
+                }
+                340 => {
+                    let h = reader.value().as_str().trim().to_string();
+                    if !h.is_empty() && h != "0" {
+                        vp.clipping_boundary = Some(h);
+                    }
+                }
                 _ => {}
             }
         }
@@ -3498,6 +3746,8 @@ impl DxfReader {
 
     fn read_tolerance(reader: &mut dyn ICodeValueReader) -> Result<Tolerance> {
         let mut t = Tolerance::new("", Vector3::ZERO);
+        let mut x_dir = Vector3::ZERO;
+        let mut has_dir = false;
         while reader.next()? {
             if reader.code() == 0 { break; }
             if Self::apply_common_code(reader, &mut t.common)? { if reader.code() == 0 { break; } continue; }
@@ -3507,7 +3757,17 @@ impl DxfReader {
                 10 => t.position.x = reader.value().as_f64(),
                 20 => t.position.y = reader.value().as_f64(),
                 30 => t.position.z = reader.value().as_f64(),
+                11 => { x_dir.x = reader.value().as_f64(); has_dir = true; }
+                21 => { x_dir.y = reader.value().as_f64(); has_dir = true; }
+                31 => { x_dir.z = reader.value().as_f64(); has_dir = true; }
                 _ => {}
+            }
+        }
+        if has_dir && x_dir.modulus() > f64::EPSILON {
+            let (dir_ocs, _) = MathHelper::transform_wcs_to_ocs(x_dir, t.common.normal);
+            if dir_ocs.modulus() > f64::EPSILON {
+                t.rotation =
+                    MathHelper::normalize_angle(Vector2::angle(dir_ocs) * MathHelper::RAD_TO_DEG);
             }
         }
         Ok(t)
@@ -3515,14 +3775,15 @@ impl DxfReader {
 
     fn read_shape(reader: &mut dyn ICodeValueReader) -> Result<Shape> {
         let mut s = Shape::new("", "", Vector3::ZERO, 1.0);
+        let mut ocs_pos = Vector3::ZERO;
         while reader.next()? {
             if reader.code() == 0 { break; }
             if Self::apply_common_code(reader, &mut s.common)? { if reader.code() == 0 { break; } continue; }
             match reader.code() {
                 2 => s.name = reader.value().as_str().to_string(),
-                10 => s.position.x = reader.value().as_f64(),
-                20 => s.position.y = reader.value().as_f64(),
-                30 => s.position.z = reader.value().as_f64(),
+                10 => ocs_pos.x = reader.value().as_f64(),
+                20 => ocs_pos.y = reader.value().as_f64(),
+                30 => ocs_pos.z = reader.value().as_f64(),
                 39 => s.thickness = reader.value().as_f64(),
                 40 => s.size = reader.value().as_f64(),
                 41 => s.width_factor = reader.value().as_f64(),
@@ -3531,11 +3792,24 @@ impl DxfReader {
                 _ => {}
             }
         }
+        s.position = MathHelper::transform_3d(
+            ocs_pos,
+            s.common.normal,
+            crate::coordinate_system::CoordinateSystem::Object,
+            crate::coordinate_system::CoordinateSystem::World,
+        );
         Ok(s)
     }
 
     fn read_image(reader: &mut dyn ICodeValueReader) -> Result<Image> {
         let mut img = Image::new("", Vector3::ZERO, 1.0, 1.0);
+        let mut u = Vector3::UNIT_X;
+        let mut v = Vector3::UNIT_Y;
+        let mut img_w = 1.0;
+        let mut img_h = 1.0;
+        let mut btype = ClippingBoundaryType::Rectangular;
+        let mut clip_verts = Vec::new();
+        let mut cur_clip: Option<Vector2> = None;
         while reader.next()? {
             if reader.code() == 0 { break; }
             if Self::apply_common_code(reader, &mut img.common)? { if reader.code() == 0 { break; } continue; }
@@ -3543,27 +3817,16 @@ impl DxfReader {
                 10 => img.position.x = reader.value().as_f64(),
                 20 => img.position.y = reader.value().as_f64(),
                 30 => img.position.z = reader.value().as_f64(),
+                11 => u.x = reader.value().as_f64(),
+                21 => u.y = reader.value().as_f64(),
+                31 => u.z = reader.value().as_f64(),
+                12 => v.x = reader.value().as_f64(),
+                22 => v.y = reader.value().as_f64(),
+                32 => v.z = reader.value().as_f64(),
+                13 => img_w = reader.value().as_f64().abs().max(1e-9),
+                23 => img_h = reader.value().as_f64().abs().max(1e-9),
                 340 => img.definition_handle = Some(reader.value().as_str().to_string()),
                 70 => img.display_options = ImageDisplayFlags::from_bits_truncate(reader.value().as_i16()),
-                280 => img.clipping = reader.value().as_i16() != 0,
-                281 => img.brightness = reader.value().as_i16(),
-                282 => img.contrast = reader.value().as_i16(),
-                283 => img.fade = reader.value().as_i16(),
-                _ => {}
-            }
-        }
-        Ok(img)
-    }
-
-    fn read_wipeout(reader: &mut dyn ICodeValueReader) -> Result<Wipeout> {
-        let mut w = Wipeout::new(ClippingBoundary::rectangular(Vector2::ZERO, Vector2::new(1.0, 1.0)));
-        let mut verts = Vec::new();
-        let mut cur: Option<Vector2> = None;
-        let mut btype = ClippingBoundaryType::Rectangular;
-        while reader.next()? {
-            if reader.code() == 0 { break; }
-            if Self::apply_common_code(reader, &mut w.common)? { if reader.code() == 0 { break; } continue; }
-            match reader.code() {
                 71 => {
                     btype = if reader.value().as_i16() == 2 {
                         ClippingBoundaryType::Polygonal
@@ -3572,19 +3835,123 @@ impl DxfReader {
                     };
                 }
                 14 => {
-                    if let Some(v) = cur.take() { verts.push(v); }
-                    cur = Some(Vector2::new(reader.value().as_f64(), 0.0));
+                    if let Some(p) = cur_clip.take() { clip_verts.push(p); }
+                    cur_clip = Some(Vector2::new(reader.value().as_f64(), 0.0));
                 }
-                24 => { if let Some(v) = &mut cur { v.y = reader.value().as_f64(); } }
+                24 => { if let Some(p) = &mut cur_clip { p.y = reader.value().as_f64(); } }
+                280 => img.clipping = reader.value().as_i16() != 0,
+                281 => img.brightness = reader.value().as_i16(),
+                282 => img.contrast = reader.value().as_i16(),
+                283 => img.fade = reader.value().as_i16(),
                 _ => {}
             }
         }
-        if let Some(v) = cur { verts.push(v); }
-        if !verts.is_empty() {
-            w.clipping_boundary = ClippingBoundary {
+        if let Some(p) = cur_clip { clip_verts.push(p); }
+        let u_len = u.modulus();
+        let v_len = v.modulus();
+        if u_len > 1e-12 {
+            img.width = u_len * img_w;
+        }
+        if v_len > 1e-12 {
+            img.height = v_len * img_h;
+        }
+        if let Some(n) = Vector3::normalize_finite_direction(Vector3::cross_product(u, v)) {
+            img.common.normal = n;
+            let (u_ocs, _) = MathHelper::transform_wcs_to_ocs(u, n);
+            if u_ocs.modulus() > 1e-12 {
+                img.rotation =
+                    MathHelper::normalize_angle(Vector2::angle(u_ocs) * MathHelper::RAD_TO_DEG);
+            }
+        }
+        if !clip_verts.is_empty() {
+            let converted: Vec<Vector2> = clip_verts
+                .into_iter()
+                .map(|p| Vector2::new(p.x + 0.5, img_h - 0.5 - p.y))
+                .collect();
+            img.clipping_boundary = Some(ClippingBoundary {
                 boundary_type: btype,
-                vertexes: verts,
-            };
+                vertexes: converted,
+            });
+        }
+        Ok(img)
+    }
+
+    fn read_wipeout(reader: &mut dyn ICodeValueReader) -> Result<Wipeout> {
+        let mut w = Wipeout::new(ClippingBoundary::rectangular(Vector2::ZERO, Vector2::new(1.0, 1.0)));
+        let mut position = Vector3::ZERO;
+        let mut u = Vector3::UNIT_X;
+        let mut v = Vector3::UNIT_Y;
+        let mut image_height = 1.0;
+        let mut has_uv = false;
+        let mut verts = Vec::new();
+        let mut cur: Option<Vector2> = None;
+        let mut btype = ClippingBoundaryType::Rectangular;
+        while reader.next()? {
+            if reader.code() == 0 { break; }
+            if Self::apply_common_code(reader, &mut w.common)? { if reader.code() == 0 { break; } continue; }
+            match reader.code() {
+                10 => position.x = reader.value().as_f64(),
+                20 => position.y = reader.value().as_f64(),
+                30 => position.z = reader.value().as_f64(),
+                11 => { u.x = reader.value().as_f64(); has_uv = true; }
+                21 => { u.y = reader.value().as_f64(); has_uv = true; }
+                31 => { u.z = reader.value().as_f64(); has_uv = true; }
+                12 => { v.x = reader.value().as_f64(); has_uv = true; }
+                22 => { v.y = reader.value().as_f64(); has_uv = true; }
+                32 => { v.z = reader.value().as_f64(); has_uv = true; }
+                23 => image_height = reader.value().as_f64(),
+                71 => {
+                    btype = if reader.value().as_i16() == 2 {
+                        ClippingBoundaryType::Polygonal
+                    } else {
+                        ClippingBoundaryType::Rectangular
+                    };
+                }
+                14 => {
+                    if let Some(p) = cur.take() { verts.push(p); }
+                    cur = Some(Vector2::new(reader.value().as_f64(), 0.0));
+                }
+                24 => { if let Some(p) = &mut cur { p.y = reader.value().as_f64(); } }
+                _ => {}
+            }
+        }
+        if let Some(p) = cur { verts.push(p); }
+        if btype == ClippingBoundaryType::Polygonal
+            && verts.len() > 1
+            && (verts[0].x - verts[verts.len() - 1].x).abs() <= 1e-12
+            && (verts[0].y - verts[verts.len() - 1].y).abs() <= 1e-12
+        {
+            verts.pop();
+        }
+        if !verts.is_empty() {
+            if has_uv && image_height.is_finite() && image_height > 0.0 {
+                let pixel_verts: Vec<Vector2> = verts
+                    .into_iter()
+                    .map(|p| Vector2::new(p.x + 0.5, image_height - 0.5 - p.y))
+                    .collect();
+                let cb = if btype == ClippingBoundaryType::Rectangular && pixel_verts.len() >= 2 {
+                    ClippingBoundary::rectangular(pixel_verts[0], pixel_verts[1])
+                } else {
+                    ClippingBoundary {
+                        boundary_type: btype,
+                        vertexes: pixel_verts,
+                    }
+                };
+                w.clipping_boundary = cb;
+                w.transform_by(
+                    crate::matrix3::Matrix3::new(
+                        u.x, v.x, 0.0,
+                        u.y, v.y, 0.0,
+                        u.z, v.z, 0.0,
+                    ),
+                    position,
+                );
+            } else {
+                w.clipping_boundary = ClippingBoundary {
+                    boundary_type: btype,
+                    vertexes: verts,
+                };
+            }
         }
         Ok(w)
     }

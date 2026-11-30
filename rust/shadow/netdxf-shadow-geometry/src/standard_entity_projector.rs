@@ -186,26 +186,43 @@ impl StandardEntityProjector {
                 "Ellipse" => {
                     let c = edge.field("Center").vector(Vec3::ZERO);
                     let maj = edge.field("EndMajorAxis").vector(Vec3::UNIT_X);
-                    let ratio = edge.field("MinorRatio").number(1.0);
+                    let ratio = edge.field("MinorRatio").number(1.0).abs().max(1e-9);
                     let ccw = edge.field("IsCounterClockwise").boolean(true);
                     let s_deg = edge.field("StartAngle").number(0.0);
                     let e_deg = edge.field("EndAngle").number(360.0);
                     let u = Vec3::xy(maj.x, maj.y);
                     let v = Vec3::xy(-maj.y * ratio, maj.x * ratio);
+                    let to_param = |deg: f64| -> f64 {
+                        let a = deg.to_radians();
+                        let (sa, ca) = a.sin_cos();
+                        sa.atan2(ratio * ca).rem_euclid(TAU)
+                    };
                     let (start_angle, sweep) = if ccw {
-                        let mut sw = (e_deg - s_deg).rem_euclid(360.0);
-                        if sw <= 1e-6 {
-                            sw = 360.0;
+                        let full = (e_deg - s_deg).abs() >= 360.0 - 1e-6;
+                        if full {
+                            (0.0, TAU)
+                        } else {
+                            let s_rad = to_param(s_deg);
+                            let e_rad = to_param(e_deg);
+                            let mut sw = (e_rad - s_rad).rem_euclid(TAU);
+                            if sw <= 1e-6 {
+                                sw = TAU;
+                            }
+                            (s_rad, sw)
                         }
-                        (s_deg.to_radians(), sw.to_radians())
                     } else {
-                        let start_ccw = (360.0 - s_deg).rem_euclid(360.0);
-                        let end_ccw = (360.0 - e_deg).rem_euclid(360.0);
-                        let mut sw = (start_ccw - end_ccw).rem_euclid(360.0);
-                        if sw <= 1e-6 {
-                            sw = 360.0;
+                        let full = (e_deg - s_deg).abs() >= 360.0 - 1e-6;
+                        if full {
+                            (0.0, -TAU)
+                        } else {
+                            let s_rad = to_param((360.0 - s_deg).rem_euclid(360.0));
+                            let e_rad = to_param((360.0 - e_deg).rem_euclid(360.0));
+                            let mut sw = (s_rad - e_rad).rem_euclid(TAU);
+                            if sw <= 1e-6 {
+                                sw = TAU;
+                            }
+                            (s_rad, -sw)
                         }
-                        (start_ccw.to_radians(), -sw.to_radians())
                     };
                     curves.push(Curve3::Ellipse(EllipseCurve {
                         center: Vec3::new(c.x, c.y, elevation),
@@ -600,33 +617,66 @@ impl IEntityProjector for StandardEntityProjector {
                 }
 
                 if is_solid {
-                    let world_contours: Vec<CadContour> = ocs_contours
+                    // Apply HatchStyle island filtering (Normal / Outer / Ignore)
+                    let style_field = reader.field("Style");
+                    let selected_indices =
+                        Self::select_hatch_island_loops(&ocs_contours, style_field.text());
+                    let world_contours: Vec<CadContour> = selected_indices
                         .into_iter()
-                        .map(|c| CadContour {
-                            curves: c.curves.into_iter().map(|cv| cv.transform(basis)).collect(),
+                        .map(|idx| CadContour {
+                            curves: ocs_contours[idx]
+                                .curves
+                                .iter()
+                                .map(|cv| cv.transform(basis))
+                                .collect(),
                             closed: true,
                         })
                         .collect();
+                    let gradient = if reader.field("Gradient").exists() {
+                        let gr = reader.field("Gradient");
+                        let c1 = gr.field("Color1").number(0xFF00_00FFu32 as f64) as u32;
+                        let c2 = gr.field("Color2").number(0xFFFF_FF00u32 as f64) as u32;
+                        let gtype = gr.field("Type").text().to_string();
+                        let angle = gr.field("Angle").number(0.0).to_radians();
+                        let centered = gr.field("Centered").boolean(true);
+                        Some(CadGradient {
+                            kind: if gtype.is_empty() {
+                                "Linear".to_string()
+                            } else {
+                                gtype
+                            },
+                            color1: c1,
+                            color2: c2,
+                            frame: basis * Affine3::rotate_z(angle),
+                            shift: if centered { 0.0 } else { 1.0 },
+                        })
+                    } else {
+                        None
+                    };
                     return Some(CadGeometry {
                         regions: vec![CadRegion {
                             contours: world_contours,
                             fill_rule: CadFillRule::EvenOdd,
                             argb: None,
-                            gradient: None,
+                            gradient,
                         }],
                         filled: true,
                         ..Default::default()
                     });
                 }
 
-                // Pattern fill: sample boundary loops in OCS and clip pattern lines
+                // Pattern fill: sample selected boundary loops in OCS and clip pattern lines
+                let style_field = reader.field("Style");
+                let selected_indices =
+                    Self::select_hatch_island_loops(&ocs_contours, style_field.text());
                 let sample_opts = SamplingOptions {
                     tolerance: 0.05,
                     ..Default::default()
                 };
-                let mut sampled_loops: Vec<Vec<Vec3>> = Vec::with_capacity(ocs_contours.len());
+                let mut sampled_loops: Vec<Vec<Vec3>> = Vec::with_capacity(selected_indices.len());
                 let mut ocs_bounds = Bounds2::EMPTY;
-                for c in &ocs_contours {
+                for &idx in &selected_indices {
+                    let c = &ocs_contours[idx];
                     let mut pts = Vec::new();
                     for cv in &c.curves {
                         let spts = CurveSampler::sample(cv, &sample_opts);
@@ -643,39 +693,61 @@ impl IEntityProjector for StandardEntityProjector {
                     }
                 }
 
+                // Transform PAT-local pattern line definitions into OCS using PatternOrigin,
+                // PatternAngle, PatternScale, and IsDouble (matching C# StandardEntityProjector.Appearance.cs:138-152).
+                let pat_scale = reader.field("PatternScale").number(1.0).abs().max(1e-6);
+                let pat_angle = reader.field("PatternAngle").number(0.0);
+                let pat_origin = reader.field("PatternOrigin").vector(Vec3::ZERO);
+                let pat_is_double = reader.field("IsDouble").boolean(false);
+                let pat_is_user_defined = reader
+                    .field("PatternType")
+                    .text()
+                    .eq_ignore_ascii_case("UserDefined");
+                let (sin_pa, cos_pa) = pat_angle.to_radians().sin_cos();
+
                 let mut pattern_lines: Vec<CadPatternLine> = Vec::new();
                 for pl in reader.field("PatternLines").items() {
-                    let angle = pl.field("Angle").number(0.0);
-                    let origin = pl.field("Origin").vector(Vec3::ZERO);
-                    let delta = pl.field("Delta").vector(Vec3::xy(0.0, 1.0));
+                    let local_angle = pl.field("Angle").number(0.0);
+                    let local_origin = pl.field("Origin").vector(Vec3::ZERO);
+                    let local_delta = pl.field("Delta").vector(Vec3::xy(0.0, 1.0));
                     let dashes: Vec<f64> = pl
                         .field("Dashes")
                         .items()
                         .iter()
-                        .map(|d| d.number(0.0))
+                        .map(|d| d.number(0.0) * pat_scale)
                         .collect();
-                    pattern_lines.push(CadPatternLine {
-                        origin,
-                        angle,
-                        delta,
+                    let world_origin = Vec3::xy(
+                        pat_origin.x + (cos_pa * local_origin.x - sin_pa * local_origin.y) * pat_scale,
+                        pat_origin.y + (sin_pa * local_origin.x + cos_pa * local_origin.y) * pat_scale,
+                    );
+                    let line_def = CadPatternLine {
+                        origin: world_origin,
+                        angle: pat_angle + local_angle,
+                        delta: Vec3::xy(local_delta.x * pat_scale, local_delta.y * pat_scale),
                         dashes,
-                    });
+                    };
+                    pattern_lines.push(line_def.clone());
+                    if pat_is_double && pat_is_user_defined {
+                        let mut dbl = line_def;
+                        dbl.angle += 90.0;
+                        pattern_lines.push(dbl);
+                    }
                 }
 
                 // Synthesize fallback line definition for USER-defined / ANSI31 hatches with no inline defs
                 if pattern_lines.is_empty() {
                     let angle = reader.field("PatternAngle").number(45.0);
-                    let scale = reader.field("PatternScale").number(1.0).abs().max(1e-4);
-                    let spacing = (3.175 * scale).max(ocs_bounds.width().max(ocs_bounds.height()) * 0.015);
+                    let spacing =
+                        (3.175 * pat_scale).max(ocs_bounds.width().max(ocs_bounds.height()) * 0.015);
                     pattern_lines.push(CadPatternLine {
-                        origin: Vec3::ZERO,
+                        origin: pat_origin,
                         angle,
                         delta: Vec3::xy(0.0, spacing),
                         dashes: Vec::new(),
                     });
-                    if reader.field("IsDouble").boolean(false) {
+                    if pat_is_double {
                         pattern_lines.push(CadPatternLine {
-                            origin: Vec3::ZERO,
+                            origin: pat_origin,
                             angle: angle + 90.0,
                             delta: Vec3::xy(0.0, spacing),
                             dashes: Vec::new(),
@@ -828,6 +900,80 @@ impl IEntityProjector for StandardEntityProjector {
                     ..Default::default()
                 })
             }
+            "Wipeout" => {
+                let basis = Self::entity_ocs_basis(&reader);
+                let elevation = reader.field("Elevation").number(0.0);
+                let verts: Vec<Vec3> = reader
+                    .field("ClippingBoundary")
+                    .items()
+                    .iter()
+                    .map(|r| {
+                        let p = r.vector(Vec3::ZERO);
+                        basis.point(Vec3::new(p.x, p.y, elevation))
+                    })
+                    .collect();
+                if verts.len() < 3 {
+                    return None;
+                }
+                let mut curves = Vec::with_capacity(verts.len());
+                for i in 0..verts.len() {
+                    curves.push(Curve3::Line(LineCurve {
+                        a: verts[i],
+                        b: verts[(i + 1) % verts.len()],
+                    }));
+                }
+                let contour = CadContour {
+                    curves,
+                    closed: true,
+                };
+                Some(CadGeometry {
+                    contours: vec![contour.clone()],
+                    regions: vec![CadRegion {
+                        contours: vec![contour],
+                        fill_rule: CadFillRule::EvenOdd,
+                        argb: Some(0xFF20_272F),
+                        gradient: None,
+                    }],
+                    filled: true,
+                    ..Default::default()
+                })
+            }
+            "Image" => {
+                let pos = reader.field("Position").vector(Vec3::ZERO);
+                let u = reader.field("Uvector").vector(Vec3::UNIT_X);
+                let v = reader.field("Vvector").vector(Vec3::UNIT_Y);
+                let w = reader.field("Width").number(1.0);
+                let h = reader.field("Height").number(1.0);
+                let du = if u.length() > 1e-12 { u.normalized() * w } else { Vec3::xy(w, 0.0) };
+                let dv = if v.length() > 1e-12 { v.normalized() * h } else { Vec3::xy(0.0, h) };
+                let corners = vec![pos, pos + du, pos + du + dv, pos + dv];
+                let mut curves = Vec::with_capacity(4);
+                for i in 0..4 {
+                    curves.push(Curve3::Line(LineCurve {
+                        a: corners[i],
+                        b: corners[(i + 1) % 4],
+                    }));
+                }
+                let file_name = reader.field("FileName").text().to_string();
+                let visible = reader.field("ShowImage").boolean(true);
+                Some(CadGeometry {
+                    contours: vec![CadContour {
+                        curves,
+                        closed: true,
+                    }],
+                    images: vec![CadImage {
+                        file_name,
+                        corners,
+                        clip_polygon: Vec::new(),
+                        clip_outside: false,
+                        brightness: reader.field("Brightness").number(50.0) as i16,
+                        contrast: reader.field("Contrast").number(50.0) as i16,
+                        fade: reader.field("Fade").number(0.0) as i16,
+                        visible,
+                    }],
+                    ..Default::default()
+                })
+            }
             "Text" | "MText" | "Attribute" => {
                 let src = CadTextProjection::read(snapshot, entity_id)?;
                 if src.text.content.trim().is_empty() {
@@ -839,6 +985,75 @@ impl IEntityProjector for StandardEntityProjector {
                 })
             }
             _ => None,
+        }
+    }
+}
+
+impl StandardEntityProjector {
+    /// Classifies hatch boundary loop nesting depth using 2D point-in-polygon tests in OCS and
+    /// selects the active loops according to `HatchStyle` (`Normal`, `Outer`, or `Ignore`).
+    fn select_hatch_island_loops(ocs_contours: &[CadContour], style: &str) -> Vec<usize> {
+        let n = ocs_contours.len();
+        if n <= 1 || (!style.eq_ignore_ascii_case("Outer") && !style.eq_ignore_ascii_case("Ignore")) {
+            return (0..n).collect();
+        }
+        let sample_opts = SamplingOptions {
+            tolerance: 0.1,
+            ..Default::default()
+        };
+        let polys: Vec<Vec<Vec3>> = ocs_contours
+            .iter()
+            .map(|c| {
+                let mut pts = Vec::new();
+                for cv in &c.curves {
+                    for (i, p) in CurveSampler::sample(cv, &sample_opts).into_iter().enumerate() {
+                        if i == 0 && !pts.is_empty() {
+                            continue;
+                        }
+                        pts.push(p);
+                    }
+                }
+                pts
+            })
+            .collect();
+        let point_in_poly = |pt: Vec3, poly: &[Vec3]| -> bool {
+            if poly.len() < 3 {
+                return false;
+            }
+            let mut inside = false;
+            let mut j = poly.len() - 1;
+            for i in 0..poly.len() {
+                let pi = poly[i];
+                let pj = poly[j];
+                if ((pi.y > pt.y) != (pj.y > pt.y))
+                    && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x)
+                {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            inside
+        };
+        let max_depth = if style.eq_ignore_ascii_case("Ignore") { 0 } else { 1 };
+        let mut selected = Vec::with_capacity(n);
+        for i in 0..n {
+            let Some(&probe) = polys[i].first() else {
+                continue;
+            };
+            let mut depth = 0usize;
+            for (j, poly_j) in polys.iter().enumerate() {
+                if i != j && point_in_poly(probe, poly_j) {
+                    depth += 1;
+                }
+            }
+            if depth <= max_depth {
+                selected.push(i);
+            }
+        }
+        if selected.is_empty() {
+            (0..n).collect()
+        } else {
+            selected
         }
     }
 }

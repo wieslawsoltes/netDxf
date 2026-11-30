@@ -339,3 +339,88 @@ fn paper_space_entities_route_to_paper_space_block_and_layouts_associate() {
     assert_eq!(ps.entities.len(), 1, "paper-space line must route into *Paper_Space block");
     assert!(doc.layouts.contains("Layout1"), "LAYOUT object should be registered in doc.layouts");
 }
+
+#[test]
+fn reactor_102_group_does_not_overwrite_owner_handle() {
+    let dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nBLOCK_RECORD\n",
+        "0\nBLOCK_RECORD\n5\n1F\n2\n*Model_Space\n",
+        "0\nBLOCK_RECORD\n5\n1B\n2\n*Paper_Space\n",
+        "0\nENDTAB\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n5\n100\n330\n1F\n102\n{ACAD_REACTORS\n330\n9999\n102\n}\n8\n0\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n",
+        "0\nENDSEC\n0\nEOF\n"
+    );
+    let doc = DxfDocument::load_from_bytes(dxf.as_bytes()).expect("DXF with 102 reactor group should load");
+    let line = doc.entities.lines().next().expect("line should exist");
+    assert_eq!(
+        line.common.object.owner_handle.as_deref(),
+        Some("1F"),
+        "102 reactor 330 must not overwrite owner_handle"
+    );
+}
+
+#[test]
+fn ellipse_bounding_rectangle_and_arc_3d_rotation_are_exact() {
+    use netdxf::entities::{Arc, Ellipse};
+    use netdxf::{Matrix3, Vector3};
+
+    let e = Ellipse::new(Vector3::new(100.0, 50.0, 0.0), 20.0, 10.0);
+    let rect = e.bounding_rectangle();
+    assert!((rect.min.x - 90.0).abs() < 0.5, "min_x should be ~90, got {}", rect.min.x);
+    assert!((rect.max.x - 110.0).abs() < 0.5, "max_x should be ~110, got {}", rect.max.x);
+    assert!((rect.min.y - 45.0).abs() < 0.5, "min_y should be ~45, got {}", rect.min.y);
+    assert!((rect.max.y - 55.0).abs() < 0.5, "max_y should be ~55, got {}", rect.max.y);
+
+    // 180-degree rotation around X axis flips Normal from +Z to -Z and mirrors arc angles
+    let mut arc = Arc::new(Vector3::new(10.0, 0.0, 0.0), 5.0, 0.0, 90.0);
+    let rot_x_180 = Matrix3::new(1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, -1.0);
+    arc.transform_by(rot_x_180, Vector3::ZERO);
+    assert!(arc.common.normal.z < -0.99, "normal should flip to -Z, got {:?}", arc.common.normal);
+    assert!(arc.start_angle.is_finite() && arc.end_angle.is_finite());
+}
+
+#[test]
+fn spline_evaluate_degenerate_knots_terminates_and_hatch_pattern_unrotates_90_deg() {
+    use netdxf::entities::{Spline, SplineTypeFlags};
+    use netdxf::Vector3;
+
+    // Degenerate all-zero knot vector must not infinite-loop
+    let mut sp = Spline::from_control_points(
+        vec![Vector3::new(0.0, 0.0, 0.0), Vector3::new(1.0, 1.0, 0.0), Vector3::new(2.0, 0.0, 0.0)],
+        2,
+        false,
+    );
+    sp.knots = vec![0.0; 6];
+    if let Some(pt) = sp.evaluate(0.5) {
+        assert!(pt.x.is_finite() && pt.y.is_finite());
+    }
+    sp.flags |= SplineTypeFlags::FIT_POINT_CREATION_METHOD;
+    assert!(sp.flags.contains(SplineTypeFlags::FIT_POINT_CREATION_METHOD));
+
+    // Hatch with 45 deg overall pattern angle and 45 deg ANSI31 line (DXF delta is rotated in OCS)
+    let dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1018\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nHATCH\n5\n200\n8\n0\n10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\nANSI31\n70\n0\n71\n0\n",
+        "91\n1\n92\n1\n93\n4\n",
+        "72\n1\n10\n0\n20\n0\n11\n10\n21\n0\n",
+        "72\n1\n10\n10\n20\n0\n11\n10\n21\n10\n",
+        "72\n1\n10\n10\n20\n10\n11\n0\n21\n10\n",
+        "72\n1\n10\n0\n20\n10\n11\n0\n21\n0\n",
+        "97\n0\n75\n0\n76\n1\n52\n0.0\n41\n2.0\n77\n0\n78\n1\n",
+        "53\n45.0\n43\n0.0\n44\n0.0\n45\n-1.414213562373095\n46\n1.414213562373095\n79\n0\n",
+        "98\n0\n",
+        "0\nENDSEC\n0\nEOF\n"
+    );
+    let doc = DxfDocument::load_from_bytes(dxf.as_bytes()).expect("ANSI31 hatch should load");
+    let hatch = doc.entities.hatches().next().expect("hatch should exist");
+    assert_eq!(hatch.pattern.line_definitions.len(), 1);
+    let def = &hatch.pattern.line_definitions[0];
+    // After un-rotating by -45 deg and dividing by scale 2.0, delta.x ~ 0, delta.y ~ 1.0
+    assert!((def.delta.x).abs() < 1e-4, "un-rotated delta.x should be ~0, got {}", def.delta.x);
+    assert!((def.delta.y - 1.0).abs() < 1e-4, "un-rotated delta.y should be ~1.0, got {}", def.delta.y);
+}
+

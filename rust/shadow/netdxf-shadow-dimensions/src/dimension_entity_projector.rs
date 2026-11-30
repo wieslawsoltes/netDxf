@@ -144,6 +144,7 @@ impl IEntityProjector for DimensionEntityProjector {
         let mut out = CadGeometry::default();
         for (idx, occ) in scene.occurrences.into_iter().enumerate() {
             out.contours.extend(occ.geometry.contours.clone());
+            out.regions.extend(occ.geometry.regions.clone());
             out.texts.extend(occ.geometry.texts.clone());
             out.points.extend(occ.geometry.points.clone());
             out.components.push(CadComponent {

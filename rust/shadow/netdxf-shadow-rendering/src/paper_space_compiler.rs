@@ -33,6 +33,19 @@ impl PaperSpaceCompiler {
         paper_scene: &mut RenderScene,
         options: &PaperSpaceOptions,
     ) {
+        self.compose_for_layout(snapshot, &paper_scene.layout.clone(), model_scene, paper_scene, options);
+    }
+
+    /// Reads active viewports belonging to `layout_name` and prepends projected `model_scene`
+    /// items into `paper_scene` (so paper-space annotations draw on top of model viewports).
+    pub fn compose_for_layout(
+        &self,
+        snapshot: &ShadowSnapshot,
+        layout_name: &str,
+        model_scene: &RenderScene,
+        paper_scene: &mut RenderScene,
+        options: &PaperSpaceOptions,
+    ) {
         let max_vp = if options.maximum_viewports > 0 {
             options.maximum_viewports
         } else {
@@ -44,11 +57,15 @@ impl PaperSpaceCompiler {
             100_000
         };
 
-        let viewports = self.read_viewports(snapshot, max_vp);
+        let viewports = self.read_layout_viewports(snapshot, layout_name, max_vp);
+        if viewports.is_empty() {
+            return;
+        }
+        let mut projected_items = Vec::new();
         for vp in &viewports {
             for item in &model_scene.items {
-                if paper_scene.items.len() >= max_items {
-                    return;
+                if projected_items.len() + paper_scene.items.len() >= max_items {
+                    break;
                 }
                 if is_frozen(snapshot, item, &vp.frozen_layers) {
                     continue;
@@ -59,24 +76,64 @@ impl PaperSpaceCompiler {
                     if !projected.bounds.is_empty() {
                         paper_scene.bounds = paper_scene.bounds.union(projected.bounds);
                     }
-                    paper_scene.items.push(projected);
+                    projected_items.push(projected);
                 }
             }
+        }
+        if !projected_items.is_empty() {
+            let existing = std::mem::take(&mut paper_scene.items);
+            projected_items.extend(existing);
+            paper_scene.items = projected_items;
         }
     }
 
     pub fn read_viewports(&self, snapshot: &ShadowSnapshot, max_viewports: usize) -> Vec<PaperViewport> {
+        self.read_layout_viewports(snapshot, "", max_viewports)
+    }
+
+    pub fn read_layout_viewports(
+        &self,
+        snapshot: &ShadowSnapshot,
+        layout_name: &str,
+        max_viewports: usize,
+    ) -> Vec<PaperViewport> {
+        let mut candidate_ids: Vec<ObjectId> = Vec::new();
+        if !layout_name.is_empty() {
+            for layout in snapshot.document().field("Layouts").items() {
+                if layout.field("Name").text().eq_ignore_ascii_case(layout_name) {
+                    for ent in layout.field("AssociatedBlock").field("Entities").items() {
+                        if let Some(id) = ent.id() {
+                            candidate_ids.push(id.clone());
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        if candidate_ids.is_empty() && layout_name.is_empty() {
+            candidate_ids.extend(snapshot.objects.keys().cloned());
+        }
+
         let mut out = Vec::new();
-        for obj in snapshot.objects.values() {
+        for id in candidate_ids {
             if out.len() >= max_viewports {
                 break;
             }
+            let Some(obj) = snapshot.objects.get(&id) else {
+                continue;
+            };
             if obj.short_type() != "Viewport" {
                 continue;
             }
-            let r = snapshot.read(obj.id.clone());
+            let r = snapshot.read(id.clone());
             let stacking = r.field("Stacking").number(2.0);
-            if stacking <= 1.0 {
+            let vp_id = r.field("Id").number(2.0);
+            if stacking <= 1.0 || vp_id <= 1.0 {
+                continue;
+            }
+            // ViewportStatusFlags::Off = 131072 (0x20000)
+            let status = r.field("Status").number(0.0) as i32;
+            if (status & 131_072) != 0 {
                 continue;
             }
             let center = r.field("Center").vector(Vec3::ZERO);
@@ -88,9 +145,22 @@ impl PaperSpaceCompiler {
             let view_height = r.field("ViewHeight").number(height).max(1e-9);
             let scale = height / view_height;
             let view_center = r.field("ViewCenter").vector(Vec3::ZERO);
+            let view_target = r.field("ViewTarget").vector(Vec3::ZERO);
+            let raw_dir = r.field("ViewDirection").vector(Vec3::UNIT_Z);
+            let view_dir = if raw_dir.length() > 1e-12 {
+                raw_dir.normalized()
+            } else {
+                Vec3::UNIT_Z
+            };
+            let twist_rad = r.field("TwistAngle").number(0.0).to_radians();
+            // Camera basis (world -> view space): Z along view_dir, rotated by twist
+            let cam_basis = Affine3::object_coordinates(view_dir) * Affine3::rotate_z(-twist_rad);
+            let world_to_view = cam_basis.try_inverse(1e-10).unwrap_or(Affine3::IDENTITY)
+                * Affine3::move_by(-view_target);
             let model_to_paper = Affine3::move_by(center)
                 * Affine3::scale(Vec3::new(scale, scale, scale))
-                * Affine3::move_by(view_center * -1.0);
+                * Affine3::move_by(-view_center)
+                * world_to_view;
             let paper_to_model = model_to_paper.try_inverse(1e-10).unwrap_or(Affine3::IDENTITY);
 
             let half_w = width * 0.5;

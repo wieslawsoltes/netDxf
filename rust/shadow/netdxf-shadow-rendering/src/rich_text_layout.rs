@@ -123,7 +123,7 @@ impl RichTextLayout {
         let mut lines: Vec<RichTextLine> = vec![RichTextLine::default()];
         let mut cur_x = 0.0;
         let max_w = if wrap_width > 1e-6 { wrap_width } else { f64::INFINITY };
-        let spacing_mult = (line_spacing.max(0.25)) * 1.35;
+        let spacing_mult = (line_spacing.max(0.25)) * (5.0 / 3.0);
 
         let push_run = |text: &str,
                         style: &RichTextStyle,

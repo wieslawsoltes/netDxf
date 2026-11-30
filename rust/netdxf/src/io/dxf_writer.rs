@@ -616,18 +616,52 @@ impl DxfWriter {
             w.write_str(330, owner)?;
             w.write_str(100, SubclassMarker::ENTITY)?;
             w.write_str(8, &ad.layer)?;
+            if !ad.linetype.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) {
+                w.write_str(6, &ad.linetype)?;
+            }
+            if !ad.color.is_by_layer() {
+                w.write_i16(62, ad.color.index)?;
+            }
+            if ad.color.use_true_color && version >= DxfVersion::AutoCad2004 {
+                w.write_i32(420, ad.color.to_true_color())?;
+            }
+            if ad.lineweight != Lineweight::ByLayer {
+                w.write_i16(370, ad.lineweight.as_i16())?;
+            }
+            if !ad.transparency.is_by_layer() {
+                w.write_i32(440, ad.transparency.to_alpha_value())?;
+            }
             w.write_str(100, SubclassMarker::TEXT)?;
-            w.write_f64(10, ad.position.x)?;
-            w.write_f64(20, ad.position.y)?;
-            w.write_f64(30, ad.position.z)?;
+            let ocs = MathHelper::transform_3d(
+                ad.position,
+                ad.normal,
+                CoordinateSystem::World,
+                CoordinateSystem::Object,
+            );
+            w.write_f64(10, ocs.x)?;
+            w.write_f64(20, ocs.y)?;
+            w.write_f64(30, ocs.z)?;
             w.write_f64(40, ad.height)?;
             w.write_str(1, &ad.value)?;
-            w.write_f64(50, ad.rotation)?;
+            if !MathHelper::is_zero(ad.rotation) { w.write_f64(50, ad.rotation)?; }
+            if !MathHelper::is_one(ad.width_factor) { w.write_f64(41, ad.width_factor)?; }
+            if !MathHelper::is_zero(ad.oblique_angle) { w.write_f64(51, ad.oblique_angle)?; }
             w.write_str(7, &ad.style)?;
+            let gen_flags = (if ad.is_backward { 2 } else { 0 }) | (if ad.is_upside_down { 4 } else { 0 });
+            if gen_flags != 0 { w.write_i16(71, gen_flags)?; }
+            let (h_al, v_al) = ad.alignment.to_dxf_codes();
+            if h_al != 0 { w.write_i16(72, h_al)?; }
+            if h_al != 0 || v_al != 0 {
+                w.write_f64(11, ocs.x)?;
+                w.write_f64(21, ocs.y)?;
+                w.write_f64(31, ocs.z)?;
+            }
+            Self::write_normal(ad.normal, w)?;
             w.write_str(100, SubclassMarker::ATTRIBUTE_DEFINITION)?;
             w.write_str(3, &ad.prompt)?;
             w.write_str(2, &ad.tag)?;
             w.write_i16(70, ad.flags.bits())?;
+            if v_al != 0 { w.write_i16(74, v_al)?; }
         }
 
         w.write_str(0, DxfObjectCode::END_BLOCK)?;
@@ -663,6 +697,9 @@ impl DxfWriter {
         }
         w.write_str(330, c.object.owner_handle.as_deref().unwrap_or(owner))?;
         w.write_str(100, SubclassMarker::ENTITY)?;
+        if c.is_paper_space {
+            w.write_i16(67, 1)?;
+        }
         w.write_str(8, &c.layer)?;
         if !c.linetype.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) {
             w.write_str(6, &c.linetype)?;
@@ -1242,7 +1279,7 @@ impl DxfWriter {
                                             w.write_f64(42, *weight)?;
                                         }
                                     }
-                                    if !fit_points.is_empty() {
+                                    if version >= DxfVersion::AutoCad2010 || !fit_points.is_empty() {
                                         w.write_i32(97, fit_points.len() as i32)?;
                                         for fp in fit_points {
                                             w.write_f64(11, fp.x)?;
@@ -1263,22 +1300,55 @@ impl DxfWriter {
                     w.write_f64(41, h.pattern.scale)?;
                     w.write_i16(77, i16::from(h.pattern.is_double))?;
                     w.write_i16(78, h.pattern.line_definitions.len() as i16)?;
+                    let scale = if h.pattern.scale.abs() > 1e-12 { h.pattern.scale } else { 1.0 };
+                    let (sin_o, cos_o) = (h.pattern.angle * MathHelper::DEG_TO_RAD).sin_cos();
                     for def in &h.pattern.line_definitions {
-                        w.write_f64(53, def.angle)?;
-                        w.write_f64(43, def.origin.x)?;
-                        w.write_f64(44, def.origin.y)?;
-                        w.write_f64(45, def.delta.x)?;
-                        w.write_f64(46, def.delta.y)?;
+                        let global_angle = MathHelper::normalize_angle(def.angle + h.pattern.angle);
+                        let global_origin = crate::Vector2::new(
+                            h.pattern.origin.x + (cos_o * def.origin.x - sin_o * def.origin.y) * scale,
+                            h.pattern.origin.y + (sin_o * def.origin.x + cos_o * def.origin.y) * scale,
+                        );
+                        let (sin_d, cos_d) = (global_angle * MathHelper::DEG_TO_RAD).sin_cos();
+                        let global_delta = crate::Vector2::new(
+                            (cos_d * def.delta.x - sin_d * def.delta.y) * scale,
+                            (sin_d * def.delta.x + cos_d * def.delta.y) * scale,
+                        );
+                        w.write_f64(53, global_angle)?;
+                        w.write_f64(43, global_origin.x)?;
+                        w.write_f64(44, global_origin.y)?;
+                        w.write_f64(45, global_delta.x)?;
+                        w.write_f64(46, global_delta.y)?;
                         w.write_i16(79, def.dash_pattern.len() as i16)?;
                         for dash in &def.dash_pattern {
-                            w.write_f64(49, *dash)?;
+                            w.write_f64(49, *dash * scale)?;
                         }
                     }
+                }
+                if !MathHelper::is_zero(h.pixel_size) {
+                    w.write_f64(47, h.pixel_size)?;
                 }
                 w.write_i32(98, h.seed_points.len() as i32)?;
                 for sp in &h.seed_points {
                     w.write_f64(10, sp.x)?;
                     w.write_f64(20, sp.y)?;
+                }
+                if let Some(grad) = &h.gradient {
+                    if version >= DxfVersion::AutoCad2004 {
+                        w.write_i32(450, 1)?;
+                        w.write_i32(451, 0)?;
+                        w.write_f64(460, grad.angle * MathHelper::DEG_TO_RAD)?;
+                        w.write_f64(461, if grad.centered { 0.0 } else { 1.0 })?;
+                        w.write_i32(452, i32::from(grad.single_color))?;
+                        w.write_f64(462, grad.tint)?;
+                        w.write_i32(453, 2)?;
+                        w.write_f64(463, 0.0)?;
+                        w.write_i16(63, grad.color1.index)?;
+                        w.write_i32(421, grad.color1.to_true_color())?;
+                        w.write_f64(463, 1.0)?;
+                        w.write_i16(63, grad.color2.index)?;
+                        w.write_i32(421, grad.color2.to_true_color())?;
+                        w.write_str(470, grad.gradient_type.as_dxf_name())?;
+                    }
                 }
                 Self::write_xdata(&h.common.object, w)?;
             }
@@ -1317,17 +1387,51 @@ impl DxfWriter {
                         w.write_str(330, parent)?;
                         w.write_str(100, SubclassMarker::ENTITY)?;
                         w.write_str(8, &a.layer)?;
+                        if !a.linetype.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) {
+                            w.write_str(6, &a.linetype)?;
+                        }
+                        if !a.color.is_by_layer() {
+                            w.write_i16(62, a.color.index)?;
+                        }
+                        if a.color.use_true_color && version >= DxfVersion::AutoCad2004 {
+                            w.write_i32(420, a.color.to_true_color())?;
+                        }
+                        if a.lineweight != Lineweight::ByLayer {
+                            w.write_i16(370, a.lineweight.as_i16())?;
+                        }
+                        if !a.transparency.is_by_layer() {
+                            w.write_i32(440, a.transparency.to_alpha_value())?;
+                        }
                         w.write_str(100, SubclassMarker::TEXT)?;
-                        w.write_f64(10, a.position.x)?;
-                        w.write_f64(20, a.position.y)?;
-                        w.write_f64(30, a.position.z)?;
+                        let a_ocs = MathHelper::transform_3d(
+                            a.position,
+                            a.normal,
+                            CoordinateSystem::World,
+                            CoordinateSystem::Object,
+                        );
+                        w.write_f64(10, a_ocs.x)?;
+                        w.write_f64(20, a_ocs.y)?;
+                        w.write_f64(30, a_ocs.z)?;
                         w.write_f64(40, a.height)?;
                         w.write_str(1, &a.value)?;
-                        w.write_f64(50, a.rotation)?;
+                        if !MathHelper::is_zero(a.rotation) { w.write_f64(50, a.rotation)?; }
+                        if !MathHelper::is_one(a.width_factor) { w.write_f64(41, a.width_factor)?; }
+                        if !MathHelper::is_zero(a.oblique_angle) { w.write_f64(51, a.oblique_angle)?; }
                         w.write_str(7, &a.style)?;
+                        let gen_flags = (if a.is_backward { 2 } else { 0 }) | (if a.is_upside_down { 4 } else { 0 });
+                        if gen_flags != 0 { w.write_i16(71, gen_flags)?; }
+                        let (h_al, v_al) = a.alignment.to_dxf_codes();
+                        if h_al != 0 { w.write_i16(72, h_al)?; }
+                        if h_al != 0 || v_al != 0 {
+                            w.write_f64(11, a_ocs.x)?;
+                            w.write_f64(21, a_ocs.y)?;
+                            w.write_f64(31, a_ocs.z)?;
+                        }
+                        Self::write_normal(a.normal, w)?;
                         w.write_str(100, SubclassMarker::ATTRIBUTE)?;
                         w.write_str(2, &a.tag)?;
                         w.write_i16(70, a.flags.bits())?;
+                        if v_al != 0 { w.write_i16(74, v_al)?; }
                     }
                     w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
                     w.write_str(330, parent)?;
@@ -1351,7 +1455,16 @@ impl DxfWriter {
                 w.write_f64(11, d.text_reference_point.x)?;
                 w.write_f64(21, d.text_reference_point.y)?;
                 w.write_f64(31, d.elevation)?;
-                w.write_i16(70, d.dimension_type as i16 | 32)?;
+                let mut dim_flags = d.dimension_type as i16 | 32;
+                if d.dimension_type == DimensionType::Ordinate
+                    && d.ordinate_axis == OrdinateDimensionAxis::X
+                {
+                    dim_flags |= 64;
+                }
+                if d.text_position_manually_set_flag {
+                    dim_flags |= 128;
+                }
+                w.write_i16(70, dim_flags)?;
                 w.write_i16(71, d.attachment_point as i16)?;
                 w.write_i16(72, d.line_spacing_style as i16)?;
                 w.write_f64(41, d.line_spacing_factor)?;
@@ -1371,6 +1484,9 @@ impl DxfWriter {
                         w.write_f64(34, d.second_reference_point.z)?;
                         if d.dimension_type == DimensionType::Linear {
                             w.write_f64(50, d.rotation)?;
+                            if !MathHelper::is_zero(d.oblique_angle) {
+                                w.write_f64(52, d.oblique_angle)?;
+                            }
                             w.write_str(100, SubclassMarker::LINEAR_DIMENSION)?;
                         }
                     }
@@ -1449,9 +1565,10 @@ impl DxfWriter {
                 w.write_i16(75, i16::from(l.has_hookline))?;
                 w.write_i16(76, l.vertexes.len() as i16)?;
                 for v in &l.vertexes {
-                    w.write_f64(10, v.x)?;
-                    w.write_f64(20, v.y)?;
-                    w.write_f64(30, l.elevation)?;
+                    let wcs = MathHelper::transform_ocs_to_wcs(*v, l.common.normal, l.elevation);
+                    w.write_f64(10, wcs.x)?;
+                    w.write_f64(20, wcs.y)?;
+                    w.write_f64(30, wcs.z)?;
                 }
                 if let Some(ah) = &l.annotation_handle {
                     w.write_str(340, ah)?;
@@ -1607,9 +1724,20 @@ impl DxfWriter {
                 w.write_f64(27, vp.view_target.y)?;
                 w.write_f64(37, vp.view_target.z)?;
                 w.write_f64(42, vp.lens_length)?;
+                w.write_f64(43, vp.front_clip_plane)?;
+                w.write_f64(44, vp.back_clip_plane)?;
                 w.write_f64(45, vp.view_height)?;
+                if !MathHelper::is_zero(vp.snap_angle) {
+                    w.write_f64(50, vp.snap_angle)?;
+                }
                 w.write_f64(51, vp.twist_angle)?;
                 w.write_i32(90, vp.status.bits())?;
+                if let Some(cb) = &vp.clipping_boundary {
+                    w.write_str(340, cb)?;
+                }
+                for fl in &vp.frozen_layers {
+                    w.write_str(331, fl)?;
+                }
                 Self::write_xdata(&vp.common.object, w)?;
             }
             EntityObject::Tolerance(t) => {

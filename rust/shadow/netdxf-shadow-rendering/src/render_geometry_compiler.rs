@@ -50,7 +50,7 @@ impl RenderGeometryCompiler {
         let mut text_layout = None;
         for text in &geometry.texts {
             if text.height > 0.0 {
-                let doc = crate::RichText::parse(
+                let doc = crate::RichText::parse_with_mode(
                     &text.content,
                     crate::RichTextStyle {
                         font: if text.font.is_empty() {
@@ -69,6 +69,7 @@ impl RenderGeometryCompiler {
                         ..Default::default()
                     },
                     &crate::RichTextParseOptions::default(),
+                    text.multiline,
                 );
                 let layout = crate::RichTextLayout::layout_aligned(
                     &doc,

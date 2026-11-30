@@ -57,6 +57,7 @@ struct CaptureLookup {
     blocks: HashMap<String, String>,
     linetypes: HashMap<String, String>,
     text_styles: HashMap<String, String>,
+    dimension_styles: HashMap<String, String>,
 }
 
 impl CaptureLookup {
@@ -77,12 +78,24 @@ impl CaptureLookup {
         for ts in doc.text_styles.iter() {
             text_styles.insert(ts.table.name.to_ascii_lowercase(), ts.table.name.clone());
         }
+        let mut dimension_styles = HashMap::new();
+        for ds in doc.dimension_styles.iter() {
+            dimension_styles.insert(ds.table.name.to_ascii_lowercase(), ds.table.name.clone());
+        }
         Self {
             layers,
             blocks,
             linetypes,
             text_styles,
+            dimension_styles,
         }
+    }
+
+    fn canonical_dimension_style<'a>(&'a self, name: &'a str) -> &'a str {
+        self.dimension_styles
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or(name)
     }
 
     fn canonical_layer<'a>(&'a self, name: &'a str) -> &'a str {
@@ -208,6 +221,53 @@ impl ShadowSession {
                 Arc::new(ShadowObject {
                     id,
                     type_name: "netDxf.Tables.TextStyle".into(),
+                    kind: ShadowObjectKind::TABLE,
+                    properties: props,
+                    writable_properties: writable,
+                }),
+            );
+        }
+
+        // 2b. Capture dimension styles
+        let mut dim_style_refs = Vec::new();
+        for ds in doc.dimension_styles.iter() {
+            if objects.len() >= options.maximum_objects {
+                break;
+            }
+            let id = ObjectId::new(format!("O:DimensionStyle:{}", ds.table.name));
+            let mut props = BTreeMap::new();
+            props.insert("Name".into(), ShadowValue::from_string(ds.table.name.clone()));
+            props.insert("DimScaleOverall".into(), ShadowValue::from_f64(ds.dim_scale_overall));
+            props.insert("ArrowSize".into(), ShadowValue::from_f64(ds.arrow_size));
+            props.insert("TextHeight".into(), ShadowValue::from_f64(ds.text_height));
+            props.insert("TextOffset".into(), ShadowValue::from_f64(ds.text_offset));
+            props.insert("ExtLineOffset".into(), ShadowValue::from_f64(ds.ext_line_offset));
+            props.insert("ExtLineExtend".into(), ShadowValue::from_f64(ds.ext_line_extend));
+            props.insert("DimLineExtend".into(), ShadowValue::from_f64(ds.dim_line_extend));
+            props.insert("ExtLine1Off".into(), ShadowValue::from_bool(ds.ext_line1_off));
+            props.insert("ExtLine2Off".into(), ShadowValue::from_bool(ds.ext_line2_off));
+            props.insert("DimLine1Off".into(), ShadowValue::from_bool(ds.dim_line1_off));
+            props.insert("DimLine2Off".into(), ShadowValue::from_bool(ds.dim_line2_off));
+            props.insert("DimLineColor".into(), capture_color_struct(ds.dim_line_color));
+            props.insert("ExtLineColor".into(), capture_color_struct(ds.ext_line_color));
+            props.insert("TextColor".into(), capture_color_struct(ds.text_color));
+            props.insert(
+                "LengthPrecision".into(),
+                ShadowValue::from_f64(ds.length_precision as f64),
+            );
+            props.insert(
+                "DimScaleLinear".into(),
+                ShadowValue::from_f64(ds.dim_scale_linear),
+            );
+            props.insert("DimPrefix".into(), ShadowValue::from_string(ds.dim_prefix.clone()));
+            props.insert("DimSuffix".into(), ShadowValue::from_string(ds.dim_suffix.clone()));
+            let writable: BTreeSet<String> = props.keys().cloned().collect();
+            dim_style_refs.push(ShadowValue::reference(id.clone()));
+            objects.insert(
+                id.clone(),
+                Arc::new(ShadowObject {
+                    id,
+                    type_name: "netDxf.Tables.DimensionStyle".into(),
                     kind: ShadowObjectKind::TABLE,
                     properties: props,
                     writable_properties: writable,
@@ -498,6 +558,7 @@ impl ShadowSession {
         root_props.insert("Layers".into(), ShadowValue::sequence(layer_refs));
         root_props.insert("Linetypes".into(), ShadowValue::sequence(linetype_refs));
         root_props.insert("TextStyles".into(), ShadowValue::sequence(text_style_refs));
+        root_props.insert("DimensionStyles".into(), ShadowValue::sequence(dim_style_refs));
         root_props.insert("Blocks".into(), ShadowValue::sequence(block_refs));
         root_props.insert("Layouts".into(), ShadowValue::sequence(layout_refs));
         objects.insert(
@@ -573,6 +634,11 @@ impl ShadowSession {
         let hidden = att.flags.contains(AttributeFlags::HIDDEN);
         props.insert("IsVisible".into(), ShadowValue::from_bool(!hidden));
         props.insert("IsHidden".into(), ShadowValue::from_bool(hidden));
+        props.insert("IsBackward".into(), ShadowValue::from_bool(att.is_backward));
+        props.insert(
+            "IsUpsideDown".into(),
+            ShadowValue::from_bool(att.is_upside_down),
+        );
         let style_canon = lookup.canonical_text_style(&att.style);
         props.insert(
             "Style".into(),
@@ -918,17 +984,16 @@ impl ShadowSession {
                 props.insert("Knots".into(), ShadowValue::sequence(knots));
                 props.insert("FitPoints".into(), ShadowValue::sequence(fits));
                 props.insert("Degree".into(), ShadowValue::from_f64(sp.degree as f64));
-                props.insert(
-                    "IsClosed".into(),
-                    ShadowValue::from_bool(sp.flags.contains(SplineTypeFlags::CLOSED)),
-                );
-                props.insert(
-                    "IsClosedPeriodic".into(),
-                    ShadowValue::from_bool(
-                        sp.flags.contains(SplineTypeFlags::CLOSED)
-                            && sp.flags.contains(SplineTypeFlags::PERIODIC),
-                    ),
-                );
+                let is_closed = sp.control_points.len() >= 2
+                    && (sp.control_points[0] - sp.control_points[sp.control_points.len() - 1])
+                        .modulus()
+                        <= 1e-6;
+                let is_periodic = sp.flags.contains(SplineTypeFlags::CLOSED_PERIODIC_SPLINE)
+                    || (sp.flags.contains(SplineTypeFlags::CLOSED)
+                        && sp.flags.contains(SplineTypeFlags::PERIODIC)
+                        && is_closed);
+                props.insert("IsClosed".into(), ShadowValue::from_bool(is_closed));
+                props.insert("IsClosedPeriodic".into(), ShadowValue::from_bool(is_periodic));
                 "netDxf.Entities.Spline"
             }
             EntityObject::Hatch(h) => {
@@ -948,7 +1013,39 @@ impl ShadowSession {
                 );
                 props.insert("PatternAngle".into(), ShadowValue::from_f64(h.pattern.angle));
                 props.insert("PatternScale".into(), ShadowValue::from_f64(h.pattern.scale));
+                props.insert(
+                    "PatternOrigin".into(),
+                    ShadowValue::from_vec3(Vec3::xy(h.pattern.origin.x, h.pattern.origin.y), true),
+                );
+                props.insert(
+                    "PatternType".into(),
+                    ShadowValue::from_string(format!("{:?}", h.pattern.hatch_type)),
+                );
                 props.insert("IsDouble".into(), ShadowValue::from_bool(h.pattern.is_double));
+                if let Some(grad) = &h.gradient {
+                    let mut gm = BTreeMap::new();
+                    gm.insert(
+                        "Type".into(),
+                        ShadowValue::from_string(grad.gradient_type.as_dxf_name()),
+                    );
+                    gm.insert("Angle".into(), ShadowValue::from_f64(grad.angle));
+                    gm.insert("Centered".into(), ShadowValue::from_bool(grad.centered));
+                    gm.insert(
+                        "Color1".into(),
+                        ShadowValue::from_f64(color_to_argb(grad.color1) as f64),
+                    );
+                    gm.insert(
+                        "Color2".into(),
+                        ShadowValue::from_f64(color_to_argb(grad.color2) as f64),
+                    );
+                    props.insert(
+                        "Gradient".into(),
+                        ShadowValue::Structure(Structure {
+                            type_name: "netDxf.Entities.HatchGradientPattern".into(),
+                            fields: gm,
+                        }),
+                    );
+                }
 
                 let plines: Vec<ShadowValue> = h
                     .pattern
@@ -1143,12 +1240,20 @@ impl ShadowSession {
                     "DimensionType".into(),
                     ShadowValue::from_string(format!("{:?}", d.dimension_type)),
                 );
-                props.insert("Style".into(), ShadowValue::from_string(d.style.clone()));
+                let dcanon = lookup.canonical_dimension_style(&d.style);
+                props.insert(
+                    "Style".into(),
+                    ShadowValue::reference(ObjectId::new(format!("O:DimensionStyle:{dcanon}"))),
+                );
+                props.insert("StyleName".into(), ShadowValue::from_string(d.style.clone()));
                 if let Some(ref ut) = d.user_text {
                     props.insert("UserText".into(), ShadowValue::from_string(ut.clone()));
                 }
                 props.insert("Measurement".into(), ShadowValue::from_f64(d.measurement));
                 props.insert("Elevation".into(), ShadowValue::from_f64(d.elevation));
+                props.insert("Rotation".into(), ShadowValue::from_f64(d.rotation));
+                props.insert("ObliqueAngle".into(), ShadowValue::from_f64(d.oblique_angle));
+                props.insert("TextRotation".into(), ShadowValue::from_f64(d.text_rotation));
                 props.insert(
                     "DefinitionPoint".into(),
                     ShadowValue::from_vec3(to_v3(d.definition_point), false),
@@ -1167,6 +1272,10 @@ impl ShadowSession {
                 props.insert(
                     "SecondReferencePoint".into(),
                     ShadowValue::from_vec3(to_v3(d.second_reference_point), false),
+                );
+                props.insert(
+                    "ArcDefinitionPoint".into(),
+                    ShadowValue::from_vec3(to_v3(d.arc_definition_point), false),
                 );
                 "netDxf.Entities.Dimension"
             }
@@ -1241,6 +1350,17 @@ impl ShadowSession {
                 props.insert("Faces".into(), ShadowValue::sequence(faces));
                 "netDxf.Entities.Mesh"
             }
+            EntityObject::Wipeout(w) => {
+                props.insert("Elevation".into(), ShadowValue::from_f64(w.elevation));
+                let verts: Vec<ShadowValue> = w
+                    .clipping_boundary
+                    .vertexes
+                    .iter()
+                    .map(|&v| ShadowValue::from_vec3(Vec3::xy(v.x, v.y), true))
+                    .collect();
+                props.insert("ClippingBoundary".into(), ShadowValue::sequence(verts));
+                "netDxf.Entities.Wipeout"
+            }
             EntityObject::Image(img) => {
                 props.insert(
                     "Position".into(),
@@ -1250,15 +1370,33 @@ impl ShadowSession {
                 props.insert("Height".into(), ShadowValue::from_f64(img.height));
                 props.insert("Rotation".into(), ShadowValue::from_f64(img.rotation));
                 props.insert(
+                    "Uvector".into(),
+                    ShadowValue::from_vec3(to_v3(img.uvector()), false),
+                );
+                props.insert(
+                    "Vvector".into(),
+                    ShadowValue::from_vec3(to_v3(img.vvector()), false),
+                );
+                props.insert(
                     "DefinitionName".into(),
                     ShadowValue::from_string(img.definition_name.clone()),
                 );
+                props.insert(
+                    "FileName".into(),
+                    ShadowValue::from_string(img.definition_name.clone()),
+                );
+                props.insert("Brightness".into(), ShadowValue::from_f64(img.brightness as f64));
+                props.insert("Contrast".into(), ShadowValue::from_f64(img.contrast as f64));
+                props.insert("Fade".into(), ShadowValue::from_f64(img.fade as f64));
+                props.insert("ShowImage".into(), ShadowValue::from_bool(true));
                 "netDxf.Entities.Image"
             }
             EntityObject::Viewport(vp) => {
                 props.insert("Center".into(), ShadowValue::from_vec3(to_v3(vp.center), false));
                 props.insert("Width".into(), ShadowValue::from_f64(vp.width));
                 props.insert("Height".into(), ShadowValue::from_f64(vp.height));
+                props.insert("Stacking".into(), ShadowValue::from_f64(vp.stacking as f64));
+                props.insert("Id".into(), ShadowValue::from_f64(vp.id as f64));
                 props.insert(
                     "ViewCenter".into(),
                     ShadowValue::from_vec3(Vec3::xy(vp.view_center.x, vp.view_center.y), true),
@@ -1272,8 +1410,31 @@ impl ShadowSession {
                     "ViewDirection".into(),
                     ShadowValue::from_vec3(to_v3(vp.view_direction), false),
                 );
+                props.insert("LensLength".into(), ShadowValue::from_f64(vp.lens_length));
+                props.insert(
+                    "FrontClipPlane".into(),
+                    ShadowValue::from_f64(vp.front_clip_plane),
+                );
+                props.insert(
+                    "BackClipPlane".into(),
+                    ShadowValue::from_f64(vp.back_clip_plane),
+                );
                 props.insert("TwistAngle".into(), ShadowValue::from_f64(vp.twist_angle));
                 props.insert("Status".into(), ShadowValue::from_f64(vp.status.bits() as f64));
+                if !vp.frozen_layers.is_empty() {
+                    let fl: Vec<ShadowValue> = vp
+                        .frozen_layers
+                        .iter()
+                        .map(|n| ShadowValue::from_string(n.clone()))
+                        .collect();
+                    props.insert("FrozenLayers".into(), ShadowValue::sequence(fl));
+                }
+                if let Some(cb) = &vp.clipping_boundary {
+                    props.insert(
+                        "ClippingBoundary".into(),
+                        ShadowValue::reference(ObjectId::new(format!("H:{cb}"))),
+                    );
+                }
                 "netDxf.Entities.Viewport"
             }
             _ => "netDxf.Entities.EntityObject",
@@ -1316,66 +1477,122 @@ impl ShadowSession {
                 EntityObject::Line(l) => {
                     let s = r.field("StartPoint").vector(to_v3(l.start_point));
                     let e = r.field("EndPoint").vector(to_v3(l.end_point));
-                    l.start_point = Vector3::new(s.x, s.y, s.z);
-                    l.end_point = Vector3::new(e.x, e.y, e.z);
+                    let ns = Vector3::new(s.x, s.y, s.z);
+                    let ne = Vector3::new(e.x, e.y, e.z);
+                    if l.start_point != ns || l.end_point != ne {
+                        l.start_point = ns;
+                        l.end_point = ne;
+                        updated += 1;
+                    }
                 }
                 EntityObject::Circle(c) => {
                     let ctr = r.field("Center").vector(to_v3(c.center));
-                    c.center = Vector3::new(ctr.x, ctr.y, ctr.z);
+                    let nc = Vector3::new(ctr.x, ctr.y, ctr.z);
                     let rad = r.field("Radius").number(c.radius);
-                    if rad > 0.0 {
-                        c.radius = rad;
+                    let nr = if rad > 0.0 { rad } else { c.radius };
+                    if c.center != nc || c.radius != nr {
+                        c.center = nc;
+                        c.radius = nr;
+                        updated += 1;
                     }
                 }
                 EntityObject::Arc(a) => {
                     let ctr = r.field("Center").vector(to_v3(a.center));
-                    a.center = Vector3::new(ctr.x, ctr.y, ctr.z);
+                    let nc = Vector3::new(ctr.x, ctr.y, ctr.z);
                     let rad = r.field("Radius").number(a.radius);
-                    if rad > 0.0 {
-                        a.radius = rad;
+                    let nr = if rad > 0.0 { rad } else { a.radius };
+                    let sa = r.field("StartAngle").number(a.start_angle);
+                    let ea = r.field("EndAngle").number(a.end_angle);
+                    if a.center != nc || a.radius != nr || a.start_angle != sa || a.end_angle != ea {
+                        a.center = nc;
+                        a.radius = nr;
+                        a.start_angle = sa;
+                        a.end_angle = ea;
+                        updated += 1;
                     }
-                    a.start_angle = r.field("StartAngle").number(a.start_angle);
-                    a.end_angle = r.field("EndAngle").number(a.end_angle);
                 }
                 EntityObject::Ellipse(e) => {
                     let ctr = r.field("Center").vector(to_v3(e.center));
-                    e.center = Vector3::new(ctr.x, ctr.y, ctr.z);
-                    e.major_axis = r.field("MajorAxis").number(e.major_axis);
-                    e.minor_axis = r.field("MinorAxis").number(e.minor_axis);
-                    e.rotation = r.field("Rotation").number(e.rotation);
-                    e.start_angle = r.field("StartAngle").number(e.start_angle);
-                    e.end_angle = r.field("EndAngle").number(e.end_angle);
+                    let nc = Vector3::new(ctr.x, ctr.y, ctr.z);
+                    let maj = r.field("MajorAxis").number(e.major_axis);
+                    let min = r.field("MinorAxis").number(e.minor_axis);
+                    let rot = r.field("Rotation").number(e.rotation);
+                    let sa = r.field("StartAngle").number(e.start_angle);
+                    let ea = r.field("EndAngle").number(e.end_angle);
+                    if e.center != nc
+                        || e.major_axis != maj
+                        || e.minor_axis != min
+                        || e.rotation != rot
+                        || e.start_angle != sa
+                        || e.end_angle != ea
+                    {
+                        e.center = nc;
+                        e.major_axis = maj;
+                        e.minor_axis = min;
+                        e.rotation = rot;
+                        e.start_angle = sa;
+                        e.end_angle = ea;
+                        updated += 1;
+                    }
                 }
                 EntityObject::Point(p) => {
                     let pos = r.field("Position").vector(to_v3(p.position));
-                    p.position = Vector3::new(pos.x, pos.y, pos.z);
+                    let np = Vector3::new(pos.x, pos.y, pos.z);
+                    if p.position != np {
+                        p.position = np;
+                        updated += 1;
+                    }
                 }
                 EntityObject::Text(t) => {
-                    let txt = r.field("Value").text().to_string();
-                    if !txt.is_empty() {
-                        t.value = txt;
-                    }
+                    let val_field = r.field("Value");
+                    let txt = if val_field.exists() {
+                        val_field.text().to_string()
+                    } else {
+                        t.value.clone()
+                    };
                     let pos = r.field("Position").vector(to_v3(t.position));
-                    t.position = Vector3::new(pos.x, pos.y, pos.z);
-                    t.height = r.field("Height").number(t.height);
-                    t.rotation = r.field("Rotation").number(t.rotation);
+                    let np = Vector3::new(pos.x, pos.y, pos.z);
+                    let h = r.field("Height").number(t.height);
+                    let rot = r.field("Rotation").number(t.rotation);
+                    if t.value != txt || t.position != np || t.height != h || t.rotation != rot {
+                        t.value = txt;
+                        t.position = np;
+                        t.height = h;
+                        t.rotation = rot;
+                        updated += 1;
+                    }
                 }
                 EntityObject::MText(m) => {
-                    let txt = r.field("Value").text().to_string();
-                    if !txt.is_empty() {
-                        m.value = txt;
-                    }
+                    let val_field = r.field("Value");
+                    let txt = if val_field.exists() {
+                        val_field.text().to_string()
+                    } else {
+                        m.value.clone()
+                    };
                     let pos = r.field("Position").vector(to_v3(m.position));
-                    m.position = Vector3::new(pos.x, pos.y, pos.z);
-                    m.height = r.field("Height").number(m.height);
-                    m.rotation = r.field("Rotation").number(m.rotation);
+                    let np = Vector3::new(pos.x, pos.y, pos.z);
+                    let h = r.field("Height").number(m.height);
+                    let rot = r.field("Rotation").number(m.rotation);
+                    if m.value != txt || m.position != np || m.height != h || m.rotation != rot {
+                        m.value = txt;
+                        m.position = np;
+                        m.height = h;
+                        m.rotation = rot;
+                        updated += 1;
+                    }
                 }
                 EntityObject::Insert(ins) => {
                     let pos = r.field("Position").vector(to_v3(ins.position));
-                    ins.position = Vector3::new(pos.x, pos.y, pos.z);
+                    let np = Vector3::new(pos.x, pos.y, pos.z);
                     let sc = r.field("Scale").vector(to_v3(ins.scale));
-                    ins.scale = Vector3::new(sc.x, sc.y, sc.z);
-                    ins.rotation = r.field("Rotation").number(ins.rotation);
+                    let ns = Vector3::new(sc.x, sc.y, sc.z);
+                    let rot = r.field("Rotation").number(ins.rotation);
+                    if ins.position != np || ins.scale != ns || ins.rotation != rot {
+                        ins.position = np;
+                        ins.scale = ns;
+                        ins.rotation = rot;
+                        updated += 1;
+                    }
                 }
                 _ => {}
             }

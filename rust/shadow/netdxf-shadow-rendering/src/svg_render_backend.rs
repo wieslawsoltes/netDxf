@@ -91,27 +91,50 @@ impl SvgRenderBackend {
             frame.viewport.width, frame.viewport.height, frame.viewport.width, frame.viewport.height
         );
         let bg = frame.background_argb & 0x00FF_FFFF;
-        svg.push_str(&format!(
-            "  <rect width=\"100%\" height=\"100%\" fill=\"#{bg:06x}\"/>\n"
-        ));
+        let mut defs = String::new();
+        let mut body = String::new();
+        let mut clip_idx = 0usize;
         for item in &scene.items {
             let rgb = item.paint.argb & 0x00FF_FFFF;
-            let sw = item.paint.lineweight.max(0.5);
-            let dash_attr = item
-                .paint
-                .pattern
-                .as_ref()
-                .filter(|p| !p.dashes.is_empty())
-                .map(|p| {
-                    let zoom = frame.viewport.zoom.abs().max(1e-6);
-                    let list: Vec<String> = p
-                        .dashes
-                        .iter()
-                        .map(|d| format!("{:.2}", (d.abs() * zoom).max(0.5)))
-                        .collect();
-                    format!(" stroke-dasharray=\"{}\"", list.join(","))
-                })
-                .unwrap_or_default();
+            let alpha = ((item.paint.argb >> 24) & 0xFF) as f64 / 255.0;
+            let opacity_attr = if alpha < 0.995 {
+                format!(" opacity=\"{alpha:.3}\"")
+            } else {
+                String::new()
+            };
+            let sw = (item.paint.lineweight * 96.0 / 25.4).max(1.0);
+
+            let layer_escaped = item
+                .layer
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let active_clip = item.clips.first().or(item.clip.as_ref());
+            let clip_attr = if let Some(clip) = active_clip {
+                if clip.polygon.len() >= 3 {
+                    clip_idx += 1;
+                    let mut pts = String::new();
+                    for (i, &p) in clip.polygon.iter().enumerate() {
+                        let s = frame.viewport.world_to_screen(p);
+                        if i > 0 {
+                            pts.push(' ');
+                        }
+                        pts.push_str(&format!("{:.2},{:.2}", s.x, s.y));
+                    }
+                    defs.push_str(&format!(
+                        "    <clipPath id=\"vpclip{clip_idx}\"><polygon points=\"{pts}\"/></clipPath>\n"
+                    ));
+                    format!(" clip-path=\"url(#vpclip{clip_idx})\"")
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            body.push_str(&format!(
+                "  <g data-layer=\"{layer_escaped}\"{clip_attr}>\n"
+            ));
 
             for region in &item.regions {
                 let mut d = String::new();
@@ -130,19 +153,65 @@ impl SvgRenderBackend {
                     d.push_str(" Z ");
                 }
                 if !d.is_empty() {
-                    let fill_rgb = region.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
+                    let fill_argb = region.argb.unwrap_or(item.paint.argb);
+                    let fill_rgb = fill_argb & 0x00FF_FFFF;
+                    let fill_alpha = ((fill_argb >> 24) & 0xFF) as f64 / 255.0;
+                    let fill_op = if fill_alpha < 0.995 {
+                        format!(" fill-opacity=\"{fill_alpha:.3}\"")
+                    } else {
+                        String::new()
+                    };
                     let rule = match region.fill_rule {
                         CadFillRule::EvenOdd => "evenodd",
                         CadFillRule::NonZero => "nonzero",
                     };
-                    svg.push_str(&format!(
-                        "  <path d=\"{}\" fill=\"#{fill_rgb:06x}\" fill-rule=\"{rule}\" stroke=\"none\"/>\n",
+                    body.push_str(&format!(
+                        "  <path d=\"{}\" fill=\"#{fill_rgb:06x}\"{fill_op} fill-rule=\"{rule}\" stroke=\"none\"/>\n",
                         d.trim_end()
                     ));
                 }
             }
 
-            for c in item.contours.iter().chain(item.strokes.iter()) {
+            let raw_contours: Vec<RenderContour> = item
+                .contours
+                .iter()
+                .chain(item.strokes.iter())
+                .cloned()
+                .collect();
+            let simple_dash_attr = item
+                .paint
+                .pattern
+                .as_ref()
+                .filter(|p| {
+                    !p.dashes.is_empty()
+                        && !item.filled
+                        && p.dashes[0] > 0.0
+                        && p.dashes.iter().all(|&d| d.abs() > 1e-6)
+                        && (p.dashes.iter().all(|&d| d > 0.0)
+                            || p.dashes.windows(2).all(|w| (w[0] > 0.0) != (w[1] > 0.0)))
+                })
+                .map(|p| {
+                    let zoom = frame.viewport.zoom.abs().max(1e-6);
+                    let list: Vec<String> = p
+                        .dashes
+                        .iter()
+                        .map(|d| format!("{:.2}", (d.abs() * zoom).max(0.5)))
+                        .collect();
+                    format!(" stroke-dasharray=\"{}\"", list.join(","))
+                });
+            let (draw_contours, dash_attr) = if let Some(attr) = simple_dash_attr {
+                (raw_contours, attr)
+            } else if let Some(ref pat) = item.paint.pattern {
+                if !pat.dashes.is_empty() && !item.filled {
+                    (pat.get_contours(&raw_contours), String::new())
+                } else {
+                    (raw_contours, String::new())
+                }
+            } else {
+                (raw_contours, String::new())
+            };
+
+            for c in &draw_contours {
                 if c.points.is_empty() {
                     continue;
                 }
@@ -163,13 +232,14 @@ impl SvgRenderBackend {
                 } else {
                     "none".to_string()
                 };
-                svg.push_str(&format!(
-                    "  <path d=\"{d}\" fill=\"{fill}\" stroke=\"#{rgb:06x}\" stroke-width=\"{sw:.2}\"{dash_attr}/>\n"
+                body.push_str(&format!(
+                    "  <path d=\"{d}\" fill=\"{fill}\" stroke=\"#{rgb:06x}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\"{dash_attr}{opacity_attr}/>\n"
                 ));
             }
 
             for group in &item.stroke_groups {
-                let g_rgb = group.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
+                let g_argb = group.argb.unwrap_or(item.paint.argb);
+                let g_rgb = g_argb & 0x00FF_FFFF;
                 for c in &group.contours {
                     if c.points.is_empty() {
                         continue;
@@ -186,8 +256,8 @@ impl SvgRenderBackend {
                     if c.closed {
                         d.push_str(" Z");
                     }
-                    svg.push_str(&format!(
-                        "  <path d=\"{d}\" fill=\"none\" stroke=\"#{g_rgb:06x}\" stroke-width=\"{sw:.2}\"/>\n"
+                    body.push_str(&format!(
+                        "  <path d=\"{d}\" fill=\"none\" stroke=\"#{g_rgb:06x}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\"{opacity_attr}/>\n"
                     ));
                 }
             }
@@ -209,16 +279,28 @@ impl SvgRenderBackend {
                         .replace('<', "&lt;")
                         .replace('>', "&gt;");
                     if angle_deg.abs() > 0.05 {
-                        svg.push_str(&format!(
-                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"sans-serif\" transform=\"rotate({angle_deg:.2},{:.2},{:.2})\">{escaped}</text>\n",
+                        body.push_str(&format!(
+                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"sans-serif\"{opacity_attr} transform=\"rotate({angle_deg:.2},{:.2},{:.2})\">{escaped}</text>\n",
                             s.x, s.y, s.x, s.y
                         ));
                     } else {
-                        svg.push_str(&format!(
-                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"sans-serif\">{escaped}</text>\n",
+                        body.push_str(&format!(
+                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"sans-serif\"{opacity_attr}>{escaped}</text>\n",
                             s.x, s.y
                         ));
                     }
+                }
+                for rule in &layout.rules {
+                    let wa = ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1;
+                    let wb = ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2;
+                    let sa = frame.viewport.world_to_screen(wa);
+                    let sb = frame.viewport.world_to_screen(wb);
+                    let r_rgb = rule.color.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
+                    let rw = (rule.thickness * ct.y_axis.length() * frame.viewport.zoom).clamp(0.7, 6.0);
+                    body.push_str(&format!(
+                        "  <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"#{r_rgb:06x}\" stroke-width=\"{rw:.2}\"{opacity_attr}/>\n",
+                        sa.x, sa.y, sb.x, sb.y
+                    ));
                 }
             } else if let Some(ref text) = item.text {
                 if !text.is_empty() {
@@ -233,13 +315,24 @@ impl SvgRenderBackend {
                         .replace('&', "&amp;")
                         .replace('<', "&lt;")
                         .replace('>', "&gt;");
-                    svg.push_str(&format!(
-                        "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{rgb:06x}\" font-size=\"{font_size:.1}\">{escaped}</text>\n",
+                    body.push_str(&format!(
+                        "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{rgb:06x}\" font-size=\"{font_size:.1}\"{opacity_attr}>{escaped}</text>\n",
                         s.x, s.y
                     ));
                 }
             }
+
+            body.push_str("  </g>\n");
         }
+        if !defs.is_empty() {
+            svg.push_str("  <defs>\n");
+            svg.push_str(&defs);
+            svg.push_str("  </defs>\n");
+        }
+        svg.push_str(&format!(
+            "  <rect width=\"100%\" height=\"100%\" fill=\"#{bg:06x}\"/>\n"
+        ));
+        svg.push_str(&body);
         svg.push_str("</svg>\n");
         svg
     }

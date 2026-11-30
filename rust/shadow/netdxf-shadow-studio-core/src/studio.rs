@@ -898,6 +898,14 @@ pub struct Studio {
 }
 
 impl Studio {
+    fn default_scene_builder() -> CadSceneBuilder {
+        let mut builder = CadSceneBuilder::new();
+        builder.add_projector(Box::new(
+            netdxf_shadow_dimensions::DimensionEntityProjector::default(),
+        ));
+        builder
+    }
+
     pub fn from_sample(document_id: impl Into<String>, sample_name: &str) -> Self {
         let doc_id = document_id.into();
         let doc = StudioSamples::create(sample_name);
@@ -906,7 +914,7 @@ impl Studio {
         Self {
             document_id: doc_id,
             session,
-            scene_builder: CadSceneBuilder::new(),
+            scene_builder: Self::default_scene_builder(),
             render_compiler: RenderCompiler::new(),
             selection: Vec::new(),
             active_block: None,
@@ -931,7 +939,7 @@ impl Studio {
         Ok(Self {
             document_id: doc_id,
             session,
-            scene_builder: CadSceneBuilder::new(),
+            scene_builder: Self::default_scene_builder(),
             render_compiler: RenderCompiler::new(),
             selection: Vec::new(),
             active_block: None,
@@ -968,8 +976,24 @@ impl Studio {
 
     pub fn compile_render_scene(&mut self, layout: &str) -> RenderScene {
         let cad = self.build_cad_scene(layout);
-        self.render_compiler
-            .compile(&cad, &RenderCompileOptions::default())
+        let mut scene = self
+            .render_compiler
+            .compile(&cad, &RenderCompileOptions::default());
+        if !layout.is_empty() && !layout.eq_ignore_ascii_case("Model") {
+            let snap = self.current_snapshot();
+            let model_cad = self.build_cad_scene("Model");
+            let model_scene = self
+                .render_compiler
+                .compile(&model_cad, &RenderCompileOptions::default());
+            netdxf_shadow_rendering::PaperSpaceCompiler::new().compose_for_layout(
+                &snap,
+                layout,
+                &model_scene,
+                &mut scene,
+                &netdxf_shadow_rendering::PaperSpaceOptions::default(),
+            );
+        }
+        scene
     }
 
     pub fn active_subscriptions(&self) -> usize {

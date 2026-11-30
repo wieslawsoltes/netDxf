@@ -1,5 +1,6 @@
 use crate::skia_text_layout_engine::SkiaTextLayoutEngine;
 use netdxf_shadow::Vec3;
+#[cfg(feature = "skia-native")]
 use netdxf_shadow_geometry::CadFillRule;
 use netdxf_shadow_rendering::{
     IRasterRenderBackend, IRenderBackend, RenderContour, RenderFrame, RenderImage, RenderItem,
@@ -65,117 +66,10 @@ impl SkiaRenderBackend {
             .and_then(|r| r.resolve_rgba(file_name))
     }
 
-    /// Renders `scene` into an SVG document string with layers, filled regions, dashed strokes, and text.
+    /// Renders `scene` into an SVG document string with layers, filled regions, dashed strokes,
+    /// viewport clips, and formatted/rotated text by delegating to [`SvgRenderBackend`].
     pub fn render_svg(&self, scene: &RenderScene, frame: &RenderFrame) -> String {
-        let w = frame.viewport.width.max(1.0);
-        let h = frame.viewport.height.max(1.0);
-        let bg = frame.background_argb & 0x00FF_FFFF;
-        let mut svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\">\n<rect width=\"100%\" height=\"100%\" fill=\"#{bg:06X}\"/>\n"
-        );
-        for item in &scene.items {
-            let rgb = item.paint.argb & 0x00FF_FFFF;
-            let sw = item.paint.lineweight.max(0.5);
-            let layer = escape_xml(&item.layer);
-            let dash_attr = item
-                .paint
-                .pattern
-                .as_ref()
-                .filter(|p| !p.dashes.is_empty())
-                .map(|p| {
-                    let list = p
-                        .dashes
-                        .iter()
-                        .map(|d| format!("{:.2}", d.abs().max(0.5)))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    format!(" stroke-dasharray=\"{list}\"")
-                })
-                .unwrap_or_default();
-
-            svg.push_str(&format!("<g data-layer=\"{layer}\">\n"));
-
-            // Filled regions
-            for region in &item.regions {
-                let fill_rgb = region.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
-                let fill_rule = match region.fill_rule {
-                    CadFillRule::EvenOdd => "evenodd",
-                    CadFillRule::NonZero => "nonzero",
-                };
-                let mut d = String::new();
-                for c in &region.contours {
-                    append_svg_path_contour(&mut d, c, frame);
-                }
-                if !d.is_empty() {
-                    svg.push_str(&format!(
-                        "  <path d=\"{d}\" fill=\"#{fill_rgb:06X}\" fill-rule=\"{fill_rule}\" stroke=\"none\"/>\n"
-                    ));
-                }
-            }
-
-            // Primary contours & explicit stroke contours
-            for c in item.contours.iter().chain(item.strokes.iter()) {
-                if c.points.len() < 2 {
-                    continue;
-                }
-                let tag = if c.closed { "polygon" } else { "polyline" };
-                let fill = if item.filled && c.closed {
-                    format!("#{rgb:06X}")
-                } else {
-                    "none".to_string()
-                };
-                svg.push_str(&format!(
-                    "  <{tag} fill=\"{fill}\" stroke=\"#{rgb:06X}\" stroke-width=\"{sw:.2}\"{dash_attr} points=\""
-                ));
-                for (i, &p) in c.points.iter().enumerate() {
-                    let s = frame.viewport.world_to_screen(p);
-                    if i > 0 {
-                        svg.push(' ');
-                    }
-                    svg.push_str(&format!("{:.2},{:.2}", s.x, s.y));
-                }
-                svg.push_str("\"/>\n");
-            }
-
-            // Stroke groups
-            for group in &item.stroke_groups {
-                let g_rgb = group.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
-                for c in &group.contours {
-                    if c.points.len() < 2 {
-                        continue;
-                    }
-                    let tag = if c.closed { "polygon" } else { "polyline" };
-                    svg.push_str(&format!(
-                        "  <{tag} fill=\"none\" stroke=\"#{g_rgb:06X}\" stroke-width=\"{sw:.2}\"{dash_attr} points=\""
-                    ));
-                    for (i, &p) in c.points.iter().enumerate() {
-                        let s = frame.viewport.world_to_screen(p);
-                        if i > 0 {
-                            svg.push(' ');
-                        }
-                        svg.push_str(&format!("{:.2},{:.2}", s.x, s.y));
-                    }
-                    svg.push_str("\"/>\n");
-                }
-            }
-
-            // Text elements
-            if let Some(ref text) = item.text {
-                let origin = item.source_to_world.point(Vec3::ZERO);
-                let s = frame.viewport.world_to_screen(origin);
-                let font_size = (frame.viewport.zoom * 2.5).clamp(8.0, 48.0);
-                svg.push_str(&format!(
-                    "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{rgb:06X}\" font-size=\"{font_size:.1}\">{}</text>\n",
-                    s.x,
-                    s.y,
-                    escape_xml(text)
-                ));
-            }
-
-            svg.push_str("</g>\n");
-        }
-        svg.push_str("</svg>\n");
-        svg
+        netdxf_shadow_rendering::SvgRenderBackend.render_svg_string(scene, frame)
     }
 
     pub fn render_to_rgba(&self, scene: &RenderScene, frame: &RenderFrame) -> Vec<u8> {
@@ -215,6 +109,26 @@ impl SkiaRenderBackend {
         canvas.clear(Color::new(frame.background_argb));
 
         for item in &scene.items {
+            let active_clip = item.clips.first().or(item.clip.as_ref());
+            let mut clipped = false;
+            if let Some(clip) = active_clip {
+                if clip.polygon.len() >= 3 {
+                    let mut cb = PathBuilder::new();
+                    for (i, &p) in clip.polygon.iter().enumerate() {
+                        let s = frame.viewport.world_to_screen(p);
+                        if i == 0 {
+                            cb.move_to((s.x as f32, s.y as f32));
+                        } else {
+                            cb.line_to((s.x as f32, s.y as f32));
+                        }
+                    }
+                    cb.close();
+                    canvas.save();
+                    canvas.clip_path(&cb.detach(), None, true);
+                    clipped = true;
+                }
+            }
+
             // Raster image blit if resolved
             if let Some(ref image_file) = item.image {
                 if let Some((iw, ih, rgba)) = self.resolve_image(image_file) {
@@ -270,31 +184,34 @@ impl SkiaRenderBackend {
             } else {
                 PaintStyle::Stroke
             });
-            stroke_paint.set_stroke_width(item.paint.lineweight.max(0.5) as f32);
-            if let Some(ref pat) = item.paint.pattern {
-                if !pat.dashes.is_empty() {
-                    let zoom = frame.viewport.zoom.abs().max(1e-6);
-                    let mut intervals: Vec<f32> = pat
-                        .dashes
-                        .iter()
-                        .map(|&d| (d.abs() * zoom).max(0.5) as f32)
-                        .collect();
-                    if intervals.len() % 2 == 1 {
-                        let dup = intervals.clone();
-                        intervals.extend(dup);
-                    }
-                    if intervals.len() >= 2 {
-                        if let Some(effect) =
-                            PathEffect::dash(&intervals, (pat.phase * zoom) as f32)
-                        {
-                            stroke_paint.set_path_effect(effect);
-                        }
-                    }
+            stroke_paint.set_stroke_width((item.paint.lineweight * 96.0 / 25.4).max(1.0) as f32);
+            let raw_contours: Vec<RenderContour> = item
+                .contours
+                .iter()
+                .chain(item.strokes.iter())
+                .cloned()
+                .collect();
+            let draw_contours = if let Some(ref pat) = item.paint.pattern {
+                if !pat.dashes.is_empty() && !item.filled {
+                    pat.get_contours(&raw_contours)
+                } else {
+                    raw_contours
                 }
-            }
+            } else {
+                raw_contours
+            };
 
-            for c in item.contours.iter().chain(item.strokes.iter()) {
-                if c.points.len() < 2 {
+            for c in &draw_contours {
+                if c.points.is_empty() {
+                    continue;
+                }
+                if c.points.len() == 1
+                    || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+                {
+                    let s = frame.viewport.world_to_screen(c.points[0]);
+                    let mut dot_p = stroke_paint.clone();
+                    dot_p.set_style(PaintStyle::Fill);
+                    canvas.draw_circle((s.x as f32, s.y as f32), 1.2, &dot_p);
                     continue;
                 }
                 let mut builder = PathBuilder::new();
@@ -346,6 +263,24 @@ impl SkiaRenderBackend {
                         canvas.draw_str(&run.text, (s.x as f32, s.y as f32), &font, &text_paint);
                     }
                 }
+                for rule in &layout.rules {
+                    let wa = ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1;
+                    let wb = ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2;
+                    let sa = frame.viewport.world_to_screen(wa);
+                    let sb = frame.viewport.world_to_screen(wb);
+                    let mut rp = Paint::default();
+                    rp.set_anti_alias(true);
+                    rp.set_style(PaintStyle::Stroke);
+                    rp.set_color(Color::new(rule.color.unwrap_or(item.paint.argb)));
+                    rp.set_stroke_width(
+                        (rule.thickness * y_scale * frame.viewport.zoom).clamp(0.7, 6.0) as f32,
+                    );
+                    canvas.draw_line(
+                        (sa.x as f32, sa.y as f32),
+                        (sb.x as f32, sb.y as f32),
+                        &rp,
+                    );
+                }
             } else if let Some(ref text) = item.text {
                 let mut text_paint = Paint::default();
                 text_paint.set_anti_alias(true);
@@ -354,6 +289,10 @@ impl SkiaRenderBackend {
                 let origin = item.source_to_world.point(Vec3::ZERO);
                 let s = frame.viewport.world_to_screen(origin);
                 canvas.draw_str(text, (s.x as f32, s.y as f32), &font, &text_paint);
+            }
+
+            if clipped {
+                canvas.restore();
             }
         }
 
@@ -430,32 +369,6 @@ fn add_skia_contour(path: &mut skia_safe::PathBuilder, c: &RenderContour, frame:
     if c.closed {
         path.close();
     }
-}
-
-fn append_svg_path_contour(d: &mut String, c: &RenderContour, frame: &RenderFrame) {
-    if c.points.len() < 2 {
-        return;
-    }
-    for (idx, &p) in c.points.iter().enumerate() {
-        let s = frame.viewport.world_to_screen(p);
-        if idx == 0 {
-            d.push_str(&format!("M{:.2},{:.2}", s.x, s.y));
-        } else {
-            d.push_str(&format!(" L{:.2},{:.2}", s.x, s.y));
-        }
-    }
-    if c.closed {
-        d.push_str(" Z ");
-    } else {
-        d.push(' ');
-    }
-}
-
-fn escape_xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
 
 fn unpack_argb_to_rgba(argb: u32) -> [u8; 4] {

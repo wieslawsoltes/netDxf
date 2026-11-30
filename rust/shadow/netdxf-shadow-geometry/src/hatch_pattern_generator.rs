@@ -188,7 +188,11 @@ impl HatchPatternGenerator {
         if loops.is_empty() {
             return Vec::new();
         }
-        let spacing = pattern.delta.y.abs();
+        let (stagger_step, spacing) = if pattern.delta.y < 0.0 {
+            (-pattern.delta.x, -pattern.delta.y)
+        } else {
+            (pattern.delta.x, pattern.delta.y)
+        };
         if !spacing.is_finite() || spacing <= 1e-9 {
             return Vec::new();
         }
@@ -254,7 +258,7 @@ impl HatchPatternGenerator {
             }
             if crossings.len() >= 2 {
                 crossings.sort_by(|a, b| a.total_cmp(b));
-                let stagger = row_idx as f64 * pattern.delta.x;
+                let stagger = row_idx as f64 * stagger_step;
                 let base = Vec3::new(
                     origin.x + normal.x * v,
                     origin.y + normal.y * v,

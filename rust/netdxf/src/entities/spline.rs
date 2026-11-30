@@ -17,6 +17,12 @@ bitflags! {
         const RATIONAL = 4;
         const PLANAR = 8;
         const LINEAR = 16;
+        const FIT_CHORD = 32;
+        const FIT_SQRT_CHORD = 64;
+        const FIT_UNIFORM = 128;
+        const FIT_CUSTOM = 256;
+        const FIT_POINT_CREATION_METHOD = 1024;
+        const CLOSED_PERIODIC_SPLINE = 2048;
     }
 }
 
@@ -138,18 +144,21 @@ impl Spline {
             let mut low = p;
             let mut high = n;
             let mut mid = (low + high) / 2;
-            while t < self.knots[mid] || t >= self.knots[mid + 1] {
+            let mut guard = 0usize;
+            while (t < self.knots[mid] || t >= self.knots[mid + 1]) && guard < 64 {
+                guard += 1;
                 if t < self.knots[mid] {
                     high = mid;
                 } else {
                     low = mid;
                 }
-                mid = (low + high) / 2;
-                if low >= high {
+                let next_mid = (low + high) / 2;
+                if next_mid == mid || low >= high {
                     break;
                 }
+                mid = next_mid;
             }
-            mid
+            mid.clamp(p, n - 1)
         };
 
         let mut basis = vec![0.0; p + 1];

@@ -54,6 +54,13 @@ impl CadTextProjection {
         let width = r.field("RectangleWidth").number(0.0).max(0.0);
         let width_factor = r.field("WidthFactor").number(1.0).max(1e-6);
         let oblique_angle = r.field("ObliqueAngle").number(0.0);
+        let is_backward = r.field("IsBackward").boolean(false);
+        let is_upside_down = r.field("IsUpsideDown").boolean(false);
+        let x_sign = if is_backward { -1.0 } else { 1.0 };
+        let y_sign = if is_upside_down { -1.0 } else { 1.0 };
+        let shear = oblique_angle.clamp(-85.0, 85.0).to_radians().tan();
+        let x_axis = frame.x * (width_factor * x_sign);
+        let y_axis = (frame.y + frame.x * shear) * y_sign;
 
         let style_reader = r.field("Style");
         let style_name = if style_reader.exists() {
@@ -99,8 +106,8 @@ impl CadTextProjection {
             text: CadText {
                 content,
                 origin,
-                x_axis: frame.x,
-                y_axis: frame.y,
+                x_axis,
+                y_axis,
                 height,
                 width,
                 width_factor,

@@ -230,15 +230,15 @@ impl Ellipse {
         );
         let was_full = self.is_full_ellipse();
         let (p_start_old, p_end_old) = if !was_full {
-            let (c_ocs, elev) = MathHelper::transform_wcs_to_ocs(self.center, self.common.normal);
+            let (_, elev) = MathHelper::transform_wcs_to_ocs(self.center, self.common.normal);
             let pts = self.polygonal_vertexes(4);
             let ps = pts
                 .first()
-                .map(|p| MathHelper::transform_ocs_to_wcs(c_ocs + *p, self.common.normal, elev))
+                .map(|p| MathHelper::transform_ocs_to_wcs(*p, self.common.normal, elev))
                 .unwrap_or(self.center);
             let pe = pts
                 .last()
-                .map(|p| MathHelper::transform_ocs_to_wcs(c_ocs + *p, self.common.normal, elev))
+                .map(|p| MathHelper::transform_ocs_to_wcs(*p, self.common.normal, elev))
                 .unwrap_or(self.center);
             (
                 transformation * ps + translation,
@@ -292,9 +292,9 @@ impl Ellipse {
     }
 
     pub fn bounding_rectangle(&self) -> BoundingRectangle {
-        let (ocs_c, elev) = MathHelper::transform_wcs_to_ocs(self.center, self.common.normal);
+        let (_, elev) = MathHelper::transform_wcs_to_ocs(self.center, self.common.normal);
         let pts = self.polygonal_vertexes(48).into_iter().map(|p| {
-            MathHelper::transform_ocs_to_wcs(ocs_c + p, self.common.normal, elev).to_vector2()
+            MathHelper::transform_ocs_to_wcs(p, self.common.normal, elev).to_vector2()
         });
         BoundingRectangle::from_points(pts).unwrap_or_else(|| {
             BoundingRectangle::from_center_radius(self.center.to_vector2(), self.major_axis * 0.5)

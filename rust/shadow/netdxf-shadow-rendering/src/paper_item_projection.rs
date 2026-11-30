@@ -102,6 +102,26 @@ impl PaperItemProjection {
         out.regions = regions;
         out.stroke_groups = stroke_groups;
         out.filled = false;
+        if let Some(ct) = &mut out.cad_text {
+            let p0 = matrix.point(ct.origin);
+            let px = matrix.point(ct.origin + ct.x_axis) - p0;
+            let py = matrix.point(ct.origin + ct.y_axis) - p0;
+            ct.origin = p0;
+            ct.x_axis = px;
+            ct.y_axis = py;
+            if bounds.is_empty() && !view.clip.bounds.is_empty() {
+                if p0.x >= view.clip.bounds.min_x - ct.height * view.scale * 4.0
+                    && p0.x <= view.clip.bounds.max_x + ct.height * view.scale * 4.0
+                    && p0.y >= view.clip.bounds.min_y - ct.height * view.scale * 4.0
+                    && p0.y <= view.clip.bounds.max_y + ct.height * view.scale * 4.0
+                {
+                    bounds = Bounds2::EMPTY.include(p0);
+                } else {
+                    return None;
+                }
+            }
+        }
+        out.clip = Some(view.clip.clone());
         out.clips = vec![view.clip.clone()];
         out.bounds = bounds;
         Some(out)

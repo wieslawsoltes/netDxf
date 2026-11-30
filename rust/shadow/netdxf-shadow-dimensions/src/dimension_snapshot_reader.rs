@@ -44,6 +44,7 @@ impl DimensionSnapshotReader {
         let offset = entity.field("Offset").number(1.0);
         let rotation = entity.field("Rotation").number(0.0);
 
+        let explicit_def = entity.field("DefinitionPoint").exists();
         let mut dim = match ty {
             "LinearDimension" => Dimension::linear(p1, p2, offset, rotation),
             "AlignedDimension" => Dimension::aligned(p1, p2, offset),
@@ -90,8 +91,32 @@ impl DimensionSnapshotReader {
                 d
             }
             _ => {
+                let dim_type_field = entity.field("DimensionType");
+                let dim_type_str = dim_type_field.text();
+                let dim_type = match dim_type_str {
+                    "Aligned" => DimensionType::Aligned,
+                    "Angular" => DimensionType::Angular,
+                    "Diameter" => DimensionType::Diameter,
+                    "Radius" => DimensionType::Radius,
+                    "Angular3Point" => DimensionType::Angular3Point,
+                    "Ordinate" => DimensionType::Ordinate,
+                    "ArcLength" => DimensionType::ArcLength,
+                    _ => DimensionType::Linear,
+                };
                 let mut d = Dimension::linear(p1, p2, offset, rotation);
-                d.definition_point = Vector3::new(def.x, def.y, 0.0);
+                d.dimension_type = dim_type;
+                d.first_reference_point = to_v3(entity.field("FirstReferencePoint").vector(Vec3::ZERO));
+                d.second_reference_point = to_v3(entity.field("SecondReferencePoint").vector(Vec3::ZERO));
+                d.definition_point = to_v3(entity.field("DefinitionPoint").vector(Vec3::ZERO));
+                if entity.field("ArcDefinitionPoint").exists() {
+                    d.arc_definition_point = to_v3(entity.field("ArcDefinitionPoint").vector(Vec3::ZERO));
+                }
+                if entity.field("ObliqueAngle").exists() {
+                    d.oblique_angle = entity.field("ObliqueAngle").number(0.0);
+                }
+                if entity.field("Measurement").exists() {
+                    d.measurement = entity.field("Measurement").number(0.0);
+                }
                 d
             }
         };
@@ -118,13 +143,31 @@ impl DimensionSnapshotReader {
             dim.text_reference_point = to_v2(entity.field("TextReferencePoint").vector(Vec3::ZERO));
         }
 
-        dim.update();
+        if !explicit_def {
+            dim.update();
+        }
         Some((dim, style))
     }
 
-    fn read_style(_snapshot: &ShadowSnapshot, entity: &ShadowReader<'_>) -> DimensionStyle {
+    fn read_style(snapshot: &ShadowSnapshot, entity: &ShadowReader<'_>) -> DimensionStyle {
         let mut style = DimensionStyle::default();
-        let s = entity.field("Style");
+        let s_field = entity.field("Style");
+        let style_lookup_id = if s_field.exists() && s_field.id().is_none() {
+            let name = s_field.text();
+            if !name.is_empty() {
+                Some(netdxf_shadow::ObjectId::new(format!("O:DimensionStyle:{name}")))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let resolved_by_name = style_lookup_id.map(|id| snapshot.read(id));
+        let s = if let Some(ref r) = resolved_by_name {
+            if r.exists() { r } else { &s_field }
+        } else {
+            &s_field
+        };
         if s.exists() {
             if s.field("DimScaleOverall").exists() {
                 let v = s.field("DimScaleOverall").number(1.0);
@@ -144,11 +187,20 @@ impl DimensionSnapshotReader {
                     style.text_height = v;
                 }
             }
+            if s.field("TextOffset").exists() {
+                let v = s.field("TextOffset").number(style.text_offset);
+                if v.is_finite() {
+                    style.text_offset = v;
+                }
+            }
             if s.field("ExtLineOffset").exists() {
                 style.ext_line_offset = s.field("ExtLineOffset").number(style.ext_line_offset);
             }
             if s.field("ExtLineExtend").exists() {
                 style.ext_line_extend = s.field("ExtLineExtend").number(style.ext_line_extend);
+            }
+            if s.field("DimLineExtend").exists() {
+                style.dim_line_extend = s.field("DimLineExtend").number(style.dim_line_extend);
             }
             if s.field("ExtLine1Off").exists() {
                 style.ext_line1_off = s.field("ExtLine1Off").boolean(false);
@@ -172,6 +224,15 @@ impl DimensionSnapshotReader {
                 let idx = s.field("TextColor").field("Index").number(0.0) as i16;
                 if let Ok(c) = AciColor::from_index(idx) {
                     style.text_color = c;
+                }
+            }
+            if s.field("LengthPrecision").exists() {
+                style.length_precision = s.field("LengthPrecision").number(4.0).round() as i16;
+            }
+            if s.field("DimScaleLinear").exists() {
+                let v = s.field("DimScaleLinear").number(1.0);
+                if v > 0.0 && v.is_finite() {
+                    style.dim_scale_linear = v;
                 }
             }
         }

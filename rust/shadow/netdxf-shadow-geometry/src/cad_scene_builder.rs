@@ -27,7 +27,10 @@ impl Default for CadSceneBuilder {
 impl CadSceneBuilder {
     pub fn new() -> Self {
         Self {
-            projectors: vec![Box::new(StandardEntityProjector)],
+            projectors: vec![
+                Box::new(StandardEntityProjector),
+                Box::new(ViewportEntityProjector),
+            ],
             cache_options: ProjectionCacheOptions::default(),
             cache_stats: ProjectionCacheStatistics::default(),
             build_stats: SceneBuildStatistics::default(),
@@ -265,7 +268,9 @@ impl CadSceneBuilder {
         let ent_lt_scale = reader.field("LinetypeScale").number(1.0).abs().max(1e-6);
         let eff_scale = ent_lt_scale * doc_lt_scale.abs().max(1e-6);
         let dashes = if ent_lt.eq_ignore_ascii_case("ByBlock") {
-            parent.map_or_else(Vec::new, |p| p.dashes.clone())
+            parent.map_or_else(Vec::new, |p| {
+                p.dashes.iter().map(|&d| d * ent_lt_scale).collect()
+            })
         } else {
             let lt_name = if ent_lt.is_empty() || ent_lt.eq_ignore_ascii_case("ByLayer") {
                 if layer_obj.exists() {
@@ -306,7 +311,13 @@ impl CadSceneBuilder {
     pub fn build(&mut self, snapshot: &ShadowSnapshot, options: &SceneOptions) -> CadScene {
         let mut occurrences = Vec::new();
         let mut scene_bounds = Bounds2::EMPTY;
-        let doc_lt_scale = snapshot.document().field("LtScale").number(1.0);
+        let doc_lt_scale = snapshot.document().field("LtScale").number(1.0)
+            * if options.linetype_scale.is_finite() && options.linetype_scale > 0.0 {
+                options.linetype_scale
+            } else {
+                1.0
+            };
+        let doc_units = snapshot.document().field("InsUnits").number(0.0).round() as i32;
         let root_ids = Self::resolve_root_entities(snapshot, options);
         let mut active_blocks = Vec::new();
 
@@ -320,9 +331,11 @@ impl CadSceneBuilder {
                 Affine3::IDENTITY,
                 None,
                 &[],
+                "",
                 &mut active_blocks,
                 0,
                 doc_lt_scale,
+                doc_units,
                 options,
                 &mut occurrences,
                 &mut scene_bounds,
@@ -352,6 +365,9 @@ impl CadSceneBuilder {
                 for curve in &mut c.curves {
                     *curve = curve.transform(transform);
                 }
+            }
+            if let Some(grad) = &mut region.gradient {
+                grad.frame = transform * grad.frame;
             }
         }
         for group in &mut geom.stroke_groups {
@@ -434,9 +450,11 @@ impl CadSceneBuilder {
         transform: Affine3,
         parent_style: Option<&CadStyle>,
         insert_path: &[ObjectId],
+        key_prefix: &str,
         active_blocks: &mut Vec<ObjectId>,
         depth: usize,
         doc_lt_scale: f64,
+        parent_units: i32,
         options: &SceneOptions,
         occurrences: &mut Vec<CadOccurrence>,
         scene_bounds: &mut Bounds2,
@@ -455,10 +473,11 @@ impl CadSceneBuilder {
 
         let ty = reader.type_name();
 
-        // 1. Insert expansion (with OCS Normal, MInsert row/column arrays, cycle guard, and Attributes)
+        // 1. Insert expansion (with OCS Normal, DrawingUnitConversion, MInsert row/column arrays,
+        // cycle guard, and per-cell Attributes)
         if ty == "Insert" {
             let pos = reader.field("Position").vector(Vec3::ZERO);
-            let scale = reader.field("Scale").vector(Vec3::new(1.0, 1.0, 1.0));
+            let raw_scale = reader.field("Scale").vector(Vec3::new(1.0, 1.0, 1.0));
             let rot = reader.field("Rotation").number(0.0).to_radians();
             let raw_n = reader.field("Normal").vector(Vec3::UNIT_Z);
             let normal = if raw_n.length() > 1e-12 {
@@ -469,18 +488,24 @@ impl CadSceneBuilder {
             let basis = Affine3::object_coordinates(normal);
             let block_reader = reader.field("Block");
             let block_origin = block_reader.field("Origin").vector(Vec3::ZERO);
+            let block_units = block_reader.field("Units").number(0.0).round() as i32;
+            let unit_factor = DrawingUnitConversion::convert_factor(block_units, parent_units);
+            let scale = raw_scale * unit_factor;
+            let child_units = if block_units > 0 { block_units } else { parent_units };
+            let cols = (reader.field("ColumnCount").number(1.0).round() as usize).clamp(1, 256);
+            let rows = (reader.field("RowCount").number(1.0).round() as usize).clamp(1, 256);
+            let col_sp = reader.field("ColumnSpacing").number(0.0);
+            let row_sp = reader.field("RowSpacing").number(0.0);
+            let rot_m = Affine3::rotate_z(rot);
+            let attrs = reader.field("Attributes").items();
+
+            let mut next_path = insert_path.to_vec();
+            next_path.push(entity_id.clone());
 
             if let Some(block_id) = block_reader.id() {
                 if !active_blocks.contains(block_id) {
                     active_blocks.push(block_id.clone());
-                    let cols = (reader.field("ColumnCount").number(1.0).round() as usize).clamp(1, 256);
-                    let rows = (reader.field("RowCount").number(1.0).round() as usize).clamp(1, 256);
-                    let col_sp = reader.field("ColumnSpacing").number(0.0);
-                    let row_sp = reader.field("RowSpacing").number(0.0);
                     let children = block_reader.field("Entities").items();
-                    let mut next_path = insert_path.to_vec();
-                    next_path.push(entity_id.clone());
-                    let rot_m = Affine3::rotate_z(rot);
 
                     for r in 0..rows {
                         for c in 0..cols {
@@ -494,6 +519,17 @@ impl CadSceneBuilder {
                                 * Affine3::scale(scale)
                                 * Affine3::move_by(-block_origin);
                             let combined = transform * local;
+                            let cell_prefix = if rows > 1 || cols > 1 {
+                                if key_prefix.is_empty() {
+                                    format!("{}[{r},{c}]/", entity_id.as_str())
+                                } else {
+                                    format!("{key_prefix}{}[{r},{c}]/", entity_id.as_str())
+                                }
+                            } else if key_prefix.is_empty() {
+                                format!("{}/", entity_id.as_str())
+                            } else {
+                                format!("{key_prefix}{}/", entity_id.as_str())
+                            };
                             for child in &children {
                                 if let Some(child_id) = child.id() {
                                     self.emit_entity(
@@ -502,9 +538,35 @@ impl CadSceneBuilder {
                                         combined,
                                         Some(&style),
                                         &next_path,
+                                        &cell_prefix,
                                         active_blocks,
                                         depth + 1,
                                         doc_lt_scale,
+                                        child_units,
+                                        options,
+                                        occurrences,
+                                        scene_bounds,
+                                    );
+                                }
+                            }
+                            let attr_xform = if r == 0 && c == 0 {
+                                transform
+                            } else {
+                                transform * Affine3::move_by(grid_offset_world)
+                            };
+                            for attr in &attrs {
+                                if let Some(attr_id) = attr.id() {
+                                    self.emit_entity(
+                                        snapshot,
+                                        attr_id,
+                                        attr_xform,
+                                        Some(&style),
+                                        &next_path,
+                                        &cell_prefix,
+                                        active_blocks,
+                                        depth + 1,
+                                        doc_lt_scale,
+                                        parent_units,
                                         options,
                                         occurrences,
                                         scene_bounds,
@@ -514,23 +576,29 @@ impl CadSceneBuilder {
                         }
                     }
                     active_blocks.pop();
+                    return;
                 }
             }
 
-            // Emit attached ATTRIB entities (positions in DXF are already in the Insert's parent space!)
-            let mut attr_path = insert_path.to_vec();
-            attr_path.push(entity_id.clone());
-            for attr in reader.field("Attributes").items() {
+            // Fallback: emit attributes even if block definition wasn't found
+            let attr_prefix = if key_prefix.is_empty() {
+                format!("{}/", entity_id.as_str())
+            } else {
+                format!("{key_prefix}{}/", entity_id.as_str())
+            };
+            for attr in &attrs {
                 if let Some(attr_id) = attr.id() {
                     self.emit_entity(
                         snapshot,
                         attr_id,
                         transform,
                         Some(&style),
-                        &attr_path,
+                        &next_path,
+                        &attr_prefix,
                         active_blocks,
                         depth + 1,
                         doc_lt_scale,
+                        parent_units,
                         options,
                         occurrences,
                         scene_bounds,
@@ -550,6 +618,11 @@ impl CadSceneBuilder {
                         active_blocks.push(block_id.clone());
                         let mut next_path = insert_path.to_vec();
                         next_path.push(entity_id.clone());
+                        let dim_prefix = if key_prefix.is_empty() {
+                            format!("{}/", entity_id.as_str())
+                        } else {
+                            format!("{key_prefix}{}/", entity_id.as_str())
+                        };
                         for child in &children {
                             if let Some(child_id) = child.id() {
                                 self.emit_entity(
@@ -558,9 +631,11 @@ impl CadSceneBuilder {
                                     transform,
                                     Some(&style),
                                     &next_path,
+                                    &dim_prefix,
                                     active_blocks,
                                     depth + 1,
                                     doc_lt_scale,
+                                    parent_units,
                                     options,
                                     occurrences,
                                     scene_bounds,
@@ -580,11 +655,10 @@ impl CadSceneBuilder {
                 Self::transform_geometry(&mut geom, transform);
                 let bounds = Self::compute_geometry_bounds(&geom);
                 *scene_bounds = scene_bounds.union(bounds);
-                let key = if insert_path.is_empty() {
+                let key = if key_prefix.is_empty() {
                     entity_id.as_str().to_string()
                 } else {
-                    let prefix: Vec<&str> = insert_path.iter().map(|i| i.as_str()).collect();
-                    format!("{}/{}", prefix.join("/"), entity_id.as_str())
+                    format!("{key_prefix}{}", entity_id.as_str())
                 };
                 occurrences.push(CadOccurrence {
                     key,
