@@ -39,7 +39,7 @@ env:
 jobs:
   build:
     name: Build and verify standalone Blazor Studio
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -56,7 +56,7 @@ jobs:
       - name: Check server-to-browser route parity
         run: python tools/ci/shadow_studio_browser.py --check-source
       - name: Install native WebAssembly build tools
-        run: dotnet workload install wasm-tools
+        run: dotnet workload restore shadow/samples/netDxf.Shadow.Studio.Browser/netDxf.Shadow.Studio.Browser.csproj
       - name: Publish the complete browser application
         # Keep dependency framework selections; only the browser targets .NET 10.
         run: >-
@@ -101,7 +101,7 @@ jobs:
     name: Deploy interactive Studio to GitHub Pages
     if: github.ref == 'refs/heads/netstandard' && github.event_name != 'pull_request'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       pages: write
