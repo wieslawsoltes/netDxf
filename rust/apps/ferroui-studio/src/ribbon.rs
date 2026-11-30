@@ -20,10 +20,11 @@ use crate::state::{
 };
 use ferroribbon::controls::{
     Ribbon, RibbonApplicationMenu, RibbonApplicationMenuItem, RibbonApplicationMenuRecentItem,
-    RibbonButton, RibbonComboBox, RibbonContextualTabGroup, RibbonCustomizePage, RibbonGroup,
-    RibbonMenu, RibbonObjectItemsExt, RibbonQuickAccessToolBar, RibbonScreenTip,
-    RibbonScreenTipService, RibbonSearch, RibbonSimplifiedLabel, RibbonSplitButton,
-    RibbonStackPanel, RibbonTab, RibbonTitleBar, RibbonToggleButton,
+    RibbonButton, RibbonColorPicker, RibbonComboBox, RibbonContextualTabGroup, RibbonCustomizePage,
+    RibbonGallery, RibbonGalleryItem, RibbonGroup, RibbonMenu, RibbonObjectItemsExt,
+    RibbonQuickAccessToolBar, RibbonScreenTip, RibbonScreenTipService, RibbonSearch,
+    RibbonSimplifiedLabel, RibbonSpinner, RibbonSplitButton, RibbonStackPanel, RibbonTab,
+    RibbonTitleBar, RibbonToggleButton,
 };
 use ferroribbon_core::collections::{RibbonFixedItems, RibbonReadOnlyList};
 use ferroribbon_core::layout::RibbonReductionStrategy;
@@ -82,19 +83,17 @@ pub fn install_ribbon_theme(app: &Application) {
             "SymbolThemeFontFamily",
             Some(Rc::new(FontFamily::new(SYMBOL_FONT))),
         );
-        let value = ferroribbon::compiled_shared::try_load(
+        if let Ok(Some(value)) = ferroribbon::compiled_shared::try_load(
             None,
             "ferres://FerroRibbon/Themes/Generic.xaml",
-        )
-        .expect("built-in FerroRibbon theme loads")
-        .expect("built-in FerroRibbon theme dictionary exists");
-        let resources = ValueTypes::as_object(&*value)
-            .and_then(|v| v.cast::<ResourceDictionary>())
-            .expect("FerroRibbon theme is a ResourceDictionary");
-        app.resources().add_merged_dictionary(resources.clone());
-        INSTALLED_THEMES.with_borrow_mut(|entries| {
-            entries.push((app.to_ref().downgrade(), resources.downgrade()));
-        });
+        ) && let Some(resources) =
+            ValueTypes::as_object(&*value).and_then(|v| v.cast::<ResourceDictionary>())
+        {
+            app.resources().add_merged_dictionary(resources.clone());
+            INSTALLED_THEMES.with_borrow_mut(|entries| {
+                entries.push((app.to_ref().downgrade(), resources.downgrade()));
+            });
+        }
     }
 
     let palette: Rc<dyn IResourceProvider> =
@@ -879,11 +878,15 @@ fn build_application_menu(
         menu.recent_items().add(Some(r));
     }
 
-    // Footer buttons
+    // Footer buttons (close app_flyout cleanly before opening modals / resetting layout)
     let s_opt = Rc::clone(&state);
+    let r_opt = ribbon.clone();
     let opt_btn = button()
         .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
-        .on_click(move |_| s_opt.modal.set(StudioModal::DraftingSettings))
+        .on_click(move |_| {
+            r_opt.suspend_popups();
+            s_opt.modal.set(StudioModal::DraftingSettings);
+        })
         .child(text_block().text("Drafting Settings").font_size(11.5))
         .into_element()
         .mount();
@@ -891,16 +894,22 @@ fn build_application_menu(
     let cust_btn = button()
         .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
         .on_click(move |_| {
+            r_cust.suspend_popups();
             let _ = r_cust.show_customize_dialog(RibbonCustomizePage::Ribbon);
         })
         .child(text_block().text("Customize Ribbon").font_size(11.5))
         .into_element()
         .mount();
     let s_rst = Rc::clone(&state);
+    let r_rst = ribbon.clone();
     let rst_btn = button()
         .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
         .on_click(move |_| {
-            s_rst.controller.borrow_mut().reset_ui();
+            r_rst.suspend_popups();
+            if let Ok(mut ctrl) = s_rst.controller.try_borrow_mut() {
+                ctrl.reset_ui();
+            }
+            s_rst.sync_dock_layout();
             s_rst.refresh();
         })
         .child(text_block().text("Reset UI").font_size(11.5))
@@ -1441,41 +1450,137 @@ fn build_home_tab(
     layers.slide_out_items().add(Some(lay_slide.upcast()));
     tab.groups().add(Some(layers));
 
-    // 4b. Properties Group (matching original Shadow Studio Home -> Properties)
+    // 4b. Properties Group (AutoCAD-authentic ColorPicker + Lineweight + Linetype + Match)
     let props_grp = make_group("home.properties", "Properties", 45, cad_icons::PROPERTIES);
-    props_grp.items().add(Some(action_btn(
+
+    // Built-in FerroRibbon ColorPicker for Entity / Drawing Color
+    let color_picker = RibbonColorPicker::new();
+    color_picker.set_id(Some("prop.color".into()));
+    color_picker.set_label(Some("ByLayer".into()));
+    color_picker.set_selected_color(Some(Color::from_rgb(0xE4, 0xE8, 0xEF)));
+    color_picker.set_show_automatic(true);
+    color_picker.set_show_more_colors(true);
+    color_picker.set_size(RibbonItemSize::Medium);
+    color_picker.set_key_tip(Some("CL".into()));
+    {
+        let s_col = Rc::clone(&state);
+        color_picker.set_command(Some(StudioCommand::with_param(move |param| {
+            if let Some(c) = param.and_then(|p| p.downcast_ref::<Color>().copied()) {
+                if let Ok(mut ctrl) = s_col.controller.try_borrow_mut() {
+                    let applied = ctrl.apply_selected_color_rgb(c.r, c.g, c.b);
+                    if applied == 0 {
+                        let layer = ctrl.active_doc().current_layer.clone();
+                        ctrl.set_layer_color_rgb(&layer, c.r, c.g, c.b);
+                    }
+                }
+                s_col.refresh();
+            }
+        })));
+    }
+    ToolTip::set_tip(
+        &color_picker,
+        Some(make_screen_tip(
+            "Object Color",
+            "Set TrueColor on selected entities (or current layer when nothing is selected).",
+            None,
+        )),
+    );
+
+    // Lineweight ComboBox
+    let lwt_combo = RibbonComboBox::new();
+    lwt_combo.set_id(Some("prop.lineweight".into()));
+    lwt_combo.set_label(Some("Lineweight".into()));
+    lwt_combo.set_width(96.0);
+    lwt_combo.set_text(Some("ByLayer".into()));
+    for lw in ["ByLayer", "Default", "0.18 mm", "0.25 mm", "0.35 mm", "0.50 mm", "0.70 mm"] {
+        lwt_combo.items().add_native(Some(Rc::new(lw.to_string())));
+    }
+    {
+        let s_lw = Rc::clone(&state);
+        let lw_c = lwt_combo.clone();
+        lwt_combo.set_command(Some(StudioCommand::new(move || {
+            let txt = lw_c.text().unwrap_or_default();
+            let raw = match txt.as_str() {
+                "ByLayer" => -1,
+                "Default" => -3,
+                "0.18 mm" => 18,
+                "0.25 mm" => 25,
+                "0.35 mm" => 35,
+                "0.50 mm" => 50,
+                "0.70 mm" => 70,
+                _ => -3,
+            };
+            if let Ok(mut ctrl) = s_lw.controller.try_borrow_mut() {
+                let layer = ctrl.active_doc().current_layer.clone();
+                ctrl.set_layer_lineweight(&layer, raw);
+            }
+            s_lw.refresh();
+        })));
+    }
+
+    // Linetype ComboBox
+    let lt_combo = RibbonComboBox::new();
+    lt_combo.set_id(Some("prop.linetype.combo".into()));
+    lt_combo.set_label(Some("Linetype".into()));
+    lt_combo.set_width(96.0);
+    lt_combo.set_text(Some("ByLayer".into()));
+    for lt in ["ByLayer", "Continuous", "DASHED", "CENTER", "HIDDEN", "PHANTOM"] {
+        lt_combo.items().add_native(Some(Rc::new(lt.to_string())));
+    }
+    {
+        let s_lt = Rc::clone(&state);
+        let lt_c = lt_combo.clone();
+        lt_combo.set_command(Some(StudioCommand::new(move || {
+            let txt = lt_c.text().unwrap_or_default();
+            if !txt.is_empty() && !txt.eq_ignore_ascii_case("ByLayer") {
+                if let Ok(mut ctrl) = s_lt.controller.try_borrow_mut() {
+                    let layer = ctrl.active_doc().current_layer.clone();
+                    ctrl.set_layer_linetype(&layer, &txt);
+                }
+                s_lt.refresh();
+            }
+        })));
+    }
+
+    let prop_stack = RibbonStackPanel::new();
+    prop_stack.items().add(Some(color_picker.upcast()));
+    prop_stack.items().add(Some(lwt_combo.upcast()));
+    prop_stack.items().add(Some(lt_combo.upcast()));
+    props_grp.items().add(Some(prop_stack.upcast()));
+
+    props_grp.slide_out_items().add(Some(action_btn(
         "prop.linetypes",
-        "Linetypes",
+        "Linetype Manager…",
         None,
         "Manage global LTSCALE and drawing linetypes (LINETYPE).",
         cad_icons::POLYLINE,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "LT",
         {
             let s = Rc::clone(&state);
             move || s.modal.set(StudioModal::LinetypeManager)
         },
     )));
-    props_grp.items().add(Some(action_btn(
+    props_grp.slide_out_items().add(Some(action_btn(
         "prop.textstyles",
-        "Text Styles",
+        "Text Style Manager…",
         None,
         "Configure default text style height and drafting string (STYLE).",
         cad_icons::TEXT,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "TS",
         {
             let s = Rc::clone(&state);
             move || s.modal.set(StudioModal::TextStyleManager)
         },
     )));
-    props_grp.items().add(Some(action_btn(
+    props_grp.slide_out_items().add(Some(action_btn(
         "prop.annoscale",
-        "Anno Scale",
+        "Annotation Scale…",
         None,
         "Set active annotation scale (CANNOSCALE).",
         cad_icons::DIMENSION,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "AS",
         {
             let s = Rc::clone(&state);
@@ -2024,56 +2129,160 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     bedit_tab.groups().add(Some(g_be));
     ribbon.tabs().add(Some(bedit_tab));
 
-    // 3. Hatch Creation Contextual Tab
+    // 3. Hatch Creation Contextual Tab (with native RibbonGallery & RibbonSpinners!)
     let hatch_tab = make_tab("ctx.hatch.tab", "Hatch Creation", "JH");
     hatch_tab.set_contextual_group_id(Some("ctx.hatch".into()));
-    let g_hp = make_group("ctx.hp.pat", "Pattern & Properties", 10, cad_icons::HATCH);
-    for pat in ["ANSI31", "SOLID", "CROSS", "DOTS", "ANSI37"] {
-        let s = Rc::clone(&state);
-        g_hp.items().add(Some(action_btn(&format!("ctx.hp.{pat}"), pat, None, "Select active hatch pattern.", cad_icons::HATCH, RibbonItemSize::Medium, "", move || {
-            let mut ctrl = s.controller.borrow_mut();
-            ctrl.aids.hatch_pattern = pat.to_string();
-            ctrl.log_info(format!("Hatch pattern = {pat}"));
-            drop(ctrl);
-            s.refresh();
+    let g_hp = make_group("ctx.hp.pat", "Pattern Gallery & Properties", 10, cad_icons::HATCH);
+    let hatch_gal = RibbonGallery::new();
+    hatch_gal.set_id(Some("ctx.hp.gallery".into()));
+    hatch_gal.set_item_width(64.0);
+    hatch_gal.set_item_height(46.0);
+    hatch_gal.set_min_columns(3);
+    hatch_gal.set_max_columns(5);
+    hatch_gal.set_rows(1);
+    for (pat, cat) in [
+        ("SOLID", "Solid"),
+        ("ANSI31", "ANSI"),
+        ("ANSI32", "ANSI"),
+        ("ANSI37", "ANSI"),
+        ("CROSS", "ISO"),
+        ("DOTS", "ISO"),
+        ("NET", "Architectural"),
+        ("BRICK", "Architectural"),
+    ] {
+        let item = RibbonGalleryItem::new();
+        item.set_label(Some(pat.into()));
+        item.set_category(Some(cat.into()));
+        item.set_item_value(Some(Rc::new(pat.to_string())));
+        hatch_gal.items().add_native(Some(Rc::new(item)));
+    }
+    {
+        let s_hg = Rc::clone(&state);
+        hatch_gal.set_command(Some(StudioCommand::with_param(move |param| {
+            let pat = param
+                .and_then(|p| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "ANSI31".into());
+            if let Ok(mut ctrl) = s_hg.controller.try_borrow_mut() {
+                ctrl.aids.hatch_pattern = pat.clone();
+                ctrl.log_info(format!("Hatch pattern = {pat}"));
+            }
+            s_hg.refresh();
         })));
     }
-    g_hp.items().add(Some(action_btn("ctx.hp.ang", "Angle +15°", None, "Rotate hatch angle by +15 degrees.", cad_icons::ROTATE, RibbonItemSize::Small, "", {
-        let s = Rc::clone(&state);
-        move || {
-            let mut ctrl = s.controller.borrow_mut();
-            ctrl.aids.hatch_angle_deg = (ctrl.aids.hatch_angle_deg + 15.0) % 360.0;
-            drop(ctrl);
-            s.refresh();
-        }
-    })));
-    g_hp.items().add(Some(action_btn("ctx.hp.cfg", "More Options...", None, "Open Hatch Settings dialog.", cad_icons::SETTINGS, RibbonItemSize::Small, "", {
+    g_hp.items().add(Some(hatch_gal.upcast()));
+
+    let h_scale = RibbonSpinner::new();
+    h_scale.set_id(Some("ctx.hp.scale".into()));
+    h_scale.set_label(Some("Scale:".into()));
+    h_scale.set_minimum(0.05);
+    h_scale.set_maximum(500.0);
+    h_scale.set_increment(0.25);
+    h_scale.set_numeric_value(1.0);
+    h_scale.set_unit(Some("×".into()));
+    {
+        let s_hs = Rc::clone(&state);
+        h_scale.set_command(Some(StudioCommand::with_param(move |param| {
+            if let Some(v) = param.and_then(|p| p.downcast_ref::<f64>().copied())
+                && v.is_finite()
+                && v > 0.0
+            {
+                if let Ok(mut ctrl) = s_hs.controller.try_borrow_mut() {
+                    ctrl.aids.hatch_scale = v;
+                }
+                s_hs.refresh();
+            }
+        })));
+    }
+
+    let h_angle = RibbonSpinner::new();
+    h_angle.set_id(Some("ctx.hp.angle".into()));
+    h_angle.set_label(Some("Angle:".into()));
+    h_angle.set_minimum(0.0);
+    h_angle.set_maximum(360.0);
+    h_angle.set_increment(15.0);
+    h_angle.set_numeric_value(0.0);
+    h_angle.set_unit(Some("°".into()));
+    {
+        let s_ha = Rc::clone(&state);
+        h_angle.set_command(Some(StudioCommand::with_param(move |param| {
+            if let Some(v) = param.and_then(|p| p.downcast_ref::<f64>().copied())
+                && v.is_finite()
+            {
+                if let Ok(mut ctrl) = s_ha.controller.try_borrow_mut() {
+                    ctrl.aids.hatch_angle_deg = v.rem_euclid(360.0);
+                }
+                s_ha.refresh();
+            }
+        })));
+    }
+
+    let h_spin_stack = RibbonStackPanel::new();
+    h_spin_stack.items().add(Some(h_scale.upcast()));
+    h_spin_stack.items().add(Some(h_angle.upcast()));
+    h_spin_stack.items().add(Some(action_btn("ctx.hp.cfg", "More Options…", None, "Open Hatch Settings dialog.", cad_icons::SETTINGS, RibbonItemSize::Small, "", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::HatchSettings)
     })));
+    g_hp.items().add(Some(h_spin_stack.upcast()));
     g_hp.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.hp.close", "Close Hatch", None, "Exit Hatch tool.", cad_icons::CLOSE_EDITOR, RibbonItemSize::Large, "CL", "SELECT")));
     hatch_tab.groups().add(Some(g_hp));
     ribbon.tabs().add(Some(hatch_tab));
 
-    // 4. Text Editor Contextual Tab
+    // 4. Text Editor Contextual Tab (with native RibbonSpinners!)
     let text_tab = make_tab("ctx.text.tab", "Text Editor", "JT");
     text_tab.set_contextual_group_id(Some("ctx.text".into()));
-    let g_tx = make_group("ctx.tx.style", "Text Height & Style", 10, cad_icons::MTEXT);
-    for (id, label, h) in [
-        ("ctx.tx.25", "H = 2.5", 2.5),
-        ("ctx.tx.40", "H = 4.0", 4.0),
-        ("ctx.tx.80", "H = 8.0", 8.0),
-        ("ctx.tx.12", "H = 12.0", 12.0),
-    ] {
-        let s = Rc::clone(&state);
-        g_tx.items().add(Some(action_btn(id, label, None, "Set active text height.", cad_icons::TEXT, RibbonItemSize::Medium, "", move || {
-            let mut ctrl = s.controller.borrow_mut();
-            ctrl.aids.text_height = h;
-            ctrl.log_info(format!("Text height = {h:.1}"));
-            drop(ctrl);
-            s.refresh();
+    let g_tx = make_group("ctx.tx.style", "Text Height & Rotation", 10, cad_icons::MTEXT);
+    let tx_height = RibbonSpinner::new();
+    tx_height.set_id(Some("ctx.tx.height".into()));
+    tx_height.set_label(Some("Height:".into()));
+    tx_height.set_minimum(0.5);
+    tx_height.set_maximum(500.0);
+    tx_height.set_increment(0.5);
+    tx_height.set_numeric_value(3.5);
+    tx_height.set_unit(Some("mm".into()));
+    {
+        let s_th = Rc::clone(&state);
+        tx_height.set_command(Some(StudioCommand::with_param(move |param| {
+            if let Some(v) = param.and_then(|p| p.downcast_ref::<f64>().copied())
+                && v.is_finite()
+                && v > 0.0
+            {
+                if let Ok(mut ctrl) = s_th.controller.try_borrow_mut() {
+                    ctrl.aids.text_height = v;
+                }
+                s_th.refresh();
+            }
         })));
     }
+    let tx_rot = RibbonSpinner::new();
+    tx_rot.set_id(Some("ctx.tx.rot".into()));
+    tx_rot.set_label(Some("Rotation:".into()));
+    tx_rot.set_minimum(0.0);
+    tx_rot.set_maximum(360.0);
+    tx_rot.set_increment(15.0);
+    tx_rot.set_numeric_value(0.0);
+    tx_rot.set_unit(Some("°".into()));
+    {
+        let s_tr = Rc::clone(&state);
+        tx_rot.set_command(Some(StudioCommand::with_param(move |param| {
+            if let Some(v) = param.and_then(|p| p.downcast_ref::<f64>().copied())
+                && v.is_finite()
+            {
+                if let Ok(mut ctrl) = s_tr.controller.try_borrow_mut() {
+                    ctrl.aids.text_rotation_deg = v.rem_euclid(360.0);
+                }
+                s_tr.refresh();
+            }
+        })));
+    }
+    let tx_stack = RibbonStackPanel::new();
+    tx_stack.items().add(Some(tx_height.upcast()));
+    tx_stack.items().add(Some(tx_rot.upcast()));
+    tx_stack.items().add(Some(action_btn("ctx.tx.mgr", "Text Styles…", None, "Open Text Style Manager.", cad_icons::TEXT, RibbonItemSize::Small, "", {
+        let s = Rc::clone(&state);
+        move || s.modal.set(StudioModal::TextStyleManager)
+    })));
+    g_tx.items().add(Some(tx_stack.upcast()));
     g_tx.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.tx.close", "Close Text", None, "Exit Text placement tool.", cad_icons::CLOSE_EDITOR, RibbonItemSize::Large, "CL", "SELECT")));
     text_tab.groups().add(Some(g_tx));
     ribbon.tabs().add(Some(text_tab));
@@ -2196,10 +2405,31 @@ fn dispatch_btn(
             state.toggle_agent_dock();
             return;
         }
-        let prev_pal = state.controller.borrow().active_palette;
-        state.controller.borrow_mut().dispatch_catalog_target(target, "");
-        let next_pal = state.controller.borrow().active_palette;
-        if next_pal != prev_pal {
+        if target.eq_ignore_ascii_case("OPTIONS") {
+            state.modal.set(StudioModal::DraftingSettings);
+            return;
+        }
+        if matches!(
+            target.to_ascii_uppercase().as_str(),
+            "BATTMAN" | "ATTDEF" | "EATTEDIT"
+        ) {
+            state.modal.set(StudioModal::BlockManagerDialog);
+            return;
+        }
+        let (prev_pal, prev_open, prev_clean, prev_side) = {
+            let ctrl = state.controller.borrow();
+            (ctrl.active_palette, ctrl.palette_open, ctrl.clean_screen, ctrl.palette_dock)
+        };
+        if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+            ctrl.dispatch_catalog_target(target, "");
+        }
+        let (next_pal, next_open, next_clean, next_side) = {
+            let ctrl = state.controller.borrow();
+            (ctrl.active_palette, ctrl.palette_open, ctrl.clean_screen, ctrl.palette_dock)
+        };
+        if next_open != prev_open || next_clean != prev_clean || next_side != prev_side {
+            state.sync_dock_layout();
+        } else if next_pal != prev_pal {
             state.sync_dock_active_palette();
         }
         state.refresh();

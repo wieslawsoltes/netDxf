@@ -181,6 +181,7 @@ impl PeriodicSplineExactEvaluation {
                 let other = ExactRational::one().sub(&alpha)?;
                 let k_max = level.min(homogeneous_order);
                 for k in (0..=k_max).rev() {
+                    #[allow(clippy::needless_range_loop)]
                     for c in 0..4 {
                         let mut value = other
                             .mul(&jet[j - 1][k][c])?

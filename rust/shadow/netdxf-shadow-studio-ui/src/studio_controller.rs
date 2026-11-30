@@ -1829,7 +1829,10 @@ impl StudioController {
     }
 
     pub fn pointer_wheel(&mut self, screen_x: f64, screen_y: f64, delta_y: f64) {
-        let factor = if delta_y > 0.0 { 1.18 } else { 1.0 / 1.18 };
+        if !delta_y.is_finite() || delta_y.abs() < 1e-6 {
+            return;
+        }
+        let factor = 1.18_f64.powf(delta_y.clamp(-3.0, 3.0));
         self.zoom_at_screen(screen_x, screen_y, factor);
     }
 
@@ -1916,6 +1919,9 @@ impl StudioController {
             }
             ("F8", false, false) => {
                 self.aids.ortho = !self.aids.ortho;
+                if self.aids.ortho {
+                    self.aids.polar = false;
+                }
                 self.log_info(format!("ORTHO {}", if self.aids.ortho { "ON" } else { "OFF" }));
                 true
             }
@@ -1926,6 +1932,9 @@ impl StudioController {
             }
             ("F10", false, false) => {
                 self.aids.polar = !self.aids.polar;
+                if self.aids.polar {
+                    self.aids.ortho = false;
+                }
                 self.log_info(format!("POLAR {}", if self.aids.polar { "ON" } else { "OFF" }));
                 true
             }

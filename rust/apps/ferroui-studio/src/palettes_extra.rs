@@ -8,6 +8,7 @@
 //! - Enhanced 5-tab AI Agents & MCP (`Agents`)
 
 use crate::chrome::{accent_btn, chrome_btn, muted_header};
+use crate::grids::{build_table3_treedatagrid, flatten_json_to_table_rows, TableRow3};
 use crate::state::{
     brush_accent, brush_bg_agent, brush_bg_agent_panel, brush_bg_card, brush_text_accent,
     brush_text_bright, brush_text_muted, brush_text_primary, StudioAppState, StudioModal,
@@ -19,169 +20,211 @@ use ferroui_cad_controls::schematic::{
     CadSchematicCanvas, SchematicEdge, SchematicModel, SchematicNode, SchematicSegment,
 };
 use ferroui_cad_controls::theme;
+use ferroui_controls::{GridLength, GridUnitType};
 use ferroui_view::prelude::*;
 use netdxf_shadow_agents::AgentPermissionMode;
 use std::rc::Rc;
 
 pub fn build_references_tab(state: Rc<StudioAppState>) -> Element {
-    let (active_op, out_json) = {
-        let ctrl = state.controller.borrow();
-        let txt = if ctrl.last_reference_graph_output.is_null() {
-            "Select an entity (or enter a root ID) and click Explore or Impact.".to_string()
-        } else {
-            serde_json::to_string_pretty(&ctrl.last_reference_graph_output).unwrap_or_default()
-        };
-        (ctrl.active_ref_operation.clone(), txt)
-    };
+    let s_ops = Rc::clone(&state);
+    let s_body = Rc::clone(&state);
 
-    let mut op_row = wrap_panel();
-    for (op, label) in [
-        ("explore", "Explore"),
-        ("impact", "Impact"),
-        ("cycles", "Cycles"),
-        ("path", "Path"),
-    ] {
-        let s = Rc::clone(&state);
-        let is_on = active_op == op;
-        op_row = op_row.child(
-            button()
-                .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
-                .background(Some(if is_on {
-                    brush_accent()
-                } else {
-                    brush_bg_card()
-                }))
-                .foreground(Some(brush_text_primary()))
-                .on_click(move |_| {
-                    let root = s.ref_root_input.get();
-                    s.controller.borrow_mut().run_reference_graph_query(op, &root);
-                    s.refresh();
-                })
-                .child(text_block().text(label).font_size(10.5)),
-        );
-    }
-
-    // Live Reference DAG schematic (`CadSchematicCanvas`)
-    let ref_model = {
-        let ctrl = state.controller.borrow();
-        let layers = ctrl.layer_rows("");
-        let blocks = ctrl.block_rows();
-        let mut nodes = vec![SchematicNode {
-            x: 0.0,
-            y: 100.0,
-            radius: 5.5,
-            color: theme::COLOR_ACCENT,
-            label: Some("Document".to_string()),
-        }];
-        let mut edges = Vec::new();
-        for (i, l) in layers.iter().take(6).enumerate() {
-            let nx = -60.0 + i as f64 * 26.0;
-            let ny = 48.0;
-            nodes.push(SchematicNode {
-                x: nx,
-                y: ny,
-                radius: 4.0,
-                color: theme::TONE_RESOURCE,
-                label: Some(l.name.chars().take(10).collect()),
-            });
-            edges.push(SchematicEdge {
-                x0: 0.0,
-                y0: 100.0,
-                x1: nx,
-                y1: ny,
-                color: 0x52647A,
-                width: 1.1,
-            });
-        }
-        for (i, b) in blocks.iter().take(5).enumerate() {
-            let nx = -50.0 + i as f64 * 28.0;
-            let ny = 4.0;
-            nodes.push(SchematicNode {
-                x: nx,
-                y: ny,
-                radius: 4.0,
-                color: theme::TONE_MODIFY,
-                label: Some(b.name.chars().take(10).collect()),
-            });
-            edges.push(SchematicEdge {
-                x0: 0.0,
-                y0: 48.0,
-                x1: nx,
-                y1: ny,
-                color: 0x6C5E44,
-                width: 1.0,
-            });
-        }
-        SchematicModel {
-            background: 0x1B2129,
-            title: format!("Reference DAG ({} layers · {} blocks)", layers.len(), blocks.len()),
-            nodes,
-            edges,
-            segments: Vec::new(),
-            empty_message: "Run Explore or Cycles to build DAG".to_string(),
-        }
-    };
-
-    stack_panel()
-        .spacing(6.0)
+    let top = stack_panel()
+        .grid_row(0)
+        .spacing(4.0)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
         .child(muted_header("Object Reference Dependency Graph"))
-        .child(CadSchematicCanvas::with_model(ref_model, 136.0))
-        .child(text_box().text(state.ref_root_input.two_way()))
-        .child(op_row)
         .child(
-            border()
-                .background(Some(brush_bg_card()))
-                .padding(Thickness::uniform(6.0))
-                .child(
-                    text_block()
-                        .text(out_json)
-                        .font_size(10.0)
-                        .foreground(Some(brush_text_primary())),
-                ),
+            text_box()
+                .placeholder_text("Root object ID (blank = selected/document)…")
+                .height(24.0)
+                .font_size(11.0)
+                .text(state.ref_root_input.two_way()),
         )
+        .child(dynamic(move || -> Element {
+            let _ = s_ops.rev.get();
+            let active_op = s_ops.controller.borrow().active_ref_operation.clone();
+            let mut op_row = wrap_panel().item_spacing(4.0);
+            for (op, label) in [
+                ("explore", "Explore"),
+                ("impact", "Impact"),
+                ("cycles", "Cycles"),
+                ("path", "Path"),
+            ] {
+                let s = Rc::clone(&s_ops);
+                let is_on = active_op == op;
+                if is_on {
+                    op_row = op_row.child(accent_btn(label, move || {
+                        let root = s.ref_root_input.get_untracked();
+                        if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
+                            ctrl.run_reference_graph_query(op, &root);
+                        }
+                        s.refresh();
+                    }));
+                } else {
+                    op_row = op_row.child(chrome_btn(label, move || {
+                        let root = s.ref_root_input.get_untracked();
+                        if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
+                            ctrl.run_reference_graph_query(op, &root);
+                        }
+                        s.refresh();
+                    }));
+                }
+            }
+            op_row.into()
+        }));
+
+    let body = border().grid_row(1).child(dynamic(move || -> Element {
+        let _ = s_body.rev.get();
+        let (rows, ref_model) = {
+            let ctrl = s_body.controller.borrow();
+            let rows = if ctrl.last_reference_graph_output.is_null() {
+                vec![Rc::new(TableRow3 {
+                    key: "hint".into(),
+                    col1: "Status".into(),
+                    col2: "Idle".into(),
+                    col3: "Click Explore, Impact, Cycles, or Path above.".into(),
+                })]
+            } else {
+                flatten_json_to_table_rows(&ctrl.last_reference_graph_output, 200)
+            };
+            let layers = ctrl.layer_rows("");
+            let blocks = ctrl.block_rows();
+            let mut nodes = vec![SchematicNode {
+                x: 0.0,
+                y: 100.0,
+                radius: 5.5,
+                color: theme::COLOR_ACCENT,
+                label: Some("Document".to_string()),
+            }];
+            let mut edges = Vec::new();
+            for (i, l) in layers.iter().take(6).enumerate() {
+                let nx = -60.0 + i as f64 * 26.0;
+                let ny = 48.0;
+                nodes.push(SchematicNode {
+                    x: nx,
+                    y: ny,
+                    radius: 4.0,
+                    color: theme::TONE_RESOURCE,
+                    label: Some(l.name.chars().take(10).collect()),
+                });
+                edges.push(SchematicEdge {
+                    x0: 0.0,
+                    y0: 100.0,
+                    x1: nx,
+                    y1: ny,
+                    color: 0x52647A,
+                    width: 1.1,
+                });
+            }
+            for (i, b) in blocks.iter().take(5).enumerate() {
+                let nx = -50.0 + i as f64 * 28.0;
+                let ny = 4.0;
+                nodes.push(SchematicNode {
+                    x: nx,
+                    y: ny,
+                    radius: 4.0,
+                    color: theme::TONE_MODIFY,
+                    label: Some(b.name.chars().take(10).collect()),
+                });
+                edges.push(SchematicEdge {
+                    x0: 0.0,
+                    y0: 48.0,
+                    x1: nx,
+                    y1: ny,
+                    color: 0x6C5E44,
+                    width: 1.0,
+                });
+            }
+            let model = SchematicModel {
+                background: 0x1B2129,
+                title: format!(
+                    "Reference DAG ({} layers · {} blocks)",
+                    layers.len(),
+                    blocks.len()
+                ),
+                nodes,
+                edges,
+                segments: Vec::new(),
+                empty_message: "Run Explore or Cycles to build DAG".to_string(),
+            };
+            (rows, model)
+        };
+
+        grid()
+            .row_definitions("Auto,*")
+            .child(
+                border()
+                    .grid_row(0)
+                    .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+                    .child(CadSchematicCanvas::with_model(ref_model, 118.0)),
+            )
+            .child(border().grid_row(1).child(build_table3_treedatagrid(
+                ("Group", "Object / Field", "Value"),
+                (
+                    GridLength::from_pixels(72.0),
+                    GridLength::from_pixels(96.0),
+                    GridLength::new(1.6, GridUnitType::Star),
+                ),
+                rows,
+                None,
+            )))
+            .into()
+    }));
+
+    grid()
+        .row_definitions("Auto,*")
+        .child(top)
+        .child(body)
         .into()
 }
 
 pub fn build_edit_previews_tab(state: Rc<StudioAppState>) -> Element {
-    let preview_info = {
-        let ctrl = state.controller.borrow();
-        ctrl.active_edit_preview.as_ref().map(|p| {
-            (
-                p.label.clone(),
-                p.added_ids.len(),
-                p.changed_ids.len(),
-                p.removed_ids.len(),
-                serde_json::to_string_pretty(&p.summary_json).unwrap_or_default(),
-            )
-        })
-    };
-
     let s_stage = Rc::clone(&state);
-    let s_apply = Rc::clone(&state);
-    let s_disc = Rc::clone(&state);
+    let s_body = Rc::clone(&state);
 
-    let mut col = stack_panel()
-        .spacing(6.0)
+    let top = stack_panel()
+        .grid_row(0)
+        .spacing(4.0)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
         .child(muted_header("Staged Edit Previews & Diff Overlay"))
         .child(
-            stack_panel()
-                .orientation(Orientation::Horizontal)
-                .spacing(4.0)
-                .child(chrome_btn("Stage Move (+10,+10)", move || {
-                    s_stage.controller.borrow_mut().create_move_edit_preview(10.0, 10.0);
+            wrap_panel()
+                .item_spacing(4.0)
+                .child(accent_btn("Stage Move (+10,+10)", move || {
+                    if let Ok(mut ctrl) = s_stage.controller.try_borrow_mut() {
+                        ctrl.create_move_edit_preview(10.0, 10.0);
+                    }
                     s_stage.refresh();
                 })),
         );
 
-    if let Some((label, add, chg, rem, summary)) = preview_info {
-        // Side-by-side Before / After visual comparison (`CadSchematicCanvas`, matching `.analysis-comparison`)
+    let body = border().grid_row(1).child(dynamic(move || -> Element {
+        let _ = s_body.rev.get();
+        let preview_info = {
+            let ctrl = s_body.controller.borrow();
+            ctrl.active_edit_preview.as_ref().map(|p| {
+                (
+                    p.label.clone(),
+                    p.added_ids.len(),
+                    p.changed_ids.len(),
+                    p.removed_ids.len(),
+                    flatten_json_to_table_rows(&p.summary_json, 160),
+                    p.changed_ids.clone(),
+                )
+            })
+        };
+
+        let Some((label, add, chg, rem, rows, preview_changed)) = preview_info else {
+            return text_block()
+                .text("No active edit preview. Select entities and click 'Stage Move (+10,+10)' (or right-click viewport) to inspect a visual diff overlay before committing.")
+                .font_size(11.0)
+                .foreground(Some(brush_text_muted()))
+                .into();
+        };
+
         let (before_model, after_model) = {
-            let ctrl = state.controller.borrow();
-            let preview_changed = ctrl
-                .active_edit_preview
-                .as_ref()
-                .map(|p| p.changed_ids.clone())
-                .unwrap_or_default();
+            let ctrl = s_body.controller.borrow();
             let mut before_segs = Vec::new();
             let mut after_segs = Vec::new();
             if let Some(scene) = ctrl.active_doc().cached_scene.as_ref() {
@@ -230,151 +273,187 @@ pub fn build_edit_previews_tab(state: Rc<StudioAppState>) -> Element {
             )
         };
 
-        let comparison_grid = grid()
-            .column_definitions("*,6,*")
+        let s_apply = Rc::clone(&s_body);
+        let s_disc = Rc::clone(&s_body);
+        let summary_card = border()
+            .grid_row(0)
+            .background(Some(brush_bg_card()))
+            .padding(Thickness::uniform(6.0))
+            .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
             .child(
-                border()
-                    .grid_column(0)
-                    .child(CadSchematicCanvas::with_model(before_model, 110.0)),
-            )
-            .child(
-                border()
-                    .grid_column(2)
-                    .child(CadSchematicCanvas::with_model(after_model, 110.0)),
-            );
-
-        col = col
-            .child(
-                border()
-                    .background(Some(brush_bg_card()))
-                    .padding(Thickness::uniform(8.0))
-                    .child(
-                        stack_panel()
-                            .spacing(5.0)
-                            .child(
-                                text_block()
-                                    .text(label)
-                                    .font_size(11.5)
-                                    .foreground(Some(brush_text_accent())),
-                            )
-                            .child(
-                                text_block()
-                                    .text(format!("+{add} added · ~{chg} changed (amber) · -{rem} removed"))
-                                    .font_size(10.5)
-                                    .foreground(Some(brush_text_muted())),
-                            )
-                            .child(comparison_grid)
-                            .child(
-                                stack_panel()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(4.0)
-                                    .child(accent_btn("Apply as One Edit", move || {
-                                        s_apply.controller.borrow_mut().apply_active_edit_preview();
-                                        s_apply.refresh();
-                                    }))
-                                    .child(chrome_btn("Discard", move || {
-                                        s_disc.controller.borrow_mut().discard_active_edit_preview();
-                                        s_disc.refresh();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                border()
-                    .background(Some(brush_bg_card()))
-                    .padding(Thickness::uniform(6.0))
+                stack_panel()
+                    .spacing(4.0)
                     .child(
                         text_block()
-                            .text(summary)
-                            .font_size(10.0)
-                            .foreground(Some(brush_text_primary())),
+                            .text(label)
+                            .font_size(11.0)
+                            .foreground(Some(brush_text_accent())),
+                    )
+                    .child(
+                        text_block()
+                            .text(format!(
+                                "+{add} added · ~{chg} changed (amber) · -{rem} removed"
+                            ))
+                            .font_size(10.5)
+                            .foreground(Some(brush_text_muted())),
+                    )
+                    .child(
+                        grid()
+                            .column_definitions("*,6,*")
+                            .child(
+                                border()
+                                    .grid_column(0)
+                                    .child(CadSchematicCanvas::with_model(before_model, 96.0)),
+                            )
+                            .child(
+                                border()
+                                    .grid_column(2)
+                                    .child(CadSchematicCanvas::with_model(after_model, 96.0)),
+                            ),
+                    )
+                    .child(
+                        stack_panel()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(4.0)
+                            .child(accent_btn("Apply as One Edit", move || {
+                                if let Ok(mut ctrl) = s_apply.controller.try_borrow_mut() {
+                                    ctrl.apply_active_edit_preview();
+                                }
+                                s_apply.refresh();
+                            }))
+                            .child(chrome_btn("Discard", move || {
+                                if let Ok(mut ctrl) = s_disc.controller.try_borrow_mut() {
+                                    ctrl.discard_active_edit_preview();
+                                }
+                                s_disc.refresh();
+                            })),
                     ),
             );
-    } else {
-        col = col.child(
-            text_block()
-                .text("No active edit preview. Select entities and click 'Stage Move (+10,+10)' (or right-click viewport) to inspect a visual diff overlay before committing.")
-                .font_size(11.0)
-                .foreground(Some(brush_text_muted())),
-        );
-    }
-    col.into()
+
+        grid()
+            .row_definitions("Auto,*")
+            .child(summary_card)
+            .child(border().grid_row(1).child(build_table3_treedatagrid(
+                ("Section", "Field", "Value"),
+                (
+                    GridLength::from_pixels(72.0),
+                    GridLength::from_pixels(88.0),
+                    GridLength::new(1.6, GridUnitType::Star),
+                ),
+                rows,
+                None,
+            )))
+            .into()
+    }));
+
+    grid()
+        .row_definitions("Auto,*")
+        .child(top)
+        .child(body)
+        .into()
 }
 
 pub fn build_workflows_tab(state: Rc<StudioAppState>) -> Element {
-    let status_txt = {
-        let ctrl = state.controller.borrow();
-        if ctrl.last_workflow_status.is_null() {
-            "Workflow recorder idle. Click Start to record deterministic CAD steps.".to_string()
-        } else {
-            serde_json::to_string_pretty(&ctrl.last_workflow_status).unwrap_or_default()
-        }
-    };
-
     let s_start = Rc::clone(&state);
     let s_stop = Rc::clone(&state);
     let s_exp = Rc::clone(&state);
     let s_rt = Rc::clone(&state);
+    let s_grid = Rc::clone(&state);
 
-    stack_panel()
-        .spacing(6.0)
+    let top = stack_panel()
+        .grid_row(0)
+        .spacing(4.0)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
         .child(muted_header("Workflow Recorder & Regression Replay"))
-        .child(text_box().text(state.workflow_name_input.two_way()))
+        .child(
+            text_box()
+                .placeholder_text("Workflow name…")
+                .height(24.0)
+                .font_size(11.0)
+                .text(state.workflow_name_input.two_way()),
+        )
         .child(
             wrap_panel()
+                .item_spacing(4.0)
                 .child(accent_btn("Start", move || {
-                    let name = s_start.workflow_name_input.get();
-                    s_start.controller.borrow_mut().workflow_start_recording(&name);
+                    let name = s_start.workflow_name_input.get_untracked();
+                    if let Ok(mut ctrl) = s_start.controller.try_borrow_mut() {
+                        ctrl.workflow_start_recording(&name);
+                    }
                     s_start.refresh();
                 }))
                 .child(chrome_btn("Stop", move || {
-                    s_stop.controller.borrow_mut().workflow_stop_recording();
+                    if let Ok(mut ctrl) = s_stop.controller.try_borrow_mut() {
+                        ctrl.workflow_stop_recording();
+                    }
                     s_stop.refresh();
                 }))
                 .child(chrome_btn("Export JSON", move || {
-                    let _ = s_exp.controller.borrow_mut().workflow_export_json();
+                    if let Ok(mut ctrl) = s_exp.controller.try_borrow_mut() {
+                        let _ = ctrl.workflow_export_json();
+                    }
                     s_exp.refresh();
                 }))
                 .child(chrome_btn("Round-Trip", move || {
-                    s_rt.controller.borrow_mut().workflow_roundtrip_check();
+                    if let Ok(mut ctrl) = s_rt.controller.try_borrow_mut() {
+                        ctrl.workflow_roundtrip_check();
+                    }
                     s_rt.refresh();
                 })),
+        );
+
+    let grid_host = border().grid_row(1).child(dynamic(move || -> Element {
+        let _ = s_grid.rev.get();
+        let rows = {
+            let ctrl = s_grid.controller.borrow();
+            if ctrl.last_workflow_status.is_null() {
+                vec![Rc::new(TableRow3 {
+                    key: "idle".into(),
+                    col1: "Status".into(),
+                    col2: "Idle".into(),
+                    col3: "Click Start to record deterministic CAD workflow steps.".into(),
+                })]
+            } else {
+                flatten_json_to_table_rows(&ctrl.last_workflow_status, 160)
+            }
+        };
+        build_table3_treedatagrid(
+            ("Section", "Step / Key", "Status / Value"),
+            (
+                GridLength::from_pixels(72.0),
+                GridLength::from_pixels(92.0),
+                GridLength::new(1.6, GridUnitType::Star),
+            ),
+            rows,
+            None,
         )
-        .child(
-            border()
-                .background(Some(brush_bg_card()))
-                .padding(Thickness::uniform(6.0))
-                .child(
-                    text_block()
-                        .text(status_txt)
-                        .font_size(10.0)
-                        .foreground(Some(brush_text_primary())),
-                ),
-        )
+    }));
+
+    grid()
+        .row_definitions("Auto,*")
+        .child(top)
+        .child(grid_host)
         .into()
 }
 
 pub fn build_diagnostics_tab(state: Rc<StudioAppState>) -> Element {
-    let lines = {
-        let mut ctrl = state.controller.borrow_mut();
-        if ctrl.last_diagnostics_report.is_empty() {
-            ctrl.refresh_diagnostics_report()
-        } else {
-            ctrl.last_diagnostics_report.clone()
-        }
-    };
-
     let s_ref = Rc::clone(&state);
     let s_shx = Rc::clone(&state);
-    let mut col = stack_panel()
-        .spacing(6.0)
+    let s_grid = Rc::clone(&state);
+
+    let top = stack_panel()
+        .grid_row(0)
+        .spacing(4.0)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
         .child(muted_header("Render Diagnostics & Telemetry"))
         .child(
             stack_panel()
                 .orientation(Orientation::Horizontal)
                 .spacing(4.0)
-                .child(chrome_btn("Refresh Telemetry", move || {
-                    s_ref.controller.borrow_mut().refresh_diagnostics_report();
+                .child(accent_btn("Refresh Telemetry", move || {
+                    if let Ok(mut ctrl) = s_ref.controller.try_borrow_mut() {
+                        ctrl.refresh_diagnostics_report();
+                    }
                     s_ref.refresh();
                 }))
                 .child(chrome_btn("Load SHX Font…", move || {
@@ -382,279 +461,425 @@ pub fn build_diagnostics_tab(state: Rc<StudioAppState>) -> Element {
                 })),
         );
 
-    for line in lines {
-        col = col.child(
-            border()
-                .background(Some(brush_bg_card()))
-                .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
-                .child(
-                    text_block()
-                        .text(line)
-                        .font_size(10.5)
-                        .foreground(Some(brush_text_primary())),
-                ),
-        );
-    }
-    col.into()
+    // Strictly immutable borrow() inside dynamic (no borrow_mut() re-entrancy hazard!)
+    let grid_host = border().grid_row(1).child(dynamic(move || -> Element {
+        let _ = s_grid.rev.get();
+        let rows: Vec<Rc<TableRow3>> = {
+            let ctrl = s_grid.controller.borrow();
+            let mut out = Vec::new();
+            for (k, v) in ctrl.drawing_summary_rows() {
+                out.push(Rc::new(TableRow3 {
+                    key: k.clone(),
+                    col1: "Drawing".into(),
+                    col2: k,
+                    col3: v,
+                }));
+            }
+            for (i, line) in ctrl.last_diagnostics_report.iter().enumerate() {
+                let (k, v) = line
+                    .split_once(':')
+                    .map(|(a, b)| (a.trim().to_string(), b.trim().to_string()))
+                    .unwrap_or_else(|| (format!("Metric {}", i + 1), line.clone()));
+                out.push(Rc::new(TableRow3 {
+                    key: format!("diag-{i}"),
+                    col1: "Render".into(),
+                    col2: k,
+                    col3: v,
+                }));
+            }
+            out
+        };
+        build_table3_treedatagrid(
+            ("Category", "Metric", "Value"),
+            (
+                GridLength::from_pixels(64.0),
+                GridLength::from_pixels(100.0),
+                GridLength::new(1.5, GridUnitType::Star),
+            ),
+            rows,
+            None,
+        )
+    }));
+
+    grid()
+        .row_definitions("Auto,*")
+        .child(top)
+        .child(grid_host)
+        .into()
 }
 
 pub fn build_modules_tab_enhanced(state: Rc<StudioAppState>) -> Element {
-    let (modules, active_mod, subtab, output) = {
-        let ctrl = state.controller.borrow();
-        let out = if ctrl.last_module_output.is_null() {
-            "Select a discipline and sub-view below to inspect Schedules, Validation, or Connectivity.".to_string()
-        } else {
-            serde_json::to_string_pretty(&ctrl.last_module_output).unwrap_or_default()
+    let s_hdr = Rc::clone(&state);
+    let s_grid = Rc::clone(&state);
+
+    let top = border().grid_row(0).child(dynamic(move || -> Element {
+        let _ = s_hdr.rev.get();
+        let (modules, active_mod, subtab) = {
+            let ctrl = s_hdr.controller.borrow();
+            (
+                ctrl.module_rows(),
+                ctrl.active_module_id.clone(),
+                ctrl.active_module_subtab.clone(),
+            )
         };
-        (
-            ctrl.module_rows(),
-            ctrl.active_module_id.clone(),
-            ctrl.active_module_subtab.clone(),
-            out,
-        )
-    };
 
-    let mut col = stack_panel()
-        .spacing(6.0)
-        .child(muted_header("Discipline Modules (P&ID · Electrical · Piping)"));
-
-    // Discipline selector pills
-    let mut disc_row = wrap_panel();
-    for m in &modules {
-        let s = Rc::clone(&state);
-        let id = m.id.clone();
-        let is_on = active_mod == m.id;
-        disc_row = disc_row.child(
-            button()
-                .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
-                .background(Some(if is_on {
-                    brush_accent()
-                } else {
-                    brush_bg_card()
-                }))
-                .foreground(Some(brush_text_primary()))
-                .on_click(move |_| {
-                    let mut ctrl = s.controller.borrow_mut();
-                    ctrl.active_module_id = id.clone();
-                    ctrl.run_module_analysis(&id);
-                    drop(ctrl);
-                    s.refresh();
-                })
-                .child(text_block().text(m.name.clone()).font_size(10.5)),
-        );
-    }
-    col = col.child(disc_row);
-
-    // 4 Structured Sub-tabs: Schedules, Validation, Connectivity, Symbols
-    let mut sub_row = wrap_panel();
-    for (key, label) in [
-        ("schedules", "Schedules"),
-        ("validation", "Validation"),
-        ("connectivity", "Connectivity"),
-        ("symbols", "Symbols"),
-    ] {
-        let s = Rc::clone(&state);
-        let is_on = subtab == key;
-        sub_row = sub_row.child(
-            button()
-                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                .background(Some(if is_on {
-                    brush_accent()
-                } else {
-                    brush_bg_card()
-                }))
-                .foreground(Some(brush_text_primary()))
-                .on_click(move |_| {
-                    let mut ctrl = s.controller.borrow_mut();
-                    ctrl.active_module_subtab = key.to_string();
-                    let mid = ctrl.active_module_id.clone();
-                    if key == "symbols" {
-                        ctrl.open_palette(netdxf_shadow_studio_ui::PaletteId::Symbols);
-                    } else {
-                        ctrl.run_module_analysis(&mid);
+        let mut disc_row = wrap_panel().item_spacing(4.0);
+        for m in &modules {
+            let s = Rc::clone(&s_hdr);
+            let s_tog = Rc::clone(&s_hdr);
+            let id = m.id.clone();
+            let id_t = m.id.clone();
+            let is_on = active_mod == m.id;
+            let lbl = format!("{} {}", if m.enabled { "●" } else { "○" }, m.name);
+            if is_on {
+                disc_row = disc_row.child(accent_btn(&lbl, move || {
+                    if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
+                        ctrl.active_module_id = id.clone();
+                        ctrl.run_module_analysis(&id);
                     }
-                    drop(ctrl);
+                    s.refresh();
+                }));
+            } else {
+                disc_row = disc_row.child(chrome_btn(&lbl, move || {
+                    if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
+                        ctrl.active_module_id = id.clone();
+                        ctrl.run_module_analysis(&id);
+                    }
+                    s.refresh();
+                }));
+            }
+            disc_row = disc_row.child(chrome_btn(if m.enabled { "Off" } else { "On" }, move || {
+                if let Ok(mut ctrl) = s_tog.controller.try_borrow_mut() {
+                    ctrl.toggle_module(&id_t);
+                }
+                s_tog.refresh();
+            }));
+        }
+
+        let mut sub_row = wrap_panel().item_spacing(4.0);
+        for (key, label) in [
+            ("schedules", "Schedules"),
+            ("validation", "Validation"),
+            ("connectivity", "Connectivity"),
+            ("symbols", "Symbols"),
+        ] {
+            let s = Rc::clone(&s_hdr);
+            let is_on = subtab == key;
+            let btn_el = if is_on {
+                accent_btn(label, move || {
+                    if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
+                        ctrl.active_module_subtab = key.to_string();
+                        let mid = ctrl.active_module_id.clone();
+                        if key == "symbols" {
+                            ctrl.open_palette(netdxf_shadow_studio_ui::PaletteId::Symbols);
+                        } else {
+                            ctrl.run_module_analysis(&mid);
+                        }
+                    }
+                    if key == "symbols" {
+                        s.sync_dock_active_palette();
+                    }
                     s.refresh();
                 })
-                .child(text_block().text(label).font_size(10.0)),
-        );
-    }
-    col = col.child(sub_row);
+            } else {
+                chrome_btn(label, move || {
+                    if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
+                        ctrl.active_module_subtab = key.to_string();
+                        let mid = ctrl.active_module_id.clone();
+                        if key == "symbols" {
+                            ctrl.open_palette(netdxf_shadow_studio_ui::PaletteId::Symbols);
+                        } else {
+                            ctrl.run_module_analysis(&mid);
+                        }
+                    }
+                    if key == "symbols" {
+                        s.sync_dock_active_palette();
+                    }
+                    s.refresh();
+                })
+            };
+            sub_row = sub_row.child(btn_el);
+        }
 
-    // Export CSV action
-    let s_csv = Rc::clone(&state);
-    let active_mod_c = active_mod.clone();
-    col = col.child(
+        let s_csv = Rc::clone(&s_hdr);
+        let active_mod_c = active_mod.clone();
         stack_panel()
-            .orientation(Orientation::Horizontal)
             .spacing(4.0)
+            .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+            .child(muted_header("Discipline Modules (P&ID · Electrical · Piping)"))
+            .child(disc_row)
+            .child(sub_row)
             .child(chrome_btn("Export Schedule CSV", move || {
-                let res = s_csv
-                    .controller
-                    .borrow_mut()
-                    .export_schedule_csv(&active_mod_c, std::path::Path::new("schedule.csv"));
-                if let Err(e) = res {
-                    s_csv.controller.borrow_mut().log_error(e);
+                if let Ok(mut ctrl) = s_csv.controller.try_borrow_mut()
+                    && let Err(e) =
+                        ctrl.export_schedule_csv(&active_mod_c, std::path::Path::new("schedule.csv"))
+                {
+                    ctrl.log_error(e);
                 }
                 s_csv.refresh();
-            })),
-    );
+            }))
+            .into()
+    }));
 
-    col = col.child(
-        border()
-            .background(Some(brush_bg_card()))
-            .padding(Thickness::uniform(6.0))
-            .child(
-                text_block()
-                    .text(output)
-                    .font_size(10.0)
-                    .foreground(Some(brush_text_primary())),
+    let grid_host = border().grid_row(1).child(dynamic(move || -> Element {
+        let _ = s_grid.rev.get();
+        let rows = {
+            let ctrl = s_grid.controller.borrow();
+            if ctrl.last_module_output.is_null() {
+                vec![Rc::new(TableRow3 {
+                    key: "idle".into(),
+                    col1: "Module".into(),
+                    col2: "Ready".into(),
+                    col3: "Select a discipline and sub-view above to run analysis.".into(),
+                })]
+            } else {
+                flatten_json_to_table_rows(&ctrl.last_module_output, 250)
+            }
+        };
+        build_table3_treedatagrid(
+            ("Section", "Item / Tag", "Details"),
+            (
+                GridLength::from_pixels(72.0),
+                GridLength::from_pixels(92.0),
+                GridLength::new(1.8, GridUnitType::Star),
             ),
-    );
-    col.into()
+            rows,
+            None,
+        )
+    }));
+
+    grid()
+        .row_definitions("Auto,*")
+        .child(top)
+        .child(grid_host)
+        .into()
 }
 
 pub fn build_workspaces_tab_enhanced(state: Rc<StudioAppState>) -> Element {
-    let (branches, profiles, active_ws, ro_rev) = {
-        let ctrl = state.controller.borrow();
-        (
-            ctrl.snapshot_branch_names(),
-            ctrl.workspace_profiles.clone(),
-            ctrl.active_workspace_name.clone(),
-            ctrl.readonly_snapshot_rev,
-        )
-    };
-
+    let merge_preview_banner = signal(String::new());
     let s_fork = Rc::clone(&state);
     let s_ret = Rc::clone(&state);
     let s_save_ws = Rc::clone(&state);
     let s_tr = Rc::clone(&state);
-    let s_exit_ro = Rc::clone(&state);
+    let s_body = Rc::clone(&state);
 
-    let mut col = stack_panel()
-        .spacing(6.0)
-        .child(muted_header("Immutable Branches & Snapshots"));
-
-    if let Some(rev) = ro_rev {
-        col = col.child(accent_btn(&format!("Exit Read-Only r{rev}"), move || {
-            s_exit_ro.controller.borrow_mut().exit_readonly_snapshot();
-            s_exit_ro.refresh();
-        }));
-    }
-
-    col = col
-        .child(text_box().text(state.new_snapshot_name.two_way()))
+    let top = stack_panel()
+        .grid_row(0)
+        .spacing(4.0)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+        .child(muted_header("Immutable Branches & UI Workspaces"))
         .child(
-            stack_panel()
-                .orientation(Orientation::Horizontal)
-                .spacing(4.0)
-                .child(accent_btn("Fork Branch", move || {
-                    let name = s_fork.new_snapshot_name.get();
-                    s_fork.controller.borrow_mut().fork_workspace_branch(&name);
-                    s_fork.refresh();
-                }))
-                .child(chrome_btn("Retain Snapshot", move || {
-                    let name = s_ret.new_snapshot_name.get();
-                    s_ret.controller.borrow_mut().retain_snapshot_branch(&name);
-                    s_ret.refresh();
-                })),
-        );
-
-    for (name, rev, _count) in branches {
-        let s_sw = Rc::clone(&state);
-        let s_ro = Rc::clone(&state);
-        let s_mg = Rc::clone(&state);
-        let s_del = Rc::clone(&state);
-        let n1 = name.clone();
-        let n2 = name.clone();
-        let n3 = name.clone();
-        let n4 = name.clone();
-        col = col.child(
-            border()
-                .background(Some(brush_bg_card()))
-                .padding(Thickness::uniform(5.0))
+            grid()
+                .column_definitions("*,Auto,Auto")
                 .child(
-                    stack_panel()
-                        .spacing(3.0)
+                    border()
+                        .grid_column(0)
+                        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
                         .child(
-                            text_block()
-                                .text(format!("{name} (r{rev})"))
+                            text_box()
+                                .placeholder_text("Branch / snapshot name…")
+                                .height(24.0)
                                 .font_size(11.0)
-                                .foreground(Some(brush_text_primary())),
-                        )
-                        .child(
-                            wrap_panel()
-                                .child(chrome_btn("Switch", move || {
-                                    s_sw.controller.borrow_mut().switch_workspace_branch(&n1);
-                                    s_sw.refresh();
-                                }))
-                                .child(chrome_btn("View R/O", move || {
-                                    s_ro.controller.borrow_mut().view_retained_snapshot(&n2);
-                                    s_ro.refresh();
-                                }))
-                                .child(chrome_btn("Merge", move || {
-                                    let _ = s_mg.controller.borrow().preview_branch_merge(&n3);
-                                    s_mg.controller.borrow_mut().apply_branch_merge(&n3);
-                                    s_mg.refresh();
-                                }))
-                                .child(chrome_btn("Del", move || {
-                                    s_del.controller.borrow_mut().delete_snapshot_branch(&n4);
-                                    s_del.refresh();
-                                })),
+                                .text(state.new_snapshot_name.two_way()),
                         ),
-                ),
-        );
-    }
-
-    col = col
-        .child(muted_header("UI Workspace Layouts"))
+                )
+                .child(border().grid_column(1).margin(Thickness::new(0.0, 0.0, 4.0, 0.0)).child(
+                    accent_btn("Fork", move || {
+                        let name = s_fork.new_snapshot_name.get_untracked();
+                        if let Ok(mut ctrl) = s_fork.controller.try_borrow_mut() {
+                            ctrl.fork_workspace_branch(&name);
+                        }
+                        s_fork.refresh();
+                    }),
+                ))
+                .child(border().grid_column(2).child(chrome_btn("Retain", move || {
+                    let name = s_ret.new_snapshot_name.get_untracked();
+                    if let Ok(mut ctrl) = s_ret.controller.try_borrow_mut() {
+                        ctrl.retain_snapshot_branch(&name);
+                    }
+                    s_ret.refresh();
+                }))),
+        )
         .child(
-            stack_panel()
-                .orientation(Orientation::Horizontal)
-                .spacing(4.0)
-                .child(text_box().width(160.0).text(state.new_workspace_name.two_way()))
-                .child(chrome_btn("Save", move || {
-                    let name = s_save_ws.new_workspace_name.get();
-                    s_save_ws.controller.borrow_mut().save_workspace_profile(name);
-                    s_save_ws.persist_preferences();
-                    s_save_ws.refresh();
-                }))
-                .child(chrome_btn("JSON…", move || {
+            grid()
+                .column_definitions("*,Auto,Auto")
+                .child(
+                    border()
+                        .grid_column(0)
+                        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                        .child(
+                            text_box()
+                                .placeholder_text("Workspace profile name…")
+                                .height(24.0)
+                                .font_size(11.0)
+                                .text(state.new_workspace_name.two_way()),
+                        ),
+                )
+                .child(border().grid_column(1).margin(Thickness::new(0.0, 0.0, 4.0, 0.0)).child(
+                    chrome_btn("Save WS", move || {
+                        let name = s_save_ws.new_workspace_name.get_untracked();
+                        if let Ok(mut ctrl) = s_save_ws.controller.try_borrow_mut() {
+                            ctrl.save_workspace_profile(name);
+                        }
+                        s_save_ws.persist_preferences();
+                        s_save_ws.refresh();
+                    }),
+                ))
+                .child(border().grid_column(2).child(chrome_btn("JSON…", move || {
                     let json = s_tr.controller.borrow().export_ui_workspaces_json();
                     s_tr.transfer_json_input.set(json);
                     s_tr.modal.set(StudioModal::WorkspaceTransfer);
-                })),
+                }))),
         );
 
-    for p in profiles {
-        let s_ap = Rc::clone(&state);
-        let pname = p.name.clone();
-        let is_cur = pname == active_ws;
-        col = col.child(
-            button()
-                .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
-                .background(Some(if is_cur {
-                    brush_accent()
-                } else {
-                    brush_bg_card()
-                }))
-                .foreground(Some(brush_text_primary()))
-                .on_click(move |_| {
-                    s_ap.controller.borrow_mut().apply_workspace_profile(&pname);
+    let body = scroll_viewer().grid_row(1).child(dynamic(move || -> Element {
+        let _ = s_body.rev.get();
+        let banner = merge_preview_banner.get();
+        let (branches, profiles, active_ws, ro_rev) = {
+            let ctrl = s_body.controller.borrow();
+            (
+                ctrl.snapshot_branch_names(),
+                ctrl.workspace_profiles.clone(),
+                ctrl.active_workspace_name.clone(),
+                ctrl.readonly_snapshot_rev,
+            )
+        };
+
+        let mut col = stack_panel().spacing(5.0);
+        if let Some(rev) = ro_rev {
+            let s_ex = Rc::clone(&s_body);
+            col = col.child(accent_btn(&format!("Exit Read-Only r{rev}"), move || {
+                if let Ok(mut ctrl) = s_ex.controller.try_borrow_mut() {
+                    ctrl.exit_readonly_snapshot();
+                }
+                s_ex.refresh();
+            }));
+        }
+
+        if !banner.is_empty() {
+            col = col.child(
+                border()
+                    .background(Some(brush_bg_card()))
+                    .padding(Thickness::uniform(6.0))
+                    .child(
+                        text_block()
+                            .text(banner)
+                            .font_size(10.5)
+                            .foreground(Some(brush_text_accent())),
+                    ),
+            );
+        }
+
+        for (name, rev, count) in branches {
+            let s_sw = Rc::clone(&s_body);
+            let s_ro = Rc::clone(&s_body);
+            let s_prv = Rc::clone(&s_body);
+            let s_mg = Rc::clone(&s_body);
+            let s_del = Rc::clone(&s_body);
+            let mb = merge_preview_banner;
+            let n1 = name.clone();
+            let n2 = name.clone();
+            let n3 = name.clone();
+            let n4 = name.clone();
+            let n5 = name.clone();
+            col = col.child(
+                border()
+                    .background(Some(brush_bg_card()))
+                    .padding(Thickness::uniform(5.0))
+                    .child(
+                        stack_panel()
+                            .spacing(3.0)
+                            .child(
+                                text_block()
+                                    .text(format!("{name} · r{rev} · {count} entities"))
+                                    .font_size(11.0)
+                                    .foreground(Some(brush_text_primary())),
+                            )
+                            .child(
+                                wrap_panel()
+                                    .item_spacing(4.0)
+                                    .child(chrome_btn("Switch", move || {
+                                        if let Ok(mut ctrl) = s_sw.controller.try_borrow_mut() {
+                                            ctrl.switch_workspace_branch(&n1);
+                                        }
+                                        s_sw.refresh();
+                                    }))
+                                    .child(chrome_btn("View R/O", move || {
+                                        if let Ok(mut ctrl) = s_ro.controller.try_borrow_mut() {
+                                            ctrl.view_retained_snapshot(&n2);
+                                        }
+                                        s_ro.refresh();
+                                    }))
+                                    .child(chrome_btn("Preview Merge", move || {
+                                        let summary = s_prv.controller.borrow().preview_branch_merge(&n3);
+                                        mb.set(format!("Merge Preview '{n3}': {summary}"));
+                                    }))
+                                    .child(accent_btn("Apply Merge", move || {
+                                        if let Ok(mut ctrl) = s_mg.controller.try_borrow_mut() {
+                                            ctrl.apply_branch_merge(&n4);
+                                        }
+                                        s_mg.refresh();
+                                    }))
+                                    .child(chrome_btn("Del", move || {
+                                        if let Ok(mut ctrl) = s_del.controller.try_borrow_mut() {
+                                            ctrl.delete_snapshot_branch(&n5);
+                                        }
+                                        s_del.refresh();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+
+        col = col.child(muted_header("UI Workspace Profiles"));
+        for p in profiles {
+            let s_ap = Rc::clone(&s_body);
+            let s_rm = Rc::clone(&s_body);
+            let pname = p.name.clone();
+            let pname_rm = p.name.clone();
+            let is_cur = pname == active_ws;
+            let mut row = stack_panel().orientation(Orientation::Horizontal).spacing(4.0);
+            let lbl = if p.preset {
+                format!("★ {}", p.name)
+            } else {
+                p.name.clone()
+            };
+            if is_cur {
+                row = row.child(accent_btn(&lbl, move || {
+                    if let Ok(mut ctrl) = s_ap.controller.try_borrow_mut() {
+                        ctrl.apply_workspace_profile(&pname);
+                    }
+                    s_ap.sync_dock_layout();
                     s_ap.refresh();
-                })
-                .child(
-                    text_block()
-                        .text(if p.preset {
-                            format!("★ {}", p.name)
-                        } else {
-                            p.name
-                        })
-                        .font_size(11.0),
-                ),
-        );
-    }
-    col.into()
+                }));
+            } else {
+                row = row.child(chrome_btn(&lbl, move || {
+                    if let Ok(mut ctrl) = s_ap.controller.try_borrow_mut() {
+                        ctrl.apply_workspace_profile(&pname);
+                    }
+                    s_ap.sync_dock_layout();
+                    s_ap.refresh();
+                }));
+            }
+            if !p.preset {
+                row = row.child(chrome_btn("×", move || {
+                    if let Ok(mut ctrl) = s_rm.controller.try_borrow_mut() {
+                        ctrl.delete_workspace_profile(&pname_rm);
+                    }
+                    s_rm.persist_preferences();
+                    s_rm.refresh();
+                }));
+            }
+            col = col.child(row);
+        }
+        col.into()
+    }));
+
+    grid()
+        .row_definitions("Auto,*")
+        .child(top)
+        .child(body)
+        .into()
 }
 
 pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
@@ -767,18 +992,40 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         ),
                 );
             }
-            col = col.child(muted_header("Clickable MCP Tool Catalog"));
-            let mut cat_wrap = wrap_panel();
-            for (name, _desc) in mcp_tools {
-                let s_pick = Rc::clone(&state);
-                let n = name.clone();
-                cat_wrap = cat_wrap.child(chrome_btn(&name, move || {
+            col = col.child(muted_header("MCP Tool Catalog (click row to execute)"));
+            let tool_rows: Vec<Rc<TableRow3>> = mcp_tools
+                .into_iter()
+                .map(|(name, desc)| {
+                    let cat = name
+                        .split('.')
+                        .nth(1)
+                        .unwrap_or("core")
+                        .to_string();
+                    Rc::new(TableRow3 {
+                        key: name.clone(),
+                        col1: name,
+                        col2: cat,
+                        col3: desc,
+                    })
+                })
+                .collect();
+            let s_pick = Rc::clone(&state);
+            col = col.child(border().height(220.0).child(build_table3_treedatagrid(
+                ("Tool", "Area", "Description"),
+                (
+                    GridLength::new(1.4, GridUnitType::Star),
+                    GridLength::from_pixels(60.0),
+                    GridLength::new(1.5, GridUnitType::Star),
+                ),
+                tool_rows,
+                Some(Rc::new(move |n| {
                     s_pick.mcp_tool_name.set(n.clone());
-                    let _ = s_pick.controller.borrow_mut().run_mcp_tool(&n, "{}");
+                    if let Ok(mut ctrl) = s_pick.controller.try_borrow_mut() {
+                        let _ = ctrl.run_mcp_tool(&n, "{}");
+                    }
                     s_pick.refresh();
-                }));
-            }
-            col = col.child(cat_wrap);
+                })),
+            )));
         }
         "local" => {
             let s_conn = Rc::clone(&state);

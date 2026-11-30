@@ -7,6 +7,7 @@ use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::{BoxedValue, CornerRadius, Thickness};
 use ferroui_cad_controls::icons::{agent_icon, shell_icon};
 use ferroui_cad_controls::theme;
+use ferroui_controls::{ContextMenu, Control, MenuFlyout, MenuItem, PlacementMode};
 use ferroui_view::prelude::*;
 use netdxf_shadow_studio_ui::{PaletteDockSide, PaletteId};
 use std::rc::Rc;
@@ -36,8 +37,7 @@ fn fn_menu_item(
 pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
     let s = Rc::clone(&state);
     dynamic(move || -> Element {
-        let _ = s.rev.get();
-        if !s.controller.borrow().aids.show_menu_bar {
+        if !s.show_menu_bar.get() {
             return border().height(0.0).into();
         }
 
@@ -97,13 +97,15 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
                 let mut c = s_pal.controller.borrow_mut();
                 c.palette_open = !c.palette_open;
                 drop(c);
+                s_pal.sync_dock_layout();
                 s_pal.refresh();
             }))
             .child(fn_menu_item("Toggle Agents Dock\tCtrl+Shift+A", move || {
-                s_agent.agent_dock_open.update(|v| *v = !*v);
+                s_agent.toggle_agent_dock();
             }))
             .child(fn_menu_item("Clean Screen\tCtrl+0", move || {
                 s_clean.controller.borrow_mut().toggle_clean_screen();
+                s_clean.sync_dock_layout();
                 s_clean.refresh();
             }))
             .child(cmd_menu_item("Hide Menu Bar", "MENUBAR", Rc::clone(&s)));
@@ -115,10 +117,12 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
             .header("Insert")
             .child(fn_menu_item("Blocks Palette…", move || {
                 s_blk.controller.borrow_mut().open_palette(PaletteId::Blocks);
+                s_blk.sync_dock_active_palette();
                 s_blk.refresh();
             }))
             .child(fn_menu_item("Discipline Symbols…", move || {
                 s_sym.controller.borrow_mut().open_palette(PaletteId::Symbols);
+                s_sym.sync_dock_active_palette();
                 s_sym.refresh();
             }))
             .child(separator())
@@ -138,6 +142,7 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
             .header("Format")
             .child(fn_menu_item("Layers Palette…", move || {
                 s_lay.controller.borrow_mut().open_palette(PaletteId::Layers);
+                s_lay.sync_dock_active_palette();
                 s_lay.refresh();
             }))
             .child(fn_menu_item("Layer Filters & Isolation…", move || {
@@ -234,14 +239,17 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
             .header("Window")
             .child(fn_menu_item("Dock Palettes Right", move || {
                 s_d1.controller.borrow_mut().palette_dock = PaletteDockSide::Right;
+                s_d1.sync_dock_layout();
                 s_d1.refresh();
             }))
             .child(fn_menu_item("Dock Palettes Left", move || {
                 s_d2.controller.borrow_mut().palette_dock = PaletteDockSide::Left;
+                s_d2.sync_dock_layout();
                 s_d2.refresh();
             }))
             .child(fn_menu_item("Dual Dock (Left + Right)", move || {
                 s_d3.controller.borrow_mut().palette_dock = PaletteDockSide::Dual;
+                s_d3.sync_dock_layout();
                 s_d3.refresh();
             }))
             .child(separator())
@@ -249,18 +257,21 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
                 s_w1.controller
                     .borrow_mut()
                     .apply_workspace_profile("Drafting & Annotation");
+                s_w1.sync_dock_layout();
                 s_w1.refresh();
             }))
             .child(fn_menu_item("Workspace: Analysis & Graph", move || {
                 s_w2.controller
                     .borrow_mut()
                     .apply_workspace_profile("Analysis & Graph");
+                s_w2.sync_dock_layout();
                 s_w2.refresh();
             }))
             .child(fn_menu_item("Workspace: Review & AI", move || {
                 s_w3.controller
                     .borrow_mut()
                     .apply_workspace_profile("Review & AI");
+                s_w3.sync_dock_layout();
                 s_w3.refresh();
             }));
 
@@ -273,7 +284,7 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
             }))
             .child(fn_menu_item("Reset UI Layout", move || {
                 s_rst.controller.borrow_mut().reset_ui();
-                s_rst.refresh();
+                s_rst.reset_dock_layout();
             }));
 
         border()
@@ -334,15 +345,59 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             .spacing(2.0)
             .vertical_alignment(VerticalAlignment::Bottom);
 
-        let s_menu = Rc::clone(&s);
-        tab_strip = tab_strip.child(icon_chrome_btn(
-            "menu",
-            "Open Sample / Drawing List",
-            move || {
-                s_menu.modal.set(StudioModal::SamplePicker);
-            },
-        ));
+        // Native Drawing List MenuFlyout (open drawings + New/Open/Samples)
+        let list_fly = MenuFlyout::new();
+        list_fly.set_placement(PlacementMode::Bottom);
+        for (idx, title, dirty) in &tabs {
+            let mi = MenuItem::new();
+            let prefix = if *idx == active { "● " } else { "  " };
+            let mark = if *dirty { " *" } else { "" };
+            mi.set_header(Some(Rc::new(format!("{prefix}{title}{mark}"))));
+            let s_sw = Rc::clone(&s);
+            let target_idx = *idx;
+            mi.click(move |_, _| {
+                s_sw.controller.borrow_mut().switch_document(target_idx);
+                s_sw.refresh();
+            });
+            list_fly.items().add(Some(Control::boxed(mi)));
+        }
+        let mi_new = MenuItem::new();
+        mi_new.set_header(Some(Rc::new("+ New Blank Drawing (Ctrl+N)".to_string())));
+        let s_ln = Rc::clone(&s);
+        mi_new.click(move |_, _| {
+            s_ln.controller.borrow_mut().new_blank_document();
+            s_ln.refresh();
+        });
+        list_fly.items().add(Some(Control::boxed(mi_new)));
 
+        let mi_open = MenuItem::new();
+        mi_open.set_header(Some(Rc::new("Open DXF / DWG… (Ctrl+O)".to_string())));
+        let s_lo = Rc::clone(&s);
+        mi_open.click(move |_, _| s_lo.modal.set(StudioModal::OpenFile));
+        list_fly.items().add(Some(Control::boxed(mi_open)));
+
+        let mi_samp = MenuItem::new();
+        mi_samp.set_header(Some(Rc::new("Open Built-in Sample…".to_string())));
+        let s_ls = Rc::clone(&s);
+        mi_samp.click(move |_, _| s_ls.modal.set(StudioModal::SamplePicker));
+        list_fly.items().add(Some(Control::boxed(mi_samp)));
+
+        tab_strip = tab_strip.child(
+            button()
+                .width(27.0)
+                .height(25.0)
+                .padding(Thickness::new(4.0, 4.0, 4.0, 4.0))
+                .background(Some(theme::brush_argb(0, 0)))
+                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+                .tool_tip_tip(Some(
+                    Rc::new("Open Drawings & Samples".to_string()) as BoxedValue,
+                ))
+                .flyout(Some(list_fly.upcast()))
+                .child(shell_icon("menu", 14.0, theme::COLOR_TEXT_PRIMARY)),
+        );
+
+        let total_tabs = tabs.len();
         for (idx, title, dirty) in tabs {
             let is_active = idx == active;
             let s_sel = Rc::clone(&s);
@@ -358,6 +413,52 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             } else {
                 brush_border()
             };
+
+            // AutoCAD-style right-click ContextMenu on every drawing tab
+            let tab_ctx = ContextMenu::new();
+            let cm_save = MenuItem::new();
+            cm_save.set_header(Some(Rc::new("Save Drawing…".to_string())));
+            let s_cs = Rc::clone(&s);
+            cm_save.click(move |_, _| {
+                s_cs.controller.borrow_mut().switch_document(idx);
+                s_cs.modal.set(StudioModal::SaveFile);
+                s_cs.refresh();
+            });
+            tab_ctx.items().add(Some(Control::boxed(cm_save)));
+
+            let cm_saveall = MenuItem::new();
+            cm_saveall.set_header(Some(Rc::new("Save All Open Drawings".to_string())));
+            let s_csa = Rc::clone(&s);
+            cm_saveall.click(move |_, _| s_csa.execute_command("SAVEALL"));
+            tab_ctx.items().add(Some(Control::boxed(cm_saveall)));
+
+            let cm_close = MenuItem::new();
+            cm_close.set_header(Some(Rc::new("Close".to_string())));
+            let s_cc = Rc::clone(&s);
+            cm_close.click(move |_, _| {
+                s_cc.controller.borrow_mut().close_document(idx);
+                s_cc.refresh();
+            });
+            tab_ctx.items().add(Some(Control::boxed(cm_close)));
+
+            if total_tabs > 1 {
+                let cm_others = MenuItem::new();
+                cm_others.set_header(Some(Rc::new("Close Other Drawings".to_string())));
+                let s_co = Rc::clone(&s);
+                cm_others.click(move |_, _| {
+                    let mut ctrl = s_co.controller.borrow_mut();
+                    let count = ctrl.documents.len();
+                    for i in (0..count).rev() {
+                        if i != idx {
+                            ctrl.close_document(i);
+                        }
+                    }
+                    drop(ctrl);
+                    s_co.refresh();
+                });
+                tab_ctx.items().add(Some(Control::boxed(cm_others)));
+            }
+
             tab_strip = tab_strip.child(
                 border()
                     .background(Some(tab_bg))
@@ -385,6 +486,9 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                                     } else {
                                         brush_text_muted()
                                     }))
+                                    .with(move |b| {
+                                        b.set_context_menu(Some(tab_ctx.clone()));
+                                    })
                                     .on_click(move |_| {
                                         s_sel.controller.borrow_mut().switch_document(idx);
                                         s_sel.refresh();
@@ -481,11 +585,62 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
         let s_pal = Rc::clone(&s);
         let s_dock = Rc::clone(&s);
         let s_clean = Rc::clone(&s);
+
+        // Quick-jump MenuFlyout for all 13 CAD Tool Palettes
+        let pal_fly = MenuFlyout::new();
+        pal_fly.set_placement(PlacementMode::Bottom);
+        let active_pal = s.controller.borrow().active_palette;
+        for pid in [
+            PaletteId::Properties,
+            PaletteId::Layers,
+            PaletteId::Blocks,
+            PaletteId::Symbols,
+            PaletteId::Explorer,
+            PaletteId::Graph,
+            PaletteId::References,
+            PaletteId::Health,
+            PaletteId::Modules,
+            PaletteId::Workspaces,
+            PaletteId::EditPreviews,
+            PaletteId::Workflows,
+            PaletteId::Diagnostics,
+        ] {
+            let mi = MenuItem::new();
+            let mark = if pid == active_pal { "● " } else { "  " };
+            mi.set_header(Some(Rc::new(format!("{mark}{}", pid.title()))));
+            let s_p = Rc::clone(&s);
+            mi.click(move |_, _| {
+                s_p.controller.borrow_mut().open_palette(pid);
+                s_p.sync_dock_active_palette();
+                s_p.refresh();
+            });
+            pal_fly.items().add(Some(Control::boxed(mi)));
+        }
+
+        let pal_jump_btn = button()
+            .height(24.0)
+            .padding(Thickness::new(6.0, 2.0, 7.0, 2.0))
+            .background(Some(theme::brush_rgb(theme::COLOR_STATUS_BTN_OFF)))
+            .border_brush(Some(brush_border_subtle()))
+            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+            .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+            .tool_tip_tip(Some(
+                Rc::new("Jump to CAD Tool Palette".to_string()) as BoxedValue,
+            ))
+            .flyout(Some(pal_fly.upcast()))
+            .child(
+                text_block()
+                    .text("Palettes ▾")
+                    .font_size(11.0)
+                    .foreground(Some(brush_text_primary())),
+            );
+
         let right_tools = stack_panel()
             .orientation(Orientation::Horizontal)
             .spacing(3.0)
             .vertical_alignment(VerticalAlignment::Center)
             .horizontal_alignment(HorizontalAlignment::Right)
+            .child(pal_jump_btn)
             .child(icon_text_btn(
                 "workspace",
                 "Workspaces",

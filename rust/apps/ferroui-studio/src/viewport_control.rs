@@ -5,8 +5,8 @@ use crate::state::{
     StudioAppState, StudioModal,
 };
 use ferroui_base::input::{
-    InputElementImpl, Key, KeyEventArgs, KeyModifiers, MouseButton, PointerEventArgs,
-    PointerPressedEventArgs, PointerReleasedEventArgs, PointerWheelEventArgs,
+    InputElement, InputElementImpl, Key, KeyEventArgs, KeyModifiers, MouseButton,
+    PointerEventArgs, PointerPressedEventArgs, PointerReleasedEventArgs, PointerWheelEventArgs,
 };
 use ferroui_base::interactivity::InteractiveImpl;
 use ferroui_base::layout::{HorizontalAlignment, LayoutableImpl, Orientation, VerticalAlignment};
@@ -80,6 +80,7 @@ impl InputElementImpl for CadViewportControl {
         let Some(state) = this.state.borrow().clone() else {
             return;
         };
+        let _ = this.focus();
         let pos = e.get_position(Some(this));
         let mb = e.properties().pointer_update_kind.get_mouse_button();
         let btn = match mb {
@@ -87,16 +88,20 @@ impl InputElementImpl for CadViewportControl {
             MouseButton::Right => CadMouseButton::Right,
             _ => CadMouseButton::Left,
         };
+        if matches!(mb, MouseButton::Left | MouseButton::Middle) {
+            let element: Ref<InputElement> = this.to_ref().upcast();
+            e.pointer().capture(Some(&element));
+        }
         let shift = e.key_modifiers().contains(KeyModifiers::SHIFT);
         let double_click = e.click_count() >= 2 && mb == MouseButton::Middle;
-        {
-            let mut ctrl = state.controller.borrow_mut();
+        if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
             if double_click {
                 ctrl.zoom_extents();
             } else {
                 ctrl.pointer_down(pos.x, pos.y, btn, shift);
             }
         }
+        e.set_handled(true);
         state.update_cursor_hud();
         state.refresh();
     }
@@ -106,7 +111,9 @@ impl InputElementImpl for CadViewportControl {
             return;
         };
         let pos = e.get_position(Some(this));
-        state.controller.borrow_mut().pointer_move(pos.x, pos.y);
+        if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+            ctrl.pointer_move(pos.x, pos.y);
+        }
         state.update_cursor_hud();
         this.invalidate_visual();
     }
@@ -115,14 +122,30 @@ impl InputElementImpl for CadViewportControl {
         let Some(state) = this.state.borrow().clone() else {
             return;
         };
+        e.pointer().capture(None);
         let pos = e.get_position(Some(this));
         let btn = match e.initial_press_mouse_button() {
             MouseButton::Middle => CadMouseButton::Middle,
             MouseButton::Right => CadMouseButton::Right,
             _ => CadMouseButton::Left,
         };
-        state.controller.borrow_mut().pointer_up(pos.x, pos.y, btn);
+        if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+            ctrl.pointer_up(pos.x, pos.y, btn);
+        }
+        e.set_handled(true);
         state.refresh();
+    }
+
+    fn on_pointer_capture_lost(
+        this: &Self,
+        _e: &ferroui_base::input::PointerCaptureLostEventArgs,
+    ) {
+        if let Some(state) = this.state.borrow().clone()
+            && let Ok(mut ctrl) = state.controller.try_borrow_mut()
+        {
+            ctrl.pointer_up(0.0, 0.0, CadMouseButton::Left);
+            ctrl.pointer_up(0.0, 0.0, CadMouseButton::Middle);
+        }
     }
 
     fn on_pointer_wheel_changed(this: &Self, e: &PointerWheelEventArgs) {
@@ -131,10 +154,10 @@ impl InputElementImpl for CadViewportControl {
         };
         let pos = e.get_position(Some(this));
         let dy = e.delta().y;
-        state
-            .controller
-            .borrow_mut()
-            .pointer_wheel(pos.x, pos.y, dy);
+        if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+            ctrl.pointer_wheel(pos.x, pos.y, dy);
+        }
+        e.set_handled(true);
         state.update_cursor_hud();
         this.invalidate_visual();
     }
@@ -146,62 +169,81 @@ impl InputElementImpl for CadViewportControl {
         let mods = e.key_modifiers;
         let ctrl_mod = mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::META);
         let shift_mod = mods.contains(KeyModifiers::SHIFT);
+        let alt_mod = mods.contains(KeyModifiers::ALT);
 
-        if ctrl_mod && e.key == Key::K {
-            state.modal.set(StudioModal::CommandSearch);
-            return;
-        }
-        if ctrl_mod && e.key == Key::O {
-            state.modal.set(StudioModal::OpenFile);
-            return;
-        }
-        if ctrl_mod && e.key == Key::S {
-            state.modal.set(StudioModal::SaveFile);
-            return;
-        }
-        if ctrl_mod && e.key == Key::F2 {
-            state.modal.set(StudioModal::CommandTextWindow);
-            return;
-        }
-        if e.key == Key::F1 {
-            state.modal.set(StudioModal::Help);
-            return;
-        }
+        // Viewport-local keys ONLY (global shortcuts are handled once by wire_global_shortcuts
+        // in main.rs so toggles & Undo/New never double-fire!).
         let key_name = match e.key {
-            Key::Escape => "Escape",
-            Key::Return => "Return",
-            Key::Delete => "Delete",
-            Key::Back => "BackSpace",
-            Key::A => "A",
-            Key::Z => "Z",
-            Key::Y => "Y",
-            Key::N => "N",
-            Key::D0 => "D0",
-            Key::D1 => "D1",
-            Key::D9 => "D9",
-            Key::H => "H",
-            Key::F2 => "F2",
-            Key::F3 => "F3",
-            Key::F7 => "F7",
-            Key::F8 => "F8",
-            Key::F9 => "F9",
-            Key::F10 => "F10",
-            Key::F11 => "F11",
-            Key::F12 => "F12",
-            Key::Space => "Space",
-            _ => return,
+            Key::Escape if !ctrl_mod => Some("Escape"),
+            Key::Return if !ctrl_mod => Some("Return"),
+            Key::Delete if !ctrl_mod => Some("Delete"),
+            Key::Back if !ctrl_mod => Some("BackSpace"),
+            Key::Space if shift_mod && !ctrl_mod => Some("Space"),
+            _ => None,
         };
-        if state
-            .controller
-            .borrow_mut()
-            .handle_key(key_name, ctrl_mod, shift_mod)
-        {
-            state.refresh();
+        if let Some(name) = key_name {
+            if let Ok(mut ctrl) = state.controller.try_borrow_mut()
+                && ctrl.handle_key(name, ctrl_mod, shift_mod)
+            {
+                drop(ctrl);
+                e.set_handled(true);
+                state.refresh();
+            }
+            return;
+        }
+
+        // AutoCAD Type-Anywhere Command Capture: typing A..Z while viewport has focus
+        // appends directly to the command line input!
+        if !ctrl_mod && !alt_mod && state.modal.get_untracked() == StudioModal::None {
+            let ch = match e.key {
+                Key::A => Some('A'),
+                Key::B => Some('B'),
+                Key::C => Some('C'),
+                Key::D => Some('D'),
+                Key::E => Some('E'),
+                Key::F => Some('F'),
+                Key::G => Some('G'),
+                Key::H => Some('H'),
+                Key::I => Some('I'),
+                Key::J => Some('J'),
+                Key::K => Some('K'),
+                Key::L => Some('L'),
+                Key::M => Some('M'),
+                Key::N => Some('N'),
+                Key::O => Some('O'),
+                Key::P => Some('P'),
+                Key::Q => Some('Q'),
+                Key::R => Some('R'),
+                Key::S => Some('S'),
+                Key::T => Some('T'),
+                Key::U => Some('U'),
+                Key::V => Some('V'),
+                Key::W => Some('W'),
+                Key::X => Some('X'),
+                Key::Y => Some('Y'),
+                Key::Z => Some('Z'),
+                _ => None,
+            };
+            if let Some(c) = ch {
+                let mut cur = state.cmd_input.get_untracked();
+                cur.push(c);
+                state.cmd_input.set(cur);
+                e.set_handled(true);
+            }
         }
     }
 }
 
 impl VisualImpl for CadViewportControl {
+    fn on_detached_from_visual_tree(
+        this: &Self,
+        _e: &ferroui_base::VisualTreeAttachmentEventArgs,
+    ) {
+        if let Some((_, _, old)) = this.raster_bitmap.borrow_mut().take() {
+            old.dispose();
+        }
+    }
+
     fn render(this: &Self, context: &mut DrawingContext) {
         let bounds = this.bounds();
         let w = bounds.width.max(1.0);
@@ -216,11 +258,17 @@ impl VisualImpl for CadViewportControl {
             return;
         };
 
-        let (backend_mode, frame) = {
-            let mut ctrl = state.controller.borrow_mut();
+        let Ok((backend_mode, frame, rollover)) = state.controller.try_borrow_mut().map(|mut ctrl| {
             let mode = ctrl.render_backend;
             let f = ctrl.viewport_frame_data(w, h);
-            (mode, f)
+            let roll = f
+                .hover_highlight_id
+                .as_ref()
+                .and_then(|eid| ctrl.rollover_entity_summary(eid));
+            (mode, f, roll)
+        }) else {
+            context.pop(clip);
+            return;
         };
 
         // 1. Exact Shadow Studio viewport background (`#20272F` / `#212830`)
@@ -390,21 +438,55 @@ impl VisualImpl for CadViewportControl {
             draw_label(context, snap.kind, sx + 9.0, sy - 16.0, 11.0, 0xFFA8_EF68);
         }
 
-        // 9. Full-Viewport CAD Crosshair Cursor (`#DCE5EF`), 9x9 Pickbox & Shadow Studio Light Dynamic Input HUD (`#F0F3F7`)
-        if let Some((cx, cy)) = frame.cursor_screen {
-            let cross_pen = make_pen(0x70DC_E5EF, 1.0, None);
-            context.draw_line(&cross_pen, Point::new(0.0, cy), Point::new(w, cy));
-            context.draw_line(&cross_pen, Point::new(cx, 0.0), Point::new(cx, h));
+        // 9. AutoCAD Split CAD Crosshair Cursor (`#DCE5EF`), 9x9 Pickbox, Rollover Tooltip & Clamped Dynamic Input HUD
+        if let Some((cx, cy)) = frame.cursor_screen
+            && cx.is_finite()
+            && cy.is_finite()
+        {
+            let cross_pen = make_pen(0x78DC_E5EF, 1.0, None);
+            // Split crosshair cleanly around the 9x9 pickbox (authentic AutoCAD look)
+            if cx > 4.5 {
+                context.draw_line(&cross_pen, Point::new(0.0, cy), Point::new(cx - 4.5, cy));
+            }
+            if cx + 4.5 < w {
+                context.draw_line(&cross_pen, Point::new(cx + 4.5, cy), Point::new(w, cy));
+            }
+            if cy > 4.5 {
+                context.draw_line(&cross_pen, Point::new(cx, 0.0), Point::new(cx, cy - 4.5));
+            }
+            if cy + 4.5 < h {
+                context.draw_line(&cross_pen, Point::new(cx, cy + 4.5), Point::new(cx, h));
+            }
             let pickbox_pen = make_pen(0xCCDC_E5EF, 1.0, None);
             context.draw_rectangle_outline(&pickbox_pen, Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 0.0);
+
             if let Some(ref hud) = frame.dynamic_hud {
                 let hud_bg = make_brush(0xF5F0_F3F7);
                 let hud_border = make_pen(0xFF7A_9BBB, 1.0, None);
                 let box_w = (hud.len() as f64 * 6.8 + 14.0).clamp(110.0, 360.0);
-                let rect = Rect::new(cx + 18.0, cy + 20.0, box_w, 22.0);
+                let hx = (cx + 18.0).clamp(4.0, (w - box_w - 4.0).max(4.0));
+                let hy = (cy + 20.0).clamp(4.0, (h - 26.0).max(4.0));
+                let rect = Rect::new(hx, hy, box_w, 22.0);
                 context.fill_rectangle(&hud_bg, rect, 2.0);
                 context.draw_rectangle_outline(&hud_border, rect, 2.0);
-                draw_label(context, hud, cx + 24.0, cy + 24.0, 11.0, 0xFF1B_2531);
+                draw_label(context, hud, hx + 6.0, hy + 4.0, 11.0, 0xFF1B_2531);
+            } else if let Some((ref ty, ref layer, argb, ref detail)) = rollover {
+                // AutoCAD dark translucent Rollover Entity Tooltip
+                let line1 = format!("{ty}  ·  Layer: {layer}");
+                let max_chars = line1.chars().count().max(detail.chars().count());
+                let box_w = (max_chars as f64 * 6.4 + 26.0).clamp(150.0, 320.0);
+                let box_h = 38.0;
+                let tx = (cx + 16.0).clamp(6.0, (w - box_w - 6.0).max(6.0));
+                let ty_pos = (cy - box_h - 12.0).clamp(6.0, (h - box_h - 6.0).max(6.0));
+                let tip_bg = make_brush(0xEC1E_252E);
+                let tip_border = make_pen(0xFF47_5569, 1.0, None);
+                let rect = Rect::new(tx, ty_pos, box_w, box_h);
+                context.fill_rectangle(&tip_bg, rect, 3.0);
+                context.draw_rectangle_outline(&tip_border, rect, 3.0);
+                let swatch = make_brush(ensure_dark_bg_contrast(argb));
+                context.fill_rectangle(&swatch, Rect::new(tx + 7.0, ty_pos + 7.0, 9.0, 9.0), 1.5);
+                draw_label(context, &line1, tx + 21.0, ty_pos + 4.0, 10.5, 0xFFF1_F5F9);
+                draw_label(context, detail, tx + 21.0, ty_pos + 20.0, 10.0, 0xFF94_A3B8);
             }
         }
 
@@ -439,9 +521,22 @@ fn draw_rgba_bitmap(
     }
     if let Some((_, _, ref wb)) = *slot {
         let fb = wb.lock();
+        let stride = fb.row_bytes().max(0) as usize;
+        let src_row_bytes = (w as usize) * 4;
         fb.with_data(&mut |dst| {
-            let n = dst.len().min(rgba.len());
-            dst[..n].copy_from_slice(&rgba[..n]);
+            if stride == src_row_bytes {
+                let n = dst.len().min(rgba.len());
+                dst[..n].copy_from_slice(&rgba[..n]);
+            } else if stride >= src_row_bytes {
+                for y in 0..(h as usize) {
+                    let s0 = y * src_row_bytes;
+                    let d0 = y * stride;
+                    if s0 + src_row_bytes <= rgba.len() && d0 + src_row_bytes <= dst.len() {
+                        dst[d0..d0 + src_row_bytes]
+                            .copy_from_slice(&rgba[s0..s0 + src_row_bytes]);
+                    }
+                }
+            }
         });
         fb.dispose();
         context.draw_image(wb, dest);
@@ -450,14 +545,30 @@ fn draw_rgba_bitmap(
 
 fn draw_grid(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h: f64) {
     let vp = frame.viewport;
-    let base_step = frame.aids.grid_spacing.max(1.0);
-    // Adapt grid spacing dynamically so grid lines stay between 16px and 120px apart
+    if !vp.zoom.is_finite() || vp.zoom <= 0.0 || !w.is_finite() || !h.is_finite() {
+        return;
+    }
+    let base_step = if frame.aids.grid_spacing.is_finite() {
+        frame.aids.grid_spacing.max(1.0)
+    } else {
+        10.0
+    };
+    // Adapt grid spacing dynamically so grid lines stay between 16px and 120px apart (bounded loop!)
     let mut step = base_step;
-    while step * vp.zoom < 18.0 {
+    for _ in 0..32 {
+        if step * vp.zoom >= 18.0 || !step.is_finite() {
+            break;
+        }
         step *= 5.0;
     }
-    while step * vp.zoom > 140.0 && step > 0.05 {
+    for _ in 0..32 {
+        if step * vp.zoom <= 140.0 || step <= 0.05 || !step.is_finite() {
+            break;
+        }
         step /= 5.0;
+    }
+    if !step.is_finite() || step <= 0.0 {
+        return;
     }
 
     let tl = vp.screen_to_world(Vec3::xy(0.0, 0.0));
@@ -466,30 +577,41 @@ fn draw_grid(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h:
     let max_x = tl.x.max(br.x);
     let min_y = tl.y.min(br.y);
     let max_y = tl.y.max(br.y);
+    if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
+        return;
+    }
 
     // Exact Shadow Studio grid & axis colors (`cad/viewport.mjs:361-363`)
     let minor_pen = make_pen(0xFF29_313B, 1.0, None);
     let major_pen = make_pen(0xFF33_3E49, 1.0, None);
 
-    let ix0 = (min_x / step).floor() as i64;
-    let ix1 = (max_x / step).ceil() as i64;
-    if ix1 - ix0 < 400 {
-        for ix in ix0..=ix1 {
-            let wx = (ix as f64) * step;
-            let sx = vp.world_to_screen(Vec3::xy(wx, 0.0)).x;
-            let pen = if ix % 5 == 0 { &major_pen } else { &minor_pen };
-            context.draw_line(pen, Point::new(sx, 0.0), Point::new(sx, h));
+    let fx0 = (min_x / step).floor();
+    let fx1 = (max_x / step).ceil();
+    if fx0.is_finite() && fx1.is_finite() && (fx1 - fx0) >= 0.0 && (fx1 - fx0) < 400.0 {
+        let ix0 = fx0 as i64;
+        let ix1 = fx1 as i64;
+        if ix0 <= ix1 && ix1.saturating_sub(ix0) < 400 {
+            for ix in ix0..=ix1 {
+                let wx = (ix as f64) * step;
+                let sx = vp.world_to_screen(Vec3::xy(wx, 0.0)).x;
+                let pen = if ix % 5 == 0 { &major_pen } else { &minor_pen };
+                context.draw_line(pen, Point::new(sx, 0.0), Point::new(sx, h));
+            }
         }
     }
 
-    let iy0 = (min_y / step).floor() as i64;
-    let iy1 = (max_y / step).ceil() as i64;
-    if iy1 - iy0 < 400 {
-        for iy in iy0..=iy1 {
-            let wy = (iy as f64) * step;
-            let sy = vp.world_to_screen(Vec3::xy(0.0, wy)).y;
-            let pen = if iy % 5 == 0 { &major_pen } else { &minor_pen };
-            context.draw_line(pen, Point::new(0.0, sy), Point::new(w, sy));
+    let fy0 = (min_y / step).floor();
+    let fy1 = (max_y / step).ceil();
+    if fy0.is_finite() && fy1.is_finite() && (fy1 - fy0) >= 0.0 && (fy1 - fy0) < 400.0 {
+        let iy0 = fy0 as i64;
+        let iy1 = fy1 as i64;
+        if iy0 <= iy1 && iy1.saturating_sub(iy0) < 400 {
+            for iy in iy0..=iy1 {
+                let wy = (iy as f64) * step;
+                let sy = vp.world_to_screen(Vec3::xy(0.0, wy)).y;
+                let pen = if iy % 5 == 0 { &major_pen } else { &minor_pen };
+                context.draw_line(pen, Point::new(0.0, sy), Point::new(w, sy));
+            }
         }
     }
 
@@ -648,8 +770,8 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData, w:
                     continue;
                 }
                 let font_px = run.style.height * y_scale * vp.zoom;
-                if font_px < 1.4 {
-                    continue; // skip sub-pixel unreadable labels when zoomed far out
+                if !font_px.is_finite() || font_px < 1.4 {
+                    continue; // skip sub-pixel or non-finite labels
                 }
                 let draw_px = font_px.clamp(1.5, 256.0);
                 // Baseline point in world space -> screen space; top-left of text sits ~0.88*draw_px above baseline
@@ -682,7 +804,12 @@ fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData, w:
                 } else {
                     ensure_dark_bg_contrast(rule.color.unwrap_or(item.paint.argb))
                 };
-                let r_pen = make_pen(r_argb, (rule.thickness * y_scale * vp.zoom).clamp(0.75, 3.0), None);
+                let rw = rule.thickness * y_scale * vp.zoom;
+                let r_pen = make_pen(
+                    r_argb,
+                    if rw.is_finite() { rw.clamp(0.75, 3.0) } else { 1.0 },
+                    None,
+                );
                 context.draw_line(&r_pen, Point::new(p0.x, p0.y), Point::new(p1.x, p1.y));
             }
         } else if let Some(ref text) = item.text
@@ -1114,21 +1241,32 @@ pub fn build_viewport_overlay_host(
             }));
             for (label, target) in [
                 ("Undo (Ctrl+Z)", "UNDO"),
+                ("Redo (Ctrl+Y)", "REDO"),
+                ("Pan", "PAN"),
                 ("Zoom Extents", "ZOOMEXTENTS"),
+                ("Zoom Window", "ZOOMWINDOW"),
                 ("Properties (Ctrl+1)", "PROPERTIES"),
                 ("Select All (Ctrl+A)", "SELECTALL"),
             ] {
                 let s_it = Rc::clone(&s_pop);
                 col = col.child(chrome_btn(label, move || {
-                    let mut ctrl = s_it.controller.borrow_mut();
-                    ctrl.context_menu_pos = None;
-                    ctrl.dispatch_catalog_target(target, "");
-                    drop(ctrl);
+                    if let Ok(mut ctrl) = s_it.controller.try_borrow_mut() {
+                        ctrl.context_menu_pos = None;
+                        ctrl.dispatch_catalog_target(target, "");
+                    }
+                    if target == "PROPERTIES" {
+                        s_it.sync_dock_active_palette();
+                    }
                     s_it.refresh();
                 }));
             }
             if has_sel {
                 for (label, target) in [
+                    ("Move (M)", "MOVE"),
+                    ("Copy (CO)", "COPY"),
+                    ("Rotate (RO)", "ROTATE"),
+                    ("Scale (SC)", "SCALE"),
+                    ("Mirror (MI)", "MIRROR"),
                     ("Isolate Layer", "LAYISO"),
                     ("Match Current Layer", "MATCHPROP"),
                     ("Explode", "EXPLODE"),
@@ -1136,32 +1274,48 @@ pub fn build_viewport_overlay_host(
                 ] {
                     let s_it = Rc::clone(&s_pop);
                     col = col.child(chrome_btn(label, move || {
-                        let mut ctrl = s_it.controller.borrow_mut();
-                        ctrl.context_menu_pos = None;
-                        ctrl.dispatch_catalog_target(target, "");
-                        drop(ctrl);
+                        if let Ok(mut ctrl) = s_it.controller.try_borrow_mut() {
+                            ctrl.context_menu_pos = None;
+                            ctrl.dispatch_catalog_target(target, "");
+                        }
                         s_it.refresh();
                     }));
                 }
                 let s_diff = Rc::clone(&s_pop);
                 col = col.child(chrome_btn("Stage Move Diff (+10,+10)", move || {
-                    let mut ctrl = s_diff.controller.borrow_mut();
-                    ctrl.context_menu_pos = None;
-                    ctrl.create_move_edit_preview(10.0, 10.0);
-                    ctrl.open_palette(PaletteId::EditPreviews);
-                    drop(ctrl);
+                    if let Ok(mut ctrl) = s_diff.controller.try_borrow_mut() {
+                        ctrl.context_menu_pos = None;
+                        ctrl.create_move_edit_preview(10.0, 10.0);
+                        ctrl.open_palette(PaletteId::EditPreviews);
+                    }
+                    s_diff.sync_dock_active_palette();
                     s_diff.refresh();
                 }));
             }
             let s_close = Rc::clone(&s_pop);
             col = col.child(chrome_btn("Close Menu", move || {
-                s_close.controller.borrow_mut().context_menu_pos = None;
+                if let Ok(mut ctrl) = s_close.controller.try_borrow_mut() {
+                    ctrl.context_menu_pos = None;
+                }
                 s_close.refresh();
             }));
+            // Clamp popup margin inside viewport so it never clips off bottom/right edges
+            let (vw, vh) = s_pop
+                .viewport_control
+                .borrow()
+                .as_ref()
+                .map(|v| {
+                    let b = v.bounds();
+                    (b.width.max(320.0), b.height.max(240.0))
+                })
+                .unwrap_or((1000.0, 640.0));
+            let est_h = if has_sel { 360.0 } else { 220.0 };
+            let mx = (cx + 6.0).clamp(8.0, (vw - 190.0).max(8.0));
+            let my = (cy + 6.0).clamp(8.0, (vh - est_h).max(8.0));
             return border()
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Top)
-                .margin(Thickness::new((cx + 6.0).max(8.0), (cy + 6.0).max(8.0), 0.0, 0.0))
+                .margin(Thickness::new(mx, my, 0.0, 0.0))
                 .background(Some(brush_bg_panel()))
                 .border_brush(Some(brush_accent()))
                 .border_thickness(Thickness::uniform(1.0))

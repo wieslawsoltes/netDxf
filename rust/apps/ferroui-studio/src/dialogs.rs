@@ -1,9 +1,10 @@
 use crate::chrome::{accent_btn, chrome_btn, muted_header};
 use crate::state::{
     brush_accent, brush_bg_card, brush_border, brush_text_accent, brush_text_muted,
-    brush_text_primary, solid_brush, StudioAppState, StudioModal,
+    brush_text_primary, solid_brush, with_ui_thread_state, StudioAppState, StudioModal,
 };
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
+use ferroui_base::threading::{Dispatcher, DispatcherPriority};
 use ferroui_base::Thickness;
 use ferroui_view::prelude::*;
 use netdxf::header::DxfVersion;
@@ -103,7 +104,6 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
 }
 
 fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
-    let s_browse = Rc::clone(&state);
     let s_open = Rc::clone(&state);
     let s_font = Rc::clone(&state);
     stack_panel()
@@ -118,9 +118,7 @@ fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
         .child(
             wrap_panel()
                 .child(chrome_btn("Browse OS Picker…", move || {
-                    if let Some(chosen) = pick_native_open_file() {
-                        s_browse.file_path_input.set(chosen);
-                    }
+                    spawn_native_open_file_picker();
                 }))
                 .child(accent_btn("Open Drawing", move || {
                     let path_str = s_open.file_path_input.get();
@@ -157,6 +155,7 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
     let s_ascii = Rc::clone(&state);
     let s_bin = Rc::clone(&state);
     let s_r12 = Rc::clone(&state);
+    let s_dwg = Rc::clone(&state);
     let s_svg = Rc::clone(&state);
     let s_png = Rc::clone(&state);
     let s_json = Rc::clone(&state);
@@ -175,9 +174,13 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                 .spacing(6.0)
                 .child(text_box().width(390.0).text(state.file_path_input.two_way()))
                 .child(chrome_btn("Save As…", move || {
-                    if let Some(chosen) = pick_native_save_file("drawing.dxf") {
-                        s_browse.file_path_input.set(chosen);
-                    }
+                    let cur = s_browse.file_path_input.get_untracked();
+                    let default_name = Path::new(&cur)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("drawing.dxf")
+                        .to_string();
+                    spawn_native_save_file_picker(default_name);
                 })),
         )
         .child(muted_header("Save Drawing"))
@@ -224,6 +227,25 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                         s_r12.modal.set(StudioModal::None);
                     }
                     s_r12.refresh();
+                }))
+                .child(chrome_btn("Save DWG", move || {
+                    let p = s_dwg.file_path_input.get();
+                    let dwg_p = if p.to_ascii_lowercase().ends_with(".dwg") {
+                        p
+                    } else {
+                        format!("{p}.dwg")
+                    };
+                    let res = s_dwg.controller.borrow_mut().save_active_file(
+                        Path::new(&dwg_p),
+                        DrawingEncoding::Dwg,
+                        Some(DxfVersion::AutoCad2018),
+                    );
+                    if let Err(e) = res {
+                        s_dwg.controller.borrow_mut().log_error(e);
+                    } else {
+                        s_dwg.modal.set(StudioModal::None);
+                    }
+                    s_dwg.refresh();
                 }))
                 .child(chrome_btn("Save All Open", move || {
                     s_all.controller.borrow_mut().dispatch_catalog_target("SAVEALL", "");
@@ -634,16 +656,10 @@ fn build_workspace_transfer_dialog(state: Rc<StudioAppState>) -> Element {
 }
 
 fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
-    let (attrs_json, lib_json) = {
-        let ctrl = state.controller.borrow();
-        (
-            serde_json::to_string_pretty(&ctrl.read_selected_insert_attributes()).unwrap_or_default(),
-            ctrl.export_block_library_json(),
-        )
-    };
     let s_ren = Rc::clone(&state);
     let s_edit_attr = Rc::clone(&state);
     let s_sync = Rc::clone(&state);
+    let s_dyn = Rc::clone(&state);
 
     stack_panel()
         .spacing(8.0)
@@ -655,8 +671,8 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
                 .child(text_box().width(160.0).text(state.new_block_name.two_way()))
                 .child(text_box().width(160.0).text(state.rename_block_new.two_way()))
                 .child(accent_btn("Rename", move || {
-                    let old_n = s_ren.new_block_name.get();
-                    let new_n = s_ren.rename_block_new.get();
+                    let old_n = s_ren.new_block_name.get_untracked();
+                    let new_n = s_ren.rename_block_new.get_untracked();
                     s_ren.controller.borrow_mut().rename_block(&old_n, &new_n);
                     s_ren.refresh();
                 })),
@@ -669,61 +685,85 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
                 .child(text_box().width(150.0).text(state.attr_edit_id.two_way()))
                 .child(text_box().width(150.0).text(state.attr_edit_value.two_way()))
                 .child(chrome_btn("Apply Attr", move || {
-                    let id = s_edit_attr.attr_edit_id.get();
-                    let val = s_edit_attr.attr_edit_value.get();
-                    s_edit_attr.controller.borrow_mut().edit_selected_insert_attribute(&id, &val);
+                    let id = s_edit_attr.attr_edit_id.get_untracked();
+                    let val = s_edit_attr.attr_edit_value.get_untracked();
+                    s_edit_attr
+                        .controller
+                        .borrow_mut()
+                        .edit_selected_insert_attribute(&id, &val);
                     s_edit_attr.refresh();
                 }))
                 .child(chrome_btn("ATTSYNC", move || {
-                    s_sync.controller.borrow_mut().dispatch_catalog_target("ATTSYNC", "*");
+                    s_sync
+                        .controller
+                        .borrow_mut()
+                        .dispatch_catalog_target("ATTSYNC", "*");
                     s_sync.refresh();
                 })),
         )
-        .child(muted_header("Selected Insert Attributes"))
-        .child(
-            border()
-                .background(Some(brush_bg_card()))
-                .padding(Thickness::uniform(6.0))
+        .child(dynamic(move || -> Element {
+            let _ = s_dyn.rev.get();
+            let (attrs_json, lib_json) = {
+                let ctrl = s_dyn.controller.borrow();
+                (
+                    serde_json::to_string_pretty(&ctrl.read_selected_insert_attributes())
+                        .unwrap_or_default(),
+                    ctrl.export_block_library_json(),
+                )
+            };
+            stack_panel()
+                .spacing(8.0)
+                .child(muted_header("Selected Insert Attributes"))
                 .child(
-                    text_block()
-                        .text(attrs_json)
-                        .font_size(10.0)
-                        .foreground(Some(brush_text_primary())),
-                ),
-        )
-        .child(muted_header("Block Library Summary"))
-        .child(
-            border()
-                .background(Some(brush_bg_card()))
-                .padding(Thickness::uniform(6.0))
+                    border()
+                        .background(Some(brush_bg_card()))
+                        .padding(Thickness::uniform(6.0))
+                        .child(
+                            text_block()
+                                .text(attrs_json)
+                                .font_size(10.0)
+                                .foreground(Some(brush_text_primary())),
+                        ),
+                )
+                .child(muted_header("Block Library Summary"))
                 .child(
-                    text_block()
-                        .text(lib_json)
-                        .font_size(10.0)
-                        .foreground(Some(brush_text_muted())),
-                ),
-        )
+                    border()
+                        .background(Some(brush_bg_card()))
+                        .padding(Thickness::uniform(6.0))
+                        .child(
+                            text_block()
+                                .text(lib_json)
+                                .font_size(10.0)
+                                .foreground(Some(brush_text_muted())),
+                        ),
+                )
+                .into()
+        }))
         .into()
 }
 
 fn build_command_text_window(state: Rc<StudioAppState>) -> Element {
-    let lines: Vec<String> = state
-        .controller
-        .borrow()
-        .command_log
-        .iter()
-        .map(|e| format!("[{}] {}", e.kind, e.text))
-        .collect();
-    let mut col = stack_panel().spacing(2.0);
-    for line in lines {
-        col = col.child(
-            text_block()
-                .text(line)
-                .font_size(10.5)
-                .foreground(Some(brush_text_primary())),
-        );
-    }
-    col.into()
+    let s_dyn = Rc::clone(&state);
+    dynamic(move || -> Element {
+        let _ = s_dyn.rev.get();
+        let lines: Vec<String> = s_dyn
+            .controller
+            .borrow()
+            .command_log
+            .iter()
+            .map(|e| format!("[{}] {}", e.kind, e.text))
+            .collect();
+        let mut col = stack_panel().spacing(2.0);
+        for line in lines {
+            col = col.child(
+                text_block()
+                    .text(line)
+                    .font_size(10.5)
+                    .foreground(Some(brush_text_primary())),
+            );
+        }
+        col.into()
+    })
 }
 
 fn build_help_dialog() -> Element {
@@ -765,6 +805,40 @@ fn build_help_dialog() -> Element {
         );
     }
     col.into()
+}
+
+/// Spawns the native OS Open File picker on a background thread so the FerroUI message loop
+/// stays responsive, then dispatches the chosen path back onto the UI thread.
+fn spawn_native_open_file_picker() {
+    std::thread::spawn(move || {
+        if let Some(chosen) = pick_native_open_file() {
+            Dispatcher::ui_thread().post(
+                Box::new(move || {
+                    with_ui_thread_state(|state| {
+                        state.file_path_input.set(chosen);
+                    });
+                }),
+                DispatcherPriority::NORMAL,
+            );
+        }
+    });
+}
+
+/// Spawns the native OS Save File picker on a background thread so the FerroUI message loop
+/// stays responsive, then dispatches the chosen path back onto the UI thread.
+fn spawn_native_save_file_picker(default_name: String) {
+    std::thread::spawn(move || {
+        if let Some(chosen) = pick_native_save_file(&default_name) {
+            Dispatcher::ui_thread().post(
+                Box::new(move || {
+                    with_ui_thread_state(|state| {
+                        state.file_path_input.set(chosen);
+                    });
+                }),
+                DispatcherPriority::NORMAL,
+            );
+        }
+    });
 }
 
 /// Cross-platform native Open File picker (macOS `osascript`, Linux `zenity`, Windows PowerShell).
@@ -828,8 +902,16 @@ fn pick_native_open_file() -> Option<String> {
 fn pick_native_save_file(default_name: &str) -> Option<String> {
     #[cfg(target_os = "macos")]
     {
+        let safe_name: String = default_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .map(|c| match c {
+                '"' | '\\' => '_',
+                other => other,
+            })
+            .collect();
         let script = format!(
-            "POSIX path of (choose file name with prompt \"Save CAD Drawing\" default name \"{default_name}\")"
+            "POSIX path of (choose file name with prompt \"Save CAD Drawing\" default name \"{safe_name}\")"
         );
         let out = std::process::Command::new("osascript")
             .args(["-e", &script])
@@ -862,22 +944,41 @@ fn pick_native_save_file(default_name: &str) -> Option<String> {
         }
         None
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let safe_name: String = default_name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .collect();
+        let cmd = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.SaveFileDialog; $f.FileName = '{safe_name}'; if ($f.ShowDialog() -eq 'OK') {{ $f.FileName }}"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &cmd])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !p.is_empty() {
+                return Some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = default_name;
         None
     }
 }
 
-
 fn build_layer_filters_dialog(state: Rc<StudioAppState>) -> Element {
-    let filter_val = state.layer_filter.get();
-    let matching = state.controller.borrow().layer_rows(&filter_val);
     let s_iso = Rc::clone(&state);
     let s_uniso = Rc::clone(&state);
     let s_apply = Rc::clone(&state);
+    let s_list = Rc::clone(&state);
 
-    let mut col = stack_panel()
+    stack_panel()
         .spacing(8.0)
         .child(muted_header("Wildcard Layer Filter & Isolation"))
         .child(
@@ -895,130 +996,172 @@ fn build_layer_filters_dialog(state: Rc<StudioAppState>) -> Element {
                     s_uniso.refresh();
                 })),
         )
-        .child(muted_header(&format!("Matching Layers ({}):", matching.len())));
-
-    for row in matching.into_iter().take(20) {
-        col = col.child(
-            border()
-                .background(Some(brush_bg_card()))
-                .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
-                .child(
-                    text_block()
-                        .text(format!(
-                            "{} — {} entities · On:{} · Frozen:{} · Locked:{} · ACI {}",
-                            row.name,
-                            row.entity_count,
-                            row.visible,
-                            row.frozen,
-                            row.locked,
-                            row.color_index
-                        ))
-                        .font_size(11.0)
-                        .foreground(Some(brush_text_primary())),
-                ),
-        );
-    }
-    col.into()
-}
-
-fn build_linetype_manager_dialog(state: Rc<StudioAppState>) -> Element {
-    let summary = state.controller.borrow().list_resources_summary();
-    let cur_lt = state.linetype_scale.get_untracked();
-    let summary_text = serde_json::to_string_pretty(&summary)
-        .unwrap_or_else(|_| summary.to_string());
-    let s1 = Rc::clone(&state);
-    let s2 = Rc::clone(&state);
-    let s3 = Rc::clone(&state);
-    stack_panel()
-        .spacing(8.0)
-        .child(muted_header(&format!("Global Linetype Scale (LTSCALE): {cur_lt:.2}")))
-        .child(
-            stack_panel()
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .child(chrome_btn("0.5×", move || {
-                    s1.linetype_scale.set(0.5);
-                    s1.controller.borrow_mut().set_linetype_scale(0.5);
-                    s1.refresh();
-                }))
-                .child(chrome_btn("1.0×", move || {
-                    s2.linetype_scale.set(1.0);
-                    s2.controller.borrow_mut().set_linetype_scale(1.0);
-                    s2.refresh();
-                }))
-                .child(chrome_btn("2.0×", move || {
-                    s3.linetype_scale.set(2.0);
-                    s3.controller.borrow_mut().set_linetype_scale(2.0);
-                    s3.refresh();
-                })),
-        )
-        .child(muted_header("Drawing Linetypes & Resources"))
-        .child(
-            border()
-                .background(Some(brush_bg_card()))
-                .padding(Thickness::uniform(8.0))
-                .child(
-                    text_block()
-                        .text(summary_text)
-                        .font_size(11.0)
-                        .foreground(Some(brush_text_primary())),
-                ),
-        )
+        .child(dynamic(move || -> Element {
+            let _ = s_list.rev.get();
+            let filter_val = s_list.layer_filter.get();
+            let matching = s_list.controller.borrow().layer_rows(&filter_val);
+            let mut col = stack_panel()
+                .spacing(4.0)
+                .child(muted_header(&format!("Matching Layers ({}):", matching.len())));
+            for row in matching.into_iter().take(25) {
+                col = col.child(
+                    border()
+                        .background(Some(brush_bg_card()))
+                        .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                        .child(
+                            text_block()
+                                .text(format!(
+                                    "{} — {} entities · On:{} · Frozen:{} · Locked:{} · {} · ACI {}",
+                                    row.name,
+                                    row.entity_count,
+                                    row.visible,
+                                    row.frozen,
+                                    row.locked,
+                                    row.linetype,
+                                    row.color_index
+                                ))
+                                .font_size(11.0)
+                                .foreground(Some(brush_text_primary())),
+                        ),
+                );
+            }
+            col.into()
+        }))
         .into()
 }
 
+fn build_linetype_manager_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_dyn = Rc::clone(&state);
+    dynamic(move || -> Element {
+        let _ = s_dyn.rev.get();
+        let cur_lt = s_dyn.linetype_scale.get();
+        let summary = s_dyn.controller.borrow().list_resources_summary();
+        let summary_text = serde_json::to_string_pretty(&summary)
+            .unwrap_or_else(|_| summary.to_string());
+        let s1 = Rc::clone(&s_dyn);
+        let s2 = Rc::clone(&s_dyn);
+        let s3 = Rc::clone(&s_dyn);
+        stack_panel()
+            .spacing(8.0)
+            .child(muted_header(&format!("Global Linetype Scale (LTSCALE): {cur_lt:.2}")))
+            .child(
+                stack_panel()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .child(chrome_btn("0.5×", move || {
+                        s1.linetype_scale.set(0.5);
+                        s1.controller.borrow_mut().set_linetype_scale(0.5);
+                        s1.refresh();
+                    }))
+                    .child(chrome_btn("1.0×", move || {
+                        s2.linetype_scale.set(1.0);
+                        s2.controller.borrow_mut().set_linetype_scale(1.0);
+                        s2.refresh();
+                    }))
+                    .child(chrome_btn("2.0×", move || {
+                        s3.linetype_scale.set(2.0);
+                        s3.controller.borrow_mut().set_linetype_scale(2.0);
+                        s3.refresh();
+                    })),
+            )
+            .child(muted_header("Drawing Linetypes & Resources"))
+            .child(
+                border()
+                    .background(Some(brush_bg_card()))
+                    .padding(Thickness::uniform(8.0))
+                    .child(
+                        text_block()
+                            .text(summary_text)
+                            .font_size(11.0)
+                            .foreground(Some(brush_text_primary())),
+                    ),
+            )
+            .into()
+    })
+}
+
 fn build_text_style_manager_dialog(state: Rc<StudioAppState>) -> Element {
-    let cur_h = state.controller.borrow().aids.text_height;
-    let s1 = Rc::clone(&state);
-    let s2 = Rc::clone(&state);
-    let s3 = Rc::clone(&state);
+    let s_dyn = Rc::clone(&state);
+    let s_apply = Rc::clone(&state);
     stack_panel()
         .spacing(8.0)
-        .child(muted_header(&format!("Default Text Height: {cur_h:.2}")))
+        .child(dynamic(move || -> Element {
+            let _ = s_dyn.rev.get();
+            let cur_h = s_dyn.controller.borrow().aids.text_height;
+            let s1 = Rc::clone(&s_dyn);
+            let s2 = Rc::clone(&s_dyn);
+            let s3 = Rc::clone(&s_dyn);
+            stack_panel()
+                .spacing(6.0)
+                .child(muted_header(&format!("Default Text Height: {cur_h:.2}")))
+                .child(
+                    stack_panel()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .child(chrome_btn("2.5", move || {
+                            s1.controller.borrow_mut().aids.text_height = 2.5;
+                            s1.refresh();
+                        }))
+                        .child(chrome_btn("3.5", move || {
+                            s2.controller.borrow_mut().aids.text_height = 3.5;
+                            s2.refresh();
+                        }))
+                        .child(chrome_btn("5.0", move || {
+                            s3.controller.borrow_mut().aids.text_height = 5.0;
+                            s3.refresh();
+                        })),
+                )
+                .into()
+        }))
+        .child(muted_header("Default Drafting Text String"))
         .child(
             stack_panel()
                 .orientation(Orientation::Horizontal)
                 .spacing(6.0)
-                .child(chrome_btn("2.5", move || {
-                    s1.controller.borrow_mut().aids.text_height = 2.5;
-                    s1.refresh();
-                }))
-                .child(chrome_btn("3.5", move || {
-                    s2.controller.borrow_mut().aids.text_height = 3.5;
-                    s2.refresh();
-                }))
-                .child(chrome_btn("5.0", move || {
-                    s3.controller.borrow_mut().aids.text_height = 5.0;
-                    s3.refresh();
+                .child(text_box().width(360.0).text(state.text_draft_input.two_way()))
+                .child(accent_btn("Apply", move || {
+                    let v = s_apply.text_draft_input.get_untracked();
+                    s_apply.controller.borrow_mut().pending_text = v;
+                    s_apply.refresh();
                 })),
         )
-        .child(muted_header("Default Drafting Text String"))
-        .child(text_box().text(state.text_draft_input.two_way()))
         .into()
 }
 
 fn build_annotation_scale_dialog(state: Rc<StudioAppState>) -> Element {
-    let cur_scale = state.annotation_scale.get_untracked();
-    let mut row = wrap_panel();
-    for (label, val) in [
-        ("1:1", 1.0),
-        ("1:2", 2.0),
-        ("1:5", 5.0),
-        ("1:10", 10.0),
-        ("1:20", 20.0),
-        ("1:50", 50.0),
-        ("1:100", 100.0),
-    ] {
-        let s = Rc::clone(&state);
-        row = row.child(chrome_btn(label, move || {
-            s.annotation_scale.set(val);
-            s.controller.borrow_mut().set_annotation_scale(val);
-            s.refresh();
-        }));
-    }
-    stack_panel()
-        .spacing(8.0)
-        .child(muted_header(&format!("Active Annotation Scale: 1:{cur_scale:.0}")))
-        .child(row)
-        .into()
+    let s_dyn = Rc::clone(&state);
+    dynamic(move || -> Element {
+        let cur_scale = s_dyn.annotation_scale.get();
+        let mut row = wrap_panel();
+        for (label, val) in [
+            ("1:1", 1.0),
+            ("1:2", 2.0),
+            ("1:5", 5.0),
+            ("1:10", 10.0),
+            ("1:20", 20.0),
+            ("1:50", 50.0),
+            ("1:100", 100.0),
+        ] {
+            let s = Rc::clone(&s_dyn);
+            let is_active = (cur_scale - val).abs() < 0.01;
+            row = row.child(if is_active {
+                accent_btn(label, move || {
+                    s.annotation_scale.set(val);
+                    s.controller.borrow_mut().set_annotation_scale(val);
+                    s.refresh();
+                })
+            } else {
+                chrome_btn(label, move || {
+                    s.annotation_scale.set(val);
+                    s.controller.borrow_mut().set_annotation_scale(val);
+                    s.refresh();
+                })
+            });
+        }
+        stack_panel()
+            .spacing(8.0)
+            .child(muted_header(&format!("Active Annotation Scale: 1:{cur_scale:.0}")))
+            .child(row)
+            .into()
+    })
 }

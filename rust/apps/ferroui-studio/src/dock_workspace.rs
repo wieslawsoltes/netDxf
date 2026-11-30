@@ -18,8 +18,9 @@ use ferrodock_ferro::themes::{DockDensityStyle, IDockThemeManager};
 use ferrodock_ferro_themes_fluent::{DockFluentTheme, DockFluentThemeManager};
 use ferrodock_model::controls::IRootDock;
 use ferrodock_model::core::{
-    Alignment, DockFloatingWindowHostMode, GripMode, IDock, IDockSerializer, IDockable, IFactory,
-    IFactoryEvents, Orientation as DockOrientation,
+    Alignment, DockCapabilityPolicy, DockCapabilityPolicyImpl, DockFloatingWindowHostMode,
+    GripMode, IDock, IDockSerializer, IDockable, IFactory, IFactoryEvents,
+    Orientation as DockOrientation,
 };
 use ferrodock_model_reactiveui::controls::{
     Document, DocumentDock, ProportionalDock, ProportionalDockSplitter, RootDock, Tool, ToolDock,
@@ -203,7 +204,7 @@ pub fn register_dock_templates(
 pub struct StudioDockHost {
     pub dock_control: Ref<DockControl>,
     pub factory: Rc<Factory>,
-    pub root: RefCell<Rc<RootDock>>,
+    pub root: RefCell<Rc<dyn IRootDock>>,
     recycling: Ref<ControlRecycling>,
     _active_sub: Rc<dyn ferroui_system::IDisposable>,
 }
@@ -229,7 +230,7 @@ impl StudioDockHost {
             Some(ControlRecycling::as_recycling(recycling.clone())),
         );
 
-        let root = Self::build_default_root(
+        let root: Rc<dyn IRootDock> = Self::build_default_root(
             &factory,
             initial_palette,
             PaletteDockSide::Right,
@@ -243,11 +244,10 @@ impl StudioDockHost {
             if let Some(d) = args.dockable()
                 && let Some(pid) = tool_id_to_palette(&d.id())
                 && pid != PaletteId::Agents
+                && let Ok(mut ctrl) = s_sync.controller.try_borrow_mut()
+                && ctrl.active_palette != pid
             {
-                let mut ctrl = s_sync.controller.borrow_mut();
-                if ctrl.active_palette != pid {
-                    ctrl.active_palette = pid;
-                }
+                ctrl.active_palette = pid;
             }
         }));
 
@@ -334,7 +334,7 @@ impl StudioDockHost {
 
         let palette_dock = ToolDock::new();
         palette_dock.set_id("CadPalettesDock".to_string());
-        palette_dock.set_proportion(if agent_open { 0.21 } else { 0.23 });
+        palette_dock.set_proportion(if agent_open { 0.22 } else { 0.25 });
         palette_dock.set_alignment(match dock_side {
             PaletteDockSide::Left => Alignment::Left,
             _ => Alignment::Right,
@@ -448,6 +448,28 @@ impl StudioDockHost {
         }
     }
 
+    /// Applies AutoCAD `LOCKUI` bitmask (`2` = lock docked palettes, `8` = lock floating palettes)
+    /// directly onto the active FerroDock `IRootDock` capability policy.
+    pub fn set_lock_policy(&self, mask: u8) {
+        let root = self.root.borrow().clone();
+        if mask == 0 {
+            root.set_root_dock_capability_policy(None);
+            return;
+        }
+        let policy = DockCapabilityPolicy::new();
+        if (mask & 2) != 0 {
+            policy.set_can_drag(Some(false));
+            policy.set_can_drop(Some(false));
+            policy.set_can_close(Some(false));
+            policy.set_can_pin(Some(false));
+        }
+        if (mask & 8) != 0 {
+            policy.set_can_float(Some(false));
+        }
+        let policy_dyn: Rc<dyn DockCapabilityPolicyImpl> = policy;
+        root.set_root_dock_capability_policy(Some(policy_dyn));
+    }
+
     /// Rebuilds the FerroDock layout with the chosen side / agent open state after clearing
     /// stale recycled controls so no control is ever attached to two ContentPresenters.
     pub fn rebuild_layout(
@@ -458,7 +480,8 @@ impl StudioDockHost {
     ) {
         self.dock_control.set_layout(None);
         self.recycling.clear();
-        let next = Self::build_default_root(&self.factory, active_palette, dock_side, agent_open);
+        let next: Rc<dyn IRootDock> =
+            Self::build_default_root(&self.factory, active_palette, dock_side, agent_open);
         *self.root.borrow_mut() = next.clone();
         self.dock_control.set_layout(Some(next));
     }
@@ -480,6 +503,7 @@ impl StudioDockHost {
         };
         self.dock_control.set_layout(None);
         self.recycling.clear();
+        *self.root.borrow_mut() = restored.clone();
         self.dock_control.set_layout(Some(restored));
         true
     }

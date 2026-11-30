@@ -145,6 +145,7 @@ impl BandedMatrix {
                     for c in (k + 1)..n {
                         a[r * n + c] -= factor * a[k * n + c];
                     }
+                    #[allow(clippy::needless_range_loop)]
                     for j in 0..cols {
                         x[r][j] -= factor * x[k][j];
                     }
@@ -155,6 +156,7 @@ impl BandedMatrix {
         // Back substitution
         for k in (0..n).rev() {
             let diag = a[k * n + k];
+            #[allow(clippy::needless_range_loop)]
             for j in 0..cols {
                 let mut sum = x[k][j];
                 for c in (k + 1)..n {

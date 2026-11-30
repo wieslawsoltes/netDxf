@@ -135,6 +135,7 @@ impl VisualImpl for CadSchematicCanvas {
         let frame_rect = Rect::new(0.0, 0.0, w, h);
         context.fill_rectangle(&bg, frame_rect, 2.0);
         context.draw_rectangle_outline(&border_pen, frame_rect, 2.0);
+        let clip = context.push_clip(Rect::new(1.0, 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0)));
 
         // Compute world bounds across all nodes, edges, and segments
         let mut min_x = f64::INFINITY;
@@ -181,6 +182,7 @@ impl VisualImpl for CadSchematicCanvas {
                 &ft,
                 Point::new((w - ft.width()) * 0.5, (h - ft.height()) * 0.5),
             );
+            context.pop(clip);
             return;
         }
 
@@ -203,10 +205,18 @@ impl VisualImpl for CadSchematicCanvas {
 
         // Render geometry segments
         for seg in &model.segments {
+            if !(seg.x0.is_finite() && seg.y0.is_finite() && seg.x1.is_finite() && seg.y1.is_finite()) {
+                continue;
+            }
+            let width = if seg.width.is_finite() {
+                seg.width.clamp(0.8, 12.0)
+            } else {
+                1.0
+            };
             let pen: Rc<dyn IPen> = Rc::new(ImmutablePen::new(
                 Some(Rc::new(ImmutableSolidColorBrush::new(color_rgb(seg.color)))
                     as Rc<dyn IImmutableBrush>),
-                seg.width.max(0.8),
+                width,
                 None,
                 PenLineCap::Round,
                 PenLineJoin::Round,
@@ -217,10 +227,18 @@ impl VisualImpl for CadSchematicCanvas {
 
         // Render graph edges
         for edge in &model.edges {
+            if !(edge.x0.is_finite() && edge.y0.is_finite() && edge.x1.is_finite() && edge.y1.is_finite()) {
+                continue;
+            }
+            let width = if edge.width.is_finite() {
+                edge.width.clamp(1.0, 12.0)
+            } else {
+                1.0
+            };
             let pen: Rc<dyn IPen> = Rc::new(ImmutablePen::new(
                 Some(Rc::new(ImmutableSolidColorBrush::new(color_rgb(edge.color)))
                     as Rc<dyn IImmutableBrush>),
-                edge.width.max(1.0),
+                width,
                 None,
                 PenLineCap::Round,
                 PenLineJoin::Round,
@@ -247,9 +265,16 @@ impl VisualImpl for CadSchematicCanvas {
             10.0,
         ));
         for node in &model.nodes {
+            if !(node.x.is_finite() && node.y.is_finite()) {
+                continue;
+            }
             let pt = to_screen(node.x, node.y);
             let fill: Rc<dyn IBrush> = Rc::new(ImmutableSolidColorBrush::new(color_rgb(node.color)));
-            let r = node.radius.clamp(2.2, 8.0);
+            let r = if node.radius.is_finite() {
+                node.radius.clamp(2.2, 8.0)
+            } else {
+                3.5
+            };
             context.draw_ellipse(
                 Some(&fill),
                 Some(&node_ring),
@@ -282,5 +307,6 @@ impl VisualImpl for CadSchematicCanvas {
             );
             context.draw_text(&ft, Point::new(7.0, 4.0));
         }
+        context.pop(clip);
     }
 }

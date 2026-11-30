@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct PropertyRow {
     pub object_id: String,
     pub object_type: String,
+    pub category: String,
     pub property: String,
     pub value: String,
     pub writable: bool,
@@ -29,7 +30,12 @@ pub struct LayerRow {
     pub visible: bool,
     pub frozen: bool,
     pub locked: bool,
+    pub plot: bool,
     pub color_index: i16,
+    pub color_argb: u32,
+    pub linetype: String,
+    pub lineweight: String,
+    pub transparency: i16,
     pub is_current: bool,
     pub entity_count: usize,
 }
@@ -57,7 +63,18 @@ pub struct ExplorerRow {
     pub type_name: String,
     pub layer: String,
     pub summary: String,
+    pub color_argb: u32,
+    pub visible: bool,
     pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthIssueRow {
+    pub original_index: usize,
+    pub severity: String,
+    pub code: String,
+    pub message: String,
+    pub object_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +83,37 @@ pub struct ModuleRow {
     pub name: String,
     pub description: String,
     pub enabled: bool,
+}
+
+fn categorize_property(prop: &str) -> &'static str {
+    match prop {
+        "Layer" | "LayerRef" | "Color" | "ColorArgb" | "Linetype" | "LinetypeScale"
+        | "Lineweight" | "Transparency" | "IsVisible" | "Handle" | "OwnerHandle" => "General",
+        "StartPoint" | "EndPoint" | "Center" | "Radius" | "StartAngle" | "EndAngle"
+        | "Position" | "Scale" | "Rotation" | "Elevation" | "Normal" | "MajorAxis"
+        | "MinorAxis" | "Vertexes" | "ControlPoints" | "FitPoints" | "Knots" | "Weights"
+        | "Degree" | "IsClosed" | "IsClosedPeriodic" | "FirstVertex" | "SecondVertex"
+        | "ThirdVertex" | "FourthVertex" | "EdgeFlags" | "Thickness" => "Geometry",
+        "Value" | "Height" | "WidthFactor" | "ObliqueAngle" | "Alignment" | "Style"
+        | "RectangleWidth" | "AttachmentPoint" | "LineSpacingFactor" | "LineSpacingStyle"
+        | "DrawingDirection" | "IsBackward" | "IsUpsideDown" | "Tag" | "Prompt" => "Text",
+        "PatternName" | "PatternAngle" | "PatternScale" | "PatternOrigin" | "IsSolid"
+        | "IsDouble" | "BoundaryPaths" | "Gradient" => "Pattern",
+        "Block" | "BlockName" | "Attributes" | "ColumnCount" | "RowCount"
+        | "ColumnSpacing" | "RowSpacing" | "DimensionType" | "Measurement" | "UserText"
+        | "DefinitionPoint" | "FirstReferencePoint" | "SecondReferencePoint" => "Block / Dim",
+        _ => "Misc",
+    }
+}
+
+fn format_lineweight_label(raw: i16) -> String {
+    match raw {
+        -1 => "ByLayer".into(),
+        -2 => "ByBlock".into(),
+        -3 => "Default".into(),
+        v if v >= 0 => format!("{:.2} mm", (v as f64) / 100.0),
+        _ => "Default".into(),
+    }
 }
 
 impl StudioController {
@@ -84,20 +132,167 @@ impl StudioController {
         };
         let mut rows = Vec::new();
         for (prop, val) in &obj.properties {
+            if matches!(prop.as_str(), "LayerRef") {
+                continue;
+            }
             let text = format_shadow_value(val);
             let writable = matches!(
                 prop.as_str(),
-                "Layer" | "Value" | "Radius" | "Height" | "Rotation" | "IsVisible" | "ColorArgb"
+                "Layer"
+                    | "Value"
+                    | "Radius"
+                    | "Height"
+                    | "Rotation"
+                    | "IsVisible"
+                    | "ColorArgb"
+                    | "Linetype"
+                    | "LinetypeScale"
+                    | "Lineweight"
+                    | "Transparency"
+                    | "Elevation"
+                    | "WidthFactor"
+                    | "ObliqueAngle"
             ) || obj.writable_properties.contains(prop);
             rows.push(PropertyRow {
                 object_id: id.as_str().to_string(),
                 object_type: obj.short_type().to_string(),
+                category: categorize_property(prop).to_string(),
                 property: prop.clone(),
                 value: text,
                 writable,
             });
         }
+        rows.sort_by(|a, b| {
+            let rank = |c: &str| match c {
+                "General" => 0,
+                "Geometry" => 1,
+                "Text" => 2,
+                "Pattern" => 3,
+                "Block / Dim" => 4,
+                _ => 5,
+            };
+            rank(&a.category)
+                .cmp(&rank(&b.category))
+                .then_with(|| a.property.cmp(&b.property))
+        });
         rows
+    }
+
+    /// Returns `(type_name, count)` summary across the current selection (for AutoCAD Properties type filter).
+    pub fn selected_type_counts(&self) -> Vec<(String, usize)> {
+        let tab = self.active_doc();
+        let snap = tab.studio.current_snapshot();
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for id in &tab.studio.selection {
+            if let Some(obj) = snap.objects.get(id) {
+                *counts.entry(obj.short_type().to_string()).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
+    }
+
+    /// Applies an explicit RGB TrueColor (`0xFFRRGGBB`) to all currently selected entities.
+    pub fn apply_selected_color_rgb(&mut self, r: u8, g: u8, b: u8) -> usize {
+        let sel = self.active_doc().studio.selection.clone();
+        if sel.is_empty() {
+            return 0;
+        }
+        let argb = 0xFF00_0000u32 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut upserts = Vec::new();
+        for id in &sel {
+            if let Some(obj) = snap.objects.get(id) {
+                let mut updated = (**obj).clone();
+                updated
+                    .properties
+                    .insert("ColorArgb".into(), ShadowValue::from_f64(argb as f64));
+                let mut cfields = BTreeMap::new();
+                cfields.insert("Index".into(), ShadowValue::from_f64(7.0));
+                cfields.insert("R".into(), ShadowValue::from_f64(r as f64));
+                cfields.insert("G".into(), ShadowValue::from_f64(g as f64));
+                cfields.insert("B".into(), ShadowValue::from_f64(b as f64));
+                cfields.insert("UseTrueColor".into(), ShadowValue::from_bool(true));
+                cfields.insert("IsByLayer".into(), ShadowValue::from_bool(false));
+                cfields.insert("IsByBlock".into(), ShadowValue::from_bool(false));
+                updated.properties.insert(
+                    "Color".into(),
+                    ShadowValue::Structure(netdxf_shadow::Structure {
+                        type_name: "netDxf.AciColor".into(),
+                        fields: cfields,
+                    }),
+                );
+                upserts.push(updated);
+            }
+        }
+        let n = upserts.len();
+        if n > 0 && self.active_doc_mut().commit_patch_ops(upserts, Vec::new()) {
+            self.log_info(format!(
+                "Set TrueColor #{:02X}{:02X}{:02X} on {n} object(s).",
+                r, g, b
+            ));
+            n
+        } else {
+            0
+        }
+    }
+
+    /// AutoCAD Rollover Tooltip summary for a hovered entity: `(type_name, layer, argb, geometry_detail)`.
+    pub fn rollover_entity_summary(&self, id: &ObjectId) -> Option<(String, String, u32, String)> {
+        let tab = self.active_doc();
+        let snap = tab.studio.current_snapshot();
+        let obj = snap.objects.get(id)?;
+        let r = snap.read(id.clone());
+        let ty = obj.short_type().to_string();
+        let layer_raw = r.field("Layer").text().to_string();
+        let layer = if layer_raw.is_empty() {
+            "0".to_string()
+        } else {
+            layer_raw
+        };
+        let argb = tab
+            .cached_scene
+            .as_ref()
+            .and_then(|sc| sc.items.iter().find(|it| it.entity == *id))
+            .map(|it| it.paint.argb)
+            .unwrap_or_else(|| r.field("ColorArgb").number(0xFFE4_E8EFu32 as f64) as u32);
+        let detail = match ty.as_str() {
+            "Line" => {
+                let a = r.field("StartPoint").vector(Vec3::ZERO);
+                let b = r.field("EndPoint").vector(Vec3::ZERO);
+                let len = (b - a).length();
+                format!("Length: {:.2}", len)
+            }
+            "Circle" => {
+                let rad = r.field("Radius").number(0.0);
+                format!("Radius: {:.2}  Dia: {:.2}", rad, rad * 2.0)
+            }
+            "Arc" => {
+                let rad = r.field("Radius").number(0.0);
+                let s = r.field("StartAngle").number(0.0);
+                let e = r.field("EndAngle").number(0.0);
+                format!("R: {:.2}  {:.1}°..{:.1}°", rad, s, e)
+            }
+            "Text" | "MText" | "Attribute" => {
+                let val: String = r.field("Value").text().chars().take(28).collect();
+                let h = r.field("Height").number(2.5);
+                format!("H: {:.2}  \"{}\"", h, val)
+            }
+            "Insert" => {
+                let bname = r.field("Block").field("Name").text().to_string();
+                format!("Block: {}", if bname.is_empty() { "?" } else { &bname })
+            }
+            "Hatch" => {
+                let pat = r.field("PatternName").text().to_string();
+                format!("Pattern: {}", if pat.is_empty() { "SOLID" } else { &pat })
+            }
+            "Polyline2D" | "LwPolyline" | "Polyline" => {
+                let vc = r.field("Vertexes").items().len();
+                let cl = if r.field("IsClosed").boolean(false) { "Closed" } else { "Open" };
+                format!("{vc} vertices ({cl})")
+            }
+            _ => format!("ID: {}", id.as_str()),
+        };
+        Some((ty, layer, argb, detail))
     }
 
     pub fn apply_selected_property(&mut self, property: &str, raw_value: &str) -> bool {
@@ -145,12 +340,37 @@ impl StudioController {
                 if !needle.is_empty() && !name.to_ascii_lowercase().contains(&needle) {
                     continue;
                 }
+                let color_struct = r.field("Color");
+                let color_index = if color_struct.exists() {
+                    color_struct.field("Index").number(7.0) as i16
+                } else {
+                    r.field("ColorIndex").number(7.0) as i16
+                };
+                let color_argb = if r.field("ColorArgb").exists() {
+                    r.field("ColorArgb").number(aci_to_argb(color_index) as f64) as u32
+                } else {
+                    aci_to_argb(color_index)
+                };
+                let lt_raw = r.field("Linetype").text().to_string();
+                let linetype = if lt_raw.is_empty() {
+                    "Continuous".to_string()
+                } else {
+                    lt_raw
+                };
+                let lw_raw = r.field("Lineweight").number(-3.0) as i16;
+                let transparency = r.field("Transparency").number(0.0) as i16;
+                let plot = r.field("Plot").boolean(true);
                 rows.push(LayerRow {
                     object_id: obj.id.as_str().to_string(),
                     visible: r.field("IsVisible").boolean(true),
                     frozen: r.field("IsFrozen").boolean(false),
                     locked: r.field("IsLocked").boolean(false),
-                    color_index: r.field("ColorIndex").number(7.0) as i16,
+                    plot,
+                    color_index,
+                    color_argb,
+                    linetype,
+                    lineweight: format_lineweight_label(lw_raw),
+                    transparency,
                     is_current: tab.current_layer.eq_ignore_ascii_case(&name),
                     entity_count: counts.get(&name).copied().unwrap_or(0),
                     name,
@@ -167,7 +387,12 @@ impl StudioController {
                     visible: true,
                     frozen: false,
                     locked: false,
+                    plot: true,
                     color_index: 7,
+                    color_argb: aci_to_argb(7),
+                    linetype: "Continuous".into(),
+                    lineweight: "Default".into(),
+                    transparency: 0,
                     is_current: tab.current_layer.eq_ignore_ascii_case(&layer_name),
                     entity_count: cnt,
                     name: layer_name,
@@ -176,6 +401,175 @@ impl StudioController {
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         rows
+    }
+
+    pub fn set_layer_color_rgb(&mut self, layer_name: &str, r: u8, g: u8, b: u8) -> bool {
+        let argb = 0xFF00_0000u32 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+        let snap = self.active_doc().studio.current_snapshot();
+        let found = snap.objects.values().find(|o| {
+            o.short_type() == "Layer"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(layer_name)
+        });
+        let mut updated = if let Some(obj) = found {
+            (**obj).clone()
+        } else {
+            let mut obj = ShadowObject::new(
+                ObjectId::new(format!("O:Layer:{layer_name}")),
+                "netDxf.Tables.Layer",
+            );
+            obj.kind = ShadowObjectKind::TABLE;
+            obj.properties
+                .insert("Name".into(), ShadowValue::from_string(layer_name));
+            obj.properties
+                .insert("IsVisible".into(), ShadowValue::from_bool(true));
+            obj
+        };
+        updated
+            .properties
+            .insert("ColorArgb".into(), ShadowValue::from_f64(argb as f64));
+        let mut cfields = BTreeMap::new();
+        cfields.insert("Index".into(), ShadowValue::from_f64(7.0));
+        cfields.insert("R".into(), ShadowValue::from_f64(r as f64));
+        cfields.insert("G".into(), ShadowValue::from_f64(g as f64));
+        cfields.insert("B".into(), ShadowValue::from_f64(b as f64));
+        cfields.insert("UseTrueColor".into(), ShadowValue::from_bool(true));
+        cfields.insert("IsByLayer".into(), ShadowValue::from_bool(false));
+        cfields.insert("IsByBlock".into(), ShadowValue::from_bool(false));
+        updated.properties.insert(
+            "Color".into(),
+            ShadowValue::Structure(netdxf_shadow::Structure {
+                type_name: "netDxf.AciColor".into(),
+                fields: cfields,
+            }),
+        );
+        let ok = self
+            .active_doc_mut()
+            .commit_patch_ops(vec![updated], Vec::new());
+        if ok {
+            self.log_info(format!(
+                "Layer '{layer_name}' color set to #{:02X}{:02X}{:02X}.",
+                r, g, b
+            ));
+        }
+        ok
+    }
+
+    pub fn set_layer_linetype(&mut self, layer_name: &str, linetype: &str) -> bool {
+        let snap = self.active_doc().studio.current_snapshot();
+        let Some(obj) = snap.objects.values().find(|o| {
+            o.short_type() == "Layer"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(layer_name)
+        }) else {
+            return false;
+        };
+        let mut updated = (**obj).clone();
+        updated
+            .properties
+            .insert("Linetype".into(), ShadowValue::from_string(linetype));
+        let ok = self
+            .active_doc_mut()
+            .commit_patch_ops(vec![updated], Vec::new());
+        if ok {
+            self.log_info(format!("Layer '{layer_name}' linetype = {linetype}."));
+        }
+        ok
+    }
+
+    pub fn set_layer_lineweight(&mut self, layer_name: &str, raw_lw: i16) -> bool {
+        let snap = self.active_doc().studio.current_snapshot();
+        let Some(obj) = snap.objects.values().find(|o| {
+            o.short_type() == "Layer"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(layer_name)
+        }) else {
+            return false;
+        };
+        let mut updated = (**obj).clone();
+        updated
+            .properties
+            .insert("Lineweight".into(), ShadowValue::from_f64(raw_lw as f64));
+        let ok = self
+            .active_doc_mut()
+            .commit_patch_ops(vec![updated], Vec::new());
+        if ok {
+            self.log_info(format!(
+                "Layer '{layer_name}' lineweight = {}.",
+                format_lineweight_label(raw_lw)
+            ));
+        }
+        ok
+    }
+
+    pub fn delete_layer(&mut self, layer_name: &str) -> bool {
+        if layer_name.eq_ignore_ascii_case("0")
+            || self.active_doc().current_layer.eq_ignore_ascii_case(layer_name)
+        {
+            self.log_error("Cannot delete layer '0' or the current layer.");
+            return false;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let in_use = snap.entity_ids.iter().any(|eid| {
+            snap.read(eid.clone())
+                .field("Layer")
+                .text()
+                .eq_ignore_ascii_case(layer_name)
+        });
+        if in_use {
+            self.log_error(format!("Layer '{layer_name}' is in use and cannot be deleted."));
+            return false;
+        }
+        let id = ObjectId::new(format!("O:Layer:{layer_name}"));
+        let ok = self
+            .active_doc_mut()
+            .commit_patch_ops(Vec::new(), vec![id]);
+        if ok {
+            self.log_info(format!("Deleted layer '{layer_name}'."));
+        }
+        ok
+    }
+
+    /// Returns indexed Health diagnostics preserving the original index for accurate `Locate`.
+    pub fn health_issue_rows(&self, severity_filter: &str) -> Vec<HealthIssueRow> {
+        let f = severity_filter.trim().to_ascii_lowercase();
+        self.last_health_diagnostics
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, line)| {
+                let lower = line.to_ascii_lowercase();
+                let sev = if lower.contains("error") {
+                    "Error"
+                } else if lower.contains("warn") {
+                    "Warning"
+                } else {
+                    "Info"
+                };
+                if !f.is_empty() && f != "all" && !sev.to_ascii_lowercase().starts_with(&f) {
+                    return None;
+                }
+                let (code, msg) = line
+                    .split_once(':')
+                    .map(|(c, m)| (c.trim().to_string(), m.trim().to_string()))
+                    .unwrap_or_else(|| (format!("H{:03}", idx + 1), line.clone()));
+                Some(HealthIssueRow {
+                    original_index: idx,
+                    severity: sev.to_string(),
+                    code,
+                    message: msg,
+                    object_id: format!("issue-{}", idx + 1),
+                })
+            })
+            .collect()
     }
 
     pub fn create_layer(&mut self, name: &str, color_index: i16) -> bool {
@@ -554,11 +948,34 @@ impl StudioController {
                 continue;
             };
             let ty = obj.short_type().to_string();
-            let layer = snap.read(eid.clone()).field("Layer").text().to_string();
+            let r = snap.read(eid.clone());
+            let layer_raw = r.field("Layer").text().to_string();
+            let layer = if layer_raw.is_empty() {
+                "0".to_string()
+            } else {
+                layer_raw
+            };
             let summary = match ty.as_str() {
-                "Text" | "MText" => snap.read(eid.clone()).field("Value").text().to_string(),
-                "Circle" => format!("r={:.2}", snap.read(eid.clone()).field("Radius").number(0.0)),
-                "Insert" => snap.read(eid.clone()).field("Block").text().to_string(),
+                "Text" | "MText" => r.field("Value").text().chars().take(48).collect(),
+                "Circle" => format!("r={:.2}", r.field("Radius").number(0.0)),
+                "Arc" => format!("r={:.2}", r.field("Radius").number(0.0)),
+                "Insert" => {
+                    let bn = r.field("Block").field("Name").text().to_string();
+                    if bn.is_empty() {
+                        format!("layer:{layer}")
+                    } else {
+                        bn
+                    }
+                }
+                "Hatch" => {
+                    let pn = r.field("PatternName").text().to_string();
+                    if pn.is_empty() { "SOLID".into() } else { pn }
+                }
+                "Line" => {
+                    let a = r.field("StartPoint").vector(Vec3::ZERO);
+                    let b = r.field("EndPoint").vector(Vec3::ZERO);
+                    format!("L={:.2}", (b - a).length())
+                }
                 _ => format!("layer:{layer}"),
             };
             if !needle.is_empty()
@@ -569,11 +986,15 @@ impl StudioController {
             {
                 continue;
             }
+            let color_argb = r.field("ColorArgb").number(0xFFE4_E8EFu32 as f64) as u32;
+            let visible = r.field("IsVisible").boolean(true);
             rows.push(ExplorerRow {
                 id: eid.as_str().to_string(),
                 type_name: ty,
                 layer,
                 summary,
+                color_argb,
+                visible,
                 selected: sel.contains(eid),
             });
             if rows.len() >= limit {

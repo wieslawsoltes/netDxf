@@ -71,7 +71,11 @@ impl CadViewCube {
     }
 
     pub fn set_label(&self, label: impl Into<String>) {
-        *self.label.borrow_mut() = label.into();
+        let next = label.into();
+        if *self.label.borrow() == next {
+            return;
+        }
+        *self.label.borrow_mut() = next;
         self.invalidate_visual();
     }
 }

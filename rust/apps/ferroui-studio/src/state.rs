@@ -1,6 +1,6 @@
 use crate::viewport_control::CadViewportControl;
 use ferrodock_model::core::IFactory;
-use ferroribbon::controls::Ribbon;
+use ferroribbon::controls::{Ribbon, RibbonZoomControl};
 use ferroui_base::media::immutable::ImmutableSolidColorBrush;
 use ferroui_base::media::{Color, IBrush};
 use ferroui_base::Ref;
@@ -8,8 +8,25 @@ use ferroui_cad_controls::theme;
 use ferroui_controls::Window;
 use ferroui_view::prelude::*;
 use netdxf_shadow_studio_ui::StudioController;
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
+
+thread_local! {
+    static UI_THREAD_STATE: RefCell<Option<Weak<StudioAppState>>> = const { RefCell::new(None) };
+}
+
+pub fn register_ui_thread_state(state: &Rc<StudioAppState>) {
+    UI_THREAD_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(Rc::downgrade(state));
+    });
+}
+
+pub fn with_ui_thread_state(f: impl FnOnce(&Rc<StudioAppState>)) {
+    let strong = UI_THREAD_STATE.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+    if let Some(state) = strong {
+        f(&state);
+    }
+}
 
 /// Active modal dialog overlay in the FerroUI Studio window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +84,8 @@ pub struct StudioAppState {
     pub ref_root_input: Signal<String>,
     // Shadow Studio shell preferences & dock chrome signals
     pub cmd_history_open: Signal<bool>,
+    pub cmd_line_visible: Signal<bool>,
+    pub show_menu_bar: Signal<bool>,
     pub status_show_labels: Signal<bool>,
     pub status_show_coords: Signal<bool>,
     pub lock_ui_mask: Signal<u8>,
@@ -74,9 +93,11 @@ pub struct StudioAppState {
     pub right_auto_hide: Signal<bool>,
     pub linetype_scale: Signal<f64>,
     pub annotation_scale: Signal<f64>,
+    pub zoom_syncing: Cell<bool>,
     pub window: RefCell<Option<Ref<Window>>>,
     pub viewport_control: RefCell<Option<Ref<CadViewportControl>>>,
     pub ribbon_control: RefCell<Option<Ref<Ribbon>>>,
+    pub zoom_control: RefCell<Option<Ref<RibbonZoomControl>>>,
     pub dock_host: RefCell<Option<Rc<crate::dock_workspace::StudioDockHost>>>,
 }
 
@@ -89,7 +110,9 @@ impl StudioAppState {
         {
             ctrl.log_error(e);
         }
-        Rc::new(Self {
+        let initial_menu_bar = ctrl.aids.show_menu_bar;
+        let initial_cmd_vis = ctrl.command_line_visible;
+        let state = Rc::new(Self {
             controller: RefCell::new(ctrl),
             rev: signal(0u64),
             cursor_text: signal("0.0000, 0.0000, 0.0000".to_string()),
@@ -122,6 +145,8 @@ impl StudioAppState {
             workflow_name_input: signal("Session1".to_string()),
             ref_root_input: signal(String::new()),
             cmd_history_open: signal(true),
+            cmd_line_visible: signal(initial_cmd_vis),
+            show_menu_bar: signal(initial_menu_bar),
             status_show_labels: signal(false),
             status_show_coords: signal(true),
             lock_ui_mask: signal(0u8),
@@ -129,24 +154,56 @@ impl StudioAppState {
             right_auto_hide: signal(false),
             linetype_scale: signal(1.0),
             annotation_scale: signal(1.0),
+            zoom_syncing: Cell::new(false),
             window: RefCell::new(None),
             viewport_control: RefCell::new(None),
             ribbon_control: RefCell::new(None),
+            zoom_control: RefCell::new(None),
             dock_host: RefCell::new(None),
-        })
+        });
+        register_ui_thread_state(&state);
+        state
     }
 
     /// Triggers a reactive UI refresh AND invalidates the custom CAD viewport canvas.
     pub fn refresh(&self) {
+        let (menu_bar_vis, cmd_vis) = {
+            let c = self.controller.borrow();
+            (c.aids.show_menu_bar, c.command_line_visible)
+        };
+        if self.show_menu_bar.get_untracked() != menu_bar_vis {
+            self.show_menu_bar.set(menu_bar_vis);
+        }
+        if self.cmd_line_visible.get_untracked() != cmd_vis {
+            self.cmd_line_visible.set(cmd_vis);
+        }
         self.rev.update(|r| *r += 1);
         self.invalidate_viewport();
+        self.sync_zoom_control();
         self.update_window_title();
+    }
+
+    /// Two-way sync from viewport zoom to the status bar `RibbonZoomControl` without feedback loops.
+    pub fn sync_zoom_control(&self) {
+        let zc = self.zoom_control.borrow().clone();
+        if let Some(zc) = zc {
+            let zoom = self.controller.borrow().active_doc().viewport.zoom;
+            if zoom.is_finite() && zoom > 0.0 {
+                let pct = (zoom * 25.0).clamp(10.0, 500.0);
+                if (zc.value() - pct).abs() > 0.5 {
+                    self.zoom_syncing.set(true);
+                    zc.set_numeric_value(pct);
+                    self.zoom_syncing.set(false);
+                }
+            }
+        }
     }
 
     /// Activates the current controller `active_palette` tab inside `FerroDock`.
     pub fn sync_dock_active_palette(&self) {
         let pid = self.controller.borrow().active_palette;
-        if let Some(ref host) = *self.dock_host.borrow() {
+        let host = self.dock_host.borrow().clone();
+        if let Some(host) = host {
             host.activate_palette(pid);
         }
     }
@@ -159,32 +216,33 @@ impl StudioAppState {
             (c.active_palette, c.palette_dock, c.palette_open, c.clean_screen)
         };
         let agent_open = self.agent_dock_open.get_untracked() && !clean;
-        if let Some(ref host) = *self.dock_host.borrow() {
+        let lock_mask = self.lock_ui_mask.get_untracked();
+        let host = self.dock_host.borrow().clone();
+        if let Some(host) = host {
             if !pal_open || clean {
                 host.rebuild_layout(pid, side, agent_open);
-                if !pal_open || clean {
-                    for p in [
-                        netdxf_shadow_studio_ui::PaletteId::Properties,
-                        netdxf_shadow_studio_ui::PaletteId::Layers,
-                        netdxf_shadow_studio_ui::PaletteId::Blocks,
-                        netdxf_shadow_studio_ui::PaletteId::Symbols,
-                        netdxf_shadow_studio_ui::PaletteId::Explorer,
-                        netdxf_shadow_studio_ui::PaletteId::Graph,
-                        netdxf_shadow_studio_ui::PaletteId::References,
-                        netdxf_shadow_studio_ui::PaletteId::Health,
-                        netdxf_shadow_studio_ui::PaletteId::Modules,
-                        netdxf_shadow_studio_ui::PaletteId::Workspaces,
-                        netdxf_shadow_studio_ui::PaletteId::EditPreviews,
-                        netdxf_shadow_studio_ui::PaletteId::Workflows,
-                        netdxf_shadow_studio_ui::PaletteId::Diagnostics,
-                    ] {
-                        host.factory
-                            .hide_dockable_by_id(crate::dock_workspace::palette_tool_id(p).to_string());
-                    }
+                for p in [
+                    netdxf_shadow_studio_ui::PaletteId::Properties,
+                    netdxf_shadow_studio_ui::PaletteId::Layers,
+                    netdxf_shadow_studio_ui::PaletteId::Blocks,
+                    netdxf_shadow_studio_ui::PaletteId::Symbols,
+                    netdxf_shadow_studio_ui::PaletteId::Explorer,
+                    netdxf_shadow_studio_ui::PaletteId::Graph,
+                    netdxf_shadow_studio_ui::PaletteId::References,
+                    netdxf_shadow_studio_ui::PaletteId::Health,
+                    netdxf_shadow_studio_ui::PaletteId::Modules,
+                    netdxf_shadow_studio_ui::PaletteId::Workspaces,
+                    netdxf_shadow_studio_ui::PaletteId::EditPreviews,
+                    netdxf_shadow_studio_ui::PaletteId::Workflows,
+                    netdxf_shadow_studio_ui::PaletteId::Diagnostics,
+                ] {
+                    host.factory
+                        .hide_dockable_by_id(crate::dock_workspace::palette_tool_id(p).to_string());
                 }
             } else {
                 host.rebuild_layout(pid, side, agent_open);
             }
+            host.set_lock_policy(lock_mask);
         }
     }
 
@@ -210,7 +268,8 @@ impl StudioAppState {
 
     /// Repaints the CAD viewport canvas without rebuilding the chrome/palette tree.
     pub fn invalidate_viewport(&self) {
-        if let Some(ref vp) = *self.viewport_control.borrow() {
+        let vp = self.viewport_control.borrow().clone();
+        if let Some(vp) = vp {
             vp.invalidate_visual();
         }
     }
@@ -222,11 +281,15 @@ impl StudioAppState {
     }
 
     pub fn update_window_title(&self) {
-        if let Some(win) = self.window.borrow().as_ref() {
-            let ctrl = self.controller.borrow();
-            let doc = ctrl.active_doc();
-            let dirty = if doc.dirty { " *" } else { "" };
-            win.set_title(Some(format!("{}{} — netDxf Shadow Studio", doc.title, dirty)));
+        let win = self.window.borrow().clone();
+        if let Some(win) = win {
+            let title = {
+                let ctrl = self.controller.borrow();
+                let doc = ctrl.active_doc();
+                let dirty = if doc.dirty { " *" } else { "" };
+                format!("{}{} — netDxf Shadow Studio", doc.title, dirty)
+            };
+            win.set_title(Some(title));
         }
     }
 
@@ -240,10 +303,18 @@ impl StudioAppState {
             self.reset_dock_layout();
             return;
         }
-        let prev_pal = self.controller.borrow().active_palette;
+        let (prev_pal, prev_open, prev_clean, prev_side) = {
+            let c = self.controller.borrow();
+            (c.active_palette, c.palette_open, c.clean_screen, c.palette_dock)
+        };
         self.controller.borrow_mut().execute_command_line(raw);
-        let next_pal = self.controller.borrow().active_palette;
-        if next_pal != prev_pal {
+        let (next_pal, next_open, next_clean, next_side) = {
+            let c = self.controller.borrow();
+            (c.active_palette, c.palette_open, c.clean_screen, c.palette_dock)
+        };
+        if next_open != prev_open || next_clean != prev_clean || next_side != prev_side {
+            self.sync_dock_layout();
+        } else if next_pal != prev_pal {
             self.sync_dock_active_palette();
         }
         self.refresh();
@@ -252,15 +323,35 @@ impl StudioAppState {
     pub fn toggle_lock_bit(&self, bit: u8) {
         self.lock_ui_mask.update(|m| *m ^= bit);
         let mask = self.lock_ui_mask.get_untracked();
+        self.apply_lock_ui_mask(mask);
+    }
+
+    pub fn apply_lock_ui_mask(&self, mask: u8) {
+        self.lock_ui_mask.set(mask);
         self.controller.borrow_mut().aids.lock_ui = mask != 0;
+        let host = self.dock_host.borrow().clone();
+        if let Some(host) = host {
+            host.set_lock_policy(mask);
+        }
         self.refresh();
+    }
+
+    /// Breaks Rc/Ref reference cycles cleanly on window shutdown.
+    pub fn clear_ui_handles(&self) {
+        *self.window.borrow_mut() = None;
+        *self.viewport_control.borrow_mut() = None;
+        *self.ribbon_control.borrow_mut() = None;
+        *self.zoom_control.borrow_mut() = None;
+        *self.dock_host.borrow_mut() = None;
+        UI_THREAD_STATE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
     }
 
     /// Saves current UI & Ribbon preferences to `~/.config/netdxf-shadow-studio/preferences.json`.
     pub fn persist_preferences(&self) {
-        let ribbon_json = self
-            .ribbon_control
-            .borrow()
+        let ribbon = self.ribbon_control.borrow().clone();
+        let ribbon_json = ribbon
             .as_ref()
             .and_then(|r| r.save_state_to_json().ok())
             .and_then(|s| s.to_utf8().ok());

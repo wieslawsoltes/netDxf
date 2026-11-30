@@ -21,6 +21,7 @@ mod chrome;
 mod command_bar;
 mod dialogs;
 mod dock_workspace;
+mod grids;
 mod palettes;
 mod palettes_extra;
 mod ribbon;
@@ -33,6 +34,7 @@ use crate::dialogs::build_modal_overlay;
 use crate::dock_workspace::{
     install_dock_theme, register_dock_templates, StudioDockHost,
 };
+use crate::grids::install_treedatagrid_and_colorpicker_themes;
 use crate::ribbon::{build_native_ribbon_chrome, install_ribbon_theme, ribbon_font_options};
 use crate::state::{brush_bg_root, brush_splitter, StudioAppState, StudioModal};
 use crate::viewport_control::{build_viewport_overlay_host, CadViewportControl};
@@ -44,7 +46,7 @@ use ferroui_base::media::imaging::{
 use ferroui_base::styling::ThemeVariant;
 use ferroui_base::threading::{DispatcherPriority, DispatcherTimer};
 use ferroui_base::{PixelSize, Ref, Vector, Visual};
-use ferroui_controls::{AppBuilder, Application, GridResizeDirection, Window};
+use ferroui_controls::{AppBuilder, Application, GridResizeDirection, TextBox, Window};
 use ferroui_desktop::AppBuilderDesktopExtensions;
 use ferroui_view::prelude::*;
 use netdxf_shadow_studio_ui::PaletteId;
@@ -123,7 +125,23 @@ fn build_studio_shell(state: Rc<StudioAppState>, app: &Ref<Application>) -> Elem
 
 fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
     let s = Rc::clone(&state);
+    let win_ref = window.clone();
     let _ = window.add_handler(InputElement::key_down_event(), move |_, e| {
+        // Escape always dismisses an open modal dialog first.
+        if e.key == Key::Escape && s.modal.get_untracked() != StudioModal::None {
+            s.modal.set(StudioModal::None);
+            e.set_handled(true);
+            return;
+        }
+        // Block background CAD shortcuts while a modal dialog is open.
+        if s.modal.get_untracked() != StudioModal::None {
+            return;
+        }
+        let typing_in_text_box = win_ref
+            .focus_manager()
+            .get_focused_element()
+            .is_some_and(|el| el.cast::<TextBox>().is_some());
+
         let mods = e.key_modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::META);
         let shift = mods.contains(KeyModifiers::SHIFT);
@@ -145,30 +163,32 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
                 s.refresh();
                 e.set_handled(true);
             }
-            (true, false, Key::Z) => {
+            (true, false, Key::Z) if !typing_in_text_box => {
                 s.execute_command("UNDO");
                 e.set_handled(true);
             }
-            (true, true, Key::Z) | (true, false, Key::Y) => {
+            (true, true, Key::Z) | (true, false, Key::Y) if !typing_in_text_box => {
                 s.execute_command("REDO");
                 e.set_handled(true);
             }
-            (true, false, Key::A) => {
+            (true, false, Key::A) if !typing_in_text_box => {
                 s.execute_command("SELECTALL");
                 e.set_handled(true);
             }
             (true, true, Key::A) => {
-                s.agent_dock_open.update(|v| *v = !*v);
+                s.toggle_agent_dock();
                 e.set_handled(true);
             }
             (true, false, Key::D0) => {
                 s.controller.borrow_mut().toggle_clean_screen();
+                s.sync_dock_layout();
                 s.refresh();
                 e.set_handled(true);
             }
             (true, false, Key::D1) => {
                 s.controller.borrow_mut().open_palette(PaletteId::Properties);
                 s.right_auto_hide.set(false);
+                s.sync_dock_active_palette();
                 s.refresh();
                 e.set_handled(true);
             }
@@ -183,6 +203,7 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
                 let mut c = s.controller.borrow_mut();
                 c.palette_open = !c.palette_open;
                 drop(c);
+                s.sync_dock_layout();
                 s.refresh();
                 e.set_handled(true);
             }
@@ -215,6 +236,9 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
             (false, false, Key::F8) => {
                 let mut c = s.controller.borrow_mut();
                 c.aids.ortho = !c.aids.ortho;
+                if c.aids.ortho {
+                    c.aids.polar = false;
+                }
                 drop(c);
                 s.refresh();
                 e.set_handled(true);
@@ -229,6 +253,9 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
             (false, false, Key::F10) => {
                 let mut c = s.controller.borrow_mut();
                 c.aids.polar = !c.aids.polar;
+                if c.aids.polar {
+                    c.aids.ortho = false;
+                }
                 drop(c);
                 s.refresh();
                 e.set_handled(true);
@@ -247,7 +274,7 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
                 s.refresh();
                 e.set_handled(true);
             }
-            (false, true, Key::Space) => {
+            (false, true, Key::Space) if !typing_in_text_box => {
                 let mut c = s.controller.borrow_mut();
                 c.aids.selection_cycling = !c.aids.selection_cycling;
                 drop(c);
@@ -351,12 +378,14 @@ fn main() {
         .use_platform_detect()
         .show_dockable_preview_on_drag(true)
         .set_drag_preview_opacity(0.6)
+        .enable_window_magnetism(true)
         .close_floating_windows_on_main_window_close(true)
         .use_managed_windows(true)
         .start(
             move |app, _| {
                 app.styles()
                     .add(ferroui_themes_winui::WinUITheme::new().as_style());
+                install_treedatagrid_and_colorpicker_themes(app);
                 install_ribbon_theme(app);
                 install_dock_theme(app);
 
@@ -375,8 +404,10 @@ fn main() {
                     }
                     if let Some(ref pal_name) = pal_c {
                         let pid = match pal_name.to_ascii_lowercase().as_str() {
+                            "properties" => Some(PaletteId::Properties),
                             "layers" => Some(PaletteId::Layers),
                             "blocks" => Some(PaletteId::Blocks),
+                            "symbols" => Some(PaletteId::Symbols),
                             "explorer" => Some(PaletteId::Explorer),
                             "graph" => Some(PaletteId::Graph),
                             "references" => Some(PaletteId::References),
@@ -384,6 +415,8 @@ fn main() {
                             "modules" => Some(PaletteId::Modules),
                             "workspaces" => Some(PaletteId::Workspaces),
                             "previews" => Some(PaletteId::EditPreviews),
+                            "workflows" => Some(PaletteId::Workflows),
+                            "diagnostics" => Some(PaletteId::Diagnostics),
                             _ => None,
                         };
                         if let Some(p) = pid {
@@ -407,6 +440,7 @@ fn main() {
                     window
                         .closed(move || {
                             s_close.persist_preferences();
+                            s_close.clear_ui_handles();
                         })
                         .detach();
                 }

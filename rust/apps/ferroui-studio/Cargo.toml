@@ -21,11 +21,14 @@ ferroui-cad-controls = { path = "../ferroui-cad-controls" }
 serde_json = "1"
 ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base" }
 ferroui-system = { path = "../../../external/FerroUI/src/FerroUI.System" }
+ferroui-markup-xaml = { path = "../../../external/FerroUI/src/Markup/FerroUI.Markup.Xaml" }
 ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
 ferroui-controls-color-picker = { path = "../../../external/FerroUI/src/FerroUI.Controls.ColorPicker" }
+ferroui-treedatagrid-core = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.TreeDataGrid.Core" }
+ferroui-controls-treedatagrid = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.Controls.TreeDataGrid" }
 ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop" }
 ferroui-dialogs = { path = "../../../external/FerroUI/src/FerroUI.Dialogs" }
-ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", features = ["desktop", "color-picker"] }
+ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", features = ["desktop", "color-picker", "treedatagrid"] }
 ferroui-themes-winui = { path = "../../../external/FerroUI/src/FerroUI.Themes.WinUI" }
 ferroribbon = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon" }
 ferroribbon-core = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon.Core" }
