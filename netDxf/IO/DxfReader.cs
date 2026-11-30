@@ -170,32 +170,7 @@ namespace netDxf.IO
 #endif
 
                 string dwgCodePage = CheckHeaderVariable(stream, HeaderVariableCode.DwgCodePage, out this.isBinary);
-                if (string.IsNullOrEmpty(dwgCodePage))
-                {
-                    encoding = Encoding.GetEncoding(Encoding.ASCII.WindowsCodePage);
-                    Debug.Assert(false, "No code page defined in the DXF.");
-                }
-                else
-                {
-                    if (int.TryParse(dwgCodePage.Split('_')[1], out int codepage))
-                    {
-                        try
-                        {
-                            encoding = Encoding.GetEncoding(codepage);
-                        }
-                        catch
-                        {
-                            encoding = Encoding.GetEncoding(Encoding.ASCII.WindowsCodePage);
-                            Debug.Assert(false, "Invalid or not compatible code page defined in the DXF.");
-                        }
-                    }
-                    else
-                    {
-                        encoding = Encoding.GetEncoding(Encoding.ASCII.WindowsCodePage);
-                        Debug.Assert(false, "Invalid code page defined in the DXF.");
-                    }
-                }
-
+                encoding = ResolveLegacyCodePageEncoding(dwgCodePage);
             }
             else
             {
@@ -1279,108 +1254,121 @@ namespace netDxf.IO
 
                 Debug.Assert(!string.IsNullOrEmpty(handle), "Table entry without handle.");
 
-                this.chunk.Next();
-
-                switch (dxfCode)
+                bool prevCode5 = this.chunk.Code5IsString;
+                if (dxfCode == DxfObjectCode.DimensionStyleTable)
                 {
-                    case DxfObjectCode.ApplicationIdTable:
-                        ApplicationRegistry appReg = this.ReadApplicationId();
-                        if (appReg != null)
-                        {
-                            appReg.Handle = handle;
-                            this.RecordSourceObject(appReg, source);
-                            this.doc.ApplicationRegistries.Add(appReg, false);
-                        }
-                        break;
-                    case DxfObjectCode.BlockRecordTable:
-                        BlockRecord record = this.ReadBlockRecord();
-                        if (record != null)
-                        {
-                            record.Handle = handle;
-                            this.RecordSourceObject(record, source);
-                            this.blockRecords.Add(record.Name, record);
-                        }
-                        break;
-                    case DxfObjectCode.DimensionStyleTable:
-                        DimensionStyle dimStyle = this.ReadDimensionStyle();
-                        if (dimStyle != null)
-                        {
-                            dimStyle.Handle = handle;
-                            this.RecordSourceObject(dimStyle, source);
-                            this.doc.DimensionStyles.Add(dimStyle, false);
-                        }
-                        break;
-                    case DxfObjectCode.LayerTable:
-                        Layer layer = this.ReadLayer();
-                        if (layer != null)
-                        {
-                            layer.Handle = handle;
-                            this.RecordSourceObject(layer, source);
-                            this.layers.Add(layer);
-                        }
-                        break;
-                    case DxfObjectCode.LinetypeTable:
-                        Linetype linetype = this.ReadLinetype(out bool isComplex);
-                        if (linetype != null)
-                        {
-                            linetype.Handle = handle;
-                            this.RecordSourceObject(linetype, source);
-                            // complex linetypes will be added after reading the style table
-                            // they depend on TextStyles and/or ShapeStyles
-                            if (isComplex)
+                    this.chunk.Code5IsString = true;
+                }
+
+                try
+                {
+                    this.chunk.Next();
+
+                    switch (dxfCode)
+                    {
+                        case DxfObjectCode.ApplicationIdTable:
+                            ApplicationRegistry appReg = this.ReadApplicationId();
+                            if (appReg != null)
                             {
-                                this.complexLinetypes.Add(linetype);
+                                appReg.Handle = handle;
+                                this.RecordSourceObject(appReg, source);
+                                this.doc.ApplicationRegistries.Add(appReg, false);
                             }
-                            else
+                            break;
+                        case DxfObjectCode.BlockRecordTable:
+                            BlockRecord record = this.ReadBlockRecord();
+                            if (record != null)
                             {
-                                this.doc.Linetypes.Add(linetype, false);
+                                record.Handle = handle;
+                                this.RecordSourceObject(record, source);
+                                this.blockRecords.Add(record.Name, record);
                             }
-                        }
-                        break;
-                    case DxfObjectCode.TextStyleTable:
-                        // the DXF stores text and shape definitions in the same table
-                        DxfObject style = this.ReadTextStyle();
-                        if (style != null)
-                        {
-                            style.Handle = handle;
-                            this.RecordSourceObject(style, source);
-                            if (style is TextStyle textStyle)
+                            break;
+                        case DxfObjectCode.DimensionStyleTable:
+                            DimensionStyle dimStyle = this.ReadDimensionStyle();
+                            if (dimStyle != null)
                             {
-                                this.doc.TextStyles.Add(textStyle, false);
+                                dimStyle.Handle = handle;
+                                this.RecordSourceObject(dimStyle, source);
+                                this.doc.DimensionStyles.Add(dimStyle, false);
                             }
-                            else
+                            break;
+                        case DxfObjectCode.LayerTable:
+                            Layer layer = this.ReadLayer();
+                            if (layer != null)
                             {
-                                this.doc.ShapeStyles.Add(style as ShapeStyle, false);
+                                layer.Handle = handle;
+                                this.RecordSourceObject(layer, source);
+                                this.layers.Add(layer);
                             }
-                        }
-                        break;
-                    case DxfObjectCode.UcsTable:
-                        UCS ucs = this.ReadUCS();
-                        if (ucs != null)
-                        {
-                            ucs.Handle = handle;
-                            this.RecordSourceObject(ucs, source);
-                            this.doc.UCSs.Add(ucs, false);
-                        }
-                        break;
-                    case DxfObjectCode.ViewTable:
-                        View view = this.ReadView();
-                        if (view != null)
-                        {
-                            view.Handle = handle;
-                            this.RecordSourceObject(view, source);
-                            this.doc.Views.Add(view, false);
-                        }
-                        break;
-                    case DxfObjectCode.VportTable:
-                        VPort vport = this.ReadVPort();
-                        vport.Handle = handle;
-                        this.RecordSourceObject(vport, source);
-                        this.doc.VPorts.AddRecord(vport, false);
-                        break;
-                    default:
-                        this.ReadUnknowData();
-                        return;
+                            break;
+                        case DxfObjectCode.LinetypeTable:
+                            Linetype linetype = this.ReadLinetype(out bool isComplex);
+                            if (linetype != null)
+                            {
+                                linetype.Handle = handle;
+                                this.RecordSourceObject(linetype, source);
+                                // complex linetypes will be added after reading the style table
+                                // they depend on TextStyles and/or ShapeStyles
+                                if (isComplex)
+                                {
+                                    this.complexLinetypes.Add(linetype);
+                                }
+                                else
+                                {
+                                    this.doc.Linetypes.Add(linetype, false);
+                                }
+                            }
+                            break;
+                        case DxfObjectCode.TextStyleTable:
+                            // the DXF stores text and shape definitions in the same table
+                            DxfObject style = this.ReadTextStyle();
+                            if (style != null)
+                            {
+                                style.Handle = handle;
+                                this.RecordSourceObject(style, source);
+                                if (style is TextStyle textStyle)
+                                {
+                                    this.doc.TextStyles.Add(textStyle, false);
+                                }
+                                else
+                                {
+                                    this.doc.ShapeStyles.Add(style as ShapeStyle, false);
+                                }
+                            }
+                            break;
+                        case DxfObjectCode.UcsTable:
+                            UCS ucs = this.ReadUCS();
+                            if (ucs != null)
+                            {
+                                ucs.Handle = handle;
+                                this.RecordSourceObject(ucs, source);
+                                this.doc.UCSs.Add(ucs, false);
+                            }
+                            break;
+                        case DxfObjectCode.ViewTable:
+                            View view = this.ReadView();
+                            if (view != null)
+                            {
+                                view.Handle = handle;
+                                this.RecordSourceObject(view, source);
+                                this.doc.Views.Add(view, false);
+                            }
+                            break;
+                        case DxfObjectCode.VportTable:
+                            VPort vport = this.ReadVPort();
+                            vport.Handle = handle;
+                            this.RecordSourceObject(vport, source);
+                            this.doc.VPorts.AddRecord(vport, false);
+                            break;
+                        default:
+                            this.ReadUnknowData();
+                            return;
+                    }
+                }
+                finally
+                {
+                    this.chunk.Code5IsString = prevCode5;
                 }
             }
         }
@@ -1511,6 +1499,46 @@ namespace netDxf.IO
             }
 
             return record;
+        }
+
+        private static Encoding ResolveLegacyCodePageEncoding(string dwgCodePage)
+        {
+            if (string.IsNullOrWhiteSpace(dwgCodePage))
+            {
+                return Encoding.GetEncoding(Encoding.ASCII.WindowsCodePage);
+            }
+
+            string trimmed = dwgCodePage.Trim();
+            int codepage = 0;
+            bool parsed = false;
+            if (trimmed.StartsWith("ANSI_", StringComparison.OrdinalIgnoreCase))
+            {
+                parsed = int.TryParse(trimmed.Substring(5), NumberStyles.Integer, CultureInfo.InvariantCulture, out codepage);
+            }
+            else if (trimmed.StartsWith("DOS", StringComparison.OrdinalIgnoreCase))
+            {
+                parsed = int.TryParse(trimmed.Substring(3), NumberStyles.Integer, CultureInfo.InvariantCulture, out codepage);
+            }
+            else
+            {
+                int underscore = trimmed.IndexOf('_');
+                parsed = underscore >= 0 &&
+                         int.TryParse(trimmed.Substring(underscore + 1), NumberStyles.Integer, CultureInfo.InvariantCulture, out codepage);
+            }
+
+            if (parsed && codepage > 0)
+            {
+                try
+                {
+                    return Encoding.GetEncoding(codepage);
+                }
+                catch
+                {
+                    // Fall back to default ASCII/Windows code page if unsupported on host platform.
+                }
+            }
+
+            return Encoding.GetEncoding(Encoding.ASCII.WindowsCodePage);
         }
 
         private DimensionStyle ReadDimensionStyle()
@@ -3509,6 +3537,7 @@ namespace netDxf.IO
             Lineweight lineweight = Lineweight.ByLayer;
             double linetypeScale = 1.0;
             bool isVisible = true;
+            bool isPaperSpace = false;
             Transparency transparency = Transparency.ByLayer;
             var commonData = new EntityCommonDataReader();
 
@@ -3604,6 +3633,10 @@ namespace netDxf.IO
                         break;
                     case 60: //object visibility
                         isVisible = this.chunk.ReadShort() == 0;
+                        this.chunk.Next();
+                        break;
+                    case 67: //model or paper space
+                        isPaperSpace = this.chunk.ReadShort() != 0;
                         this.chunk.Next();
                         break;
                     default:
@@ -3795,6 +3828,10 @@ namespace netDxf.IO
             // entities that belong to a block definition are added at the same time of the block 
             if (!isBlockEntity)
             {
+                if (owner == null && isPaperSpace && this.blockRecords.TryGetValue(Block.DefaultPaperSpaceName, out BlockRecord psRecord))
+                {
+                    owner = psRecord.Handle;
+                }
                 this.entityList.Add(dxfObject, owner);
             }
 
@@ -8774,7 +8811,7 @@ namespace netDxf.IO
                         widthFactor = this.chunk.ReadDouble();
                         if (widthFactor < 0.01 || widthFactor > 100.0)
                         {
-                            widthFactor = this.doc.DrawingVariables.TextSize;
+                            widthFactor = 1.0;
                         }
                         this.chunk.Next();
                         break;
@@ -10803,10 +10840,15 @@ namespace netDxf.IO
                     layout = this.doc.Layouts[Layout.ModelSpaceName];
                     block = layout.AssociatedBlock;
                 }
+                else if (this.doc.GetObjectByHandle(pair.Value) is BlockRecord ownerRecord)
+                {
+                    block = this.GetBlock(ownerRecord.Name);
+                    layout = block.Record.Layout ?? this.doc.Layouts[Layout.ModelSpaceName];
+                }
                 else
                 {
-                    block = this.GetBlock(((BlockRecord) this.doc.GetObjectByHandle(pair.Value)).Name);
-                    layout = block.Record.Layout;
+                    layout = this.doc.Layouts[Layout.ModelSpaceName];
+                    block = layout.AssociatedBlock;
                 }
 
                 // the viewport with id 1 is stored directly in the layout since it has no graphical representation
@@ -11188,7 +11230,6 @@ namespace netDxf.IO
                     if (layout != null)
                     {
                         // we have a suitable layout
-                        layout = this.orphanLayouts[0];
                         layout.AssociatedBlock = this.doc.Blocks[r.Name];
                         this.doc.Layouts.Add(layout);
                         this.orphanLayouts.Remove(layout);

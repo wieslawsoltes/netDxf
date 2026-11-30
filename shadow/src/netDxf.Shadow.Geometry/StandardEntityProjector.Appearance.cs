@@ -157,8 +157,16 @@ public sealed partial class StandardEntityProjector
             }
             else
             {
-                geometry = geometry with { DisplayContours = HatchPatternGenerator.Generate(selected, lines.ToImmutable()) };
-                diagnostic = $"Pattern hatch clipping uses a 0.01 drawing-unit boundary approximation with {islandStyle} island semantics.";
+                try
+                {
+                    geometry = geometry with { DisplayContours = HatchPatternGenerator.Generate(selected, lines.ToImmutable()) };
+                    diagnostic = $"Pattern hatch clipping uses a 0.01 drawing-unit boundary approximation with {islandStyle} island semantics.";
+                }
+                catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                {
+                    geometry = geometry with { DisplayContours = selected };
+                    diagnostic = $"Pattern hatch generation fell back to boundary contours: {ex.Message}";
+                }
             }
         }
         return geometry.Transform(transform);
