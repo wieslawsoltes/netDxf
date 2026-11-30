@@ -1,27 +1,29 @@
-//! Built-in FerroUI `TreeDataGrid` and `ColorPicker` builders & AutoCAD dark graphite theming
-//! for `netdxf-ferroui-studio`.
+//! Built-in FerroUI `TreeDataGrid` and `ColorPicker` builders & Fluent WinUI 3 dark graphite
+//! theming for `netdxf-ferroui-studio`.
 //!
 //! Provides virtualized, sortable, column-resizable `FlatTreeDataGridSource` and
 //! `HierarchicalTreeDataGridSource` tables for all CAD Studio palettes:
-//! - Layer Properties Manager (On/Freeze/Lock checkboxes, Color swatches + ColorPicker, Linetype, Lwt)
-//! - Grouped Properties Inspector (`General`, `Geometry`, `Text`, `Pattern`, `Block / Dim`, `Misc`)
+//! - Layer Properties Manager (On/Freeze/Lock/Plot checkboxes, Color swatches, Linetype, Lwt, Transp)
+//! - Inline-Editable Grouped Properties Inspector (`General`, `Geometry`, `Text`, `Pattern`, `Block / Dim`, `Misc`)
 //! - Virtualized Drawing Explorer (`Layer -> Entity Type -> Entity` + `Document Resources`)
 //! - Hierarchical Blocks & Attributes (`Block -> ATTDEF`)
 //! - Sortable Health & Diagnostics, Topology Graph, References, Module Schedules, Edit Previews,
-//!   Workflows, Render Diagnostics, and Agent MCP Tool Catalogs.
+//!   Workflows, Render Diagnostics, and Agent MCP/Efficiency tables.
 
 use ferroui_base::collections::FerroList;
 use ferroui_base::media::Color;
 use ferroui_base::metadata::from_markup_value;
-use ferroui_base::styling::IStyle;
+use ferroui_base::styling::{IStyle, Selectors, Setter, Style};
 use ferroui_base::utilities::UriRef;
 use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness};
 use ferroui_cad_controls::theme;
+use ferroui_controls::primitives::TemplatedControl;
 use ferroui_controls::templates::FuncDataTemplate;
 use ferroui_controls::{Application, Border, Control, GridLength, GridUnitType, TextBlock};
 use ferroui_controls_color_picker::{
     ColorChangedEventArgs, ColorSpectrumShape, FluentColorPalette, IColorPalette,
 };
+use ferroui_controls_treedatagrid::primitives::TreeDataGridRow;
 use ferroui_controls_treedatagrid::{
     HierarchicalTreeDataGridSourceExtensions, TreeDataGridSelectionMode,
     TreeDataGridSourceExtensions, TreeDataGridSourceRef,
@@ -31,7 +33,7 @@ use ferroui_treedatagrid_core::{
     Accessor, FlatTreeDataGridSource, HierarchicalTreeDataGridSource, Models,
 };
 use ferroui_view::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 fn load_compiled_style_safe(uri: &str) -> Option<Rc<dyn IStyle>> {
@@ -41,7 +43,7 @@ fn load_compiled_style_safe(uri: &str) -> Option<Rc<dyn IStyle>> {
 }
 
 /// Registers `TreeDataGrid` & `ColorPicker` XAML types, loads their `Fluent.xaml` dark themes,
-/// and applies AutoCAD / Shadow Studio graphite surface overrides.
+/// and applies Fluent WinUI 3 dark graphite surface & hover overrides.
 pub fn install_treedatagrid_and_colorpicker_themes(app: &Ref<Application>) {
     ferroui_controls_treedatagrid::register_types();
     ferroui_controls_color_picker::register_types();
@@ -63,20 +65,28 @@ pub fn install_treedatagrid_and_colorpicker_themes(app: &Ref<Application>) {
         app.styles().add(style);
     }
 
-    // Layer Shadow Studio dark graphite grid line & header accents over TreeDataGrid Fluent theme
+    // Fluent WinUI 3 dark graphite grid line, header, and hover accents over TreeDataGrid
     let res = app.resources();
     let set_brush = |key: &str, rgb: u32| {
         let b = theme::brush_rgb(rgb);
         res.set(key.to_string(), Some(Rc::new(b) as BoxedValue));
     };
-    set_brush("TreeDataGridGridLinesBrush", 0x323A45);
-    set_brush("TreeDataGridSelectedCellBackgroundBrush", 0x264A6A);
-    set_brush("TreeDataGridHeaderBackgroundPointerOverBrush", 0x35404E);
-    set_brush("TreeDataGridHeaderBackgroundPressedBrush", 0x2C3643);
-    set_brush("TreeDataGridHeaderBorderBrushPointerOverBrush", 0x4A586B);
-    set_brush("TreeDataGridHeaderBorderBrushPressedBrush", 0x38BDF8);
-    set_brush("TreeDataGridHeaderForegroundPointerOverBrush", 0xF0F4F8);
+    set_brush("TreeDataGridGridLinesBrush", 0x2F3742);
+    set_brush("TreeDataGridSelectedCellBackgroundBrush", theme::COLOR_SELECTED_ROW);
+    set_brush("TreeDataGridHeaderBackgroundPointerOverBrush", theme::COLOR_HOVER_BG);
+    set_brush("TreeDataGridHeaderBackgroundPressedBrush", theme::COLOR_PRESSED_BG);
+    set_brush("TreeDataGridHeaderBorderBrushPointerOverBrush", theme::COLOR_BORDER_DOCK);
+    set_brush("TreeDataGridHeaderBorderBrushPressedBrush", theme::COLOR_ACCENT);
+    set_brush("TreeDataGridHeaderForegroundPointerOverBrush", theme::COLOR_TEXT_BRIGHT);
     set_brush("TreeDataGridHeaderForegroundPressedBrush", 0xFFFFFF);
+
+    // Subtle Fluent row hover highlight on TreeDataGridRow:pointerover
+    let row_hover = Style::with_selector(Selectors::of_type::<TreeDataGridRow>().class(":pointerover"));
+    row_hover.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_argb(0x38, theme::COLOR_ACCENT)),
+    ));
+    app.styles().add(row_hover);
 }
 
 #[inline]
@@ -89,7 +99,7 @@ fn rgb_from_argb(argb: u32) -> u32 {
     argb & 0x00FF_FFFF
 }
 
-/// Compact built-in FerroUI `ColorPicker` button styled for AutoCAD dark panels.
+/// Compact built-in FerroUI `ColorPicker` button styled for Fluent WinUI 3 dark CAD panels.
 pub fn cad_color_picker(
     initial_argb: u32,
     on_change: impl Fn(u8, u8, u8) + 'static,
@@ -126,10 +136,12 @@ pub struct LayerGridRow {
     pub on: Cell<bool>,
     pub frozen: Cell<bool>,
     pub locked: Cell<bool>,
+    pub plot: Cell<bool>,
     pub color_argb: u32,
     pub color_label: String,
     pub linetype: String,
     pub lineweight: String,
+    pub transparency_text: String,
     pub entity_count: i64,
 }
 
@@ -148,10 +160,10 @@ pub fn build_layers_treedatagrid(
             let b = Border::new();
             b.set_width(14.0);
             b.set_height(14.0);
-            b.set_corner_radius(CornerRadius::uniform(2.0));
+            b.set_corner_radius(CornerRadius::uniform(3.0));
             b.set_margin(Thickness::new(4.0, 2.0, 4.0, 2.0));
             b.set_background(Some(theme::brush_rgb(rgb_from_argb(row.color_argb))));
-            b.set_border_brush(Some(theme::brush_rgb(0x64748B)));
+            b.set_border_brush(Some(theme::brush_rgb(theme::COLOR_BORDER_DOCK)));
             b.set_border_thickness(Thickness::uniform(1.0));
             Some(b.upcast::<Control>())
         },
@@ -161,6 +173,7 @@ pub fn build_layers_treedatagrid(
     let on_t1 = Rc::clone(&on_toggle_flag);
     let on_t2 = Rc::clone(&on_toggle_flag);
     let on_t3 = Rc::clone(&on_toggle_flag);
+    let on_t4 = Rc::clone(&on_toggle_flag);
 
     let source = FlatTreeDataGridSource::new(Rc::new(list) as Models<LayerGridRow>)
         .with_text_column(
@@ -176,8 +189,8 @@ pub fn build_layers_treedatagrid(
             hdr("Name"),
             Accessor::member("Name", |r: &Rc<LayerGridRow>| r.name.clone()),
             |o| {
-                o.width = GridLength::from_pixels(116.0);
-                o.min_width = GridLength::from_pixels(84.0);
+                o.width = GridLength::from_pixels(96.0);
+                o.min_width = GridLength::from_pixels(72.0);
                 o.is_read_only = true;
             },
         )
@@ -192,7 +205,7 @@ pub fn build_layers_treedatagrid(
                 },
             ),
             |o| {
-                o.width = GridLength::from_pixels(28.0);
+                o.width = GridLength::from_pixels(30.0);
                 o.can_user_resize = Some(false);
             },
         )
@@ -207,7 +220,7 @@ pub fn build_layers_treedatagrid(
                 },
             ),
             |o| {
-                o.width = GridLength::from_pixels(28.0);
+                o.width = GridLength::from_pixels(32.0);
                 o.can_user_resize = Some(false);
             },
         )
@@ -222,19 +235,19 @@ pub fn build_layers_treedatagrid(
                 },
             ),
             |o| {
-                o.width = GridLength::from_pixels(28.0);
+                o.width = GridLength::from_pixels(34.0);
                 o.can_user_resize = Some(false);
             },
         )
         .with_template_column(hdr("Clr"), swatch_tpl, None, |o| {
-            o.width = GridLength::from_pixels(26.0);
+            o.width = GridLength::from_pixels(30.0);
             o.can_user_resize = Some(false);
         })
         .with_text_column(
             hdr("Linetype"),
             Accessor::member("Linetype", |r: &Rc<LayerGridRow>| r.linetype.clone()),
             |o| {
-                o.width = GridLength::from_pixels(66.0);
+                o.width = GridLength::from_pixels(62.0);
                 o.is_read_only = true;
             },
         )
@@ -243,6 +256,31 @@ pub fn build_layers_treedatagrid(
             Accessor::member("Lineweight", |r: &Rc<LayerGridRow>| r.lineweight.clone()),
             |o| {
                 o.width = GridLength::from_pixels(50.0);
+                o.is_read_only = true;
+            },
+        )
+        .with_check_box_column(
+            hdr("Plt"),
+            Accessor::member("Plot", |r: &Rc<LayerGridRow>| r.plot.get()).with_setter(
+                move |r: &Rc<LayerGridRow>, v: bool| {
+                    if r.plot.get() != v {
+                        r.plot.set(v);
+                        on_t4(r.name.clone(), "Plot");
+                    }
+                },
+            ),
+            |o| {
+                o.width = GridLength::from_pixels(28.0);
+                o.can_user_resize = Some(false);
+            },
+        )
+        .with_text_column(
+            hdr("Tr"),
+            Accessor::member("Transparency", |r: &Rc<LayerGridRow>| {
+                r.transparency_text.clone()
+            }),
+            |o| {
+                o.width = GridLength::from_pixels(34.0);
                 o.is_read_only = true;
             },
         )
@@ -275,13 +313,13 @@ pub fn build_layers_treedatagrid(
 }
 
 // =============================================================================
-// 2. Grouped Hierarchical Properties Inspector TreeDataGrid
+// 2. Inline-Editable Grouped Hierarchical Properties Inspector TreeDataGrid
 // =============================================================================
 
 #[derive(PartialEq)]
 pub struct PropTreeNode {
     pub label: String,
-    pub value: String,
+    pub value: RefCell<String>,
     pub writable: bool,
     pub is_category: bool,
     pub children: Vec<Rc<PropTreeNode>>,
@@ -290,6 +328,7 @@ pub struct PropTreeNode {
 pub fn build_properties_treedatagrid(
     roots: Vec<Rc<PropTreeNode>>,
     on_select: Rc<dyn Fn(String, String, bool)>,
+    on_commit_edit: Rc<dyn Fn(String, String)>,
 ) -> Element {
     let source = HierarchicalTreeDataGridSource::new(Rc::new(roots) as Models<PropTreeNode>)
         .with_hierarchical_expander_text_column(
@@ -310,11 +349,17 @@ pub fn build_properties_treedatagrid(
             },
         )
         .with_text_column(
-            hdr("Value"),
-            Accessor::member("Value", |n: &Rc<PropTreeNode>| n.value.clone()),
+            hdr("Value (F2 / Dbl-Click)"),
+            Accessor::member("Value", |n: &Rc<PropTreeNode>| n.value.borrow().clone())
+                .with_setter(move |n: &Rc<PropTreeNode>, next: String| {
+                    if !n.is_category && n.writable && *n.value.borrow() != next {
+                        *n.value.borrow_mut() = next.clone();
+                        on_commit_edit(n.label.clone(), next);
+                    }
+                }),
             |o| {
                 o.width = GridLength::new(1.5, GridUnitType::Star);
-                o.is_read_only = true;
+                o.is_read_only = false;
             },
         );
     source.expand_all();
@@ -325,7 +370,11 @@ pub fn build_properties_treedatagrid(
             if let Some(Some(node)) = e.selected_items().to_vec().first()
                 && !node.is_category
             {
-                on_select(node.label.clone(), node.value.clone(), node.writable);
+                on_select(
+                    node.label.clone(),
+                    node.value.borrow().clone(),
+                    node.writable,
+                );
             }
         }));
     }

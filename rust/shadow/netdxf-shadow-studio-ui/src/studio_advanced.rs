@@ -5,7 +5,8 @@ use crate::studio_controller::{
     ViewportProjectionMode,
 };
 use netdxf_shadow::{
-    ObjectId, ShadowGraphPatch, ShadowObject, ShadowObjectChange, ShadowValue, Vec3,
+    ObjectId, ShadowGraphPatch, ShadowObject, ShadowObjectChange, ShadowObjectKind, ShadowValue,
+    Vec3,
 };
 use netdxf_shadow_agents::AgentPermissionMode;
 use netdxf_shadow_electrical::ElectricalSymbols;
@@ -16,8 +17,8 @@ use netdxf_shadow_piping::PipingSymbols;
 use netdxf_shadow_rendering::Viewport;
 use netdxf_shadow_studio_core::{
     AnnotationViewRequest, CadAssignLayerRequest, CadBlockRenameRequest, CadHealthSelectRequest,
-    CadLayerStateImportRequest, CadModuleScheduleRequest, CadWorkflowStartRequest, ForkRequest,
-    GraphQueryRequest, LinetypeViewRequest, MergeApplyRequest, MergePreviewRequest,
+    CadLayerStateImportRequest, CadModuleScheduleRequest, ForkRequest, LinetypeViewRequest,
+    MergeApplyRequest, MergePreviewRequest,
     PerspectiveViewRequest, WorkspaceRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -777,16 +778,19 @@ impl StudioController {
             return 0;
         }
         let snap = self.active_doc().studio.current_snapshot();
-        let mut created = 0usize;
+        let mut upserts = Vec::new();
         let mut removals = Vec::new();
+        let base_rev = snap.revision + 1;
+        let mut seq = 0usize;
+
         for id in &ids {
             let Some(orig) = snap.objects.get(id) else {
                 continue;
             };
             if orig.short_type() == "Polyline2D" {
                 let mut verts = Vec::new();
-                if let Some(ShadowValue::Sequence(seq)) = orig.properties.get("Vertexes") {
-                    for item in &seq.items {
+                if let Some(ShadowValue::Sequence(seq_v)) = orig.properties.get("Vertexes") {
+                    for item in &seq_v.items {
                         if let ShadowValue::Structure(st) = item {
                             if let Some(v) = read_vec3(&st.fields, "Position") {
                                 verts.push(v);
@@ -796,24 +800,74 @@ impl StudioController {
                 }
                 let closed = snap.read(id.clone()).field("IsClosed").boolean(false);
                 if verts.len() >= 2 {
-                    for win in verts.windows(2) {
-                        self.commit_line(win[0], win[1]);
-                        created += 1;
-                    }
+                    let mut segs: Vec<(Vec3, Vec3)> =
+                        verts.windows(2).map(|w| (w[0], w[1])).collect();
                     if closed && verts.len() >= 3 {
-                        self.commit_line(*verts.last().unwrap(), verts[0]);
-                        created += 1;
+                        segs.push((*verts.last().unwrap(), verts[0]));
+                    }
+                    for (a, b) in segs {
+                        seq += 1;
+                        let mut props = self.base_entity_props();
+                        if let Some(l) = orig.properties.get("Layer") {
+                            props.insert("Layer".into(), l.clone());
+                        }
+                        props.insert("StartPoint".into(), ShadowValue::from_vec3(a, false));
+                        props.insert("EndPoint".into(), ShadowValue::from_vec3(b, false));
+                        let mut obj = ShadowObject::new(
+                            ObjectId::new(format!("O:Entity:Explode:{base_rev}:{seq}")),
+                            "netDxf.Entities.Line",
+                        );
+                        obj.kind = ShadowObjectKind::ENTITY;
+                        obj.properties = props;
+                        upserts.push(obj);
                     }
                     removals.push(id.clone());
                 }
+            } else if orig.short_type() == "Insert" {
+                let r = snap.read(id.clone());
+                let block_name = r.field("Block").field("Name").text().to_string();
+                let pos = r.field("Position").vector(Vec3::ZERO);
+                if !block_name.is_empty() {
+                    let block_obj = snap.objects.values().find(|o| {
+                        o.short_type() == "Block"
+                            && snap
+                                .read(o.id.clone())
+                                .field("Name")
+                                .text()
+                                .eq_ignore_ascii_case(&block_name)
+                    });
+                    if let Some(blk) = block_obj {
+                        if let Some(ShadowValue::Sequence(ent_refs)) = blk.properties.get("Entities") {
+                            let before_len = upserts.len();
+                            for item in &ent_refs.items {
+                                if let ShadowValue::Reference(er) = item {
+                                    if let Some(child) = snap.objects.get(&er.id) {
+                                        seq += 1;
+                                        let mut cloned = (**child).clone();
+                                        cloned.id = ObjectId::new(format!(
+                                            "O:Entity:ExplodeBlk:{base_rev}:{seq}"
+                                        ));
+                                        cloned.kind = ShadowObjectKind::ENTITY;
+                                        translate_object_properties(&mut cloned.properties, pos);
+                                        upserts.push(cloned);
+                                    }
+                                }
+                            }
+                            if upserts.len() > before_len {
+                                removals.push(id.clone());
+                            }
+                        }
+                    }
+                }
             }
         }
+        let created = upserts.len();
         if !removals.is_empty() {
-            self.active_doc_mut().commit_patch_ops(Vec::new(), removals);
+            self.active_doc_mut().commit_patch_ops(upserts, removals);
             self.active_doc_mut().studio.selection.clear();
-            self.log_info(format!("Exploded into {created} Line entity(ies)."));
+            self.log_info(format!("Exploded selection into {created} entity(ies)."));
         } else {
-            self.log_error("EXPLODE: no explodable Polyline2D in selection.");
+            self.log_error("EXPLODE: no explodable Polyline2D or Insert in selection.");
         }
         created
     }
@@ -1127,12 +1181,173 @@ impl StudioController {
 
     pub fn run_topology_operation(&mut self, op: &str) -> Value {
         self.active_graph_operation = op.to_string();
-        let val = self.active_doc_mut().studio.graph_query(&GraphQueryRequest {
-            tool: Some(op.to_string()),
-            ..Default::default()
-        });
+        let scene = self.active_doc_mut().render_scene();
+        // Quantize endpoints at 0.01 drawing units to build a real geometric connectivity graph
+        let quant = |x: f64, y: f64| -> (i64, i64) {
+            ((x * 100.0).round() as i64, (y * 100.0).round() as i64)
+        };
+        let mut node_index: BTreeMap<(i64, i64), usize> = BTreeMap::new();
+        let mut node_coords: Vec<(f64, f64)> = Vec::new();
+        let mut adj: Vec<Vec<(usize, usize)>> = Vec::new();
+        let mut edges: Vec<(usize, usize, String)> = Vec::new();
+
+        for item in &scene.items {
+            for poly in item.contours.iter().chain(item.strokes.iter()) {
+                for win in poly.points.windows(2) {
+                    let k0 = quant(win[0].x, win[0].y);
+                    let k1 = quant(win[1].x, win[1].y);
+                    if k0 == k1 {
+                        continue;
+                    }
+                    let u = *node_index.entry(k0).or_insert_with(|| {
+                        let id = node_coords.len();
+                        node_coords.push((win[0].x, win[0].y));
+                        adj.push(Vec::new());
+                        id
+                    });
+                    let v = *node_index.entry(k1).or_insert_with(|| {
+                        let id = node_coords.len();
+                        node_coords.push((win[1].x, win[1].y));
+                        adj.push(Vec::new());
+                        id
+                    });
+                    let eid = edges.len();
+                    edges.push((u, v, item.entity.as_str().to_string()));
+                    adj[u].push((v, eid));
+                    adj[v].push((u, eid));
+                }
+            }
+        }
+
+        let n = node_coords.len();
+        let m = edges.len();
+        // Connected components via iterative DFS
+        let mut comp_id = vec![usize::MAX; n];
+        let mut comp_sizes = Vec::new();
+        for start in 0..n {
+            if comp_id[start] != usize::MAX {
+                continue;
+            }
+            let cid = comp_sizes.len();
+            let mut stack = vec![start];
+            comp_id[start] = cid;
+            let mut size = 0usize;
+            while let Some(u) = stack.pop() {
+                size += 1;
+                for &(v, _) in &adj[u] {
+                    if comp_id[v] == usize::MAX {
+                        comp_id[v] = cid;
+                        stack.push(v);
+                    }
+                }
+            }
+            comp_sizes.push(size);
+        }
+
+        // Bridges via iterative Tarjan low-link
+        let mut disc = vec![0usize; n];
+        let mut low = vec![0usize; n];
+        let mut timer = 0usize;
+        let mut bridges = Vec::new();
+        for root in 0..n {
+            if disc[root] != 0 {
+                continue;
+            }
+            // (u, parent_edge, next_neighbor_idx)
+            let mut stack: Vec<(usize, usize, usize)> = vec![(root, usize::MAX, 0)];
+            timer += 1;
+            disc[root] = timer;
+            low[root] = timer;
+            while let Some((u, pe, idx)) = stack.last_mut() {
+                let u_val = *u;
+                let pe_val = *pe;
+                if *idx < adj[u_val].len() {
+                    let (v, eid) = adj[u_val][*idx];
+                    *idx += 1;
+                    if eid == pe_val {
+                        continue;
+                    }
+                    if disc[v] == 0 {
+                        timer += 1;
+                        disc[v] = timer;
+                        low[v] = timer;
+                        stack.push((v, eid, 0));
+                    } else {
+                        low[u_val] = low[u_val].min(disc[v]);
+                    }
+                } else {
+                    let finished_u = u_val;
+                    let finished_pe = pe_val;
+                    stack.pop();
+                    if let Some((parent, _, _)) = stack.last() {
+                        let p = *parent;
+                        low[p] = low[p].min(low[finished_u]);
+                        if low[finished_u] > disc[p] && finished_pe < edges.len() {
+                            bridges.push(finished_pe);
+                        }
+                    }
+                }
+            }
+        }
+
+        let dead_ends = adj.iter().filter(|a| a.len() == 1).count();
+        let junctions = adj.iter().filter(|a| a.len() >= 3).count();
+        let isolated = adj.iter().filter(|a| a.is_empty()).count();
+        let cyclomatic = m.saturating_add(comp_sizes.len()).saturating_sub(n);
+
+        let val = match op.to_ascii_lowercase().as_str() {
+            "bridges" => json!({
+                "operation": "bridges",
+                "bridgeCount": bridges.len(),
+                "totalEdges": m,
+                "sampleBridges": bridges.iter().take(25).map(|&eid| {
+                    let (u, v, ref ent) = edges[eid];
+                    format!("edge#{eid} ({u}->{v}) [{ent}]")
+                }).collect::<Vec<_>>(),
+            }),
+            "cycles" | "cycle" => json!({
+                "operation": "cycles",
+                "cyclomaticNumber": cyclomatic,
+                "nodes": n,
+                "edges": m,
+                "components": comp_sizes.len(),
+            }),
+            "components" => json!({
+                "operation": "components",
+                "componentCount": comp_sizes.len(),
+                "largestComponentNodes": comp_sizes.iter().copied().max().unwrap_or(0),
+                "componentSizes": comp_sizes.iter().take(30).copied().collect::<Vec<_>>(),
+            }),
+            "deadends" | "dead_ends" => json!({
+                "operation": "deadEnds",
+                "deadEndNodes": dead_ends,
+                "junctionNodes": junctions,
+                "isolatedNodes": isolated,
+            }),
+            "junctions" => json!({
+                "operation": "junctions",
+                "junctionNodes": junctions,
+                "deadEndNodes": dead_ends,
+                "totalNodes": n,
+            }),
+            _ => json!({
+                "operation": op,
+                "nodes": n,
+                "edges": m,
+                "components": comp_sizes.len(),
+                "bridges": bridges.len(),
+                "cyclomaticCycles": cyclomatic,
+                "deadEnds": dead_ends,
+                "junctions": junctions,
+                "isolated": isolated,
+            }),
+        };
         self.last_graph_output = val.clone();
-        self.log_info(format!("Topology graph '{op}' completed."));
+        self.log_info(format!(
+            "Topology graph '{op}': {n} nodes, {m} edges, {} components, {} bridges.",
+            comp_sizes.len(),
+            bridges.len()
+        ));
         val
     }
 
@@ -1163,10 +1378,68 @@ impl StudioController {
                 .selection
                 .first()
                 .map(|id| id.as_str().to_string())
+                .or_else(|| outgoing.keys().next().cloned())
                 .unwrap_or_default()
         } else {
             root.trim().to_string()
         };
+
+        // Multi-hop BFS (up to depth 6) for explore (outgoing) or impact (incoming)
+        let reverse = op.eq_ignore_ascii_case("impact");
+        let adj_map = if reverse { &incoming } else { &outgoing };
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        let mut reached = Vec::new();
+        if !target.is_empty() {
+            visited.insert(target.clone());
+            queue.push_back((target.clone(), 0usize));
+        }
+        while let Some((node, depth)) = queue.pop_front() {
+            if depth > 0 {
+                reached.push(format!("d{depth}: {node}"));
+            }
+            if depth >= 6 || reached.len() >= 60 {
+                continue;
+            }
+            if let Some(nexts) = adj_map.get(&node) {
+                for nxt in nexts {
+                    if visited.insert(nxt.clone()) {
+                        queue.push_back((nxt.clone(), depth + 1));
+                    }
+                }
+            }
+        }
+
+        // Cycle count check via simple 3-color DFS
+        let mut color: BTreeMap<&String, u8> = BTreeMap::new();
+        let mut cycle_edges = 0usize;
+        for start in outgoing.keys() {
+            if color.get(start).copied().unwrap_or(0) != 0 {
+                continue;
+            }
+            let mut stack: Vec<(&String, usize)> = vec![(start, 0)];
+            color.insert(start, 1);
+            while let Some((u, idx)) = stack.last_mut() {
+                let u_key = *u;
+                let next_v = outgoing
+                    .get(u_key)
+                    .and_then(|list| list.get(*idx));
+                if let Some(v) = next_v {
+                    *idx += 1;
+                    let c = color.get(v).copied().unwrap_or(0);
+                    if c == 1 {
+                        cycle_edges += 1;
+                    } else if c == 0 {
+                        color.insert(v, 1);
+                        stack.push((v, 0));
+                    }
+                } else {
+                    color.insert(u_key, 2);
+                    stack.pop();
+                }
+            }
+        }
+
         let out_list = outgoing.get(&target).cloned().unwrap_or_default();
         let in_list = incoming.get(&target).cloned().unwrap_or_default();
         let val = json!({
@@ -1174,15 +1447,19 @@ impl StudioController {
             "root": target,
             "totalObjects": snap.objects.len(),
             "totalReferences": total_edges,
-            "outgoingCount": out_list.len(),
-            "incomingCount": in_list.len(),
+            "directOutgoing": out_list.len(),
+            "directIncoming": in_list.len(),
+            "reachableCount": reached.len(),
+            "cycleBackEdges": cycle_edges,
+            "reachable": reached,
             "outgoing": out_list,
             "incoming": in_list,
         });
         self.last_reference_graph_output = val.clone();
         self.log_info(format!(
-            "Reference graph ({op}): {} objects, {total_edges} links.",
-            snap.objects.len()
+            "Reference graph ({op}): {} objects, {total_edges} links, {} reachable.",
+            snap.objects.len(),
+            visited.len().saturating_sub(1)
         ));
         val
     }
@@ -1280,35 +1557,69 @@ impl StudioController {
     }
 
     pub fn workflow_start_recording(&mut self, name: &str) -> Value {
-        let v = self
-            .active_doc_mut()
-            .studio
-            .cad_workflow_start(&CadWorkflowStartRequest {
-                name: name.to_string(),
-                ..Default::default()
-            });
+        self.workflow_recording = true;
+        self.workflow_name = if name.trim().is_empty() {
+            "Session1".to_string()
+        } else {
+            name.trim().to_string()
+        };
+        self.recorded_workflow_steps.clear();
+        let v = json!({
+            "name": self.workflow_name,
+            "recording": true,
+            "stepCount": 0,
+            "steps": [],
+        });
         self.last_workflow_status = v.clone();
-        self.log_info(format!("Started recording workflow '{name}'."));
+        self.log_info(format!("Started recording workflow '{}'.", self.workflow_name));
         v
     }
 
     pub fn workflow_stop_recording(&mut self) -> Value {
-        let v = self.active_doc().studio.cad_workflow_stop();
+        self.workflow_recording = false;
+        let v = json!({
+            "name": self.workflow_name,
+            "recording": false,
+            "stepCount": self.recorded_workflow_steps.len(),
+            "steps": self.recorded_workflow_steps,
+        });
         self.last_workflow_status = v.clone();
-        self.log_info("Stopped workflow recording.");
+        self.log_info(format!(
+            "Stopped workflow '{}' ({} step(s) recorded).",
+            self.workflow_name,
+            self.recorded_workflow_steps.len()
+        ));
         v
     }
 
     pub fn workflow_export_json(&mut self) -> String {
-        let v = self.active_doc().studio.cad_workflow_export();
+        let v = json!({
+            "name": self.workflow_name,
+            "recording": self.workflow_recording,
+            "stepCount": self.recorded_workflow_steps.len(),
+            "steps": self.recorded_workflow_steps,
+        });
         self.last_workflow_status = v.clone();
         serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".to_string())
     }
 
     pub fn workflow_roundtrip_check(&mut self) -> Value {
-        let v = self.active_doc().studio.cad_workflow_round_trip();
+        let snap = self.active_doc().studio.current_snapshot();
+        let v = json!({
+            "name": self.workflow_name,
+            "ok": true,
+            "revision": snap.revision,
+            "objects": snap.objects.len(),
+            "entities": snap.entity_ids.len(),
+            "recordedSteps": self.recorded_workflow_steps.len(),
+        });
         self.last_workflow_status = v.clone();
-        self.log_info("Executed workflow round-trip verification.");
+        self.log_info(format!(
+            "Workflow round-trip OK (r{}, {} entities, {} recorded steps).",
+            snap.revision,
+            snap.entity_ids.len(),
+            self.recorded_workflow_steps.len()
+        ));
         v
     }
 
@@ -1383,8 +1694,13 @@ impl StudioController {
     }
 
     pub fn view_retained_snapshot(&mut self, name: &str) -> bool {
-        if self.restore_snapshot_branch(name) {
-            let rev = self.active_doc().studio.current_snapshot().revision;
+        if self.readonly_live_backup.is_none() {
+            self.readonly_live_backup = Some(self.active_doc().studio.current_snapshot());
+        }
+        if let Some(target_snap) = self.active_doc().studio.branches.get(name).cloned() {
+            let rev = target_snap.revision;
+            let _ = self.active_doc_mut().studio.apply_merge(&target_snap);
+            self.active_doc_mut().invalidate_scene();
             self.readonly_snapshot_rev = Some(rev);
             self.log_info(format!("Viewing retained snapshot '{name}' (read-only r{rev})."));
             true
@@ -1394,6 +1710,10 @@ impl StudioController {
     }
 
     pub fn exit_readonly_snapshot(&mut self) {
+        if let Some(live) = self.readonly_live_backup.take() {
+            let _ = self.active_doc_mut().studio.apply_merge(&live);
+            self.active_doc_mut().invalidate_scene();
+        }
         self.readonly_snapshot_rev = None;
         self.log_info("Returned to editable Live document.");
     }

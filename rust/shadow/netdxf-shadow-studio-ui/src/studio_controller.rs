@@ -13,7 +13,7 @@ use netdxf_shadow_studio_core::{
     CadBlockBeginRequest, CadBlockFinishRequest, CadHealthRequest, PropertyRequest, Studio,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -326,7 +326,7 @@ impl ActiveTool {
     }
 }
 
-/// All 9 AutoCAD running OSNAP modes.
+/// All 9 geometric running OSNAP modes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsnapModes {
     pub endpoint: bool,
@@ -500,6 +500,15 @@ pub struct MarqueeRect {
     pub crossing: bool,
 }
 
+/// Polar tracking infinite ray + angle/distance readout for viewport rendering.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PolarGuideRay {
+    pub origin: (f64, f64),
+    pub end: (f64, f64),
+    pub angle_deg: f64,
+    pub distance: f64,
+}
+
 /// Complete frame payload passed to the FerroUI `CadViewportControl` renderer.
 pub struct ViewportFrameData {
     pub scene: RenderScene,
@@ -513,12 +522,15 @@ pub struct ViewportFrameData {
     pub preview_circles: Vec<((f64, f64), f64)>,
     pub preview_ghost_segments: Vec<((f64, f64), (f64, f64))>,
     pub otrack_guides: Vec<((f64, f64), (f64, f64))>,
+    pub otrack_markers: Vec<(f64, f64)>,
+    pub polar_guide: Option<PolarGuideRay>,
     pub grip_drag_preview: Option<((f64, f64), (f64, f64))>,
     pub graph_edges: Vec<((f64, f64), (f64, f64))>,
     pub diff_added: BTreeSet<ObjectId>,
     pub diff_changed: BTreeSet<ObjectId>,
     pub diff_removed: BTreeSet<ObjectId>,
     pub hover_highlight_id: Option<ObjectId>,
+    pub hover_overlap_count: usize,
     pub cursor_screen: Option<(f64, f64)>,
     pub cursor_world: Vec3,
     pub dynamic_hud: Option<String>,
@@ -731,8 +743,16 @@ pub struct StudioController {
     pub selection_cycling_popup: Option<((f64, f64), Vec<SelectionCandidateRow>)>,
     pub context_menu_pos: Option<(f64, f64)>,
     pub hover_highlight_entity: Option<ObjectId>,
+    pub hover_overlap_count: usize,
+    pub otrack_points: Vec<Vec3>,
+    pub polar_guide_world: Option<(Vec3, Vec3, f64, f64)>,
     pub active_edit_preview: Option<ActiveEditPreview>,
     pub readonly_snapshot_rev: Option<i64>,
+    pub readonly_live_backup: Option<Arc<ShadowSnapshot>>,
+    pub workflow_recording: bool,
+    pub workflow_name: String,
+    pub recorded_workflow_steps: Vec<Value>,
+    pub agent_virtual_files: BTreeMap<String, String>,
 
     // Command history, input recall & toast notifications
     pub command_log: Vec<CommandLogEntry>,
@@ -823,8 +843,23 @@ impl StudioController {
             selection_cycling_popup: None,
             context_menu_pos: None,
             hover_highlight_entity: None,
+            hover_overlap_count: 0,
+            otrack_points: Vec::new(),
+            polar_guide_world: None,
             active_edit_preview: None,
             readonly_snapshot_rev: None,
+            readonly_live_backup: None,
+            workflow_recording: false,
+            workflow_name: "Session1".to_string(),
+            recorded_workflow_steps: Vec::new(),
+            agent_virtual_files: {
+                let mut m = BTreeMap::new();
+                m.insert(
+                    "notes/drawing-checklist.md".to_string(),
+                    "# CAD Review Checklist\n- Verify layer standards and linetypes\n- Check orphan/health diagnostics\n- Validate block attributes (ATTSYNC)\n".to_string(),
+                );
+                m
+            },
             command_log: Vec::new(),
             command_input_history: Vec::new(),
             command_history_cursor: None,
@@ -1580,6 +1615,40 @@ impl StudioController {
             });
         }
 
+        // 2b. OTRACK acquisition & alignment snap to hovered OSNAP points or last tool point
+        self.polar_guide_world = None;
+        if self.aids.otrack {
+            if let Some(hit) = self.active_snap {
+                let already = self
+                    .otrack_points
+                    .iter()
+                    .any(|p| (*p - hit.world).length() < 1e-3);
+                if !already {
+                    if self.otrack_points.len() >= 4 {
+                        self.otrack_points.remove(0);
+                    }
+                    self.otrack_points.push(hit.world);
+                }
+            } else if self.active_tool != ActiveTool::Select {
+                let vp = self.active_doc().viewport;
+                let mut candidates = self.otrack_points.clone();
+                if let Some(&last) = self.tool_points.last() {
+                    candidates.push(last);
+                }
+                for anchor in candidates {
+                    let a_scr = vp.world_to_screen(anchor);
+                    if (screen_y - a_scr.y).abs() < 8.0 {
+                        world.y = anchor.y;
+                    }
+                    if (screen_x - a_scr.x).abs() < 8.0 {
+                        world.x = anchor.x;
+                    }
+                }
+            }
+        } else if !self.otrack_points.is_empty() {
+            self.otrack_points.clear();
+        }
+
         // 3. Ortho or Polar constraint relative to last tool point
         if let Some(&anchor) = self.tool_points.last() {
             let delta = world - anchor;
@@ -1601,6 +1670,8 @@ impl StudioController {
                             anchor.y + len * snapped_ang.sin(),
                             anchor.z,
                         );
+                        let deg = snapped_ang.to_degrees().rem_euclid(360.0);
+                        self.polar_guide_world = Some((anchor, world, deg, len));
                     }
                 }
             }
@@ -1628,6 +1699,8 @@ impl StudioController {
                 .active_doc()
                 .viewport
                 .screen_to_world(Vec3::xy(screen_x, screen_y));
+            self.hover_highlight_entity = None;
+            self.hover_overlap_count = 0;
             return;
         }
 
@@ -1640,11 +1713,26 @@ impl StudioController {
                 .active_doc()
                 .viewport
                 .screen_to_world(Vec3::xy(screen_x, screen_y));
+            self.hover_highlight_entity = None;
+            self.hover_overlap_count = 0;
             return;
         }
 
         let world = self.resolve_world_point(screen_x, screen_y);
         self.cursor_world = world;
+
+        // Live hover entity highlight, rollover tooltip target & selection-cycling overlap badge
+        if self.active_tool == ActiveTool::Select
+            && self.dragging_grip.is_none()
+            && self.selection_cycling_popup.is_none()
+        {
+            let hits = self.hit_test_entities(screen_x, screen_y, 7.0);
+            self.hover_overlap_count = hits.len();
+            self.hover_highlight_entity = hits.into_iter().next();
+        } else if self.selection_cycling_popup.is_none() {
+            self.hover_highlight_entity = None;
+            self.hover_overlap_count = 0;
+        }
     }
 
     pub fn pointer_down(
@@ -2487,14 +2575,20 @@ impl StudioController {
         props.insert("Value".into(), ShadowValue::from_string(value));
         props.insert("Position".into(), ShadowValue::from_vec3(pos, false));
         props.insert("Height".into(), ShadowValue::from_f64(height));
-        props.insert("Rotation".into(), ShadowValue::from_f64(0.0));
+        props.insert(
+            "Rotation".into(),
+            ShadowValue::from_f64(self.aids.text_rotation_deg),
+        );
         let ty = if multiline {
             "netDxf.Entities.MText"
         } else {
             "netDxf.Entities.Text"
         };
         let id = self.commit_entity("Place Text", ty, props);
-        self.log_info(format!("Placed text '{value}' at ({:.2},{:.2}).", pos.x, pos.y));
+        self.log_info(format!(
+            "Placed text '{value}' at ({:.2},{:.2}) rot {:.1}°.",
+            pos.x, pos.y, self.aids.text_rotation_deg
+        ));
         id
     }
 
@@ -2504,10 +2598,48 @@ impl StudioController {
         let offset = Vec3::dot(loc - p1, perp);
         let d1 = p1 + perp * offset;
         let d2 = p2 + perp * offset;
-        self.commit_line(p1, d1);
-        self.commit_line(p2, d2);
-        self.commit_line(d1, d2);
-        self.commit_text((d1 + d2) * 0.5 + perp * 2.0, label, 3.0, false);
+
+        let make_line = |ctrl: &StudioController, suffix: &str, a: Vec3, b: Vec3| {
+            let mut props = ctrl.base_entity_props();
+            props.insert("StartPoint".into(), ShadowValue::from_vec3(a, false));
+            props.insert("EndPoint".into(), ShadowValue::from_vec3(b, false));
+            let mut obj = ShadowObject::new(
+                ObjectId::new(format!(
+                    "O:Entity:DimLine:{}:{}",
+                    ctrl.active_doc().studio.current_snapshot().revision + 1,
+                    suffix
+                )),
+                "netDxf.Entities.Line",
+            );
+            obj.kind = ShadowObjectKind::ENTITY;
+            obj.properties = props;
+            obj
+        };
+        let mut tprops = self.base_entity_props();
+        tprops.insert("Value".into(), ShadowValue::from_string(label));
+        tprops.insert(
+            "Position".into(),
+            ShadowValue::from_vec3((d1 + d2) * 0.5 + perp * 2.0, false),
+        );
+        tprops.insert("Height".into(), ShadowValue::from_f64(3.0));
+        tprops.insert("Rotation".into(), ShadowValue::from_f64(0.0));
+        let mut tobj = ShadowObject::new(
+            ObjectId::new(format!(
+                "O:Entity:DimText:{}",
+                self.active_doc().studio.current_snapshot().revision + 1
+            )),
+            "netDxf.Entities.Text",
+        );
+        tobj.kind = ShadowObjectKind::ENTITY;
+        tobj.properties = tprops;
+
+        let ops = vec![
+            make_line(self, "ext1", p1, d1),
+            make_line(self, "ext2", p2, d2),
+            make_line(self, "dim", d1, d2),
+            tobj,
+        ];
+        let _ = self.active_doc_mut().commit_patch_ops(ops, Vec::new());
         self.log_info(format!("Created dimension '{label}'."));
     }
 
@@ -2674,11 +2806,139 @@ impl StudioController {
     }
 
     // -------------------------------------------------------------------------
-    // AutoCAD Command Line Execution
+    // CAD Command Line Execution & Recent Commands / Layout CRUD
     // -------------------------------------------------------------------------
+
+    /// Returns deduplicated MRU executed commands (most recent first).
+    pub fn recent_commands(&self, limit: usize) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for cmd in self.command_input_history.iter().rev() {
+            let trimmed = cmd.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_uppercase()) {
+                out.push(trimmed.to_string());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Creates a new paper-space layout tab and switches to it.
+    pub fn create_layout(&mut self, requested_name: Option<&str>) -> String {
+        let existing = self.active_doc().studio.layouts();
+        let name = if let Some(n) = requested_name.map(str::trim).filter(|s| !s.is_empty()) {
+            n.to_string()
+        } else {
+            let mut idx = 1usize;
+            loop {
+                let candidate = format!("Layout{idx}");
+                if !existing.iter().any(|l| l.eq_ignore_ascii_case(&candidate)) {
+                    break candidate;
+                }
+                idx += 1;
+            }
+        };
+        let mut obj = ShadowObject::new(
+            ObjectId::new(format!("O:Layout:{name}")),
+            "netDxf.Objects.Layout",
+        );
+        obj.kind = ShadowObjectKind::OBJECT;
+        obj.properties
+            .insert("Name".into(), ShadowValue::from_string(&name));
+        obj.properties
+            .insert("TabOrder".into(), ShadowValue::from_f64(existing.len() as f64));
+        if self.active_doc_mut().commit_patch_ops(vec![obj], Vec::new()) {
+            self.set_active_layout(name.clone());
+            self.log_info(format!("Created layout '{name}'."));
+        }
+        name
+    }
+
+    /// Renames a paper-space layout (cannot rename `Model`).
+    pub fn rename_layout(&mut self, old_name: &str, new_name: &str) -> bool {
+        let new_clean = new_name.trim();
+        if old_name.eq_ignore_ascii_case("Model") || new_clean.is_empty() {
+            self.log_error("Cannot rename 'Model' layout or use an empty name.");
+            return false;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let found = snap.objects.values().find(|o| {
+            o.short_type() == "Layout"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(old_name)
+        });
+        let Some(obj) = found else {
+            return false;
+        };
+        let mut updated = (**obj).clone();
+        updated
+            .properties
+            .insert("Name".into(), ShadowValue::from_string(new_clean));
+        let ok = self
+            .active_doc_mut()
+            .commit_patch_ops(vec![updated], Vec::new());
+        if ok {
+            if self
+                .active_doc()
+                .active_layout
+                .eq_ignore_ascii_case(old_name)
+            {
+                self.active_doc_mut().active_layout = new_clean.to_string();
+            }
+            self.log_info(format!("Renamed layout '{old_name}' to '{new_clean}'."));
+        }
+        ok
+    }
+
+    /// Deletes a paper-space layout (cannot delete `Model`).
+    pub fn delete_layout(&mut self, name: &str) -> bool {
+        if name.eq_ignore_ascii_case("Model") {
+            self.log_error("Cannot delete the Model layout.");
+            return false;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let found_id = snap
+            .objects
+            .values()
+            .find(|o| {
+                o.short_type() == "Layout"
+                    && snap
+                        .read(o.id.clone())
+                        .field("Name")
+                        .text()
+                        .eq_ignore_ascii_case(name)
+            })
+            .map(|o| o.id.clone());
+        let Some(id) = found_id else {
+            return false;
+        };
+        let ok = self
+            .active_doc_mut()
+            .commit_patch_ops(Vec::new(), vec![id]);
+        if ok {
+            if self.active_doc().active_layout.eq_ignore_ascii_case(name) {
+                self.set_active_layout("Model");
+            }
+            self.log_info(format!("Deleted layout '{name}'."));
+        }
+        ok
+    }
 
     pub fn execute_command_line(&mut self, raw: &str) {
         let trimmed = raw.trim();
+        if self.workflow_recording && !trimmed.is_empty() {
+            let rev = self.active_doc().studio.current_snapshot().revision;
+            self.recorded_workflow_steps.push(json!({
+                "step": self.recorded_workflow_steps.len() + 1,
+                "command": trimmed,
+                "revision": rev,
+            }));
+        }
         if trimmed.is_empty() {
             if self.active_tool != ActiveTool::Select {
                 self.finish_or_cancel_tool();
@@ -3382,11 +3642,17 @@ impl StudioController {
             preview_ghost_segments.extend(self.build_insertion_ghost_screen_segments(&vp));
         }
 
-        // OTRACK horizontal & vertical alignment guide lines relative to last tool point or active snap
+        // OTRACK horizontal & vertical alignment guide lines + acquired point `+` markers
+        let mut otrack_markers = Vec::new();
         if self.aids.otrack {
             if let Some((cx, cy)) = self.cursor_screen {
-                if let Some(&anchor) = self.tool_points.last() {
+                let mut anchors = self.otrack_points.clone();
+                if let Some(&last) = self.tool_points.last() {
+                    anchors.push(last);
+                }
+                for anchor in anchors {
                     let a = vp.world_to_screen(anchor);
+                    otrack_markers.push((a.x, a.y));
                     if (cy - a.y).abs() < 10.0 {
                         otrack_guides.push(((0.0, a.y), (vp.width, a.y)));
                     }
@@ -3396,6 +3662,23 @@ impl StudioController {
                 }
             }
         }
+
+        // Polar tracking infinite guide ray + live angle/distance readout
+        let polar_guide = self.polar_guide_world.map(|(a_w, b_w, deg, dist)| {
+            let a_s = vp.world_to_screen(a_w);
+            let b_s = vp.world_to_screen(b_w);
+            let dx = b_s.x - a_s.x;
+            let dy = b_s.y - a_s.y;
+            let len = (dx * dx + dy * dy).hypot(0.0).max(1e-6);
+            let ext = vp.width.max(vp.height) * 1.5;
+            let end_s = (a_s.x + (dx / len) * ext, a_s.y + (dy / len) * ext);
+            PolarGuideRay {
+                origin: (a_s.x, a_s.y),
+                end: end_s,
+                angle_deg: deg,
+                distance: dist,
+            }
+        });
 
         // Grip drag preview line
         let grip_drag_preview = self.dragging_grip.as_ref().and_then(|(_, _, orig)| {
@@ -3473,12 +3756,15 @@ impl StudioController {
             preview_circles,
             preview_ghost_segments,
             otrack_guides,
+            otrack_markers,
+            polar_guide,
             grip_drag_preview,
             graph_edges,
             diff_added,
             diff_changed,
             diff_removed,
             hover_highlight_id: self.hover_highlight_entity.clone(),
+            hover_overlap_count: self.hover_overlap_count,
             cursor_screen: self.cursor_screen,
             cursor_world: self.cursor_world,
             dynamic_hud,

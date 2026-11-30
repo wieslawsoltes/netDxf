@@ -1,8 +1,9 @@
 use crate::chrome::chrome_btn;
+use crate::grids::cad_color_picker;
 use crate::state::{
-    brush_accent, brush_bg_chrome, brush_bg_panel, brush_border, brush_info_bg,
-    brush_ok_bg, brush_text_accent, brush_text_muted, brush_text_primary, brush_warn_bg,
-    StudioAppState, StudioModal,
+    brush_accent, brush_bg_panel, brush_border, brush_info_bg, brush_ok_bg, brush_text_accent,
+    brush_text_bright, brush_text_muted, brush_text_primary, brush_warn_bg, StudioAppState,
+    StudioModal,
 };
 use ferroui_base::input::{
     InputElement, InputElementImpl, Key, KeyEventArgs, KeyModifiers, MouseButton,
@@ -14,18 +15,23 @@ use ferroui_base::media::imaging::WriteableBitmap;
 use ferroui_base::media::immutable::{ImmutableDashStyle, ImmutablePen, ImmutableSolidColorBrush};
 use ferroui_base::media::{
     Color, DrawingContext, FillRule, FlowDirection, FormattedText, Geometry, IBrush,
-    IImmutableBrush, IPen, PenLineCap, PenLineJoin, StreamGeometry, Typeface,
+    IImmutableBrush, IPen, PenLineCap, PenLineJoin, StreamGeometry,
 };
 use ferroui_base::platform::{AlphaFormat, IGeometryContext, PixelFormat};
 use ferroui_base::utilities::locale;
 use ferroui_base::{
-    ferro_class, ferro_class_info, ferro_impl_classes, instantiate, FerroObjectImpl, Matrix,
-    PixelSize, Point, Rect, Ref, StyledElementImpl, Thickness, Vector, VisualImpl,
+    ferro_class, ferro_class_info, ferro_impl_classes, instantiate, BoxedValue, CornerRadius,
+    FerroObjectImpl, Matrix, PixelSize, Point, Rect, Ref, StyledElementImpl, Thickness, Vector,
+    VisualImpl,
 };
-use ferroui_controls::{Control, ControlImpl};
+use ferroui_cad_controls::theme;
+use ferroui_controls::{Control, ControlImpl, MenuFlyout, MenuItem, PlacementMode};
 use ferroui_view::prelude::*;
 use netdxf_shadow::Vec3;
-use netdxf_shadow_studio_ui::{ActiveTool, CadMouseButton, PaletteId, RenderBackendMode, ViewportFrameData};
+use netdxf_shadow_studio_ui::{
+    ActiveTool, CadMouseButton, PaletteId, RenderBackendMode, ViewportFrameData,
+    ViewportProjectionMode,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -159,6 +165,7 @@ impl InputElementImpl for CadViewportControl {
         }
         e.set_handled(true);
         state.update_cursor_hud();
+        state.sync_zoom_control();
         this.invalidate_visual();
     }
 
@@ -171,11 +178,48 @@ impl InputElementImpl for CadViewportControl {
         let shift_mod = mods.contains(KeyModifiers::SHIFT);
         let alt_mod = mods.contains(KeyModifiers::ALT);
 
+        // If user has typed characters via Type-Anywhere capture, BackSpace deletes from cmd_input,
+        // Return/Space submits the typed command, and Escape clears it.
+        if !ctrl_mod && !alt_mod && state.modal.get_untracked() == StudioModal::None {
+            let buffered = state.cmd_input.get_untracked();
+            if !buffered.is_empty() {
+                match e.key {
+                    Key::Back => {
+                        let mut cur = buffered;
+                        cur.pop();
+                        state.cmd_input.set(cur);
+                        state.cmd_ac_index.set(0);
+                        e.set_handled(true);
+                        return;
+                    }
+                    Key::Return | Key::Space if !shift_mod => {
+                        state.cmd_input.set(String::new());
+                        state.cmd_ac_index.set(0);
+                        state.execute_command(&buffered);
+                        e.set_handled(true);
+                        return;
+                    }
+                    Key::Escape => {
+                        state.cmd_input.set(String::new());
+                        state.cmd_ac_index.set(0);
+                        if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+                            ctrl.cancel_tool();
+                        }
+                        state.refresh();
+                        e.set_handled(true);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         // Viewport-local keys ONLY (global shortcuts are handled once by wire_global_shortcuts
         // in main.rs so toggles & Undo/New never double-fire!).
         let key_name = match e.key {
             Key::Escape if !ctrl_mod => Some("Escape"),
             Key::Return if !ctrl_mod => Some("Return"),
+            Key::Space if !ctrl_mod && !shift_mod => Some("Return"),
             Key::Delete if !ctrl_mod => Some("Delete"),
             Key::Back if !ctrl_mod => Some("BackSpace"),
             Key::Space if shift_mod && !ctrl_mod => Some("Space"),
@@ -192,8 +236,9 @@ impl InputElementImpl for CadViewportControl {
             return;
         }
 
-        // AutoCAD Type-Anywhere Command Capture: typing A..Z while viewport has focus
-        // appends directly to the command line input!
+        // CAD Type-Anywhere Command & Coordinate Capture: typing letters, digits, or coordinate
+        // symbols (`,`, `.`, `-`, `+`, `/`, `@`, `#`, `<`) while the viewport has focus appends
+        // directly to the command line input!
         if !ctrl_mod && !alt_mod && state.modal.get_untracked() == StudioModal::None {
             let ch = match e.key {
                 Key::A => Some('A'),
@@ -222,12 +267,31 @@ impl InputElementImpl for CadViewportControl {
                 Key::X => Some('X'),
                 Key::Y => Some('Y'),
                 Key::Z => Some('Z'),
+                Key::D0 | Key::NumPad0 => Some('0'),
+                Key::D1 | Key::NumPad1 => Some('1'),
+                Key::D2 if shift_mod => Some('@'),
+                Key::D2 | Key::NumPad2 => Some('2'),
+                Key::D3 if shift_mod => Some('#'),
+                Key::D3 | Key::NumPad3 => Some('3'),
+                Key::D4 | Key::NumPad4 => Some('4'),
+                Key::D5 | Key::NumPad5 => Some('5'),
+                Key::D6 | Key::NumPad6 => Some('6'),
+                Key::D7 | Key::NumPad7 => Some('7'),
+                Key::D8 | Key::NumPad8 => Some('8'),
+                Key::D9 | Key::NumPad9 => Some('9'),
+                Key::OemComma if shift_mod => Some('<'),
+                Key::OemComma => Some(','),
+                Key::OemPeriod | Key::Decimal => Some('.'),
+                Key::OemMinus | Key::Subtract => Some('-'),
+                Key::OemPlus | Key::Add => Some('+'),
+                Key::Oem2 | Key::Divide => Some('/'),
                 _ => None,
             };
             if let Some(c) = ch {
                 let mut cur = state.cmd_input.get_untracked();
                 cur.push(c);
                 state.cmd_input.set(cur);
+                state.cmd_ac_index.set(0);
                 e.set_handled(true);
             }
         }
@@ -314,13 +378,40 @@ impl VisualImpl for CadViewportControl {
             }
         }
 
-        // 5. Rubber-band drafting preview, ghost insertion preview, OTRACK guides & grip drag preview
+        // 5. Rubber-band drafting preview, ghost insertion preview, OTRACK guides & markers,
+        //    POLAR tracking infinite ray, & grip drag preview
         if !frame.otrack_guides.is_empty() {
             let dash = Rc::new(ImmutableDashStyle::new(Some(&[3.0, 4.0]), 0.0));
             let otrack_pen = make_pen(0xBBA8_EF68, 1.0, Some(dash));
             for &((x0, y0), (x1, y1)) in &frame.otrack_guides {
                 context.draw_line(&otrack_pen, Point::new(x0, y0), Point::new(x1, y1));
             }
+        }
+        if !frame.otrack_markers.is_empty() {
+            let tick_pen = make_pen(0xFFA8_EF68, 1.4, None);
+            for &(mx, my) in &frame.otrack_markers {
+                context.draw_line(&tick_pen, Point::new(mx - 4.0, my), Point::new(mx + 4.0, my));
+                context.draw_line(&tick_pen, Point::new(mx, my - 4.0), Point::new(mx, my + 4.0));
+            }
+        }
+        if let Some(ray) = frame.polar_guide {
+            let dash = Rc::new(ImmutableDashStyle::new(Some(&[5.0, 4.0]), 0.0));
+            let polar_pen = make_pen(0xCC5E_EAD4, 1.2, Some(dash));
+            context.draw_line(
+                &polar_pen,
+                Point::new(ray.origin.0, ray.origin.1),
+                Point::new(ray.end.0, ray.end.1),
+            );
+            let lbl = format!("Polar: {:.1}° · {:.2}", ray.angle_deg, ray.distance);
+            let pw = (lbl.len() as f64 * 6.5 + 12.0).clamp(110.0, 220.0);
+            let px = (ray.origin.0 * 0.35 + ray.end.0 * 0.65)
+                .clamp(6.0, (w - pw - 6.0).max(6.0));
+            let py = (ray.origin.1 * 0.35 + ray.end.1 * 0.65 - 24.0)
+                .clamp(6.0, (h - 24.0).max(6.0));
+            let pill = Rect::new(px, py, pw, 19.0);
+            context.fill_rectangle(&make_brush(0xE81C_262E), pill, 3.0);
+            context.draw_rectangle_outline(&make_pen(0xFF5E_EAD4, 1.0, None), pill, 3.0);
+            draw_label(context, &lbl, px + 6.0, py + 3.0, 10.0, 0xFF99_F6E4);
         }
         if !frame.preview_ghost_segments.is_empty() {
             let ghost_pen = make_pen(0xAA68_BAFF, 1.5, None);
@@ -384,7 +475,7 @@ impl VisualImpl for CadViewportControl {
             }
         }
 
-        // 8. Active OSNAP Geometric Marker (all 9 AutoCAD modes, `#A8EF68` — `cad/viewport.mjs:336`)
+        // 8. Active OSNAP Geometric Marker (all 9 CAD modes, `#A8EF68` — `cad/viewport.mjs:336`)
         if let Some(snap) = frame.active_snap {
             let snap_pen = make_pen(0xFFA8_EF68, 2.0, None);
             let sx = snap.screen_x;
@@ -438,13 +529,14 @@ impl VisualImpl for CadViewportControl {
             draw_label(context, snap.kind, sx + 9.0, sy - 16.0, 11.0, 0xFFA8_EF68);
         }
 
-        // 9. AutoCAD Split CAD Crosshair Cursor (`#DCE5EF`), 9x9 Pickbox, Rollover Tooltip & Clamped Dynamic Input HUD
+        // 9. Split CAD Crosshair Cursor (`#DCE5EF`), 9x9 Pickbox, Selection Cycling Badge,
+        //    Rollover Entity Tooltip & Clamped Dynamic Input HUD
         if let Some((cx, cy)) = frame.cursor_screen
             && cx.is_finite()
             && cy.is_finite()
         {
             let cross_pen = make_pen(0x78DC_E5EF, 1.0, None);
-            // Split crosshair cleanly around the 9x9 pickbox (authentic AutoCAD look)
+            // Split crosshair cleanly around the 9x9 pickbox
             if cx > 4.5 {
                 context.draw_line(&cross_pen, Point::new(0.0, cy), Point::new(cx - 4.5, cy));
             }
@@ -460,6 +552,18 @@ impl VisualImpl for CadViewportControl {
             let pickbox_pen = make_pen(0xCCDC_E5EF, 1.0, None);
             context.draw_rectangle_outline(&pickbox_pen, Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 0.0);
 
+            // Selection Cycling overlapping-objects double-square indicator near cursor
+            if frame.hover_overlap_count > 1 && frame.aids.selection_cycling {
+                let bx = (cx + 10.0).clamp(4.0, (w - 20.0).max(4.0));
+                let by = (cy - 18.0).clamp(4.0, (h - 18.0).max(4.0));
+                let sq_bg = make_brush(0xDD1E_293B);
+                let sq_pen = make_pen(0xFF60_CDFF, 1.1, None);
+                context.fill_rectangle(&sq_bg, Rect::new(bx, by, 9.0, 9.0), 1.0);
+                context.draw_rectangle_outline(&sq_pen, Rect::new(bx, by, 9.0, 9.0), 1.0);
+                context.fill_rectangle(&sq_bg, Rect::new(bx + 4.0, by + 4.0, 9.0, 9.0), 1.0);
+                context.draw_rectangle_outline(&sq_pen, Rect::new(bx + 4.0, by + 4.0, 9.0, 9.0), 1.0);
+            }
+
             if let Some(ref hud) = frame.dynamic_hud {
                 let hud_bg = make_brush(0xF5F0_F3F7);
                 let hud_border = make_pen(0xFF7A_9BBB, 1.0, None);
@@ -467,24 +571,24 @@ impl VisualImpl for CadViewportControl {
                 let hx = (cx + 18.0).clamp(4.0, (w - box_w - 4.0).max(4.0));
                 let hy = (cy + 20.0).clamp(4.0, (h - 26.0).max(4.0));
                 let rect = Rect::new(hx, hy, box_w, 22.0);
-                context.fill_rectangle(&hud_bg, rect, 2.0);
-                context.draw_rectangle_outline(&hud_border, rect, 2.0);
+                context.fill_rectangle(&hud_bg, rect, 3.0);
+                context.draw_rectangle_outline(&hud_border, rect, 3.0);
                 draw_label(context, hud, hx + 6.0, hy + 4.0, 11.0, 0xFF1B_2531);
             } else if let Some((ref ty, ref layer, argb, ref detail)) = rollover {
-                // AutoCAD dark translucent Rollover Entity Tooltip
+                // Dark translucent Fluent Rollover Entity Tooltip
                 let line1 = format!("{ty}  ·  Layer: {layer}");
                 let max_chars = line1.chars().count().max(detail.chars().count());
                 let box_w = (max_chars as f64 * 6.4 + 26.0).clamp(150.0, 320.0);
                 let box_h = 38.0;
                 let tx = (cx + 16.0).clamp(6.0, (w - box_w - 6.0).max(6.0));
                 let ty_pos = (cy - box_h - 12.0).clamp(6.0, (h - box_h - 6.0).max(6.0));
-                let tip_bg = make_brush(0xEC1E_252E);
+                let tip_bg = make_brush(0xEE1E_252E);
                 let tip_border = make_pen(0xFF47_5569, 1.0, None);
                 let rect = Rect::new(tx, ty_pos, box_w, box_h);
-                context.fill_rectangle(&tip_bg, rect, 3.0);
-                context.draw_rectangle_outline(&tip_border, rect, 3.0);
+                context.fill_rectangle(&tip_bg, rect, 4.0);
+                context.draw_rectangle_outline(&tip_border, rect, 4.0);
                 let swatch = make_brush(ensure_dark_bg_contrast(argb));
-                context.fill_rectangle(&swatch, Rect::new(tx + 7.0, ty_pos + 7.0, 9.0, 9.0), 1.5);
+                context.fill_rectangle(&swatch, Rect::new(tx + 7.0, ty_pos + 7.0, 9.0, 9.0), 2.0);
                 draw_label(context, &line1, tx + 21.0, ty_pos + 4.0, 10.5, 0xFFF1_F5F9);
                 draw_label(context, detail, tx + 21.0, ty_pos + 20.0, 10.0, 0xFF94_A3B8);
             }
@@ -871,12 +975,29 @@ fn draw_contour(
     }
 }
 
+fn viewport_heading_flyout_btn(label: &str, tooltip: &str, flyout: Ref<MenuFlyout>) -> Element {
+    button()
+        .height(22.0)
+        .padding(Thickness::new(7.0, 2.0, 7.0, 2.0))
+        .background(Some(theme::brush_argb(0xCC, theme::COLOR_CHROME)))
+        .border_brush(Some(theme::brush_argb(0xAA, theme::COLOR_BORDER_SUBTLE)))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+        .foreground(Some(brush_text_primary()))
+        .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
+        .flyout(Some(flyout.upcast()))
+        .child(text_block().text(label.to_string()).font_size(10.5))
+        .into()
+}
+
 /// Interactive CAD Viewport host combining `CadViewportControl` with clickable HUD overlays:
-/// - Top-left interactive Viewport Heading (`[+]`, `[Projection]`, `[Backend]`, `[Layout]`)
-/// - Top-right View Compass (`N / TOP / WCS`) & floating Navigation Bar (`Pan`, `+`, `−`, `Fit`)
+/// - Top-left in-canvas translucent Viewport Control flyouts (`[-]`, `[Top]`, `[FerroUI Vector]`, `[Model]`)
+/// - Floating Quick Properties card (`Ctrl+Shift+P` / Status Bar `QP`)
+/// - Top-right ViewCube + Home/North Compass & Floating Navigation Bar (`Pan`, `+`, `−`, `Fit`, `Proj`)
+/// - Bottom-left 2D/3D UCS Triad
 /// - Top-center View Notices (Read-only Snapshot, Block Editor, Active Edit Diff Preview)
 /// - Bottom-center Toast notification banner
-/// - Floating Selection Cycling popup & Right-Click Context Menu
+/// - Floating Selection Cycling popup (with color swatches & live hover highlight) & Right-Click Context Menu
 pub fn build_viewport_overlay_host(
     state: Rc<StudioAppState>,
     vp_ctrl: Ref<CadViewportControl>,
@@ -889,7 +1010,7 @@ pub fn build_viewport_overlay_host(
             b.set_child(Some(as_ctrl.clone()));
         });
 
-    // Top-left interactive viewport heading
+    // Top-left interactive in-canvas Viewport Control Menus (`[-]`, `[Projection]`, `[Visual Style]`, `[Layout]`)
     let s_hdr = Rc::clone(&state);
     let heading_bar = border()
         .horizontal_alignment(HorizontalAlignment::Left)
@@ -897,45 +1018,369 @@ pub fn build_viewport_overlay_host(
         .margin(Thickness::new(10.0, 8.0, 0.0, 0.0))
         .child(dynamic(move || -> Element {
             let _ = s_hdr.rev.get();
-            let (proj, backend, layout) = {
+            let show_vc = s_hdr.viewport_show_viewcube.get();
+            let show_nav = s_hdr.viewport_show_navbar.get();
+            let show_ucs = s_hdr.viewport_show_ucs.get();
+            let qp_on = s_hdr.quick_props_enabled.get();
+            let (proj, backend, layout, layouts, grid_on, lwt_on, graph_on, bedit_active) = {
                 let ctrl = s_hdr.controller.borrow();
+                let doc = ctrl.active_doc();
                 (
-                    ctrl.viewport_projection.label(),
-                    ctrl.render_backend.label(),
-                    ctrl.active_doc().active_layout.clone(),
+                    ctrl.viewport_projection,
+                    ctrl.render_backend,
+                    doc.active_layout.clone(),
+                    doc.studio.layouts(),
+                    ctrl.aids.grid,
+                    ctrl.aids.lineweight_display,
+                    ctrl.aids.graph_overlay,
+                    doc.studio.active_block.is_some(),
                 )
             };
-            let s1 = Rc::clone(&s_hdr);
-            let s2 = Rc::clone(&s_hdr);
-            let s3 = Rc::clone(&s_hdr);
+
+            // 1. [-] Viewport Configuration Flyout
+            let vp_fly = MenuFlyout::new();
+            vp_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
+            {
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new("Zoom Extents".to_string())));
+                let s = Rc::clone(&s_hdr);
+                mi.click(move |_, _| {
+                    s.controller.borrow_mut().zoom_extents();
+                    s.refresh();
+                });
+                vp_fly.items().add(Some(Control::boxed(mi)));
+            }
+            for (lbl, checked, action) in [
+                ("ViewCube", show_vc, 0u8),
+                ("Navigation Bar", show_nav, 1u8),
+                ("UCS Icon", show_ucs, 2u8),
+                ("Grid (F7)", grid_on, 3u8),
+                ("Quick Properties (Ctrl+Shift+P)", qp_on, 4u8),
+            ] {
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new(format!(
+                    "{} {lbl}",
+                    if checked { "☑" } else { "☐" }
+                ))));
+                let s = Rc::clone(&s_hdr);
+                mi.click(move |_, _| match action {
+                    0 => s.viewport_show_viewcube.update(|v| *v = !*v),
+                    1 => s.viewport_show_navbar.update(|v| *v = !*v),
+                    2 => s.viewport_show_ucs.update(|v| *v = !*v),
+                    3 => {
+                        s.controller.borrow_mut().aids.grid = !grid_on;
+                        s.refresh();
+                    }
+                    _ => s.quick_props_enabled.update(|v| *v = !*v),
+                });
+                vp_fly.items().add(Some(Control::boxed(mi)));
+            }
+
+            // 2. [Top / SE Iso / Perspective] View Controls Flyout
+            let proj_fly = MenuFlyout::new();
+            proj_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
+            for mode in [
+                ViewportProjectionMode::Top2D,
+                ViewportProjectionMode::Isometric,
+                ViewportProjectionMode::Perspective,
+            ] {
+                let mi = MenuItem::new();
+                let is_cur = proj == mode;
+                mi.set_header(Some(Rc::new(format!(
+                    "{} {}",
+                    if is_cur { "●" } else { "○" },
+                    mode.label()
+                ))));
+                let s = Rc::clone(&s_hdr);
+                mi.click(move |_, _| {
+                    s.controller.borrow_mut().viewport_projection = mode;
+                    s.refresh();
+                });
+                proj_fly.items().add(Some(Control::boxed(mi)));
+            }
+            {
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new("Zoom Extents".to_string())));
+                let s = Rc::clone(&s_hdr);
+                mi.click(move |_, _| {
+                    s.controller.borrow_mut().zoom_extents();
+                    s.refresh();
+                });
+                proj_fly.items().add(Some(Control::boxed(mi)));
+            }
+
+            // 3. [Visual Style / Render Backend] Flyout
+            let style_fly = MenuFlyout::new();
+            style_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
+            for mode in [
+                RenderBackendMode::FerroVector,
+                RenderBackendMode::SkiaRaster,
+                RenderBackendMode::SvgPreview,
+            ] {
+                let mi = MenuItem::new();
+                let is_cur = backend == mode;
+                mi.set_header(Some(Rc::new(format!(
+                    "{} {}",
+                    if is_cur { "●" } else { "○" },
+                    mode.label()
+                ))));
+                let s = Rc::clone(&s_hdr);
+                mi.click(move |_, _| {
+                    s.controller.borrow_mut().render_backend = mode;
+                    s.refresh();
+                });
+                style_fly.items().add(Some(Control::boxed(mi)));
+            }
+            for (lbl, checked, is_lwt) in [
+                ("Show Lineweights (LWT)", lwt_on, true),
+                ("Topology Graph Overlay", graph_on, false),
+            ] {
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new(format!(
+                    "{} {lbl}",
+                    if checked { "☑" } else { "☐" }
+                ))));
+                let s = Rc::clone(&s_hdr);
+                mi.click(move |_, _| {
+                    let mut c = s.controller.borrow_mut();
+                    if is_lwt {
+                        c.aids.lineweight_display = !c.aids.lineweight_display;
+                    } else {
+                        c.aids.graph_overlay = !c.aids.graph_overlay;
+                    }
+                    drop(c);
+                    s.refresh();
+                });
+                style_fly.items().add(Some(Control::boxed(mi)));
+            }
+
+            // 4. [Model / Layout] Space Switcher Flyout
+            let layout_fly = MenuFlyout::new();
+            layout_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
+            for l_name in layouts {
+                let mi = MenuItem::new();
+                let is_cur = l_name.eq_ignore_ascii_case(&layout);
+                mi.set_header(Some(Rc::new(format!(
+                    "{} {l_name}",
+                    if is_cur { "●" } else { "○" }
+                ))));
+                let s = Rc::clone(&s_hdr);
+                let target = l_name.clone();
+                mi.click(move |_, _| {
+                    if bedit_active {
+                        s.controller.borrow_mut().toast_message = Some(
+                            "Close Block Editor (BSAVE / BCLOSE) before switching layouts."
+                                .to_string(),
+                        );
+                        s.refresh();
+                    } else {
+                        s.controller.borrow_mut().set_active_layout(target.clone());
+                        s.refresh();
+                    }
+                });
+                layout_fly.items().add(Some(Control::boxed(mi)));
+            }
+
             stack_panel()
                 .orientation(Orientation::Horizontal)
                 .spacing(4.0)
-                .child(chrome_btn("[+]", move || {
-                    s1.controller.borrow_mut().zoom_extents();
-                    s1.refresh();
-                }))
-                .child(chrome_btn(&format!("[{proj}]"), move || {
-                    s2.controller.borrow_mut().cycle_viewport_projection();
-                    s2.refresh();
-                }))
-                .child(chrome_btn(&format!("[{backend}]"), move || {
-                    let mut ctrl = s3.controller.borrow_mut();
-                    ctrl.render_backend = ctrl.render_backend.cycle();
-                    drop(ctrl);
-                    s3.refresh();
-                }))
-                .child(
-                    border()
-                        .background(Some(brush_bg_chrome()))
-                        .padding(Thickness::new(6.0, 3.0, 6.0, 3.0))
+                .child(viewport_heading_flyout_btn(
+                    "[-]",
+                    "Viewport Controls (ViewCube, NavBar, UCS, Grid, Quick Properties)",
+                    vp_fly,
+                ))
+                .child(viewport_heading_flyout_btn(
+                    &format!("[{}]", proj.label()),
+                    "Viewport Projection (Top 2D, SE Iso, Perspective)",
+                    proj_fly,
+                ))
+                .child(viewport_heading_flyout_btn(
+                    &format!("[{}]", backend.label()),
+                    "Visual Style & Rendering Engine",
+                    style_fly,
+                ))
+                .child(viewport_heading_flyout_btn(
+                    &format!("[{layout}]"),
+                    "Active Model / Paper Space Layout",
+                    layout_fly,
+                ))
+                .into()
+        }));
+
+    // Floating Quick Properties Card (shown when QP is enabled & entities are selected)
+    let s_qp = Rc::clone(&state);
+    let quick_props_card = border()
+        .horizontal_alignment(HorizontalAlignment::Left)
+        .vertical_alignment(VerticalAlignment::Top)
+        .margin(Thickness::new(12.0, 38.0, 0.0, 0.0))
+        .child(dynamic(move || -> Element {
+            let _ = s_qp.rev.get();
+            if !s_qp.quick_props_enabled.get() {
+                return border().width(0.0).height(0.0).into();
+            }
+            let (summary_title, rows, argb, cur_layer, cur_lt, layers, linetypes) = {
+                let ctrl = s_qp.controller.borrow();
+                let count = ctrl.active_doc().studio.selection.len();
+                if count == 0 {
+                    return border().width(0.0).height(0.0).into();
+                }
+                let qrows = ctrl.quick_property_rows();
+                let ty_label = qrows
+                    .first()
+                    .map(|r| r.object_type.clone())
+                    .unwrap_or_else(|| "Entity".to_string());
+                let title = if count == 1 {
+                    format!("Quick Properties — {ty_label}")
+                } else {
+                    format!("Quick Properties — {count} Objects")
+                };
+                let layer_val = qrows
+                    .iter()
+                    .find(|r| r.property == "Layer")
+                    .map(|r| r.value.clone())
+                    .unwrap_or_else(|| "0".to_string());
+                (
+                    title,
+                    qrows,
+                    ctrl.selected_primary_color_argb(),
+                    layer_val,
+                    ctrl.selected_common_linetype(),
+                    ctrl.layer_rows(""),
+                    ctrl.all_linetype_names(),
+                )
+            };
+
+            let s_close = Rc::clone(&s_qp);
+            let s_col = Rc::clone(&s_qp);
+
+            // Layer flyout
+            let layer_fly = MenuFlyout::new();
+            layer_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
+            for l in layers.into_iter().take(24) {
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new(l.name.clone())));
+                let s = Rc::clone(&s_qp);
+                let ln = l.name.clone();
+                mi.click(move |_, _| {
+                    s.controller.borrow_mut().apply_selected_property("Layer", &ln);
+                    s.refresh();
+                });
+                layer_fly.items().add(Some(Control::boxed(mi)));
+            }
+
+            // Linetype flyout
+            let lt_fly = MenuFlyout::new();
+            lt_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
+            for lt in linetypes.into_iter().take(20) {
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new(lt.clone())));
+                let s = Rc::clone(&s_qp);
+                let lt_c = lt.clone();
+                mi.click(move |_, _| {
+                    s.controller.borrow_mut().apply_selected_linetype(&lt_c);
+                    s.refresh();
+                });
+                lt_fly.items().add(Some(Control::boxed(mi)));
+            }
+
+            let mut body = stack_panel().spacing(4.0);
+            body = body.child(
+                grid()
+                    .column_definitions("*,Auto")
+                    .child(
+                        text_block()
+                            .grid_column(0)
+                            .text(summary_title)
+                            .font_size(11.0)
+                            .foreground(Some(brush_text_accent()))
+                            .vertical_alignment(VerticalAlignment::Center),
+                    )
+                    .child(
+                        chrome_btn("×", move || {
+                            s_close.quick_props_enabled.set(false);
+                        })
+                        .grid_column(1),
+                    ),
+            );
+
+            // Compact inline controls row: ColorPicker + Layer + Linetype
+            body = body.child(
+                stack_panel()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .child(cad_color_picker(argb, move |r, g, b| {
+                        if s_col
+                            .with_ctrl_mut(|c| {
+                                c.apply_selected_color_rgb(r, g, b);
+                            })
+                            .is_some()
+                        {
+                            s_col.refresh();
+                        }
+                    }))
+                    .child(
+                        button()
+                            .height(22.0)
+                            .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                            .classes("cad-chrome-btn")
+                            .flyout(Some(layer_fly.upcast()))
+                            .child(
+                                text_block()
+                                    .text(format!("Layer: {cur_layer} ▾"))
+                                    .font_size(10.0)
+                                    .foreground(Some(brush_text_primary())),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .height(22.0)
+                            .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                            .classes("cad-chrome-btn")
+                            .flyout(Some(lt_fly.upcast()))
+                            .child(
+                                text_block()
+                                    .text(format!("{cur_lt} ▾"))
+                                    .font_size(10.0)
+                                    .foreground(Some(brush_text_primary())),
+                            ),
+                    ),
+            );
+
+            // Key geometric summary rows
+            for row in rows
+                .into_iter()
+                .filter(|r| !matches!(r.property.as_str(), "Layer" | "Color" | "Linetype"))
+                .take(5)
+            {
+                body = body.child(
+                    grid()
+                        .column_definitions("86,*")
                         .child(
                             text_block()
-                                .text(format!("[{layout}]"))
-                                .font_size(10.5)
+                                .grid_column(0)
+                                .text(row.property)
+                                .font_size(10.0)
                                 .foreground(Some(brush_text_muted())),
+                        )
+                        .child(
+                            text_block()
+                                .grid_column(1)
+                                .text(row.value)
+                                .font_size(10.0)
+                                .foreground(Some(brush_text_bright())),
                         ),
-                )
+                );
+            }
+
+            border()
+                .width(248.0)
+                .background(Some(theme::brush_argb(0xEA, theme::COLOR_POPUP_BG)))
+                .border_brush(Some(theme::brush_rgb(theme::COLOR_POPUP_BORDER)))
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                .padding(Thickness::uniform(8.0))
+                .child(body)
                 .into()
         }));
 
@@ -959,40 +1404,61 @@ pub fn build_viewport_overlay_host(
         let _ = s_cube_sync.rev.get();
         let proj = s_cube_sync.controller.borrow().viewport_projection;
         let lbl = match proj {
-            netdxf_shadow_studio_ui::ViewportProjectionMode::Top2D => "TOP",
-            netdxf_shadow_studio_ui::ViewportProjectionMode::Isometric => "ISO",
-            netdxf_shadow_studio_ui::ViewportProjectionMode::Perspective => "PERSP",
+            ViewportProjectionMode::Top2D => "TOP",
+            ViewportProjectionMode::Isometric => "ISO",
+            ViewportProjectionMode::Perspective => "PERSP",
         };
         vc_sync.set_label(lbl);
     });
 
-    let s_nav_pan = Rc::clone(&state);
-    let s_nav_zi = Rc::clone(&state);
-    let s_nav_zo = Rc::clone(&state);
-    let s_nav_fit = Rc::clone(&state);
-    let s_nav_proj = Rc::clone(&state);
-    let nav_bar = ferroui_cad_controls::cad_floating_nav_bar(ferroui_cad_controls::NavBarCallbacks {
-        on_pan: Rc::new(move || {
-            s_nav_pan.controller.borrow_mut().set_tool(ActiveTool::Pan);
-            s_nav_pan.refresh();
-        }),
-        on_zoom_in: Rc::new(move || {
-            s_nav_zi.controller.borrow_mut().zoom_by(1.25);
-            s_nav_zi.refresh();
-        }),
-        on_zoom_out: Rc::new(move || {
-            s_nav_zo.controller.borrow_mut().zoom_by(0.8);
-            s_nav_zo.refresh();
-        }),
-        on_zoom_extents: Rc::new(move || {
-            s_nav_fit.controller.borrow_mut().zoom_extents();
-            s_nav_fit.refresh();
-        }),
-        on_projection: Rc::new(move || {
-            s_nav_proj.controller.borrow_mut().cycle_viewport_projection();
-            s_nav_proj.refresh();
-        }),
-    });
+    let view_cube_wrap = border()
+        .is_visible(state.viewport_show_viewcube)
+        .child(view_cube);
+
+    let s_nav = Rc::clone(&state);
+    let nav_bar_wrap = border()
+        .is_visible(state.viewport_show_navbar)
+        .child(dynamic(move || -> Element {
+            let _ = s_nav.rev.get();
+            let pan_active = s_nav.controller.borrow().active_tool == ActiveTool::Pan;
+            let s_nav_pan = Rc::clone(&s_nav);
+            let s_nav_zi = Rc::clone(&s_nav);
+            let s_nav_zo = Rc::clone(&s_nav);
+            let s_nav_fit = Rc::clone(&s_nav);
+            let s_nav_proj = Rc::clone(&s_nav);
+            ferroui_cad_controls::cad_floating_nav_bar_with_state(
+                ferroui_cad_controls::NavBarCallbacks {
+                    on_pan: Rc::new(move || {
+                        let mut c = s_nav_pan.controller.borrow_mut();
+                        let next = if c.active_tool == ActiveTool::Pan {
+                            ActiveTool::Select
+                        } else {
+                            ActiveTool::Pan
+                        };
+                        c.set_tool(next);
+                        drop(c);
+                        s_nav_pan.refresh();
+                    }),
+                    on_zoom_in: Rc::new(move || {
+                        s_nav_zi.controller.borrow_mut().zoom_by(1.25);
+                        s_nav_zi.refresh();
+                    }),
+                    on_zoom_out: Rc::new(move || {
+                        s_nav_zo.controller.borrow_mut().zoom_by(0.8);
+                        s_nav_zo.refresh();
+                    }),
+                    on_zoom_extents: Rc::new(move || {
+                        s_nav_fit.controller.borrow_mut().zoom_extents();
+                        s_nav_fit.refresh();
+                    }),
+                    on_projection: Rc::new(move || {
+                        s_nav_proj.controller.borrow_mut().cycle_viewport_projection();
+                        s_nav_proj.refresh();
+                    }),
+                },
+                pan_active,
+            )
+        }));
 
     let right_hud = border()
         .horizontal_alignment(HorizontalAlignment::Right)
@@ -1002,17 +1468,27 @@ pub fn build_viewport_overlay_host(
             stack_panel()
                 .spacing(12.0)
                 .horizontal_alignment(HorizontalAlignment::Right)
-                .child(view_cube)
-                .child(nav_bar),
+                .child(view_cube_wrap)
+                .child(nav_bar_wrap),
         );
 
-    // Bottom-left native Shadow Studio UCS Triad (`ferroui-cad-controls`)
+    // Bottom-left native 2D/3D UCS Triad (`ferroui-cad-controls`)
+    let ucs_ctrl = ferroui_cad_controls::CadUcsTriad::new();
+    let s_ucs_sync = Rc::clone(&state);
+    let ucs_ref = ucs_ctrl.clone();
+    effect(move || {
+        let _ = s_ucs_sync.rev.get();
+        let is_3d =
+            s_ucs_sync.controller.borrow().viewport_projection != ViewportProjectionMode::Top2D;
+        ucs_ref.set_projection_3d(is_3d);
+    });
     let ucs_triad = border()
+        .is_visible(state.viewport_show_ucs)
         .horizontal_alignment(HorizontalAlignment::Left)
         .vertical_alignment(VerticalAlignment::Bottom)
         .margin(Thickness::new(16.0, 0.0, 0.0, 14.0))
         .is_hit_test_visible(false)
-        .child(ferroui_cad_controls::CadUcsTriad::new());
+        .child(ucs_ctrl);
 
     // Top-center View Notices (Read-only Snapshot / Block Editor / Active Edit Diff Preview)
     let s_notice = Rc::clone(&state);
@@ -1186,7 +1662,7 @@ pub fn build_viewport_overlay_host(
                     .child(
                         text_block()
                             .grid_column(0)
-                            .text("Selection Cycling")
+                            .text(format!("Selection ({})", rows.len()))
                             .font_size(11.0)
                             .foreground(Some(brush_text_accent()))
                             .vertical_alignment(VerticalAlignment::Center),
@@ -1202,27 +1678,90 @@ pub fn build_viewport_overlay_host(
                         .grid_column(1),
                     ),
             );
-            for row in rows {
+            let row_count = rows.len();
+            let row_colors: Vec<u32> = {
+                let ctrl = s_pop.controller.borrow();
+                rows.iter()
+                    .map(|r| {
+                        ctrl.rollover_entity_summary(&r.id)
+                            .map(|(_, _, a, _)| a)
+                            .unwrap_or(0xFFE4_E8EF)
+                    })
+                    .collect()
+            };
+            for (row, raw_argb) in rows.into_iter().zip(row_colors) {
                 let s_pick = Rc::clone(&s_pop);
+                let s_hov = Rc::clone(&s_pop);
                 let id_c = row.id.clone();
+                let id_hov = row.id.clone();
                 let label = format!("{} [{}] ({})", row.short_type, row.layer, row.id.as_str());
-                col = col.child(chrome_btn(&label, move || {
-                    let mut ctrl = s_pick.controller.borrow_mut();
-                    ctrl.active_doc_mut().studio.selection = vec![id_c.clone()];
-                    ctrl.selection_cycling_popup = None;
-                    ctrl.hover_highlight_entity = None;
-                    drop(ctrl);
-                    s_pick.refresh();
-                }));
+                let swatch_argb = ensure_dark_bg_contrast(raw_argb);
+                col = col.child(
+                    button()
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .horizontal_content_alignment(HorizontalAlignment::Left)
+                        .padding(Thickness::new(6.0, 3.0, 8.0, 3.0))
+                        .classes("cad-chrome-btn")
+                        .on_click(move |_| {
+                            let mut ctrl = s_pick.controller.borrow_mut();
+                            ctrl.active_doc_mut().studio.selection = vec![id_c.clone()];
+                            ctrl.selection_cycling_popup = None;
+                            ctrl.hover_highlight_entity = None;
+                            drop(ctrl);
+                            s_pick.refresh();
+                        })
+                        .with(move |b| {
+                            let s_h = Rc::clone(&s_hov);
+                            let eid = id_hov.clone();
+                            let _ = b.add_handler(InputElement::pointer_entered_event(), move |_, _| {
+                                if let Ok(mut c) = s_h.controller.try_borrow_mut() {
+                                    c.hover_highlight_entity = Some(eid.clone());
+                                }
+                                s_h.invalidate_viewport();
+                            });
+                        })
+                        .child(
+                            stack_panel()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(6.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .child(
+                                    border()
+                                        .width(9.0)
+                                        .height(9.0)
+                                        .corner_radius(CornerRadius::uniform(2.0))
+                                        .background(Some(make_brush(swatch_argb))),
+                                )
+                                .child(
+                                    text_block()
+                                        .text(label)
+                                        .font_size(10.5)
+                                        .foreground(Some(brush_text_primary())),
+                                ),
+                        ),
+                );
             }
+            let (vw, vh) = s_pop
+                .viewport_control
+                .borrow()
+                .as_ref()
+                .map(|v| {
+                    let b = v.bounds();
+                    (b.width.max(320.0), b.height.max(240.0))
+                })
+                .unwrap_or((1000.0, 640.0));
+            let est_h = (36.0 + row_count as f64 * 28.0).min(300.0);
+            let mx = (px + 12.0).clamp(8.0, (vw - 240.0).max(8.0));
+            let my = (py + 12.0).clamp(8.0, (vh - est_h).max(8.0));
             return border()
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Top)
-                .margin(Thickness::new((px + 12.0).max(8.0), (py + 12.0).max(8.0), 0.0, 0.0))
-                .background(Some(brush_bg_panel()))
-                .border_brush(Some(brush_accent()))
+                .margin(Thickness::new(mx, my, 0.0, 0.0))
+                .background(Some(theme::brush_argb(0xF0, theme::COLOR_POPUP_BG)))
+                .border_brush(Some(theme::brush_rgb(theme::COLOR_POPUP_BORDER)))
                 .border_thickness(Thickness::uniform(1.0))
-                .padding(Thickness::uniform(6.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                .padding(Thickness::uniform(7.0))
                 .child(col)
                 .into();
         }
@@ -1316,10 +1855,11 @@ pub fn build_viewport_overlay_host(
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Top)
                 .margin(Thickness::new(mx, my, 0.0, 0.0))
-                .background(Some(brush_bg_panel()))
-                .border_brush(Some(brush_accent()))
+                .background(Some(theme::brush_argb(0xF0, theme::COLOR_POPUP_BG)))
+                .border_brush(Some(theme::brush_rgb(theme::COLOR_POPUP_BORDER)))
                 .border_thickness(Thickness::uniform(1.0))
-                .padding(Thickness::uniform(6.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                .padding(Thickness::uniform(7.0))
                 .child(col)
                 .into();
         }
@@ -1330,6 +1870,7 @@ pub fn build_viewport_overlay_host(
     grid()
         .child(canvas_host)
         .child(heading_bar)
+        .child(quick_props_card)
         .child(right_hud)
         .child(ucs_triad)
         .child(notices)
@@ -1387,7 +1928,7 @@ fn draw_cad_text_run(
         text,
         locale!("en-US"),
         FlowDirection::LeftToRight,
-        Typeface::from_name("Arial"),
+        theme::ui_typeface(),
         size,
         Some(make_brush(argb)),
     );
@@ -1406,7 +1947,7 @@ fn draw_label(
         text,
         locale!("en-US"),
         FlowDirection::LeftToRight,
-        Typeface::from_name("Menlo"),
+        theme::mono_typeface(),
         size,
         Some(make_brush(argb)),
     );

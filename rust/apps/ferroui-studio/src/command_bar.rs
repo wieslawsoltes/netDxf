@@ -1,9 +1,8 @@
 use crate::chrome::chrome_btn;
 use crate::state::{
-    brush_accent, brush_bg_cmd, brush_bg_cmd_input, brush_bg_layout_bar, brush_bg_status_bar,
-    brush_border, brush_border_subtle, brush_lock_on, brush_status_off, brush_status_on,
-    brush_text_accent, brush_text_bright, brush_text_muted, brush_text_primary, StudioAppState,
-    StudioModal,
+    brush_bg_cmd, brush_bg_cmd_input, brush_bg_layout_bar, brush_bg_status_bar, brush_border,
+    brush_border_subtle, brush_lock_on, brush_status_off, brush_status_on, brush_text_accent,
+    brush_text_bright, brush_text_muted, brush_text_primary, StudioAppState, StudioModal,
 };
 use ferroui_base::input::{InputElement, Key};
 use ferroui_base::interactivity::RoutingStrategies;
@@ -11,13 +10,13 @@ use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness};
 use ferroui_cad_controls::icons::shell_icon;
 use ferroui_cad_controls::theme;
-use ferroui_controls::{Control, MenuFlyout, MenuItem, PlacementMode};
+use ferroui_controls::{ContextMenu, Control, MenuFlyout, MenuItem, PlacementMode};
 use ferroui_view::prelude::*;
 use ferroribbon::controls::{RibbonStatusBar, RibbonZoomControl};
 use netdxf_shadow_studio_ui::{StudioCommandCatalog, StudioController};
 use std::rc::Rc;
 
-/// Extracts clickable AutoCAD `[Opt1/Opt2/...]` keyword options from a command prompt string.
+/// Extracts clickable CAD `[Opt1/Opt2/...]` keyword options from a command prompt string.
 fn parse_prompt_options(prompt: &str) -> (String, Vec<String>) {
     if let (Some(l), Some(r)) = (prompt.find('['), prompt.rfind(']'))
         && r > l + 1
@@ -36,11 +35,12 @@ fn parse_prompt_options(prompt: &str) -> (String, Vec<String>) {
     (prompt.to_string(), Vec::new())
 }
 
-/// Authentic AutoCAD / Shadow Studio Command Line (`#282D35` history + `#343C48` input bar):
+/// Pro CAD Command Line (`#252B33` history + `#313944` input bar, Fluent WinUI 3 radii):
 /// - Persistent `TextBox` mounted OUTSIDE `dynamic(...)` so focus is NEVER dropped between commands
-/// - Tunnel-routed `Return`, `Escape`, `Up`/`Down` history recall, and `Tab` autocomplete
-/// - Clickable AutoCAD `[Option]` keyword pills parsed directly from the active command prompt
-/// - Floating compact autocomplete popup list with command target + description
+/// - Tunnel-routed `Return`, `Escape`, `Up`/`Down` (autocomplete list navigation or history recall), and `Tab`
+/// - Recent Commands flyout (`◷`) before the `›` prompt
+/// - Clickable `[Option]` keyword pills parsed directly from the active command prompt
+/// - Floating compact autocomplete popup list with keyboard highlight + command description
 /// - F2 history collapse/expand + Ctrl+F2 Text Window
 pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
     // Persistent command input box mounted once so focus persists across rev updates
@@ -58,34 +58,80 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                 move |_, e| match e.key {
                     Key::Return => {
                         let raw = s_k.cmd_input.get_untracked();
+                        let trimmed = raw.trim();
+                        let ac_idx = s_k.cmd_ac_index.get_untracked();
+                        let chosen = if !trimmed.is_empty() && ac_idx > 0 {
+                            let matches = StudioCommandCatalog::search(trimmed, 6);
+                            matches
+                                .get(ac_idx.min(matches.len().saturating_sub(1)))
+                                .map(|m| m.target.to_string())
+                                .unwrap_or_else(|| raw.clone())
+                        } else {
+                            raw
+                        };
                         s_k.cmd_input.set(String::new());
-                        s_k.execute_command(&raw);
+                        s_k.cmd_ac_index.set(0);
+                        s_k.execute_command(&chosen);
                         e.set_handled(true);
                     }
                     Key::Escape => {
                         s_k.cmd_input.set(String::new());
+                        s_k.cmd_ac_index.set(0);
                         s_k.controller.borrow_mut().cancel_tool();
                         s_k.refresh();
                         e.set_handled(true);
                     }
                     Key::Up => {
+                        let q = s_k.cmd_input.get_untracked();
+                        let trimmed = q.trim();
+                        if !trimmed.is_empty() {
+                            let matches = StudioCommandCatalog::search(trimmed, 6);
+                            if !matches.is_empty() {
+                                let cur = s_k.cmd_ac_index.get_untracked();
+                                let next = if cur == 0 {
+                                    matches.len() - 1
+                                } else {
+                                    cur - 1
+                                };
+                                s_k.cmd_ac_index.set(next);
+                                e.set_handled(true);
+                                return;
+                            }
+                        }
                         let prev = s_k.controller.borrow_mut().recall_command_history(true);
                         if let Some(prev) = prev {
                             s_k.cmd_input.set(prev);
+                            s_k.cmd_ac_index.set(0);
                         }
                         e.set_handled(true);
                     }
                     Key::Down => {
+                        let q = s_k.cmd_input.get_untracked();
+                        let trimmed = q.trim();
+                        if !trimmed.is_empty() {
+                            let matches = StudioCommandCatalog::search(trimmed, 6);
+                            if !matches.is_empty() {
+                                let cur = s_k.cmd_ac_index.get_untracked();
+                                let next = (cur + 1) % matches.len();
+                                s_k.cmd_ac_index.set(next);
+                                e.set_handled(true);
+                                return;
+                            }
+                        }
                         let next = s_k.controller.borrow_mut().recall_command_history(false);
                         if let Some(next) = next {
                             s_k.cmd_input.set(next);
+                            s_k.cmd_ac_index.set(0);
                         }
                         e.set_handled(true);
                     }
                     Key::Tab => {
                         let q = s_k.cmd_input.get_untracked();
-                        if let Some(first) = StudioCommandCatalog::search(q.trim(), 1).first() {
-                            s_k.cmd_input.set(first.target.to_string());
+                        let matches = StudioCommandCatalog::search(q.trim(), 6);
+                        if !matches.is_empty() {
+                            let idx = s_k.cmd_ac_index.get_untracked() % matches.len();
+                            s_k.cmd_input.set(matches[idx].target.to_string());
+                            s_k.cmd_ac_index.set(0);
                             e.set_handled(true);
                         }
                     }
@@ -147,7 +193,7 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
         scroll_viewer().min_height(36.0).child(hist_panel).into()
     });
 
-    // Vertical AutoCAD-style autocomplete suggestions panel
+    // Vertical CAD-style autocomplete suggestions panel with Up/Down keyboard selection
     let s_ac = Rc::clone(&state);
     let suggestions = dynamic(move || -> Element {
         let q = s_ac.cmd_input.get();
@@ -159,11 +205,13 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
         if matches.is_empty() {
             return border().height(0.0).into();
         }
+        let active_idx = s_ac.cmd_ac_index.get() % matches.len();
         let mut list = stack_panel()
             .orientation(Orientation::Vertical)
             .spacing(1.0)
             .margin(Thickness::new(8.0, 3.0, 8.0, 3.0));
         for (idx, entry) in matches.into_iter().enumerate() {
+            let is_sel = idx == active_idx;
             let cmd_name = entry.target;
             let s_run = Rc::clone(&s_ac);
             list = list.child(
@@ -171,20 +219,21 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                     .horizontal_alignment(HorizontalAlignment::Stretch)
                     .horizontal_content_alignment(HorizontalAlignment::Left)
                     .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                    .background(Some(if idx == 0 {
-                        theme::brush_rgb(0x2D3C4E)
+                    .background(Some(if is_sel {
+                        theme::brush_rgb(theme::COLOR_SELECTED_ROW)
                     } else {
-                        theme::brush_rgb(0x232830)
+                        theme::brush_rgb(theme::COLOR_CHROME)
                     }))
-                    .border_brush(Some(if idx == 0 {
+                    .border_brush(Some(if is_sel {
                         theme::brush_rgb(theme::COLOR_ACCENT)
                     } else {
                         theme::brush_argb(0, 0)
                     }))
-                    .border_thickness(Thickness::new(if idx == 0 { 2.0 } else { 0.0 }, 0.0, 0.0, 0.0))
-                    .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+                    .border_thickness(Thickness::new(if is_sel { 2.0 } else { 0.0 }, 0.0, 0.0, 0.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                     .on_click(move |_| {
                         s_run.cmd_input.set(String::new());
+                        s_run.cmd_ac_index.set(0);
                         s_run.execute_command(cmd_name);
                     })
                     .child(
@@ -214,14 +263,14 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
             );
         }
         border()
-            .background(Some(theme::brush_rgb(0x1E232B)))
+            .background(Some(theme::brush_rgb(theme::COLOR_POPUP_BG)))
             .border_brush(Some(brush_border()))
             .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
             .child(list)
             .into()
     });
 
-    // Dynamic prompt text + clickable AutoCAD [Option] pills
+    // Dynamic prompt text + clickable CAD `[Option]` keyword pills
     let s_prompt = Rc::clone(&state);
     let prompt_widget = dynamic(move || -> Element {
         let _ = s_prompt.rev.get();
@@ -246,10 +295,10 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                 button()
                     .height(20.0)
                     .padding(Thickness::new(6.0, 1.0, 6.0, 1.0))
-                    .background(Some(theme::brush_rgb(0x2A323D)))
+                    .background(Some(theme::brush_rgb(theme::COLOR_SURFACE_ELEVATED)))
                     .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
-                    .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                    .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                     .tool_tip_tip(Some(
                         Rc::new(format!("Run option: {opt}")) as BoxedValue,
                     ))
@@ -265,6 +314,43 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
             );
         }
         row.into()
+    });
+
+    // Recent Commands flyout button (`◷`)
+    let s_recent = Rc::clone(&state);
+    let recent_btn = dynamic(move || -> Element {
+        let _ = s_recent.rev.get();
+        let recents = s_recent.controller.borrow().recent_commands(12);
+        let fly = MenuFlyout::new();
+        fly.set_placement(PlacementMode::TopEdgeAlignedLeft);
+        if recents.is_empty() {
+            let mi = MenuItem::new();
+            mi.set_header(Some(Rc::new("(No recent commands yet)".to_string())));
+            fly.items().add(Some(Control::boxed(mi)));
+        } else {
+            for cmd in recents {
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new(cmd.clone())));
+                let s_run = Rc::clone(&s_recent);
+                let c_run = cmd.clone();
+                mi.click(move |_, _| s_run.execute_command(&c_run));
+                fly.items().add(Some(Control::boxed(mi)));
+            }
+        }
+        button()
+            .width(22.0)
+            .height(22.0)
+            .padding(Thickness::uniform(2.0))
+            .classes("cad-icon-btn")
+            .tool_tip_tip(Some(Rc::new("Recent Commands".to_string()) as BoxedValue))
+            .flyout(Some(fly.upcast()))
+            .child(
+                text_block()
+                    .text("◷")
+                    .font_size(11.5)
+                    .foreground(Some(brush_text_muted())),
+            )
+            .into()
     });
 
     let s_hist_icon = Rc::clone(&state);
@@ -290,14 +376,13 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
         .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
         .child(
             grid()
-                .column_definitions("Auto,Auto,Auto,Auto,*,Auto,Auto")
+                .column_definitions("Auto,Auto,Auto,Auto,Auto,*,Auto,Auto")
                 .child(
                     button()
                         .width(22.0)
                         .height(22.0)
-                        .padding(Thickness::new(2.0, 2.0, 2.0, 2.0))
-                        .background(Some(theme::brush_argb(0, 0)))
-                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                        .padding(Thickness::uniform(2.0))
+                        .classes("cad-icon-btn")
                         .tool_tip_tip(Some(
                             Rc::new("Hide Command Line (Ctrl+9)".to_string()) as BoxedValue,
                         ))
@@ -312,9 +397,8 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                     button()
                         .width(22.0)
                         .height(22.0)
-                        .padding(Thickness::new(2.0, 2.0, 2.0, 2.0))
-                        .background(Some(theme::brush_argb(0, 0)))
-                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                        .padding(Thickness::uniform(2.0))
+                        .classes("cad-icon-btn")
                         .tool_tip_tip(Some(
                             Rc::new("Toggle Command History (F2)".to_string()) as BoxedValue,
                         ))
@@ -322,6 +406,7 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                         .child(hist_chevron)
                         .grid_column(1),
                 )
+                .child(border().grid_column(2).child(recent_btn))
                 .child(
                     text_block()
                         .text("›")
@@ -329,19 +414,16 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                         .foreground(Some(theme::brush_rgb(theme::COLOR_CMD_PROMPT)))
                         .vertical_alignment(VerticalAlignment::Center)
                         .margin(Thickness::new(4.0, 0.0, 4.0, 0.0))
-                        .grid_column(2),
+                        .grid_column(3),
                 )
-                .child(border().grid_column(3).child(prompt_widget))
-                .child(cmd_box.grid_column(4))
+                .child(border().grid_column(4).child(prompt_widget))
+                .child(cmd_box.grid_column(5))
                 .child(
                     button()
                         .height(22.0)
                         .padding(Thickness::new(6.0, 1.0, 6.0, 1.0))
                         .margin(Thickness::new(4.0, 0.0, 3.0, 0.0))
-                        .background(Some(theme::brush_rgb(theme::COLOR_STATUS_BTN_OFF)))
-                        .border_brush(Some(brush_border_subtle()))
-                        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                        .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+                        .classes("cad-chrome-btn")
                         .tool_tip_tip(Some(
                             Rc::new("Open Command History Text Window (Ctrl+F2)".to_string())
                                 as BoxedValue,
@@ -353,15 +435,13 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                                 .font_size(10.0)
                                 .foreground(Some(brush_text_muted())),
                         )
-                        .grid_column(5),
+                        .grid_column(6),
                 )
                 .child(
                     button()
                         .height(22.0)
                         .padding(Thickness::new(8.0, 1.0, 8.0, 1.0))
-                        .background(Some(brush_accent()))
-                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
-                        .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+                        .classes("cad-accent-btn")
                         .foreground(Some(brush_text_bright()))
                         .tool_tip_tip(Some(
                             Rc::new("Execute Command (Enter)".to_string()) as BoxedValue,
@@ -369,10 +449,11 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                         .on_click(move |_| {
                             let raw = s_exec.cmd_input.get_untracked();
                             s_exec.cmd_input.set(String::new());
+                            s_exec.cmd_ac_index.set(0);
                             s_exec.execute_command(&raw);
                         })
                         .child(text_block().text("↵").font_size(12.0))
-                        .grid_column(6),
+                        .grid_column(7),
                 ),
         );
 
@@ -391,7 +472,9 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
         .into()
 }
 
-/// Shadow Studio Layout Bar (`27px`, `#242A33`, `#3C4857` active tab with `2px #6DBAF0` bottom border).
+/// Shadow Studio Layout Bar (`27px`, `#242A33`, `#384454` active tab with `2px #60CDFF` bottom border),
+/// layout list menu, right-click tab ContextMenu (`New Layout` / `Switch to Model` / `Delete Layout`),
+/// and `+` New Layout button.
 pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
     let s = Rc::clone(&state);
     dynamic(move || -> Element {
@@ -416,18 +499,97 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
             .spacing(2.0)
             .vertical_alignment(VerticalAlignment::Stretch);
 
+        // Layout switcher MenuFlyout
+        let list_fly = MenuFlyout::new();
+        list_fly.set_placement(PlacementMode::TopEdgeAlignedLeft);
+        for l_name in &layouts {
+            let mi = MenuItem::new();
+            let is_cur = l_name.eq_ignore_ascii_case(&active);
+            mi.set_header(Some(Rc::new(format!(
+                "{} {l_name}",
+                if is_cur { "●" } else { "○" }
+            ))));
+            let s_sw = Rc::clone(&s);
+            let target = l_name.clone();
+            let bedit_flag = bedit.is_some();
+            mi.click(move |_, _| {
+                if bedit_flag {
+                    s_sw.controller.borrow_mut().toast_message = Some(
+                        "Close Block Editor (BSAVE / BCLOSE) before switching layouts.".to_string(),
+                    );
+                    s_sw.refresh();
+                } else {
+                    s_sw.controller.borrow_mut().set_active_layout(target.clone());
+                    s_sw.refresh();
+                }
+            });
+            list_fly.items().add(Some(Control::boxed(mi)));
+        }
+        {
+            let mi_new = MenuItem::new();
+            mi_new.set_header(Some(Rc::new("+ New Paper Layout".to_string())));
+            let s_new = Rc::clone(&s);
+            mi_new.click(move |_, _| {
+                s_new.controller.borrow_mut().create_layout(None);
+                s_new.refresh();
+            });
+            list_fly.items().add(Some(Control::boxed(mi_new)));
+        }
+
         row = row.child(
-            border()
-                .padding(Thickness::new(6.0, 0.0, 4.0, 0.0))
+            button()
+                .width(24.0)
+                .height(23.0)
+                .padding(Thickness::uniform(2.0))
+                .classes("cad-icon-btn")
                 .vertical_alignment(VerticalAlignment::Center)
+                .tool_tip_tip(Some(Rc::new("All Layouts".to_string()) as BoxedValue))
+                .flyout(Some(list_fly.upcast()))
                 .child(shell_icon("layout", 14.0, theme::COLOR_TEXT_MUTED)),
         );
 
         for layout_name in layouts {
             let is_active = layout_name.eq_ignore_ascii_case(&active);
+            let is_model = layout_name.eq_ignore_ascii_case("Model");
             let s_set = Rc::clone(&s);
             let name_clone = layout_name.clone();
             let bedit_active = bedit.is_some();
+
+            // Native right-click ContextMenu for each layout tab
+            let ctx = ContextMenu::new();
+            {
+                let mi_new = MenuItem::new();
+                mi_new.set_header(Some(Rc::new("New Layout".to_string())));
+                let s_n = Rc::clone(&s);
+                mi_new.click(move |_, _| {
+                    s_n.controller.borrow_mut().create_layout(None);
+                    s_n.refresh();
+                });
+                ctx.items().add(Some(Control::boxed(mi_new)));
+            }
+            if !is_model {
+                let mi_m = MenuItem::new();
+                mi_m.set_header(Some(Rc::new("Switch to Model".to_string())));
+                let s_m = Rc::clone(&s);
+                mi_m.click(move |_, _| {
+                    s_m.controller
+                        .borrow_mut()
+                        .set_active_layout("Model".to_string());
+                    s_m.refresh();
+                });
+                ctx.items().add(Some(Control::boxed(mi_m)));
+
+                let mi_del = MenuItem::new();
+                mi_del.set_header(Some(Rc::new(format!("Delete \"{layout_name}\""))));
+                let s_d = Rc::clone(&s);
+                let del_name = layout_name.clone();
+                mi_del.click(move |_, _| {
+                    s_d.controller.borrow_mut().delete_layout(&del_name);
+                    s_d.refresh();
+                });
+                ctx.items().add(Some(Control::boxed(mi_del)));
+            }
+
             row = row.child(
                 border()
                     .background(Some(if is_active {
@@ -456,6 +618,9 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
                             } else {
                                 brush_text_muted()
                             }))
+                            .with(move |b| {
+                                b.set_context_menu(Some(ctx.clone()));
+                            })
                             .on_click(move |_| {
                                 if bedit_active {
                                     s_set.controller.borrow_mut().toast_message = Some(
@@ -475,6 +640,28 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
                     ),
             );
         }
+
+        // `+` New Layout button
+        let s_add_l = Rc::clone(&s);
+        row = row.child(
+            button()
+                .width(24.0)
+                .height(22.0)
+                .padding(Thickness::uniform(1.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .classes("cad-icon-btn")
+                .tool_tip_tip(Some(Rc::new("New Paper Space Layout".to_string()) as BoxedValue))
+                .on_click(move |_| {
+                    s_add_l.controller.borrow_mut().create_layout(None);
+                    s_add_l.refresh();
+                })
+                .child(
+                    text_block()
+                        .text("+")
+                        .font_size(13.0)
+                        .foreground(Some(brush_text_muted())),
+                ),
+        );
 
         let right_info = text_block()
             .text(format!("{selected} selected · {visible} visible"))
@@ -499,10 +686,11 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
     })
 }
 
-/// Authentic AutoCAD / Shadow Studio Status Bar (`29px`, `#252B34`) built on native FerroRibbon
-/// `RibbonStatusBar` + `RibbonZoomControl` with exact SVG drafting icons, OSNAP 9-mode flyout,
-/// POLAR angle flyout, Annotation Scale flyout, Workspace Switching Gear flyout, LOCKUI 4-bit
-/// FerroDock capability lock flyout, Clean Screen toggle, status customization, and two-way zoom.
+/// Pro CAD Status Bar (`29px`, `#232932`) built on native FerroRibbon `RibbonStatusBar` +
+/// `RibbonZoomControl` with exact SVG drafting icons, clickable Coordinates mode (`Abs`/`Rel`/`Off`),
+/// Space switcher flyout, OSNAP 9-mode flyout, POLAR angle flyout, Quick Properties (`QP`),
+/// Units format flyout, Annotation Scale flyout, Workspace Switching Gear flyout, LOCKUI 4-bit
+/// FerroDock lock flyout, Clean Screen toggle, status customization, and logarithmic two-way zoom.
 pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
     let status_bar = RibbonStatusBar::new();
 
@@ -514,12 +702,35 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                 return border().width(0.0).into();
             }
             let text = s_coord.cursor_text.get();
-            text_block()
-                .text(text)
-                .font_size(10.5)
-                .foreground(Some(brush_text_accent()))
-                .vertical_alignment(VerticalAlignment::Center)
-                .width(196.0)
+            let mode = s_coord.coords_mode.get();
+            let mode_tip = match mode {
+                1 => "Coordinates: Relative Polar (click to turn Off)",
+                2 => "Coordinates: Off (click for Absolute X,Y,Z)",
+                _ => "Coordinates: Absolute X,Y,Z (click for Relative Polar)",
+            };
+            let s_cyc = Rc::clone(&s_coord);
+            button()
+                .height(22.0)
+                .width(198.0)
+                .padding(Thickness::new(5.0, 1.0, 5.0, 1.0))
+                .horizontal_content_alignment(HorizontalAlignment::Left)
+                .classes("cad-icon-btn")
+                .tool_tip_tip(Some(Rc::new(mode_tip.to_string()) as BoxedValue))
+                .on_click(move |_| {
+                    s_cyc.coords_mode.update(|m| *m = (*m + 1) % 3);
+                    s_cyc.update_cursor_hud();
+                })
+                .child(
+                    text_block()
+                        .text(text)
+                        .font_size(10.5)
+                        .foreground(Some(if mode == 2 {
+                            brush_text_muted()
+                        } else {
+                            brush_text_accent()
+                        }))
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
                 .into()
         }))
         .into_element()
@@ -531,11 +742,12 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
         .vertical_alignment(VerticalAlignment::Center)
         .child(dynamic(move || -> Element {
             let _ = s_left.rev.get();
-            let (rev, space, proj, layouts, bedit_active) = {
+            let (rev, active_layout, space, proj, layouts, bedit_active) = {
                 let ctrl = s_left.controller.borrow();
                 let doc = ctrl.active_doc();
                 (
                     doc.studio.current_snapshot().revision,
+                    doc.active_layout.clone(),
                     if doc.active_layout.eq_ignore_ascii_case("Model") {
                         "MODEL"
                     } else {
@@ -546,7 +758,33 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                     doc.studio.active_block.is_some(),
                 )
             };
-            let s_sp = Rc::clone(&s_left);
+
+            let space_fly = MenuFlyout::new();
+            space_fly.set_placement(PlacementMode::TopEdgeAlignedLeft);
+            for l_name in layouts {
+                let mi = MenuItem::new();
+                let is_cur = l_name.eq_ignore_ascii_case(&active_layout);
+                mi.set_header(Some(Rc::new(format!(
+                    "{} {l_name}",
+                    if is_cur { "●" } else { "○" }
+                ))));
+                let s_sp = Rc::clone(&s_left);
+                let target = l_name.clone();
+                mi.click(move |_, _| {
+                    if bedit_active {
+                        s_sp.controller.borrow_mut().toast_message = Some(
+                            "Close Block Editor (BSAVE / BCLOSE) before switching space."
+                                .to_string(),
+                        );
+                        s_sp.refresh();
+                    } else {
+                        s_sp.controller.borrow_mut().set_active_layout(target.clone());
+                        s_sp.refresh();
+                    }
+                });
+                space_fly.items().add(Some(Control::boxed(mi)));
+            }
+
             let s_pj = Rc::clone(&s_left);
             stack_panel()
                 .orientation(Orientation::Horizontal)
@@ -559,27 +797,22 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                         .foreground(Some(brush_text_muted()))
                         .vertical_alignment(VerticalAlignment::Center),
                 )
-                .child(chrome_btn(space, move || {
-                    if bedit_active {
-                        s_sp.controller.borrow_mut().toast_message = Some(
-                            "Close Block Editor (BSAVE / BCLOSE) before switching space."
-                                .to_string(),
-                        );
-                        s_sp.refresh();
-                        return;
-                    }
-                    let target = if space == "MODEL" {
-                        layouts
-                            .iter()
-                            .find(|l| !l.eq_ignore_ascii_case("Model"))
-                            .cloned()
-                            .unwrap_or_else(|| "Model".to_string())
-                    } else {
-                        "Model".to_string()
-                    };
-                    s_sp.controller.borrow_mut().set_active_layout(target);
-                    s_sp.refresh();
-                }))
+                .child(
+                    button()
+                        .height(22.0)
+                        .padding(Thickness::new(7.0, 2.0, 7.0, 2.0))
+                        .classes("cad-chrome-btn")
+                        .tool_tip_tip(Some(
+                            Rc::new("Switch Model / Paper Space Layout".to_string()) as BoxedValue,
+                        ))
+                        .flyout(Some(space_fly.upcast()))
+                        .child(
+                            text_block()
+                                .text(format!("{space} ▴"))
+                                .font_size(10.0)
+                                .foreground(Some(brush_text_primary())),
+                        ),
+                )
                 .child(chrome_btn(proj, move || {
                     s_pj.controller.borrow_mut().cycle_viewport_projection();
                     s_pj.refresh();
@@ -598,6 +831,8 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
             let show_labels = s_right.status_show_labels.get();
             let lock_mask = s_right.lock_ui_mask.get();
             let anno_scale = s_right.annotation_scale.get();
+            let qp_on = s_right.quick_props_enabled.get();
+            let units_fmt = s_right.units_format.get();
             let (aids, backend, cmd_vis, clean_screen) = {
                 let ctrl = s_right.controller.borrow();
                 (
@@ -612,6 +847,7 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                 .vertical_alignment(VerticalAlignment::Center)
                 .spacing(2.0);
 
+            let s_qp = Rc::clone(&s_right);
             row = row
                 .child(aid_icon_toggle("snap", "SNAP", "Snap Mode (F9)", aids.snap, show_labels, Rc::clone(&s_right), |c| c.aids.snap = !c.aids.snap))
                 .child(aid_icon_toggle("grid", "GRID", "Display Grid (F7)", aids.grid, show_labels, Rc::clone(&s_right), |c| c.aids.grid = !c.aids.grid))
@@ -626,8 +862,44 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                 .child(aid_icon_toggle("tracking", "OTRACK", "Object Snap Tracking (F11)", aids.otrack, show_labels, Rc::clone(&s_right), |c| c.aids.otrack = !c.aids.otrack))
                 .child(aid_icon_toggle("dynamic", "DYN", "Dynamic Input (F12)", aids.dynamic_input, show_labels, Rc::clone(&s_right), |c| c.aids.dynamic_input = !c.aids.dynamic_input))
                 .child(aid_icon_toggle("selectionCycling", "CYCLE", "Selection Cycling (Shift+Space)", aids.selection_cycling, show_labels, Rc::clone(&s_right), |c| c.aids.selection_cycling = !c.aids.selection_cycling))
+                .child(
+                    button()
+                        .height(23.0)
+                        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
+                        .background(Some(if qp_on {
+                            brush_status_on()
+                        } else {
+                            brush_status_off()
+                        }))
+                        .border_brush(Some(if qp_on {
+                            theme::brush_rgb(theme::COLOR_STATUS_BTN_ON_BORDER)
+                        } else {
+                            brush_border()
+                        }))
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                        .tool_tip_tip(Some(
+                            Rc::new("Quick Properties Floating Card (Ctrl+Shift+P)".to_string())
+                                as BoxedValue,
+                        ))
+                        .on_click(move |_| {
+                            s_qp.quick_props_enabled.update(|v| *v = !*v);
+                            s_qp.refresh();
+                        })
+                        .child(
+                            text_block()
+                                .text("QP")
+                                .font_size(9.5)
+                                .foreground(Some(if qp_on {
+                                    brush_text_bright()
+                                } else {
+                                    brush_text_muted()
+                                })),
+                        ),
+                )
                 .child(aid_text_toggle("LWT", "Lineweight Display", aids.lineweight_display, Rc::clone(&s_right), |c| c.aids.lineweight_display = !c.aids.lineweight_display))
                 .child(aid_text_toggle("GRAPH", "Topology Graph Overlay", aids.graph_overlay, Rc::clone(&s_right), |c| c.aids.graph_overlay = !c.aids.graph_overlay))
+                .child(units_flyout(&units_fmt, Rc::clone(&s_right)))
                 .child(annotation_scale_flyout(anno_scale, Rc::clone(&s_right)))
                 .child(aid_icon_toggle("command", "CMD", "Command Line (Ctrl+9)", cmd_vis, false, Rc::clone(&s_right), |c| c.command_line_visible = !c.command_line_visible));
 
@@ -657,8 +929,8 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                         } else {
                             brush_border_subtle()
                         }))
-                        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                        .corner_radius(CornerRadius::new(1.0, 1.0, 1.0, 1.0))
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                         .tool_tip_tip(Some(
                             Rc::new("Clean Screen (Ctrl+0)".to_string()) as BoxedValue,
                         ))
@@ -705,7 +977,8 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
             return;
         }
         if let Ok(mut ctrl) = s_zoom.controller.try_borrow_mut() {
-            let target_zoom = (pct / 25.0).clamp(0.05, 500.0);
+            // Inverse of `pct = 100.0 * zoom.powf(0.45)` in `StudioAppState::sync_zoom_control`
+            let target_zoom = (pct / 100.0).max(0.01).powf(1.0 / 0.45).clamp(0.05, 500.0);
             ctrl.active_doc_mut().viewport.zoom = target_zoom;
         }
         s_zoom.invalidate_viewport();
@@ -777,8 +1050,8 @@ fn aid_icon_toggle(
         } else {
             brush_border()
         }))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .on_click(move |_| {
             toggle(&mut state.controller.borrow_mut());
@@ -808,8 +1081,8 @@ fn aid_text_toggle(
         } else {
             brush_border()
         }))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .on_click(move |_| {
             toggle(&mut state.controller.borrow_mut());
@@ -903,6 +1176,51 @@ fn polar_button_with_flyout(
         .into()
 }
 
+fn units_flyout(cur_units: &str, state: Rc<StudioAppState>) -> Element {
+    let fly = MenuFlyout::new();
+    fly.set_placement(PlacementMode::Top);
+    for fmt in ["Decimal", "Architectural", "Fractional"] {
+        let mi = MenuItem::new();
+        let checked = cur_units.eq_ignore_ascii_case(fmt);
+        mi.set_header(Some(Rc::new(format!(
+            "{} {fmt}",
+            if checked { "●" } else { "○" }
+        ))));
+        let s_u = Rc::clone(&state);
+        mi.click(move |_, _| {
+            s_u.units_format.set(fmt.to_string());
+            s_u.controller
+                .borrow_mut()
+                .log_info(format!("Drawing display units set to {fmt}"));
+            s_u.refresh();
+        });
+        fly.items().add(Some(Control::boxed(mi)));
+    }
+    let short = match cur_units {
+        "Architectural" => "ARCH",
+        "Fractional" => "FRAC",
+        _ => "DEC",
+    };
+    button()
+        .height(23.0)
+        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
+        .background(Some(brush_status_off()))
+        .border_brush(Some(brush_border()))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+        .tool_tip_tip(Some(
+            Rc::new(format!("Drawing Units ({cur_units})")) as BoxedValue,
+        ))
+        .flyout(Some(fly.upcast()))
+        .child(
+            text_block()
+                .text(format!("{short} ▴"))
+                .font_size(9.5)
+                .foreground(Some(brush_text_primary())),
+        )
+        .into()
+}
+
 fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element {
     let fly = MenuFlyout::new();
     fly.set_placement(PlacementMode::Top);
@@ -940,8 +1258,8 @@ fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element
         .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border()))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
         .tool_tip_tip(Some(
             Rc::new("Annotation Scale of Current View".to_string()) as BoxedValue,
         ))
@@ -959,13 +1277,19 @@ fn workspace_gear_flyout(state: Rc<StudioAppState>) -> Element {
     let fly = MenuFlyout::new();
     fly.set_placement(PlacementMode::Top);
 
+    let active_ws = state.controller.borrow().active_workspace_name.clone();
     for ws_name in [
         "Drafting & Annotation",
-        "Analysis & Graph",
-        "Review & AI",
+        "Graph Analysis",
+        "Discipline Analysis",
+        "Agents & Automation",
     ] {
         let mi = MenuItem::new();
-        mi.set_header(Some(Rc::new(format!("Workspace: {ws_name}"))));
+        let is_cur = active_ws.eq_ignore_ascii_case(ws_name);
+        mi.set_header(Some(Rc::new(format!(
+            "{} {ws_name}",
+            if is_cur { "●" } else { "○" }
+        ))));
         let s_w = Rc::clone(&state);
         mi.click(move |_, _| {
             s_w.controller
@@ -1000,8 +1324,8 @@ fn workspace_gear_flyout(state: Rc<StudioAppState>) -> Element {
         .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border_subtle()))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
         .tool_tip_tip(Some(
             Rc::new("Workspace Switching & Drafting Settings".to_string()) as BoxedValue,
         ))
@@ -1133,8 +1457,8 @@ fn lock_ui_button_with_flyout(mask: u8, state: Rc<StudioAppState>) -> Element {
         } else {
             brush_border_subtle()
         }))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
         .tool_tip_tip(Some(
             Rc::new(format!("Interface Lock (LOCKUI={mask})")) as BoxedValue,
         ))
@@ -1197,8 +1521,8 @@ fn status_customize_button(state: Rc<StudioAppState>) -> Element {
         .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border_subtle()))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
         .tool_tip_tip(Some(
             Rc::new("Customize Status Bar".to_string()) as BoxedValue,
         ))

@@ -28,7 +28,7 @@ impl StudioCommandCatalog {
         &CATALOG
     }
 
-    /// Resolves an AutoCAD command name or alias (case-insensitive) to its catalog entry.
+    /// Resolves a CAD command name or alias (case-insensitive) to its catalog entry.
     pub fn resolve(token: &str) -> Option<&'static StudioCommandEntry> {
         let needle = token.trim().to_ascii_uppercase();
         if needle.is_empty() {
@@ -89,13 +89,14 @@ impl StudioCommandCatalog {
         scored.into_iter().take(limit).map(|(_, _, e)| e).collect()
     }
 
-    /// Parses AutoCAD coordinate inputs with arithmetic expression support (`10+5`, `pi*2`, `sqrt(2)`):
-    /// - Absolute: `10,20` or `10,20,5`
+    /// Parses CAD coordinate inputs with arithmetic expression support (`10+5`, `pi*2`, `sqrt(2)`):
+    /// - Absolute: `10,20`, `#10,20`, or `10,20,5`
     /// - Relative Cartesian: `@10,20` or `@10,20,5`
     /// - Relative Polar: `@50<45`
     /// - Scalar: `25.5` or `10+5*2`
     pub fn parse_coordinate(input: &str, last_point: Option<Vec3>) -> Option<ParsedCoordInput> {
         let s = input.trim();
+        let s = s.strip_prefix('#').unwrap_or(s);
         if s.is_empty() {
             return None;
         }
@@ -306,7 +307,7 @@ const CATALOG: [StudioCommandEntry; 110] = [
     StudioCommandEntry { id: "action:save", target: "SAVE", label: "Save DXF (ASCII)", category: "File", aliases: &["QSAVE"], shortcut: "Ctrl+S", description: "Save the active drawing as ASCII DXF" },
     StudioCommandEntry { id: "action:save-all", target: "SAVEALL", label: "Save All Drawings", category: "File", aliases: &[], shortcut: "", description: "Save all modified open drawings with file paths" },
     StudioCommandEntry { id: "action:save-binary", target: "SAVEBIN", label: "Save DXF (Binary)", category: "File", aliases: &["SAVEBINARY"], shortcut: "", description: "Save the active drawing as Binary DXF" },
-    StudioCommandEntry { id: "action:save-r12", target: "SAVER12", label: "Save DXF (R12)", category: "File", aliases: &["R12"], shortcut: "", description: "Export the active drawing as AutoCAD R12 DXF" },
+    StudioCommandEntry { id: "action:save-r12", target: "SAVER12", label: "Save DXF (R12)", category: "File", aliases: &["R12"], shortcut: "", description: "Export the active drawing as R12 ASCII DXF" },
     StudioCommandEntry { id: "action:export-dwg", target: "EXPORTDWG", label: "Export DWG", category: "File", aliases: &["DWG"], shortcut: "", description: "Export active drawing to DWG via configured converter" },
     StudioCommandEntry { id: "action:export-svg", target: "EXPORTSVG", label: "Export SVG", category: "File", aliases: &["SVG"], shortcut: "", description: "Export current viewport scene to SVG" },
     StudioCommandEntry { id: "action:export-png", target: "EXPORTPNG", label: "Export PNG Image", category: "File", aliases: &["PNG"], shortcut: "", description: "Export current viewport to a PNG image via Skia rasterizer" },
@@ -384,7 +385,7 @@ const CATALOG: [StudioCommandEntry; 110] = [
     StudioCommandEntry { id: "action:layer-isolate", target: "LAYISO", label: "Isolate Selected Layers", category: "Resources", aliases: &["ISOLATE"], shortcut: "", description: "Hide or lock all layers except those of the current selection" },
     StudioCommandEntry { id: "action:layer-unisolate", target: "LAYUNISO", label: "Unisolate Layers", category: "Resources", aliases: &["UNISOLATE"], shortcut: "", description: "Restore visibility of previously isolated layers" },
     StudioCommandEntry { id: "action:layer-states", target: "LAYERSTATE", label: "Layer States & LAS", category: "Resources", aliases: &["LAS"], shortcut: "", description: "Capture, restore, import, or export .las layer states" },
-    StudioCommandEntry { id: "action:font", target: "LOADFONT", label: "Load SHX Font", category: "Resources", aliases: &["SHX"], shortcut: "", description: "Load an AutoCAD .shx/.shp vector font" },
+    StudioCommandEntry { id: "action:font", target: "LOADFONT", label: "Load SHX Font", category: "Resources", aliases: &["SHX"], shortcut: "", description: "Load a compiled .shx/.shp vector font" },
 
     // Blocks & Attributes
     StudioCommandEntry { id: "action:blocks", target: "BLOCKS", label: "Blocks Palette", category: "Blocks", aliases: &[], shortcut: "", description: "Open the Block Library and Editor palette" },

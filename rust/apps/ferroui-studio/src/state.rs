@@ -85,12 +85,22 @@ pub struct StudioAppState {
     // Shadow Studio shell preferences & dock chrome signals
     pub cmd_history_open: Signal<bool>,
     pub cmd_line_visible: Signal<bool>,
+    pub cmd_ac_index: Signal<usize>,
     pub show_menu_bar: Signal<bool>,
     pub status_show_labels: Signal<bool>,
     pub status_show_coords: Signal<bool>,
+    pub coords_mode: Signal<u8>,
+    pub units_format: Signal<String>,
+    pub quick_props_enabled: Signal<bool>,
+    pub prop_type_filter: Signal<String>,
+    pub layer_filter_preset: Signal<String>,
+    pub viewport_show_viewcube: Signal<bool>,
+    pub viewport_show_navbar: Signal<bool>,
+    pub viewport_show_ucs: Signal<bool>,
+    pub agent_file_path: Signal<String>,
+    pub agent_file_content: Signal<String>,
     pub lock_ui_mask: Signal<u8>,
     pub agent_dock_open: Signal<bool>,
-    pub right_auto_hide: Signal<bool>,
     pub linetype_scale: Signal<f64>,
     pub annotation_scale: Signal<f64>,
     pub zoom_syncing: Cell<bool>,
@@ -146,12 +156,25 @@ impl StudioAppState {
             ref_root_input: signal(String::new()),
             cmd_history_open: signal(true),
             cmd_line_visible: signal(initial_cmd_vis),
+            cmd_ac_index: signal(0usize),
             show_menu_bar: signal(initial_menu_bar),
             status_show_labels: signal(false),
             status_show_coords: signal(true),
+            coords_mode: signal(0u8),
+            units_format: signal("Decimal".to_string()),
+            quick_props_enabled: signal(false),
+            prop_type_filter: signal("All".to_string()),
+            layer_filter_preset: signal("All".to_string()),
+            viewport_show_viewcube: signal(true),
+            viewport_show_navbar: signal(true),
+            viewport_show_ucs: signal(true),
+            agent_file_path: signal("notes/drawing-checklist.md".to_string()),
+            agent_file_content: signal(
+                "# CAD Review Checklist\n- Verify layer standards and linetypes\n- Check orphan/health diagnostics\n- Validate block attributes (ATTSYNC)\n"
+                    .to_string(),
+            ),
             lock_ui_mask: signal(0u8),
             agent_dock_open: signal(false),
-            right_auto_hide: signal(false),
             linetype_scale: signal(1.0),
             annotation_scale: signal(1.0),
             zoom_syncing: Cell::new(false),
@@ -183,13 +206,18 @@ impl StudioAppState {
         self.update_window_title();
     }
 
+    /// Safely mutates the `StudioController` without panicking on re-entrant UI callbacks.
+    pub fn with_ctrl_mut<R>(&self, f: impl FnOnce(&mut StudioController) -> R) -> Option<R> {
+        self.controller.try_borrow_mut().ok().map(|mut c| f(&mut c))
+    }
+
     /// Two-way sync from viewport zoom to the status bar `RibbonZoomControl` without feedback loops.
     pub fn sync_zoom_control(&self) {
         let zc = self.zoom_control.borrow().clone();
         if let Some(zc) = zc {
             let zoom = self.controller.borrow().active_doc().viewport.zoom;
             if zoom.is_finite() && zoom > 0.0 {
-                let pct = (zoom * 25.0).clamp(10.0, 500.0);
+                let pct = (100.0 * zoom.powf(0.45)).clamp(10.0, 500.0);
                 if (zc.value() - pct).abs() > 0.5 {
                     self.zoom_syncing.set(true);
                     zc.set_numeric_value(pct);
@@ -199,9 +227,22 @@ impl StudioAppState {
         }
     }
 
-    /// Activates the current controller `active_palette` tab inside `FerroDock`.
+    /// Activates the current controller `active_palette` tab inside `FerroDock`, ensuring
+    /// palettes are visible if previously hidden or in Clean Screen mode.
     pub fn sync_dock_active_palette(&self) {
-        let pid = self.controller.borrow().active_palette;
+        let (pid, need_unhide) = {
+            let mut c = self.controller.borrow_mut();
+            let hidden = !c.palette_open || c.clean_screen;
+            if hidden {
+                c.palette_open = true;
+                c.clean_screen = false;
+            }
+            (c.active_palette, hidden)
+        };
+        if need_unhide {
+            self.sync_dock_layout();
+            return;
+        }
         let host = self.dock_host.borrow().clone();
         if let Some(host) = host {
             host.activate_palette(pid);
@@ -275,9 +316,26 @@ impl StudioAppState {
     }
 
     pub fn update_cursor_hud(&self) {
-        let w = self.controller.borrow().cursor_world;
-        self.cursor_text
-            .set(format!("{:.4}, {:.4}, {:.4}", w.x, w.y, w.z));
+        let mode = self.coords_mode.get_untracked();
+        if mode == 2 {
+            self.cursor_text.set("Coords: OFF".to_string());
+            return;
+        }
+        let (w, last_pt) = {
+            let c = self.controller.borrow();
+            (c.cursor_world, c.tool_points.last().copied())
+        };
+        if mode == 1
+            && let Some(anchor) = last_pt
+        {
+            let d = w - anchor;
+            let dist = (d.x * d.x + d.y * d.y).sqrt();
+            let ang = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+            self.cursor_text.set(format!("@{dist:.3} < {ang:.1}°"));
+        } else {
+            self.cursor_text
+                .set(format!("{:.4}, {:.4}, {:.4}", w.x, w.y, w.z));
+        }
     }
 
     pub fn update_window_title(&self) {
@@ -376,6 +434,7 @@ pub fn brush_bg_menubar() -> Rc<dyn IBrush> {
     theme::brush_rgb(theme::COLOR_MENUBAR)
 }
 
+#[allow(dead_code)]
 pub fn brush_bg_chrome() -> Rc<dyn IBrush> {
     theme::brush_rgb(theme::COLOR_CHROME)
 }

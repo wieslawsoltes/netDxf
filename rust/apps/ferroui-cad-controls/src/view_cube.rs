@@ -1,13 +1,13 @@
-//! Interactive AutoCAD / Shadow Studio ViewCube + Compass control (`cad/cad.css:40`, `studio-shell.html:27`).
+//! Interactive Shadow Studio CAD ViewCube + Compass control (`cad/cad.css:40`, `studio-shell.html:27`).
 
-use crate::theme::brush_linear_diag;
-use ferroui_base::input::{InputElementImpl, PointerPressedEventArgs};
+use crate::theme::{brush_linear_diag, color_rgb, ui_typeface, COLOR_ACCENT, RADIUS_MD};
+use ferroui_base::input::{InputElementImpl, PointerEventArgs, PointerPressedEventArgs};
 use ferroui_base::interactivity::InteractiveImpl;
 use ferroui_base::layout::LayoutableImpl;
 use ferroui_base::media::immutable::{ImmutablePen, ImmutableSolidColorBrush};
 use ferroui_base::media::{
     Color, DrawingContext, FlowDirection, FormattedText, IBrush, IImmutableBrush, IPen,
-    PenLineCap, PenLineJoin, Typeface,
+    PenLineCap, PenLineJoin,
 };
 use ferroui_base::utilities::locale;
 use ferroui_base::{
@@ -15,18 +15,27 @@ use ferroui_base::{
     Ref, StyledElementImpl, VisualImpl,
 };
 use ferroui_controls::{Control, ControlImpl};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type Callback = Rc<dyn Fn()>;
 
-/// Native FerroUI `CadViewCube` rendering the Shadow Studio circular compass ring (`#697685`),
-/// metallic gradient `TOP`/`ISO`/`PERSP` cube face (`#e0e5eb → #8795a5`), cardinal `N/E/S/W`
-/// labels, and `WCS` indicator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverZone {
+    None,
+    Home,
+    North,
+    Cube,
+}
+
+/// Native FerroUI `CadViewCube` rendering a circular compass ring, metallic Fluent gradient
+/// `TOP`/`ISO`/`PERSP` cube face, cardinal `N/E/S/W` labels, top-left Home (`⌂`) reset/extents
+/// hotspot, live hover highlights, and `WCS` indicator.
 #[repr(C)]
 pub struct CadViewCube {
     base: Control,
     label: RefCell<String>,
+    hover: Cell<HoverZone>,
     on_cube_click: RefCell<Option<Callback>>,
     on_north_click: RefCell<Option<Callback>>,
 }
@@ -46,6 +55,7 @@ impl CadViewCube {
         Self {
             base: Control::construct(),
             label: RefCell::new("TOP".to_string()),
+            hover: Cell::new(HoverZone::None),
             on_cube_click: RefCell::new(None),
             on_north_click: RefCell::new(None),
         }
@@ -53,8 +63,8 @@ impl CadViewCube {
 
     pub fn new_empty() -> Ref<Self> {
         let this = instantiate(Self::construct());
-        this.set_width(84.0);
-        this.set_height(98.0);
+        this.set_width(88.0);
+        this.set_height(100.0);
         this
     }
 
@@ -78,17 +88,50 @@ impl CadViewCube {
         *self.label.borrow_mut() = next;
         self.invalidate_visual();
     }
+
+    fn hit_zone(pos: Point) -> HoverZone {
+        if pos.x <= 22.0 && pos.y <= 22.0 {
+            HoverZone::Home
+        } else if pos.y < 18.0 && (26.0..=62.0).contains(&pos.x) {
+            HoverZone::North
+        } else if (20.0..=68.0).contains(&pos.x) && (22.0..=68.0).contains(&pos.y) {
+            HoverZone::Cube
+        } else {
+            HoverZone::None
+        }
+    }
 }
 
 impl InputElementImpl for CadViewCube {
+    fn on_pointer_moved(this: &Self, e: &PointerEventArgs) {
+        let pos = e.get_position(Some(this));
+        let next = Self::hit_zone(pos);
+        if this.hover.get() != next {
+            this.hover.set(next);
+            this.invalidate_visual();
+        }
+    }
+
+    fn on_pointer_exited(this: &Self, _e: &PointerEventArgs) {
+        if this.hover.get() != HoverZone::None {
+            this.hover.set(HoverZone::None);
+            this.invalidate_visual();
+        }
+    }
+
     fn on_pointer_pressed(this: &Self, e: &PointerPressedEventArgs) {
         let pos = e.get_position(Some(this));
-        if pos.y < 18.0 {
-            if let Some(cb) = this.on_north_click.borrow().clone() {
-                cb();
+        match Self::hit_zone(pos) {
+            HoverZone::Home | HoverZone::North => {
+                if let Some(cb) = this.on_north_click.borrow().clone() {
+                    cb();
+                }
             }
-        } else if let Some(cb) = this.on_cube_click.borrow().clone() {
-            cb();
+            HoverZone::Cube | HoverZone::None => {
+                if let Some(cb) = this.on_cube_click.borrow().clone() {
+                    cb();
+                }
+            }
         }
         e.set_handled(true);
     }
@@ -96,17 +139,21 @@ impl InputElementImpl for CadViewCube {
 
 impl VisualImpl for CadViewCube {
     fn render(this: &Self, context: &mut DrawingContext) {
-        let cx = 42.0;
-        let cy = 44.0;
+        let cx = 44.0;
+        let cy = 46.0;
         let ring_r = 36.0;
+        let hover = this.hover.get();
+        let tf = ui_typeface();
 
-        // Subtle dark circular backdrop
+        // Subtle translucent circular Fluent compass ring
         let ring_bg: Rc<dyn IBrush> =
-            Rc::new(ImmutableSolidColorBrush::new(Color::from_argb(150, 32, 39, 47)));
+            Rc::new(ImmutableSolidColorBrush::new(Color::from_argb(175, 28, 34, 42)));
         let ring_pen: Rc<dyn IPen> = Rc::new(ImmutablePen::new(
-            Some(Rc::new(ImmutableSolidColorBrush::new(Color::from_rgb(
-                0x69, 0x76, 0x85,
-            ))) as Rc<dyn IImmutableBrush>),
+            Some(Rc::new(ImmutableSolidColorBrush::new(if hover != HoverZone::None {
+                color_rgb(COLOR_ACCENT)
+            } else {
+                Color::from_rgb(0x69, 0x76, 0x85)
+            })) as Rc<dyn IImmutableBrush>),
             1.4,
             None,
             PenLineCap::Round,
@@ -117,6 +164,49 @@ impl VisualImpl for CadViewCube {
             Some(&ring_bg),
             Some(&ring_pen),
             Rect::new(cx - ring_r, cy - ring_r, ring_r * 2.0, ring_r * 2.0),
+        );
+
+        // Top-left Home (⌂) Zoom Extents badge
+        let home_rect = Rect::new(2.0, 2.0, 18.0, 18.0);
+        let home_bg: Rc<dyn IBrush> = Rc::new(ImmutableSolidColorBrush::new(
+            if hover == HoverZone::Home {
+                Color::from_argb(230, 31, 109, 168)
+            } else {
+                Color::from_argb(190, 38, 45, 56)
+            },
+        ));
+        let home_border: Rc<dyn IPen> = Rc::new(ImmutablePen::new(
+            Some(Rc::new(ImmutableSolidColorBrush::new(
+                if hover == HoverZone::Home {
+                    color_rgb(COLOR_ACCENT)
+                } else {
+                    Color::from_rgb(0x55, 0x62, 0x74)
+                },
+            )) as Rc<dyn IImmutableBrush>),
+            1.0,
+            None,
+            PenLineCap::Round,
+            PenLineJoin::Round,
+            10.0,
+        ));
+        context.fill_rectangle(&home_bg, home_rect, RADIUS_MD as f32);
+        context.draw_rectangle_outline(&home_border, home_rect, RADIUS_MD as f32);
+        let home_ft = FormattedText::new(
+            "⌂",
+            locale!("en-US"),
+            FlowDirection::LeftToRight,
+            tf.clone(),
+            12.0,
+            Some(Rc::new(ImmutableSolidColorBrush::new(Color::from_rgb(
+                0xE8, 0xF0, 0xFA,
+            ))) as Rc<dyn IBrush>),
+        );
+        context.draw_text(
+            &home_ft,
+            Point::new(
+                home_rect.x + (home_rect.width - home_ft.width()) * 0.5,
+                home_rect.y + (home_rect.height - home_ft.height()) * 0.5 - 1.0,
+            ),
         );
 
         // Cardinal tick marks
@@ -138,23 +228,31 @@ impl VisualImpl for CadViewCube {
             );
         }
 
-        // Metallic gradient cube face (44x40px centered) matching Shadow Studio `linear-gradient(135deg,#e0e5eb,#8795a5)`
+        // Metallic Fluent gradient cube face (44x40px centered)
         let cube_rect = Rect::new(cx - 22.0, cy - 20.0, 44.0, 40.0);
-        let grad_brush = brush_linear_diag(0xE0E5EB, 0x8795A5);
+        let grad_brush = if hover == HoverZone::Cube {
+            brush_linear_diag(0xECF4FC, 0x9BB5CE)
+        } else {
+            brush_linear_diag(0xDCE4EE, 0x8291A3)
+        };
         let cube_border: Rc<dyn IPen> = Rc::new(ImmutablePen::new(
-            Some(Rc::new(ImmutableSolidColorBrush::new(Color::from_rgb(
-                0x4A, 0x55, 0x64,
-            ))) as Rc<dyn IImmutableBrush>),
-            1.2,
+            Some(Rc::new(ImmutableSolidColorBrush::new(
+                if hover == HoverZone::Cube {
+                    color_rgb(COLOR_ACCENT)
+                } else {
+                    Color::from_rgb(0x4A, 0x55, 0x64)
+                },
+            )) as Rc<dyn IImmutableBrush>),
+            if hover == HoverZone::Cube { 1.6 } else { 1.2 },
             None,
             PenLineCap::Flat,
             PenLineJoin::Miter,
             10.0,
         ));
-        context.fill_rectangle(&grad_brush, cube_rect, 2.0);
-        context.draw_rectangle_outline(&cube_border, cube_rect, 2.0);
+        context.fill_rectangle(&grad_brush, cube_rect, RADIUS_MD as f32);
+        context.draw_rectangle_outline(&cube_border, cube_rect, RADIUS_MD as f32);
 
-        // Inner subtle highlight bevel
+        // Inner subtle Fluent highlight bevel
         let bevel_pen: Rc<dyn IPen> = Rc::new(ImmutablePen::new(
             Some(Rc::new(ImmutableSolidColorBrush::new(Color::from_argb(
                 140, 255, 255, 255,
@@ -165,38 +263,44 @@ impl VisualImpl for CadViewCube {
             PenLineJoin::Miter,
             10.0,
         ));
-        context.draw_rectangle_outline(&bevel_pen, cube_rect.deflate(1.5), 1.0);
+        context.draw_rectangle_outline(&bevel_pen, cube_rect.deflate(1.5), 2.5);
 
         let dark_txt: Rc<dyn IBrush> =
-            Rc::new(ImmutableSolidColorBrush::new(Color::from_rgb(0x1B, 0x22, 0x2B)));
+            Rc::new(ImmutableSolidColorBrush::new(Color::from_rgb(0x18, 0x20, 0x2A)));
         let light_txt: Rc<dyn IBrush> =
             Rc::new(ImmutableSolidColorBrush::new(Color::from_rgb(0xC9, 0xD3, 0xDF)));
-        let north_txt: Rc<dyn IBrush> =
-            Rc::new(ImmutableSolidColorBrush::new(Color::from_rgb(0x68, 0xBA, 0xFF)));
+        let north_txt: Rc<dyn IBrush> = Rc::new(ImmutableSolidColorBrush::new(
+            if hover == HoverZone::North {
+                Color::from_rgb(0xFF, 0xE1, 0x69)
+            } else {
+                color_rgb(COLOR_ACCENT)
+            },
+        ));
 
         let face = this.label.borrow().clone();
         let face_ft = FormattedText::new(
             &face,
             locale!("en-US"),
             FlowDirection::LeftToRight,
-            Typeface::default(),
+            tf.clone(),
             10.5,
             Some(dark_txt),
         );
-        let fw = face_ft.width();
-        let fh = face_ft.height();
-        context.draw_text(&face_ft, Point::new(cx - fw * 0.5, cy - fh * 0.5));
+        context.draw_text(
+            &face_ft,
+            Point::new(cx - face_ft.width() * 0.5, cy - face_ft.height() * 0.5),
+        );
 
         // Cardinal N / E / S / W
         let n_ft = FormattedText::new(
             "N",
             locale!("en-US"),
             FlowDirection::LeftToRight,
-            Typeface::default(),
+            tf.clone(),
             9.5,
             Some(north_txt),
         );
-        context.draw_text(&n_ft, Point::new(cx - n_ft.width() * 0.5, 1.0));
+        context.draw_text(&n_ft, Point::new(cx - n_ft.width() * 0.5, 2.0));
 
         for (ch, px, py) in [
             ("E", cx + ring_r - 1.0, cy - 5.5),
@@ -207,22 +311,30 @@ impl VisualImpl for CadViewCube {
                 ch,
                 locale!("en-US"),
                 FlowDirection::LeftToRight,
-                Typeface::default(),
+                tf.clone(),
                 8.5,
                 Some(Rc::clone(&light_txt)),
             );
             context.draw_text(&ft, Point::new(px, py));
         }
 
-        // WCS label at bottom
+        // WCS pill badge at bottom
         let wcs_ft = FormattedText::new(
             "WCS",
             locale!("en-US"),
             FlowDirection::LeftToRight,
-            Typeface::default(),
-            9.5,
+            tf,
+            9.0,
             Some(light_txt),
         );
-        context.draw_text(&wcs_ft, Point::new(cx - wcs_ft.width() * 0.5, 83.0));
+        let pill_w = wcs_ft.width() + 12.0;
+        let pill = Rect::new(cx - pill_w * 0.5, 83.5, pill_w, 14.5);
+        let pill_bg: Rc<dyn IBrush> =
+            Rc::new(ImmutableSolidColorBrush::new(Color::from_argb(180, 32, 38, 48)));
+        context.fill_rectangle(&pill_bg, pill, 3.0);
+        context.draw_text(
+            &wcs_ft,
+            Point::new(cx - wcs_ft.width() * 0.5, 84.5),
+        );
     }
 }

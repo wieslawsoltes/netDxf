@@ -133,8 +133,8 @@ impl VisualImpl for CadSchematicCanvas {
             10.0,
         ));
         let frame_rect = Rect::new(0.0, 0.0, w, h);
-        context.fill_rectangle(&bg, frame_rect, 2.0);
-        context.draw_rectangle_outline(&border_pen, frame_rect, 2.0);
+        context.fill_rectangle(&bg, frame_rect, crate::theme::RADIUS_MD as f32);
+        context.draw_rectangle_outline(&border_pen, frame_rect, crate::theme::RADIUS_MD as f32);
         let clip = context.push_clip(Rect::new(1.0, 1.0, (w - 2.0).max(1.0), (h - 2.0).max(1.0)));
 
         // Compute world bounds across all nodes, edges, and segments

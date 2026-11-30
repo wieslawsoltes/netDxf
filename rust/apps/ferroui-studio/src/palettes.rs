@@ -18,17 +18,20 @@ use crate::palettes_extra::{
 };
 use crate::state::{
     brush_bg_card, brush_bg_panel, brush_border, brush_text_accent, brush_text_bright,
-    brush_text_muted, StudioAppState, StudioModal,
+    brush_text_muted, brush_text_primary, StudioAppState, StudioModal,
 };
-use ferroui_base::layout::{Orientation, VerticalAlignment};
+use ferroui_base::input::{InputElement, Key};
+use ferroui_base::interactivity::RoutingStrategies;
+use ferroui_base::layout::{HorizontalAlignment, VerticalAlignment};
 use ferroui_base::{CornerRadius, Thickness};
 use ferroui_cad_controls::schematic::{
     CadSchematicCanvas, SchematicEdge, SchematicModel, SchematicNode,
 };
-use ferroui_controls::{GridLength, GridUnitType};
+use ferroui_cad_controls::theme;
+use ferroui_controls::{Control, GridLength, GridUnitType, MenuFlyout, MenuItem, PlacementMode};
 use ferroui_view::prelude::*;
 use netdxf_shadow_studio_ui::{ActiveTool, PaletteId};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -63,14 +66,13 @@ pub fn build_palette_body_for_dock(state: Rc<StudioAppState>, pid: PaletteId) ->
 }
 
 // =============================================================================
-// 1. Properties Inspector (AutoCAD Categorized Hierarchical TreeDataGrid + ColorPicker)
+// 1. Properties Inspector (Categorized Inline-Editable TreeDataGrid + Type Filter + ColorPicker)
 // =============================================================================
 
 fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
     let s_hdr = Rc::clone(&state);
     let s_apply = Rc::clone(&state);
     let s_tree = Rc::clone(&state);
-    let s_clr = Rc::clone(&state);
 
     let prop_name_box = text_box()
         .placeholder_text("Property")
@@ -78,123 +80,238 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
         .font_size(11.0)
         .text(state.prop_edit_name.two_way());
     let prop_val_box = text_box()
-        .placeholder_text("New value")
+        .placeholder_text("Value (or dbl-click cell)")
         .height(24.0)
         .font_size(11.0)
         .text(state.prop_edit_value.two_way());
 
-    // Persistent inline edit strip (stays mounted so TextBoxes never lose focus)
+    // Persistent quick-edit strip (mounted outside dynamic so TextBoxes keep focus)
     let edit_strip = border()
         .grid_row(1)
         .background(Some(brush_bg_card()))
         .border_brush(Some(brush_border()))
         .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(CornerRadius::uniform(3.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .padding(Thickness::uniform(4.0))
         .margin(Thickness::new(0.0, 4.0, 0.0, 4.0))
         .child(
-            stack_panel()
-                .spacing(4.0)
+            grid()
+                .column_definitions("*,*,Auto")
                 .child(
-                    grid()
-                        .column_definitions("*,*")
-                        .child(border().grid_column(0).margin(Thickness::new(0.0, 0.0, 3.0, 0.0)).child(prop_name_box))
-                        .child(border().grid_column(1).margin(Thickness::new(3.0, 0.0, 0.0, 0.0)).child(prop_val_box)),
+                    border()
+                        .grid_column(0)
+                        .margin(Thickness::new(0.0, 0.0, 3.0, 0.0))
+                        .child(prop_name_box),
                 )
                 .child(
-                    stack_panel()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(6.0)
-                        .child(accent_btn("Apply Property", move || {
-                            let k = s_apply.prop_edit_name.get_untracked();
-                            let v = s_apply.prop_edit_value.get_untracked();
-                            if !k.trim().is_empty() {
-                                if let Ok(mut ctrl) = s_apply.controller.try_borrow_mut() {
-                                    ctrl.apply_selected_property(k.trim(), v.trim());
-                                }
-                                s_apply.refresh();
+                    border()
+                        .grid_column(1)
+                        .margin(Thickness::new(2.0, 0.0, 3.0, 0.0))
+                        .child(prop_val_box),
+                )
+                .child(
+                    border().grid_column(2).child(accent_btn("Apply", move || {
+                        let k = s_apply.prop_edit_name.get_untracked();
+                        let v = s_apply.prop_edit_value.get_untracked();
+                        let tf = s_apply.prop_type_filter.get_untracked();
+                        if !k.trim().is_empty() {
+                            if let Ok(mut ctrl) = s_apply.controller.try_borrow_mut() {
+                                ctrl.apply_selected_property_filtered(k.trim(), v.trim(), Some(&tf));
                             }
-                        }))
-                        .child(
-                            text_block()
-                                .text("Color:")
-                                .font_size(10.5)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .foreground(Some(brush_text_muted())),
-                        )
-                        .child(cad_color_picker(0xFFE4_E8EF, move |r, g, b| {
-                            if let Ok(mut ctrl) = s_clr.controller.try_borrow_mut() {
-                                ctrl.apply_selected_color_rgb(r, g, b);
-                            }
-                            s_clr.refresh();
-                        })),
+                            s_apply.refresh();
+                        }
+                    })),
                 ),
         );
 
     let header_bar = border().grid_row(0).child(dynamic(move || -> Element {
         let _ = s_hdr.rev.get();
-        let (sel_count, type_summary) = {
+        let active_tf = s_hdr.prop_type_filter.get();
+        let (sel_count, type_counts, primary_argb, layers, linetypes) = {
             let ctrl = s_hdr.controller.borrow();
-            let n = ctrl.active_doc().studio.selection.len();
-            let tc = ctrl.selected_type_counts();
-            let label = if n == 0 {
-                "No Selection (Drawing Summary)".to_string()
-            } else if tc.len() == 1 {
-                format!("{} ({})", tc[0].0, tc[0].1)
-            } else {
-                let parts: Vec<String> = tc.iter().map(|(t, c)| format!("{t}({c})")).collect();
-                format!("All ({n}): {}", parts.join(", "))
-            };
-            (n, label)
+            (
+                ctrl.active_doc().studio.selection.len(),
+                ctrl.selected_type_counts(),
+                ctrl.selected_primary_color_argb(),
+                ctrl.active_doc().studio.layers(),
+                ctrl.all_linetype_names(),
+            )
         };
+
+        // Interactive Object-Type Filter MenuFlyout (All (N), Line (k), Circle (m)...)
+        let type_fly = MenuFlyout::new();
+        type_fly.set_placement(PlacementMode::Bottom);
+        {
+            let mi = MenuItem::new();
+            mi.set_header(Some(Rc::new(format!(
+                "{} All ({sel_count})",
+                if active_tf.eq_ignore_ascii_case("all") { "●" } else { "○" }
+            ))));
+            let s_t = Rc::clone(&s_hdr);
+            mi.click(move |_, _| s_t.prop_type_filter.set("All".to_string()));
+            type_fly.items().add(Some(Control::boxed(mi)));
+        }
+        for (ty, cnt) in &type_counts {
+            let mi = MenuItem::new();
+            let chosen = active_tf.eq_ignore_ascii_case(ty);
+            mi.set_header(Some(Rc::new(format!(
+                "{} {ty} ({cnt})",
+                if chosen { "●" } else { "○" }
+            ))));
+            let s_t = Rc::clone(&s_hdr);
+            let ty_c = ty.clone();
+            mi.click(move |_, _| s_t.prop_type_filter.set(ty_c.clone()));
+            type_fly.items().add(Some(Control::boxed(mi)));
+        }
+        let type_label = if sel_count == 0 {
+            "No Selection (Drawing)".to_string()
+        } else if active_tf.eq_ignore_ascii_case("all") {
+            format!("All ({sel_count}) ▾")
+        } else {
+            let cnt = type_counts
+                .iter()
+                .find(|(t, _)| t.eq_ignore_ascii_case(&active_tf))
+                .map(|(_, c)| *c)
+                .unwrap_or(sel_count);
+            format!("{active_tf} ({cnt}) ▾")
+        };
+
+        let layer_fly = MenuFlyout::new();
+        layer_fly.set_placement(PlacementMode::Bottom);
+        for lname in layers {
+            let mi = MenuItem::new();
+            mi.set_header(Some(Rc::new(lname.clone())));
+            let s_l = Rc::clone(&s_hdr);
+            mi.click(move |_, _| {
+                let tf = s_l.prop_type_filter.get_untracked();
+                if let Ok(mut ctrl) = s_l.controller.try_borrow_mut() {
+                    ctrl.apply_selected_property_filtered("Layer", &lname, Some(&tf));
+                }
+                s_l.refresh();
+            });
+            layer_fly.items().add(Some(Control::boxed(mi)));
+        }
+
+        let lt_fly = MenuFlyout::new();
+        lt_fly.set_placement(PlacementMode::Bottom);
+        for lt in linetypes {
+            let mi = MenuItem::new();
+            mi.set_header(Some(Rc::new(lt.clone())));
+            let s_lt = Rc::clone(&s_hdr);
+            mi.click(move |_, _| {
+                if let Ok(mut ctrl) = s_lt.controller.try_borrow_mut() {
+                    ctrl.apply_selected_linetype(&lt);
+                }
+                s_lt.refresh();
+            });
+            lt_fly.items().add(Some(Control::boxed(mi)));
+        }
+
         let s_all = Rc::clone(&s_hdr);
         let s_clr_sel = Rc::clone(&s_hdr);
+        let s_clr = Rc::clone(&s_hdr);
         stack_panel()
             .spacing(4.0)
             .child(
-                border()
-                    .background(Some(brush_bg_card()))
-                    .border_brush(Some(brush_border()))
-                    .border_thickness(Thickness::uniform(1.0))
-                    .corner_radius(CornerRadius::uniform(3.0))
-                    .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
+                grid()
+                    .column_definitions("*,Auto,Auto")
                     .child(
-                        text_block()
-                            .text(type_summary)
-                            .font_size(11.0)
-                            .foreground(Some(if sel_count > 0 {
-                                brush_text_accent()
-                            } else {
-                                brush_text_bright()
+                        button()
+                            .grid_column(0)
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .horizontal_content_alignment(HorizontalAlignment::Left)
+                            .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                            .class("cad-chrome-btn")
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                            .flyout(Some(type_fly.upcast()))
+                            .child(
+                                text_block()
+                                    .text(type_label)
+                                    .font_size(11.0)
+                                    .foreground(Some(if sel_count > 0 {
+                                        brush_text_accent()
+                                    } else {
+                                        brush_text_bright()
+                                    })),
+                            ),
+                    )
+                    .child(
+                        border()
+                            .grid_column(1)
+                            .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
+                            .child(chrome_btn("All", move || {
+                                if let Ok(mut ctrl) = s_all.controller.try_borrow_mut() {
+                                    ctrl.dispatch_catalog_target("SELECTALL", "");
+                                }
+                                s_all.refresh();
+                            })),
+                    )
+                    .child(
+                        border()
+                            .grid_column(2)
+                            .margin(Thickness::new(3.0, 0.0, 0.0, 0.0))
+                            .child(chrome_btn("Clear", move || {
+                                if let Ok(mut ctrl) = s_clr_sel.controller.try_borrow_mut() {
+                                    ctrl.active_doc_mut().studio.selection.clear();
+                                }
+                                s_clr_sel.prop_type_filter.set("All".to_string());
+                                s_clr_sel.refresh();
                             })),
                     ),
             )
             .child(
                 wrap_panel()
                     .item_spacing(4.0)
-                    .child(chrome_btn("Select All", move || {
-                        if let Ok(mut ctrl) = s_all.controller.try_borrow_mut() {
-                            ctrl.dispatch_catalog_target("SELECTALL", "");
+                    .child(cad_color_picker(primary_argb, move |r, g, b| {
+                        if let Ok(mut ctrl) = s_clr.controller.try_borrow_mut()
+                            && ctrl.apply_selected_color_rgb(r, g, b) == 0
+                        {
+                            let layer = ctrl.active_doc().current_layer.clone();
+                            ctrl.set_layer_color_rgb(&layer, r, g, b);
                         }
-                        s_all.refresh();
+                        s_clr.refresh();
                     }))
-                    .child(chrome_btn("Clear Sel", move || {
-                        if let Ok(mut ctrl) = s_clr_sel.controller.try_borrow_mut() {
-                            ctrl.active_doc_mut().studio.selection.clear();
-                        }
-                        s_clr_sel.refresh();
-                    })),
+                    .child(
+                        button()
+                            .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
+                            .class("cad-chrome-btn")
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                            .flyout(Some(layer_fly.upcast()))
+                            .child(
+                                text_block()
+                                    .text("Layer ▾")
+                                    .font_size(10.5)
+                                    .foreground(Some(brush_text_primary())),
+                            ),
+                    )
+                    .child(
+                        button()
+                            .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
+                            .class("cad-chrome-btn")
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                            .flyout(Some(lt_fly.upcast()))
+                            .child(
+                                text_block()
+                                    .text("Linetype ▾")
+                                    .font_size(10.5)
+                                    .foreground(Some(brush_text_primary())),
+                            ),
+                    ),
             )
             .into()
     }));
 
     let grid_host = border().grid_row(2).child(dynamic(move || -> Element {
         let _ = s_tree.rev.get();
+        let active_tf = s_tree.prop_type_filter.get();
         let (sel_count, prop_rows, summary) = {
             let ctrl = s_tree.controller.borrow();
             (
                 ctrl.active_doc().studio.selection.len(),
-                ctrl.selected_property_rows(),
+                ctrl.selected_property_rows_filtered(Some(&active_tf)),
                 ctrl.drawing_summary_rows(),
             )
         };
@@ -205,7 +322,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 .map(|(k, v)| {
                     Rc::new(PropTreeNode {
                         label: k,
-                        value: v,
+                        value: RefCell::new(v),
                         writable: false,
                         is_category: false,
                         children: Vec::new(),
@@ -214,12 +331,16 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 .collect();
             let root = Rc::new(PropTreeNode {
                 label: "Drawing".into(),
-                value: format!("{} fields", children.len()),
+                value: RefCell::new(format!("{} fields", children.len())),
                 writable: false,
                 is_category: true,
                 children,
             });
-            return build_properties_treedatagrid(vec![root], Rc::new(|_, _, _| {}));
+            return build_properties_treedatagrid(
+                vec![root],
+                Rc::new(|_, _, _| {}),
+                Rc::new(|_, _| {}),
+            );
         }
 
         let mut grouped: BTreeMap<String, Vec<Rc<PropTreeNode>>> = BTreeMap::new();
@@ -229,7 +350,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 .or_default()
                 .push(Rc::new(PropTreeNode {
                     label: r.property,
-                    value: r.value,
+                    value: RefCell::new(r.value),
                     writable: r.writable,
                     is_category: false,
                     children: Vec::new(),
@@ -242,7 +363,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 let cnt = children.len();
                 roots.push(Rc::new(PropTreeNode {
                     label: cat.to_string(),
-                    value: format!("{cnt}"),
+                    value: RefCell::new(format!("{cnt}")),
                     writable: false,
                     is_category: true,
                     children,
@@ -253,7 +374,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
             let cnt = children.len();
             roots.push(Rc::new(PropTreeNode {
                 label: cat,
-                value: format!("{cnt}"),
+                value: RefCell::new(format!("{cnt}")),
                 writable: false,
                 is_category: true,
                 children,
@@ -261,6 +382,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
         }
 
         let s_pick = Rc::clone(&s_tree);
+        let s_edit = Rc::clone(&s_tree);
         build_properties_treedatagrid(
             roots,
             Rc::new(move |prop, val, writable| {
@@ -271,6 +393,13 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 {
                     ctrl.log_info("Selected read-only property (inspect only).");
                 }
+            }),
+            Rc::new(move |prop, next_val| {
+                let tf = s_edit.prop_type_filter.get_untracked();
+                if let Ok(mut ctrl) = s_edit.controller.try_borrow_mut() {
+                    ctrl.apply_selected_property_filtered(&prop, &next_val, Some(&tf));
+                }
+                s_edit.refresh();
             }),
         )
     }));
@@ -284,7 +413,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
 }
 
 // =============================================================================
-// 2. Layer Properties Manager (Sortable TreeDataGrid + Built-in ColorPicker)
+// 2. Layer Properties Manager (Filter Presets + Full TreeDataGrid + Flyout Pickers)
 // =============================================================================
 
 fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
@@ -298,25 +427,22 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
     );
 
     let s_new = Rc::clone(&state);
+    let s_new_enter = Rc::clone(&state);
     let s_iso = Rc::clone(&state);
     let s_uniso = Rc::clone(&state);
     let s_flt = Rc::clone(&state);
     let s_st = Rc::clone(&state);
     let s_cur = Rc::clone(&state);
     let s_del = Rc::clone(&state);
-    let s_clr = Rc::clone(&state);
-    let s_lt = Rc::clone(&state);
-    let s_lw = Rc::clone(&state);
+    let s_style = Rc::clone(&state);
+    let s_presets = Rc::clone(&state);
     let s_grid = Rc::clone(&state);
 
     let sel_cur = selected_layer;
     let sel_del = selected_layer;
-    let sel_clr = selected_layer;
-    let sel_lt = selected_layer;
-    let sel_lw = selected_layer;
-    let sel_lbl = selected_layer;
+    let sel_style = selected_layer;
 
-    // Persistent toolbar + filter + new layer inputs (NEVER rebuilt on typing!)
+    // Persistent toolbar + filter + new layer inputs (mounted outside dynamic so focus persists)
     let toolbar = stack_panel()
         .grid_row(0)
         .spacing(4.0)
@@ -370,10 +496,31 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
                         .child(
                             text_box()
-                                .placeholder_text("New layer name…")
+                                .placeholder_text("New layer name (Enter)…")
                                 .height(24.0)
                                 .font_size(11.0)
-                                .text(state.new_layer_name.two_way()),
+                                .text(state.new_layer_name.two_way())
+                                .with(move |tb| {
+                                    let se = Rc::clone(&s_new_enter);
+                                    let _ = tb.add_handler_with(
+                                        InputElement::key_down_event(),
+                                        move |_, e| {
+                                            if e.key == Key::Return {
+                                                let name = se.new_layer_name.get_untracked();
+                                                if !name.trim().is_empty() {
+                                                    if let Ok(mut ctrl) = se.controller.try_borrow_mut() {
+                                                        ctrl.create_layer(name.trim(), 7);
+                                                    }
+                                                    se.new_layer_name.set(String::new());
+                                                    se.refresh();
+                                                    e.set_handled(true);
+                                                }
+                                            }
+                                        },
+                                        RoutingStrategies::TUNNEL,
+                                        false,
+                                    );
+                                }),
                         ),
                 )
                 .child(border().grid_column(1).child(accent_btn("+ Layer", move || {
@@ -389,95 +536,196 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
         )
         .child(
             text_box()
-                .placeholder_text("Filter layers…")
+                .placeholder_text("Filter layers by name…")
                 .height(24.0)
                 .font_size(11.0)
                 .text(state.layer_filter.two_way()),
-        );
+        )
+        .child(dynamic(move || -> Element {
+            let cur_preset = s_presets.layer_filter_preset.get();
+            let mut row = wrap_panel().item_spacing(3.0);
+            for preset in ["All", "Used", "Unused", "Frozen", "Locked"] {
+                let s_p = Rc::clone(&s_presets);
+                let active = cur_preset == preset;
+                row = row.child(
+                    button()
+                        .height(21.0)
+                        .padding(Thickness::new(6.0, 1.0, 6.0, 1.0))
+                        .class(if active { "cad-accent-btn" } else { "cad-chrome-btn" })
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                        .on_click(move |_| s_p.layer_filter_preset.set(preset.to_string()))
+                        .child(
+                            text_block()
+                                .text(preset)
+                                .font_size(10.0)
+                                .foreground(Some(if active {
+                                    brush_text_bright()
+                                } else {
+                                    brush_text_muted()
+                                })),
+                        ),
+                );
+            }
+            row.into()
+        }));
 
-    // Selected-layer quick style bar with real FerroUI ColorPicker + Linetype/Lineweight cyclers
+    // Reactive selected-layer style bar: live ColorPicker + Linetype / Lineweight / Transparency flyouts
     let style_bar = border()
         .grid_row(1)
         .background(Some(brush_bg_card()))
         .border_brush(Some(brush_border()))
         .border_thickness(Thickness::uniform(1.0))
-        .corner_radius(CornerRadius::uniform(3.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
         .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
-        .child(
+        .child(dynamic(move || -> Element {
+            let _ = s_style.rev.get();
+            let name = sel_style.get();
+            let (cur_argb, linetypes) = {
+                let ctrl = s_style.controller.borrow();
+                let argb = ctrl
+                    .layer_rows("")
+                    .into_iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(&name))
+                    .map(|r| r.color_argb)
+                    .unwrap_or(0xFFE4_E8EF);
+                (argb, ctrl.all_linetype_names())
+            };
+
+            let lt_fly = MenuFlyout::new();
+            lt_fly.set_placement(PlacementMode::Bottom);
+            for lt in linetypes {
+                if lt.eq_ignore_ascii_case("ByLayer") {
+                    continue;
+                }
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new(lt.clone())));
+                let s_l = Rc::clone(&s_style);
+                let n_c = name.clone();
+                mi.click(move |_, _| {
+                    if let Ok(mut ctrl) = s_l.controller.try_borrow_mut() {
+                        ctrl.set_layer_linetype(&n_c, &lt);
+                    }
+                    s_l.refresh();
+                });
+                lt_fly.items().add(Some(Control::boxed(mi)));
+            }
+
+            let lw_fly = MenuFlyout::new();
+            lw_fly.set_placement(PlacementMode::Bottom);
+            for &(lbl, raw) in netdxf_shadow_studio_ui::StudioController::all_lineweight_options() {
+                if raw == -1 || raw == -2 {
+                    continue;
+                }
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new(lbl.to_string())));
+                let s_w = Rc::clone(&s_style);
+                let n_c = name.clone();
+                mi.click(move |_, _| {
+                    if let Ok(mut ctrl) = s_w.controller.try_borrow_mut() {
+                        ctrl.set_layer_lineweight(&n_c, raw);
+                    }
+                    s_w.refresh();
+                });
+                lw_fly.items().add(Some(Control::boxed(mi)));
+            }
+
+            let tr_fly = MenuFlyout::new();
+            tr_fly.set_placement(PlacementMode::Bottom);
+            for pct in [0i16, 15, 30, 50, 70, 90] {
+                let mi = MenuItem::new();
+                mi.set_header(Some(Rc::new(format!("{pct}%"))));
+                let s_t = Rc::clone(&s_style);
+                let n_c = name.clone();
+                mi.click(move |_, _| {
+                    if let Ok(mut ctrl) = s_t.controller.try_borrow_mut() {
+                        ctrl.set_layer_transparency(&n_c, pct);
+                    }
+                    s_t.refresh();
+                });
+                tr_fly.items().add(Some(Control::boxed(mi)));
+            }
+
+            let s_clr = Rc::clone(&s_style);
+            let n_clr = name.clone();
             wrap_panel()
-                .item_spacing(6.0)
-                .child(dynamic(move || -> Element {
-                    let name = sel_lbl.get();
+                .item_spacing(5.0)
+                .child(
                     text_block()
                         .text(format!("Layer: {name}"))
                         .font_size(10.5)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .foreground(Some(brush_text_accent()))
-                        .into()
-                }))
-                .child(cad_color_picker(0xFFE4_E8EF, move |r, g, b| {
-                    let name = sel_clr.get_untracked();
-                    if !name.is_empty() {
+                        .foreground(Some(brush_text_accent())),
+                )
+                .child(cad_color_picker(cur_argb, move |r, g, b| {
+                    if !n_clr.is_empty() {
                         if let Ok(mut ctrl) = s_clr.controller.try_borrow_mut() {
-                            ctrl.set_layer_color_rgb(&name, r, g, b);
+                            ctrl.set_layer_color_rgb(&n_clr, r, g, b);
                         }
                         s_clr.refresh();
                     }
                 }))
-                .child(chrome_btn("Linetype ↻", move || {
-                    let name = sel_lt.get_untracked();
-                    if !name.is_empty() {
-                        if let Ok(mut ctrl) = s_lt.controller.try_borrow_mut() {
-                            let cur_lt = ctrl
-                                .layer_rows("")
-                                .into_iter()
-                                .find(|r| r.name.eq_ignore_ascii_case(&name))
-                                .map(|r| r.linetype)
-                                .unwrap_or_default();
-                            let next = match cur_lt.to_ascii_uppercase().as_str() {
-                                "CONTINUOUS" => "DASHED",
-                                "DASHED" => "CENTER",
-                                "CENTER" => "HIDDEN",
-                                _ => "Continuous",
-                            };
-                            ctrl.set_layer_linetype(&name, next);
-                        }
-                        s_lt.refresh();
-                    }
-                }))
-                .child(chrome_btn("Lwt ↻", move || {
-                    let name = sel_lw.get_untracked();
-                    if !name.is_empty() {
-                        if let Ok(mut ctrl) = s_lw.controller.try_borrow_mut() {
-                            let cur = ctrl
-                                .layer_rows("")
-                                .into_iter()
-                                .find(|r| r.name.eq_ignore_ascii_case(&name))
-                                .map(|r| r.lineweight)
-                                .unwrap_or_default();
-                            let next = match cur.as_str() {
-                                "Default" => 18,
-                                "0.18 mm" => 25,
-                                "0.25 mm" => 35,
-                                "0.35 mm" => 50,
-                                "0.50 mm" => 70,
-                                _ => -3,
-                            };
-                            ctrl.set_layer_lineweight(&name, next);
-                        }
-                        s_lw.refresh();
-                    }
-                })),
-        );
+                .child(
+                    button()
+                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                        .class("cad-chrome-btn")
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                        .flyout(Some(lt_fly.upcast()))
+                        .child(
+                            text_block()
+                                .text("Linetype ▾")
+                                .font_size(10.0)
+                                .foreground(Some(brush_text_primary())),
+                        ),
+                )
+                .child(
+                    button()
+                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                        .class("cad-chrome-btn")
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                        .flyout(Some(lw_fly.upcast()))
+                        .child(
+                            text_block()
+                                .text("Lwt ▾")
+                                .font_size(10.0)
+                                .foreground(Some(brush_text_primary())),
+                        ),
+                )
+                .child(
+                    button()
+                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                        .class("cad-chrome-btn")
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                        .flyout(Some(tr_fly.upcast()))
+                        .child(
+                            text_block()
+                                .text("Transp ▾")
+                                .font_size(10.0)
+                                .foreground(Some(brush_text_primary())),
+                        ),
+                )
+                .into()
+        }));
 
     let grid_host = border().grid_row(2).child(dynamic(move || -> Element {
         let _ = s_grid.rev.get();
         let q = s_grid.layer_filter.get();
+        let preset = s_grid.layer_filter_preset.get();
         let rows: Vec<Rc<LayerGridRow>> = {
             let ctrl = s_grid.controller.borrow();
             ctrl.layer_rows(&q)
                 .into_iter()
+                .filter(|r| match preset.as_str() {
+                    "Used" => r.entity_count > 0,
+                    "Unused" => r.entity_count == 0,
+                    "Frozen" => r.frozen,
+                    "Locked" => r.locked,
+                    _ => true,
+                })
                 .map(|r| {
                     Rc::new(LayerGridRow {
                         status: if r.is_current { "✓".into() } else { String::new() },
@@ -485,10 +733,12 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         on: Cell::new(r.visible),
                         frozen: Cell::new(r.frozen),
                         locked: Cell::new(r.locked),
+                        plot: Cell::new(r.plot),
                         color_argb: r.color_argb,
                         color_label: format!("ACI {}", r.color_index.unsigned_abs()),
                         linetype: r.linetype,
                         lineweight: r.lineweight,
+                        transparency_text: format!("{}%", r.transparency),
                         entity_count: r.entity_count as i64,
                     })
                 })
@@ -504,7 +754,17 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
             }),
             Rc::new(move |layer_name, prop| {
                 if let Ok(mut ctrl) = s_tog.controller.try_borrow_mut() {
-                    ctrl.toggle_layer_flag(&layer_name, prop);
+                    if prop == "Plot" {
+                        let cur_plot = ctrl
+                            .layer_rows("")
+                            .into_iter()
+                            .find(|l| l.name.eq_ignore_ascii_case(&layer_name))
+                            .map(|l| l.plot)
+                            .unwrap_or(true);
+                        ctrl.set_layer_plot(&layer_name, !cur_plot);
+                    } else {
+                        ctrl.toggle_layer_flag(&layer_name, prop);
+                    }
                 }
                 s_tog.refresh();
             }),

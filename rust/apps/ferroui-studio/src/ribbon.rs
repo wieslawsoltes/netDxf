@@ -2,7 +2,7 @@
 //!
 //! Provides:
 //! - `RibbonTitleBar` with AppLogo menu, live document title, hosted `RibbonQuickAccessToolBar`,
-//!   embedded live `RibbonSearchBox` (indexing all ribbon controls + all 110 AutoCAD commands),
+//!   embedded live `RibbonSearchBox` (indexing all ribbon controls + all 110 CAD commands),
 //!   and `LOCAL CAD` / `Customize Ribbon` / `Help` end chrome.
 //! - `RibbonApplicationMenu` (nested File/Save/Export/Utilities/Close menus, live Recent/Open
 //!   drawings list, search bar, and Drafting Settings / Customize / Reset footer).
@@ -101,6 +101,41 @@ pub fn install_ribbon_theme(app: &Application) {
     if !contains_merged_provider(&app.resources(), &palette) {
         app.resources().add_merged_dictionary(palette);
     }
+    // Apply FerroRibbon's built-in CAD palette + Fluent WinUI 3 dark graphite surface harmonization
+    let _ = ferroribbon::theming::RibbonTheme::apply_with_style(
+        Some(ferroribbon_core::theming::RibbonThemePalette::cad()),
+        ferroribbon_core::theming::RibbonChromeStyle::Neutral,
+        ferroribbon_core::theming::RibbonThemeStyle::Cad,
+    );
+    let set_rb = |key: &str, hex: u32| {
+        ferroribbon::theming::RibbonTheme::set_brush_color_for_theme(
+            key,
+            ferroui_cad_controls::theme::color_rgb(hex),
+            Some("Dark"),
+        );
+    };
+    set_rb("RibbonWindowBackgroundBrush", ferroui_cad_controls::theme::COLOR_BG_ROOT);
+    set_rb("RibbonTitleBarBackgroundBrush", ferroui_cad_controls::theme::COLOR_TITLEBAR);
+    set_rb("RibbonChromeBackgroundBrush", ferroui_cad_controls::theme::COLOR_RIBBON_TAB_BAR);
+    set_rb("RibbonCommandBarBackgroundBrush", ferroui_cad_controls::theme::COLOR_RIBBON_BOT);
+    set_rb("RibbonTabSelectedBackgroundBrush", ferroui_cad_controls::theme::COLOR_RIBBON_TAB_ACTIVE);
+    set_rb("RibbonTabIndicatorBrush", ferroui_cad_controls::theme::COLOR_ACCENT);
+    set_rb("RibbonAccentBrush", ferroui_cad_controls::theme::COLOR_ACCENT_STRONG);
+    set_rb("RibbonPopupBackgroundBrush", ferroui_cad_controls::theme::COLOR_POPUP_BG);
+    set_rb("RibbonPopupBorderBrush", ferroui_cad_controls::theme::COLOR_POPUP_BORDER);
+    set_rb("RibbonStatusBarBackgroundBrush", ferroui_cad_controls::theme::COLOR_STATUS_BAR);
+    app.resources().set(
+        "RibbonControlCornerRadius",
+        Some(Rc::new(ferroui_base::CornerRadius::uniform(
+            ferroui_cad_controls::theme::RADIUS_MD,
+        )) as BoxedValue),
+    );
+    app.resources().set(
+        "RibbonPopupCornerRadius",
+        Some(Rc::new(ferroui_base::CornerRadius::uniform(
+            ferroui_cad_controls::theme::RADIUS_LG,
+        )) as BoxedValue),
+    );
     RibbonScreenTipService::set_extended_delay(SignedDuration::from_ticks(12_000_000));
 }
 
@@ -366,6 +401,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
             let mut ctrl = s_ws_combo.controller.borrow_mut();
             if ctrl.active_workspace_name != *name && ctrl.apply_workspace_profile(name) {
                 drop(ctrl);
+                s_ws_combo.sync_dock_layout();
                 s_ws_combo.refresh();
             }
         }
@@ -460,7 +496,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     build_contextual_tabs(&ribbon, Rc::clone(&state));
 
     // -------------------------------------------------------------------------
-    // 6. Register all 110 AutoCAD Catalog Commands in Ribbon Search
+    // 6. Register all 110 CAD Catalog Commands in Ribbon Search
     // -------------------------------------------------------------------------
     for entry in StudioCommandCatalog::entries() {
         let s_cmd = Rc::clone(&state);
@@ -474,9 +510,22 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
                 "DEMO" => s_cmd.modal.set(StudioModal::SamplePicker),
                 "CMDSEARCH" => s_cmd.modal.set(StudioModal::CommandSearch),
                 "OPTIONS" => s_cmd.modal.set(StudioModal::DraftingSettings),
+                "HATCHEDIT" => s_cmd.modal.set(StudioModal::HatchSettings),
+                "BATTMAN" | "ATTDEF" | "EATTEDIT" => {
+                    s_cmd.modal.set(StudioModal::BlockManagerDialog)
+                }
+                "LAYERSTATE" => s_cmd.modal.set(StudioModal::LayerStateTransfer),
+                "LINETYPE" => s_cmd.modal.set(StudioModal::LinetypeManager),
+                "STYLE" => s_cmd.modal.set(StudioModal::TextStyleManager),
+                "WORKSPACE" => s_cmd.modal.set(StudioModal::WorkspaceTransfer),
                 "HELP" => s_cmd.modal.set(StudioModal::Help),
                 _ => {
+                    let prev_pal = s_cmd.controller.borrow().active_palette;
                     s_cmd.controller.borrow_mut().dispatch_catalog_target(target, "");
+                    let next_pal = s_cmd.controller.borrow().active_palette;
+                    if next_pal != prev_pal {
+                        s_cmd.sync_dock_active_palette();
+                    }
                     s_cmd.refresh();
                 }
             }
@@ -753,7 +802,7 @@ fn build_application_menu(
         "app.open.font",
         "Load SHX Vector Font...",
         cad_icons::TEXT,
-        Some("Load an AutoCAD .shx/.shp font for text rendering."),
+        Some("Load a compiled .shx/.shp vector font for CAD text rendering."),
         false,
     )));
     menu.items().add(Some(open_item));
@@ -1054,6 +1103,15 @@ fn build_home_tab(
 
     // 1. Draw Group + Split buttons + Slide-out drawer
     let draw = make_group("home.draw", "Draw", 10, cad_icons::LINE);
+    attach_dialog_launcher(
+        &draw,
+        "Drafting Settings",
+        "Configure Grid, Snap, Polar Tracking, and 9-mode OSNAP.",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::DraftingSettings)
+        },
+    );
     draw.items().add(Some(tool_toggle(
         Rc::clone(&state),
         "draw.line",
@@ -1189,6 +1247,15 @@ fn build_home_tab(
 
     // 2. Modify Group + Split buttons + Slide-out drawer
     let modify = make_group("home.modify", "Modify", 20, cad_icons::MOVE);
+    attach_dialog_launcher(
+        &modify,
+        "Drafting & Fillet Settings",
+        "Configure Fillet radius, Chamfer, Polygon sides, and drafting defaults.",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::DraftingSettings)
+        },
+    );
     for (id, label, kt, tip, icon, tool) in [
         ("mod.move", "Move", "MV", "Move selected entities (MOVE).", cad_icons::MOVE, ActiveTool::Move),
         ("mod.copy", "Copy", "CO", "Copy selected entities (COPY).", cad_icons::COPY, ActiveTool::Copy),
@@ -1338,6 +1405,15 @@ fn build_home_tab(
 
     // 3. Annotation Group
     let annot = make_group("home.annotation", "Annotation", 30, cad_icons::MTEXT);
+    attach_dialog_launcher(
+        &annot,
+        "Text Style Manager",
+        "Configure default text height, font style, and annotation scale.",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::TextStyleManager)
+        },
+    );
     annot.items().add(Some(split_btn(
         Rc::clone(&state),
         "annot.text",
@@ -1375,6 +1451,15 @@ fn build_home_tab(
 
     // 4. Layers Group (with live Current Layer RibbonComboBox!)
     let layers = make_group("home.layers", "Layers", 40, cad_icons::LAYERS);
+    attach_dialog_launcher(
+        &layers,
+        "Layer Properties & Filters",
+        "Open Layer Filters, isolation controls, and Layer States Manager.",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::LayerFilters)
+        },
+    );
     layers.items().add(Some(dispatch_btn(
         Rc::clone(&state),
         "lay.manager",
@@ -1450,8 +1535,21 @@ fn build_home_tab(
     layers.slide_out_items().add(Some(lay_slide.upcast()));
     tab.groups().add(Some(layers));
 
-    // 4b. Properties Group (AutoCAD-authentic ColorPicker + Lineweight + Linetype + Match)
+    // 4b. Properties Group (ColorPicker + Lineweight + Linetype + Dialog Launcher)
     let props_grp = make_group("home.properties", "Properties", 45, cad_icons::PROPERTIES);
+    attach_dialog_launcher(
+        &props_grp,
+        "Properties & Linetype Manager",
+        "Open the Properties Palette or manage global LTSCALE and linetypes.",
+        {
+            let s = Rc::clone(&state);
+            move || {
+                s.controller.borrow_mut().open_palette(PaletteId::Properties);
+                s.sync_dock_active_palette();
+                s.refresh();
+            }
+        },
+    );
 
     // Built-in FerroRibbon ColorPicker for Entity / Drawing Color
     let color_picker = RibbonColorPicker::new();
@@ -1463,6 +1561,19 @@ fn build_home_tab(
     color_picker.set_size(RibbonItemSize::Medium);
     color_picker.set_key_tip(Some("CL".into()));
     {
+        let pal = color_picker.palette();
+        for (rgb, cname) in [
+            ((0xFF, 0x33, 0x33), "ACI 1 — Red"),
+            ((0xFF, 0xE0, 0x33), "ACI 2 — Yellow"),
+            ((0x33, 0xD9, 0x57), "ACI 3 — Green"),
+            ((0x33, 0xE6, 0xF0), "ACI 4 — Cyan"),
+            ((0x3B, 0x82, 0xF6), "ACI 5 — Blue"),
+            ((0xE0, 0x4D, 0xE8), "ACI 6 — Magenta"),
+            ((0xE6, 0xEB, 0xF2), "ACI 7 — White"),
+            ((0x8E, 0x99, 0xAA), "ACI 8 — Dark Gray"),
+        ] {
+            pal.set_color_name(Color::from_rgb(rgb.0, rgb.1, rgb.2), Some(cname.into()));
+        }
         let s_col = Rc::clone(&state);
         color_picker.set_command(Some(StudioCommand::with_param(move |param| {
             if let Some(c) = param.and_then(|p| p.downcast_ref::<Color>().copied()) {
@@ -1486,13 +1597,13 @@ fn build_home_tab(
         )),
     );
 
-    // Lineweight ComboBox
+    // Lineweight ComboBox (edits selected entities first, falls back to current layer)
     let lwt_combo = RibbonComboBox::new();
     lwt_combo.set_id(Some("prop.lineweight".into()));
     lwt_combo.set_label(Some("Lineweight".into()));
-    lwt_combo.set_width(96.0);
+    lwt_combo.set_width(98.0);
     lwt_combo.set_text(Some("ByLayer".into()));
-    for lw in ["ByLayer", "Default", "0.18 mm", "0.25 mm", "0.35 mm", "0.50 mm", "0.70 mm"] {
+    for &(lw, _) in netdxf_shadow_studio_ui::StudioController::all_lineweight_options() {
         lwt_combo.items().add_native(Some(Rc::new(lw.to_string())));
     }
     {
@@ -1500,17 +1611,14 @@ fn build_home_tab(
         let lw_c = lwt_combo.clone();
         lwt_combo.set_command(Some(StudioCommand::new(move || {
             let txt = lw_c.text().unwrap_or_default();
-            let raw = match txt.as_str() {
-                "ByLayer" => -1,
-                "Default" => -3,
-                "0.18 mm" => 18,
-                "0.25 mm" => 25,
-                "0.35 mm" => 35,
-                "0.50 mm" => 50,
-                "0.70 mm" => 70,
-                _ => -3,
-            };
-            if let Ok(mut ctrl) = s_lw.controller.try_borrow_mut() {
+            let raw = netdxf_shadow_studio_ui::StudioController::all_lineweight_options()
+                .iter()
+                .find(|(lbl, _)| *lbl == txt.as_str())
+                .map(|(_, v)| *v)
+                .unwrap_or(-3);
+            if let Ok(mut ctrl) = s_lw.controller.try_borrow_mut()
+                && ctrl.apply_selected_lineweight(raw) == 0
+            {
                 let layer = ctrl.active_doc().current_layer.clone();
                 ctrl.set_layer_lineweight(&layer, raw);
             }
@@ -1518,22 +1626,25 @@ fn build_home_tab(
         })));
     }
 
-    // Linetype ComboBox
+    // Linetype ComboBox (edits selected entities first, falls back to current layer)
     let lt_combo = RibbonComboBox::new();
     lt_combo.set_id(Some("prop.linetype.combo".into()));
     lt_combo.set_label(Some("Linetype".into()));
-    lt_combo.set_width(96.0);
+    lt_combo.set_width(98.0);
     lt_combo.set_text(Some("ByLayer".into()));
-    for lt in ["ByLayer", "Continuous", "DASHED", "CENTER", "HIDDEN", "PHANTOM"] {
-        lt_combo.items().add_native(Some(Rc::new(lt.to_string())));
+    for lt in state.controller.borrow().all_linetype_names() {
+        lt_combo.items().add_native(Some(Rc::new(lt)));
     }
     {
         let s_lt = Rc::clone(&state);
         let lt_c = lt_combo.clone();
         lt_combo.set_command(Some(StudioCommand::new(move || {
             let txt = lt_c.text().unwrap_or_default();
-            if !txt.is_empty() && !txt.eq_ignore_ascii_case("ByLayer") {
-                if let Ok(mut ctrl) = s_lt.controller.try_borrow_mut() {
+            if !txt.is_empty() {
+                if let Ok(mut ctrl) = s_lt.controller.try_borrow_mut()
+                    && ctrl.apply_selected_linetype(&txt) == 0
+                    && !txt.eq_ignore_ascii_case("ByLayer")
+                {
                     let layer = ctrl.active_doc().current_layer.clone();
                     ctrl.set_layer_linetype(&layer, &txt);
                 }
@@ -1591,6 +1702,15 @@ fn build_home_tab(
 
     // 5. Block Group
     let blk = make_group("home.block", "Block", 50, cad_icons::BLOCK);
+    attach_dialog_launcher(
+        &blk,
+        "Block & Attribute Manager",
+        "Rename blocks, edit attribute definitions (BATTMAN/EATTEDIT), and sync references.",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::BlockManagerDialog)
+        },
+    );
     blk.items().add(Some(dispatch_btn(
         Rc::clone(&state),
         "blk.insert",
@@ -2117,22 +2237,50 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     sel_tab.groups().add(Some(g_sel));
     ribbon.tabs().add(Some(sel_tab));
 
-    // 2. Block Editor Contextual Tab
+    // 2. Block Editor Contextual Tab (Full C# Shadow Studio parity: Definition, Draw, Modify, Attributes)
     let bedit_tab = make_tab("ctx.bedit.tab", "Block Editor", "JB");
     bedit_tab.set_contextual_group_id(Some("ctx.bedit".into()));
     let g_be = make_group("ctx.be.def", "Block Definition", 10, cad_icons::BLOCK_EDIT);
     g_be.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.save", "Save Block", None, "Save edits and exit Block Editor (BSAVE).", cad_icons::CLOSE_EDITOR, RibbonItemSize::Large, "SV", "BSAVE")));
     g_be.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.close", "Close Editor", None, "Discard changes and exit Block Editor (BCLOSE).", cad_icons::ERASE, RibbonItemSize::Large, "CL", "BCLOSE")));
-    g_be.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.line", "Add Line", None, "Draw a line inside block.", cad_icons::LINE, RibbonItemSize::Medium, "L", "LINE")));
-    g_be.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.circle", "Add Circle", None, "Draw a circle inside block.", cad_icons::CIRCLE, RibbonItemSize::Medium, "C", "CIRCLE")));
-    g_be.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.sync", "Sync Attrs", None, "Synchronize block attributes (ATTSYNC).", cad_icons::PROPERTIES, RibbonItemSize::Medium, "AS", "ATTSYNC")));
     bedit_tab.groups().add(Some(g_be));
+
+    let g_be_draw = make_group("ctx.be.draw", "Draw in Block", 20, cad_icons::LINE);
+    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.line", "Line", None, "Draw a line inside block.", cad_icons::LINE, RibbonItemSize::Medium, "L", "LINE")));
+    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.pline", "Polyline", None, "Draw a polyline inside block.", cad_icons::POLYLINE, RibbonItemSize::Medium, "PL", "PLINE")));
+    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.circle", "Circle", None, "Draw a circle inside block.", cad_icons::CIRCLE, RibbonItemSize::Medium, "C", "CIRCLE")));
+    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.arc", "Arc", None, "Draw an arc inside block.", cad_icons::ARC, RibbonItemSize::Medium, "A", "ARC")));
+    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.rect", "Rectangle", None, "Draw a rectangle inside block.", cad_icons::RECTANGLE, RibbonItemSize::Medium, "RC", "RECTANG")));
+    bedit_tab.groups().add(Some(g_be_draw));
+
+    let g_be_mod = make_group("ctx.be.mod", "Modify in Block", 30, cad_icons::MOVE);
+    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.move", "Move", None, "Move entities inside block.", cad_icons::MOVE, RibbonItemSize::Medium, "M", "MOVE")));
+    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.copy", "Copy", None, "Copy entities inside block.", cad_icons::COPY, RibbonItemSize::Medium, "CO", "COPY")));
+    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.rot", "Rotate", None, "Rotate entities inside block.", cad_icons::ROTATE, RibbonItemSize::Medium, "RO", "ROTATE")));
+    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.trim", "Trim", None, "Trim geometry inside block.", cad_icons::TRIM, RibbonItemSize::Medium, "TR", "TRIM")));
+    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.erase", "Erase", None, "Erase selected entities inside block.", cad_icons::ERASE, RibbonItemSize::Medium, "E", "ERASE")));
+    bedit_tab.groups().add(Some(g_be_mod));
+
+    let g_be_att = make_group("ctx.be.att", "Attributes", 40, cad_icons::PROPERTIES);
+    g_be_att.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.attdef", "Define Attr", None, "Define block attribute (ATTDEF).", cad_icons::TEXT, RibbonItemSize::Medium, "AD", "ATTDEF")));
+    g_be_att.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.battman", "Manage Attrs", None, "Open Block Attribute Manager (BATTMAN).", cad_icons::PROPERTIES, RibbonItemSize::Medium, "BM", "BATTMAN")));
+    g_be_att.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.sync", "Sync Attrs", None, "Synchronize block attributes (ATTSYNC).", cad_icons::PROPERTIES, RibbonItemSize::Medium, "SY", "ATTSYNC")));
+    bedit_tab.groups().add(Some(g_be_att));
     ribbon.tabs().add(Some(bedit_tab));
 
-    // 3. Hatch Creation Contextual Tab (with native RibbonGallery & RibbonSpinners!)
+    // 3. Hatch Creation Contextual Tab (with Vector Icon RibbonGallery & Scrubbable RibbonSpinners)
     let hatch_tab = make_tab("ctx.hatch.tab", "Hatch Creation", "JH");
     hatch_tab.set_contextual_group_id(Some("ctx.hatch".into()));
     let g_hp = make_group("ctx.hp.pat", "Pattern Gallery & Properties", 10, cad_icons::HATCH);
+    attach_dialog_launcher(
+        &g_hp,
+        "Hatch Pattern Settings",
+        "Open Hatch Settings dialog for custom pattern, scale, and angle.",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::HatchSettings)
+        },
+    );
     let hatch_gal = RibbonGallery::new();
     hatch_gal.set_id(Some("ctx.hp.gallery".into()));
     hatch_gal.set_item_width(64.0);
@@ -2140,19 +2288,20 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     hatch_gal.set_min_columns(3);
     hatch_gal.set_max_columns(5);
     hatch_gal.set_rows(1);
-    for (pat, cat) in [
-        ("SOLID", "Solid"),
-        ("ANSI31", "ANSI"),
-        ("ANSI32", "ANSI"),
-        ("ANSI37", "ANSI"),
-        ("CROSS", "ISO"),
-        ("DOTS", "ISO"),
-        ("NET", "Architectural"),
-        ("BRICK", "Architectural"),
+    for (pat, cat, icon_spec) in [
+        ("SOLID", "Solid", cad_icons::RECTANGLE),
+        ("ANSI31", "ANSI", cad_icons::HATCH),
+        ("ANSI32", "ANSI", cad_icons::HATCH),
+        ("ANSI37", "ANSI", cad_icons::ARRAY),
+        ("CROSS", "ISO", cad_icons::ARRAY),
+        ("DOTS", "ISO", cad_icons::POINT),
+        ("NET", "Architectural", cad_icons::HATCH),
+        ("BRICK", "Architectural", cad_icons::HATCH),
     ] {
         let item = RibbonGalleryItem::new();
         item.set_label(Some(pat.into()));
         item.set_category(Some(cat.into()));
+        item.set_icon(cad_icons::icon_boxed(icon_spec));
         item.set_item_value(Some(Rc::new(pat.to_string())));
         hatch_gal.items().add_native(Some(Rc::new(item)));
     }
@@ -2179,6 +2328,7 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     h_scale.set_increment(0.25);
     h_scale.set_numeric_value(1.0);
     h_scale.set_unit(Some("×".into()));
+    h_scale.set_is_scrub_enabled(true);
     {
         let s_hs = Rc::clone(&state);
         h_scale.set_command(Some(StudioCommand::with_param(move |param| {
@@ -2202,6 +2352,7 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     h_angle.set_increment(15.0);
     h_angle.set_numeric_value(0.0);
     h_angle.set_unit(Some("°".into()));
+    h_angle.set_is_scrub_enabled(true);
     {
         let s_ha = Rc::clone(&state);
         h_angle.set_command(Some(StudioCommand::with_param(move |param| {
@@ -2322,6 +2473,17 @@ fn make_group(id: &str, header: &str, reduction_order: i32, icon_spec: &str) -> 
     g.set_reduction_order(reduction_order);
     g.set_icon(cad_icons::icon_boxed(icon_spec));
     g
+}
+
+fn attach_dialog_launcher(
+    group: &Ref<RibbonGroup>,
+    title: &str,
+    desc: &str,
+    on_click: impl Fn() + 'static,
+) {
+    group.set_is_dialog_launcher_visible(true);
+    group.set_dialog_launcher_command(Some(StudioCommand::new(on_click)));
+    group.set_dialog_launcher_screen_tip(Some(make_screen_tip(title, desc, None)));
 }
 
 fn make_screen_tip(title: &str, desc: &str, shortcut: Option<&str>) -> BoxedValue {

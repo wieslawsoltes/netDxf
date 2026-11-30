@@ -1,7 +1,6 @@
 use crate::state::{
-    brush_accent, brush_accent_line, brush_bg_card, brush_bg_doc_bar, brush_bg_menubar,
-    brush_border, brush_border_subtle, brush_text_bright, brush_text_muted, brush_text_primary,
-    StudioAppState, StudioModal,
+    brush_accent_line, brush_bg_doc_bar, brush_bg_menubar, brush_border, brush_border_subtle,
+    brush_text_bright, brush_text_muted, brush_text_primary, StudioAppState, StudioModal,
 };
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::{BoxedValue, CornerRadius, Thickness};
@@ -260,17 +259,17 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
                 s_w1.sync_dock_layout();
                 s_w1.refresh();
             }))
-            .child(fn_menu_item("Workspace: Analysis & Graph", move || {
+            .child(fn_menu_item("Workspace: Graph Analysis", move || {
                 s_w2.controller
                     .borrow_mut()
-                    .apply_workspace_profile("Analysis & Graph");
+                    .apply_workspace_profile("Graph Analysis");
                 s_w2.sync_dock_layout();
                 s_w2.refresh();
             }))
-            .child(fn_menu_item("Workspace: Review & AI", move || {
+            .child(fn_menu_item("Workspace: Agents & Automation", move || {
                 s_w3.controller
                     .borrow_mut()
-                    .apply_workspace_profile("Review & AI");
+                    .apply_workspace_profile("Agents & Automation");
                 s_w3.sync_dock_layout();
                 s_w3.refresh();
             }));
@@ -414,7 +413,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                 brush_border()
             };
 
-            // AutoCAD-style right-click ContextMenu on every drawing tab
+            // Pro CAD right-click ContextMenu on every drawing tab
             let tab_ctx = ContextMenu::new();
             let cm_save = MenuItem::new();
             cm_save.set_header(Some(Rc::new("Save Drawing…".to_string())));
@@ -686,6 +685,11 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                 },
             ));
 
+        let tab_scroll = scroll_viewer()
+            .horizontal_scroll_bar_visibility(ferroui_controls::primitives::ScrollBarVisibility::Auto)
+            .vertical_scroll_bar_visibility(ferroui_controls::primitives::ScrollBarVisibility::Disabled)
+            .child(tab_strip);
+
         border()
             .height(31.0)
             .background(Some(brush_bg_doc_bar()))
@@ -695,7 +699,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             .child(
                 grid()
                     .column_definitions("*,Auto")
-                    .child(tab_strip.grid_column(0))
+                    .child(tab_scroll.grid_column(0))
                     .child(right_tools.grid_column(1)),
             )
             .into()
@@ -711,9 +715,9 @@ pub fn icon_chrome_btn(
         .width(27.0)
         .height(25.0)
         .padding(Thickness::new(4.0, 4.0, 4.0, 4.0))
-        .background(Some(theme::brush_argb(0, 0)))
+        .class("cad-icon-btn")
         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
-        .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .on_click(move |_| on_click())
         .child(shell_icon(icon_name, 14.0, theme::COLOR_TEXT_PRIMARY))
@@ -740,7 +744,7 @@ pub fn icon_toggle_btn(
             brush_border_subtle()
         }))
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .on_click(move |_| on_click())
         .child(shell_icon(
@@ -771,7 +775,7 @@ pub fn icon_text_btn(
         }))
         .border_brush(Some(brush_border_subtle()))
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .on_click(move |_| on_click())
         .child(
@@ -791,11 +795,10 @@ pub fn icon_text_btn(
 
 pub fn chrome_btn(label: &str, on_click: impl Fn() + 'static) -> El<ferroui_controls::Button> {
     button()
-        .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
-        .background(Some(brush_bg_card()))
-        .border_brush(Some(brush_border_subtle()))
+        .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
+        .class("cad-chrome-btn")
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .foreground(Some(brush_text_primary()))
         .on_click(move |_| on_click())
         .child(text_block().text(label.to_string()).font_size(11.0))
@@ -803,11 +806,10 @@ pub fn chrome_btn(label: &str, on_click: impl Fn() + 'static) -> El<ferroui_cont
 
 pub fn accent_btn(label: &str, on_click: impl Fn() + 'static) -> El<ferroui_controls::Button> {
     button()
-        .padding(Thickness::new(9.0, 4.0, 9.0, 4.0))
-        .background(Some(brush_accent()))
-        .border_brush(Some(theme::brush_rgb(theme::COLOR_PRIMARY_BORDER)))
+        .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
+        .class("cad-accent-btn")
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .foreground(Some(brush_text_bright()))
         .on_click(move |_| on_click())
         .child(text_block().text(label.to_string()).font_size(11.5))

@@ -10,11 +10,13 @@
 use crate::chrome::{accent_btn, chrome_btn, muted_header};
 use crate::grids::{build_table3_treedatagrid, flatten_json_to_table_rows, TableRow3};
 use crate::state::{
-    brush_accent, brush_bg_agent, brush_bg_agent_panel, brush_bg_card, brush_text_accent,
+    brush_bg_agent, brush_bg_agent_panel, brush_bg_card, brush_border, brush_text_accent,
     brush_text_bright, brush_text_muted, brush_text_primary, StudioAppState, StudioModal,
 };
+use ferroui_base::input::{InputElement, Key};
+use ferroui_base::interactivity::RoutingStrategies;
 use ferroui_base::layout::{Orientation, VerticalAlignment};
-use ferroui_base::Thickness;
+use ferroui_base::{CornerRadius, Thickness};
 use ferroui_cad_controls::icons::agent_icon;
 use ferroui_cad_controls::schematic::{
     CadSchematicCanvas, SchematicEdge, SchematicModel, SchematicNode, SchematicSegment,
@@ -882,446 +884,731 @@ pub fn build_workspaces_tab_enhanced(state: Rc<StudioAppState>) -> Element {
         .into()
 }
 
+/// Focus-safe 7-tab Shadow Agent workspace (`Chat`, `MCP (22)`, `Files`, `Local RPC`,
+/// `Context`, `Efficiency`, `Settings`) with persistent composer `TextBox`es outside `dynamic`,
+/// Enter-to-send, real `New Thread` reset, role-styled Fluent chat bubbles, inline Edit Preview
+/// diff approval card, and `TreeDataGrid` MCP/Efficiency tables.
 pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
-    let (subtab, transcript, approvals, ref_chips, mcp_tools, mcp_res, ext_status, perm_mode) = {
-        let ctrl = state.controller.borrow();
-        let tr: Vec<(String, String)> = ctrl
-            .agent_session
-            .transcript()
-            .iter()
-            .rev()
-            .take(10)
-            .rev()
-            .map(|e| {
-                let body = e
-                    .content
-                    .iter()
-                    .map(|c| {
-                        if let Some(ref tool) = c.name {
-                            format!(
-                                "[tool:{tool}] {} {}",
-                                c.arguments.as_deref().unwrap_or(""),
-                                c.text
-                            )
-                        } else {
-                            c.text.clone()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (e.role.clone(), body)
-            })
-            .collect();
-        let apps: Vec<(String, String)> = ctrl
-            .agent_session
-            .approvals
-            .iter()
-            .filter(|a| a.approved.is_none())
-            .map(|a| (a.id.clone(), a.tool.clone()))
-            .collect();
-        (
-            ctrl.active_agent_subtab.clone(),
-            tr,
-            apps,
-            ctrl.agent_reference_chips(),
-            ctrl.mcp_tool_catalog_list(),
-            ctrl.last_mcp_result.clone(),
-            ctrl.external_agent_status.clone(),
-            ctrl.agent_session.options.permission_mode,
-        )
-    };
+    let s_tabs = Rc::clone(&state);
+    let s_body = Rc::clone(&state);
+    let s_send_enter = Rc::clone(&state);
+    let s_send_btn = Rc::clone(&state);
+    let s_att_btn = Rc::clone(&state);
+    let s_comp_vis = Rc::clone(&state);
 
-    let mut col = stack_panel()
-        .spacing(6.0)
-        .child(muted_header("Shadow AI Agents & MCP"));
-
-    // 5 sub-tabs matching original Agent Workspace
-    let mut tabs_row = wrap_panel();
-    for (key, label) in [
-        ("conversation", "Chat"),
-        ("mcp", "MCP (22)"),
-        ("local", "Local RPC"),
-        ("context", "Context"),
-        ("settings", "Settings"),
-    ] {
-        let s = Rc::clone(&state);
-        let is_on = subtab == key;
-        tabs_row = tabs_row.child(
-            button()
-                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                .background(Some(if is_on {
-                    brush_accent()
-                } else {
-                    brush_bg_card()
-                }))
-                .foreground(Some(brush_text_primary()))
-                .on_click(move |_| {
-                    s.controller.borrow_mut().active_agent_subtab = key.to_string();
-                    s.refresh();
-                })
-                .child(text_block().text(label).font_size(10.0)),
-        );
-    }
-    col = col.child(tabs_row);
-
-    match subtab.as_str() {
-        "mcp" => {
-            let s_run = Rc::clone(&state);
-            col = col
-                .child(text_box().text(state.mcp_tool_name.two_way()))
-                .child(text_box().text(state.mcp_args_input.two_way()))
-                .child(accent_btn("Invoke MCP Tool", move || {
-                    let tool = s_run.mcp_tool_name.get();
-                    let args_s = s_run.mcp_args_input.get();
-                    let res = s_run.controller.borrow_mut().run_mcp_tool(&tool, &args_s);
-                    if let Err(e) = res {
-                        s_run.controller.borrow_mut().log_error(e);
-                    }
-                    s_run.refresh();
-                }));
-            if !mcp_res.is_empty() {
-                col = col.child(
-                    border()
-                        .background(Some(brush_bg_card()))
-                        .padding(Thickness::uniform(6.0))
+    let subtab_bar = border()
+        .grid_row(0)
+        .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
+        .child(dynamic(move || -> Element {
+            let _ = s_tabs.rev.get();
+            let subtab = s_tabs.controller.borrow().active_agent_subtab.clone();
+            let mut tabs_row = wrap_panel().item_spacing(3.0);
+            for (key, label) in [
+                ("conversation", "Chat"),
+                ("mcp", "MCP (22)"),
+                ("files", "Files"),
+                ("local", "Local RPC"),
+                ("context", "Context"),
+                ("efficiency", "Efficiency"),
+                ("settings", "Settings"),
+            ] {
+                let s = Rc::clone(&s_tabs);
+                let is_on = subtab == key;
+                tabs_row = tabs_row.child(
+                    button()
+                        .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
+                        .class(if is_on { "cad-accent-btn" } else { "cad-chrome-btn" })
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                        .on_click(move |_| {
+                            if let Ok(mut c) = s.controller.try_borrow_mut() {
+                                c.active_agent_subtab = key.to_string();
+                            }
+                            s.refresh();
+                        })
                         .child(
                             text_block()
-                                .text(mcp_res)
-                                .font_size(9.5)
-                                .foreground(Some(brush_text_primary())),
+                                .text(label)
+                                .font_size(10.0)
+                                .foreground(Some(if is_on {
+                                    brush_text_bright()
+                                } else {
+                                    brush_text_primary()
+                                })),
                         ),
                 );
             }
-            col = col.child(muted_header("MCP Tool Catalog (click row to execute)"));
-            let tool_rows: Vec<Rc<TableRow3>> = mcp_tools
-                .into_iter()
-                .map(|(name, desc)| {
-                    let cat = name
-                        .split('.')
-                        .nth(1)
-                        .unwrap_or("core")
-                        .to_string();
-                    Rc::new(TableRow3 {
-                        key: name.clone(),
-                        col1: name,
-                        col2: cat,
-                        col3: desc,
-                    })
-                })
-                .collect();
-            let s_pick = Rc::clone(&state);
-            col = col.child(border().height(220.0).child(build_table3_treedatagrid(
-                ("Tool", "Area", "Description"),
-                (
-                    GridLength::new(1.4, GridUnitType::Star),
-                    GridLength::from_pixels(60.0),
-                    GridLength::new(1.5, GridUnitType::Star),
-                ),
-                tool_rows,
-                Some(Rc::new(move |n| {
-                    s_pick.mcp_tool_name.set(n.clone());
-                    if let Ok(mut ctrl) = s_pick.controller.try_borrow_mut() {
-                        let _ = ctrl.run_mcp_tool(&n, "{}");
-                    }
-                    s_pick.refresh();
-                })),
-            )));
-        }
-        "local" => {
-            let s_conn = Rc::clone(&state);
-            let s_disc = Rc::clone(&state);
-            col = col
+            tabs_row.into()
+        }));
+
+    // Persistent Chat composer (mounted ONCE outside dynamic so typing NEVER drops focus!)
+    let chat_composer = border()
+        .grid_row(2)
+        .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+        .background(Some(brush_bg_agent_panel()))
+        .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+        .padding(Thickness::uniform(6.0))
+        .child(
+            stack_panel()
+                .spacing(5.0)
                 .child(
-                    text_block()
-                        .text(format!("Host status: {ext_status}"))
-                        .font_size(10.5)
-                        .foreground(Some(brush_text_muted())),
+                    text_box()
+                        .placeholder_text("Ask Shadow Agent or /tool … (Enter)")
+                        .font_size(11.0)
+                        .text(state.agent_prompt_input.two_way())
+                        .with(move |tb| {
+                            let se = Rc::clone(&s_send_enter);
+                            let _ = tb.add_handler_with(
+                                InputElement::key_down_event(),
+                                move |_, e| {
+                                    if e.key == Key::Return {
+                                        let p = se.agent_prompt_input.get_untracked();
+                                        if !p.trim().is_empty() {
+                                            if let Ok(mut ctrl) = se.controller.try_borrow_mut() {
+                                                ctrl.send_agent_prompt(&p);
+                                            }
+                                            se.agent_prompt_input.set(String::new());
+                                            se.refresh();
+                                            e.set_handled(true);
+                                        }
+                                    }
+                                },
+                                RoutingStrategies::TUNNEL,
+                                false,
+                            );
+                        }),
                 )
-                .child(text_box().text(state.external_host_path.two_way()))
                 .child(
                     stack_panel()
                         .orientation(Orientation::Horizontal)
-                        .spacing(4.0)
-                        .child(accent_btn("Spawn stdio RPC Host", move || {
-                            let bin = s_conn.external_host_path.get();
-                            let res = s_conn
-                                .controller
-                                .borrow_mut()
-                                .connect_external_agent_host(&bin);
-                            if let Err(e) = res {
-                                s_conn.controller.borrow_mut().log_error(e);
+                        .spacing(5.0)
+                        .child(accent_btn("Send", move || {
+                            let p = s_send_btn.agent_prompt_input.get_untracked();
+                            if !p.trim().is_empty() {
+                                if let Ok(mut ctrl) = s_send_btn.controller.try_borrow_mut() {
+                                    ctrl.send_agent_prompt(&p);
+                                }
+                                s_send_btn.agent_prompt_input.set(String::new());
+                                s_send_btn.refresh();
                             }
-                            s_conn.refresh();
                         }))
-                        .child(chrome_btn("Disconnect", move || {
-                            s_disc.controller.borrow_mut().disconnect_external_agent_host();
-                            s_disc.refresh();
+                        .child(chrome_btn("+ Attach @Ref", move || {
+                            if let Ok(mut ctrl) = s_att_btn.controller.try_borrow_mut() {
+                                ctrl.attach_selection_to_agent();
+                            }
+                            s_att_btn.refresh();
+                        }))
+                        .child(dynamic(move || -> Element {
+                            let _ = s_comp_vis.rev.get();
+                            let cnt = s_comp_vis.controller.borrow().attached_agent_references.len();
+                            text_block()
+                                .text(format!("{cnt} @ref(s)"))
+                                .font_size(10.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .foreground(Some(brush_text_muted()))
+                                .into()
                         })),
-                );
-        }
-        "context" => {
-            let s_att = Rc::clone(&state);
-            let s_clr = Rc::clone(&state);
-            col = col
-                .child(
+                ),
+        );
+
+    let tab_body = border().grid_row(1).child(dynamic(move || -> Element {
+        let _ = s_body.rev.get();
+        let (subtab, transcript, approvals, ref_chips, mcp_tools, mcp_res, ext_status, perm_mode, active_ep, files, eff_rows) = {
+            let ctrl = s_body.controller.borrow();
+            let tr: Vec<(String, String)> = ctrl
+                .agent_session
+                .transcript()
+                .iter()
+                .rev()
+                .take(18)
+                .rev()
+                .map(|e| {
+                    let body = e
+                        .content
+                        .iter()
+                        .map(|c| {
+                            if let Some(ref tool) = c.name {
+                                format!(
+                                    "[tool:{tool}] {} {}",
+                                    c.arguments.as_deref().unwrap_or(""),
+                                    c.text
+                                )
+                            } else {
+                                c.text.clone()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (e.role.clone(), body)
+                })
+                .collect();
+            let apps: Vec<(String, String)> = ctrl
+                .agent_session
+                .approvals
+                .iter()
+                .filter(|a| a.approved.is_none())
+                .map(|a| (a.id.clone(), a.tool.clone()))
+                .collect();
+            let ep_label = ctrl.active_edit_preview.as_ref().map(|e| e.label.clone());
+            (
+                ctrl.active_agent_subtab.clone(),
+                tr,
+                apps,
+                ctrl.agent_reference_chips(),
+                ctrl.mcp_tool_catalog_list(),
+                ctrl.last_mcp_result.clone(),
+                ctrl.external_agent_status.clone(),
+                ctrl.agent_session.options.permission_mode,
+                ep_label,
+                ctrl.list_agent_files(),
+                ctrl.agent_efficiency_rows(),
+            )
+        };
+
+        match subtab.as_str() {
+            "mcp" => {
+                let s_run = Rc::clone(&s_body);
+                let s_pick = Rc::clone(&s_body);
+                let mut header = stack_panel()
+                    .spacing(4.0)
+                    .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
+                    .child(text_box().height(24.0).font_size(11.0).text(s_body.mcp_tool_name.two_way()))
+                    .child(text_box().height(24.0).font_size(11.0).text(s_body.mcp_args_input.two_way()))
+                    .child(accent_btn("Invoke MCP Tool", move || {
+                        let tool = s_run.mcp_tool_name.get_untracked();
+                        let args_s = s_run.mcp_args_input.get_untracked();
+                        if let Ok(mut ctrl) = s_run.controller.try_borrow_mut()
+                            && let Err(e) = ctrl.run_mcp_tool(&tool, &args_s)
+                        {
+                            ctrl.log_error(e);
+                        }
+                        s_run.refresh();
+                    }));
+                if !mcp_res.is_empty()
+                    && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&mcp_res)
+                {
+                    let res_rows = flatten_json_to_table_rows(&parsed, 120);
+                    header = header.child(
+                        border().height(120.0).child(build_table3_treedatagrid(
+                            ("Section", "Key", "Value"),
+                            (
+                                GridLength::from_pixels(72.0),
+                                GridLength::from_pixels(92.0),
+                                GridLength::new(1.5, GridUnitType::Star),
+                            ),
+                            res_rows,
+                            None,
+                        )),
+                    );
+                }
+                let tool_rows: Vec<Rc<TableRow3>> = mcp_tools
+                    .into_iter()
+                    .map(|(name, desc)| {
+                        let cat = name.split('.').nth(1).unwrap_or("core").to_string();
+                        Rc::new(TableRow3 {
+                            key: name.clone(),
+                            col1: name,
+                            col2: cat,
+                            col3: desc,
+                        })
+                    })
+                    .collect();
+                grid()
+                    .row_definitions("Auto,*")
+                    .child(header.grid_row(0))
+                    .child(
+                        border().grid_row(1).child(build_table3_treedatagrid(
+                            ("Tool", "Area", "Description"),
+                            (
+                                GridLength::new(1.4, GridUnitType::Star),
+                                GridLength::from_pixels(58.0),
+                                GridLength::new(1.4, GridUnitType::Star),
+                            ),
+                            tool_rows,
+                            Some(Rc::new(move |n| {
+                                s_pick.mcp_tool_name.set(n.clone());
+                                if let Ok(mut ctrl) = s_pick.controller.try_borrow_mut() {
+                                    let _ = ctrl.run_mcp_tool(&n, "{}");
+                                }
+                                s_pick.refresh();
+                            })),
+                        )),
+                    )
+                    .into()
+            }
+            "files" => {
+                let s_save = Rc::clone(&s_body);
+                let s_pick = Rc::clone(&s_body);
+                let file_rows: Vec<Rc<TableRow3>> = files
+                    .into_iter()
+                    .map(|(path, bytes)| Rc::new(TableRow3 {
+                        key: path.clone(),
+                        col1: path,
+                        col2: format!("{bytes} B"),
+                        col3: "Workspace file".into(),
+                    }))
+                    .collect();
+                grid()
+                    .row_definitions("Auto,Auto,*")
+                    .child(
+                        stack_panel()
+                            .grid_row(0)
+                            .spacing(4.0)
+                            .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+                            .child(muted_header("Agent Virtual Workspace Files"))
+                            .child(text_box().height(24.0).font_size(11.0).text(s_body.agent_file_path.two_way()))
+                            .child(text_box().height(90.0).font_size(10.5).text(s_body.agent_file_content.two_way()))
+                            .child(accent_btn("Save Workspace File", move || {
+                                let p = s_save.agent_file_path.get_untracked();
+                                let c = s_save.agent_file_content.get_untracked();
+                                if let Ok(mut ctrl) = s_save.controller.try_borrow_mut() {
+                                    ctrl.write_agent_file(&p, c);
+                                }
+                                s_save.refresh();
+                            })),
+                    )
+                    .child(muted_header("Saved Files (click to load)").grid_row(1))
+                    .child(
+                        border().grid_row(2).child(build_table3_treedatagrid(
+                            ("Path", "Size", "Kind"),
+                            (
+                                GridLength::new(1.8, GridUnitType::Star),
+                                GridLength::from_pixels(54.0),
+                                GridLength::from_pixels(88.0),
+                            ),
+                            file_rows,
+                            Some(Rc::new(move |path| {
+                                s_pick.agent_file_path.set(path.clone());
+                                let content = s_pick
+                                    .controller
+                                    .borrow()
+                                    .agent_virtual_files
+                                    .get(&path)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                s_pick.agent_file_content.set(content);
+                            })),
+                        )),
+                    )
+                    .into()
+            }
+            "efficiency" => {
+                let rows: Vec<Rc<TableRow3>> = eff_rows
+                    .into_iter()
+                    .map(|(cat, metric, val)| Rc::new(TableRow3 {
+                        key: metric.clone(),
+                        col1: cat,
+                        col2: metric,
+                        col3: val,
+                    }))
+                    .collect();
+                grid()
+                    .row_definitions("Auto,*")
+                    .child(muted_header("Agent Session Telemetry & Efficiency").grid_row(0))
+                    .child(
+                        border().grid_row(1).child(build_table3_treedatagrid(
+                            ("Scope", "Metric", "Value"),
+                            (
+                                GridLength::from_pixels(68.0),
+                                GridLength::from_pixels(118.0),
+                                GridLength::new(1.4, GridUnitType::Star),
+                            ),
+                            rows,
+                            None,
+                        )),
+                    )
+                    .into()
+            }
+            "local" => {
+                let s_conn = Rc::clone(&s_body);
+                let s_disc = Rc::clone(&s_body);
+                stack_panel()
+                    .spacing(6.0)
+                    .child(
+                        text_block()
+                            .text(format!("Host status: {ext_status}"))
+                            .font_size(10.5)
+                            .foreground(Some(brush_text_muted())),
+                    )
+                    .child(text_box().text(s_body.external_host_path.two_way()))
+                    .child(
+                        stack_panel()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(4.0)
+                            .child(accent_btn("Spawn stdio RPC Host", move || {
+                                let bin = s_conn.external_host_path.get_untracked();
+                                if let Ok(mut ctrl) = s_conn.controller.try_borrow_mut()
+                                    && let Err(e) = ctrl.connect_external_agent_host(&bin)
+                                {
+                                    ctrl.log_error(e);
+                                }
+                                s_conn.refresh();
+                            }))
+                            .child(chrome_btn("Disconnect", move || {
+                                if let Ok(mut ctrl) = s_disc.controller.try_borrow_mut() {
+                                    ctrl.disconnect_external_agent_host();
+                                }
+                                s_disc.refresh();
+                            })),
+                    )
+                    .into()
+            }
+            "context" => {
+                let s_att = Rc::clone(&s_body);
+                let s_clr = Rc::clone(&s_body);
+                let mut col = stack_panel().spacing(5.0).child(
                     stack_panel()
                         .orientation(Orientation::Horizontal)
                         .spacing(4.0)
                         .child(accent_btn("Attach Selected @Refs", move || {
-                            s_att.controller.borrow_mut().attach_selection_to_agent();
+                            if let Ok(mut ctrl) = s_att.controller.try_borrow_mut() {
+                                ctrl.attach_selection_to_agent();
+                            }
                             s_att.refresh();
                         }))
                         .child(chrome_btn("Clear All", move || {
-                            s_clr.controller.borrow_mut().clear_agent_references();
+                            if let Ok(mut ctrl) = s_clr.controller.try_borrow_mut() {
+                                ctrl.clear_agent_references();
+                            }
                             s_clr.refresh();
                         })),
                 );
-            if ref_chips.is_empty() {
-                col = col.child(
+                if ref_chips.is_empty() {
+                    col = col.child(
+                        text_block()
+                            .text("No drawing object references attached yet. Select objects in the viewport and click Attach.")
+                            .font_size(10.5)
+                            .foreground(Some(brush_text_muted())),
+                    );
+                } else {
+                    for (oid, label, stale) in ref_chips {
+                        let s_rm = Rc::clone(&s_body);
+                        col = col.child(
+                            border()
+                                .background(Some(brush_bg_card()))
+                                .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                                .padding(Thickness::uniform(5.0))
+                                .child(
+                                    grid()
+                                        .column_definitions("*,Auto")
+                                        .child(
+                                            text_block()
+                                                .grid_column(0)
+                                                .text(label)
+                                                .font_size(10.5)
+                                                .foreground(Some(if stale {
+                                                    brush_text_muted()
+                                                } else {
+                                                    brush_text_accent()
+                                                })),
+                                        )
+                                        .child(
+                                            chrome_btn("×", move || {
+                                                if let Ok(mut ctrl) = s_rm.controller.try_borrow_mut() {
+                                                    ctrl.remove_agent_reference(&oid);
+                                                }
+                                                s_rm.refresh();
+                                            })
+                                            .grid_column(1),
+                                        ),
+                                ),
+                        );
+                    }
+                }
+                scroll_viewer().child(col).into()
+            }
+            "settings" => {
+                let mut col = stack_panel().spacing(6.0).child(
                     text_block()
-                        .text("No drawing object references attached yet. Select objects in the viewport and click Attach.")
-                        .font_size(10.5)
-                        .foreground(Some(brush_text_muted())),
+                        .text(format!("Permission mode: {perm_mode:?}"))
+                        .font_size(11.0)
+                        .foreground(Some(brush_text_primary())),
                 );
-            } else {
-                for (oid, label, stale) in ref_chips {
-                    let s_rm = Rc::clone(&state);
+                for (label, mode) in [
+                    ("Read Only (Safe Inspection)", AgentPermissionMode::ReadOnly),
+                    ("Workspace Write (Approve Edits)", AgentPermissionMode::WorkspaceWrite),
+                    ("Full Access (Autonomous)", AgentPermissionMode::FullAccess),
+                ] {
+                    let s = Rc::clone(&s_body);
+                    let is_on = perm_mode == mode;
+                    col = col.child(
+                        button()
+                            .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
+                            .class(if is_on { "cad-accent-btn" } else { "cad-chrome-btn" })
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                            .on_click(move |_| {
+                                if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
+                                    ctrl.set_agent_permission_mode(mode);
+                                }
+                                s.refresh();
+                            })
+                            .child(
+                                text_block()
+                                    .text(label)
+                                    .font_size(10.5)
+                                    .foreground(Some(brush_text_bright())),
+                            ),
+                    );
+                }
+                col.into()
+            }
+            _ => {
+                // Chat transcript with starter chips, @Ref pills, inline Edit Preview card, approvals & role bubbles
+                let mut starters = wrap_panel().item_spacing(4.0);
+                for prompt in [
+                    "Summarize drawing stats",
+                    "Check drawing health & orphans",
+                    "List layers and blocks",
+                ] {
+                    let s = Rc::clone(&s_body);
+                    starters = starters.child(chrome_btn(prompt, move || {
+                        if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
+                            ctrl.send_agent_prompt(prompt);
+                        }
+                        s.refresh();
+                    }));
+                }
+
+                let mut col = stack_panel().spacing(6.0).child(starters);
+
+                if !ref_chips.is_empty() {
+                    let mut chip_row = wrap_panel().item_spacing(4.0);
+                    for (oid, label, stale) in ref_chips {
+                        let s_rm = Rc::clone(&s_body);
+                        chip_row = chip_row.child(chrome_btn(
+                            &format!("{label}{} ×", if stale { " !" } else { "" }),
+                            move || {
+                                if let Ok(mut ctrl) = s_rm.controller.try_borrow_mut() {
+                                    ctrl.remove_agent_reference(&oid);
+                                }
+                                s_rm.refresh();
+                            },
+                        ));
+                    }
+                    col = col.child(chip_row);
+                }
+
+                if let Some(ep_label) = active_ep {
+                    let s_ap = Rc::clone(&s_body);
+                    let s_dc = Rc::clone(&s_body);
                     col = col.child(
                         border()
-                            .background(Some(brush_bg_card()))
-                            .padding(Thickness::uniform(5.0))
+                            .background(Some(theme::brush_rgb(theme::COLOR_INFO_BG)))
+                            .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                            .padding(Thickness::uniform(6.0))
                             .child(
-                                grid()
-                                    .column_definitions("*,Auto")
+                                stack_panel()
+                                    .spacing(4.0)
                                     .child(
                                         text_block()
-                                            .grid_column(0)
-                                            .text(label)
+                                            .text(format!("Pending Edit Preview: {ep_label}"))
                                             .font_size(10.5)
-                                            .foreground(Some(if stale {
-                                                brush_text_muted()
-                                            } else {
-                                                brush_text_accent()
-                                            })),
+                                            .foreground(Some(brush_text_bright())),
                                     )
                                     .child(
-                                        chrome_btn("×", move || {
-                                            s_rm.controller.borrow_mut().remove_agent_reference(&oid);
-                                            s_rm.refresh();
-                                        })
-                                        .grid_column(1),
+                                        stack_panel()
+                                            .orientation(Orientation::Horizontal)
+                                            .spacing(4.0)
+                                            .child(accent_btn("Apply Diff", move || {
+                                                if let Ok(mut ctrl) = s_ap.controller.try_borrow_mut() {
+                                                    ctrl.apply_active_edit_preview();
+                                                }
+                                                s_ap.refresh();
+                                            }))
+                                            .child(chrome_btn("Discard", move || {
+                                                if let Ok(mut ctrl) = s_dc.controller.try_borrow_mut() {
+                                                    ctrl.discard_active_edit_preview();
+                                                }
+                                                s_dc.refresh();
+                                            })),
                                     ),
                             ),
                     );
                 }
+
+                for (aid, tool_name) in approvals {
+                    let s_ok = Rc::clone(&s_body);
+                    let s_no = Rc::clone(&s_body);
+                    let a1 = aid.clone();
+                    let a2 = aid.clone();
+                    col = col.child(
+                        border()
+                            .background(Some(brush_bg_card()))
+                            .border_brush(Some(theme::brush_rgb(theme::COLOR_VIEW_NOTICE_BORDER)))
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                            .padding(Thickness::uniform(6.0))
+                            .child(
+                                stack_panel()
+                                    .spacing(4.0)
+                                    .child(
+                                        text_block()
+                                            .text(format!("Approval Required: {tool_name}"))
+                                            .font_size(11.0)
+                                            .foreground(Some(brush_text_accent())),
+                                    )
+                                    .child(
+                                        stack_panel()
+                                            .orientation(Orientation::Horizontal)
+                                            .spacing(4.0)
+                                            .child(accent_btn("Approve", move || {
+                                                if let Ok(mut ctrl) = s_ok.controller.try_borrow_mut() {
+                                                    ctrl.approve_agent_request(&a1, true);
+                                                }
+                                                s_ok.refresh();
+                                            }))
+                                            .child(chrome_btn("Deny", move || {
+                                                if let Ok(mut ctrl) = s_no.controller.try_borrow_mut() {
+                                                    ctrl.approve_agent_request(&a2, false);
+                                                }
+                                                s_no.refresh();
+                                            })),
+                                    ),
+                            ),
+                    );
+                }
+
+                for (role, text) in transcript {
+                    let is_user = role.eq_ignore_ascii_case("user");
+                    let is_tool = role.eq_ignore_ascii_case("tool");
+                    let bubble_bg = if is_user {
+                        theme::brush_rgb(0x213E59)
+                    } else if is_tool {
+                        theme::brush_rgb(0x1E2530)
+                    } else {
+                        brush_bg_card()
+                    };
+                    let badge_fg = if is_user {
+                        brush_text_accent()
+                    } else if is_tool {
+                        theme::brush_rgb(theme::COLOR_STATUS_LOCAL)
+                    } else {
+                        brush_text_bright()
+                    };
+                    col = col.child(
+                        border()
+                            .background(Some(bubble_bg))
+                            .border_brush(Some(brush_border()))
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                            .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
+                            .child(
+                                stack_panel()
+                                    .spacing(2.0)
+                                    .child(
+                                        text_block()
+                                            .text(role.to_ascii_uppercase())
+                                            .font_size(9.0)
+                                            .foreground(Some(badge_fg)),
+                                    )
+                                    .child(
+                                        text_block()
+                                            .text(text)
+                                            .font_size(10.5)
+                                            .foreground(Some(brush_text_primary())),
+                                    ),
+                            ),
+                    );
+                }
+                scroll_viewer().child(col).into()
             }
         }
-        "settings" => {
-            col = col.child(
-                text_block()
-                    .text(format!("Current permission mode: {perm_mode:?}"))
-                    .font_size(11.0)
-                    .foreground(Some(brush_text_primary())),
-            );
-            for (label, mode) in [
-                ("Read Only (Safe Inspection)", AgentPermissionMode::ReadOnly),
-                ("Workspace Write (Approve Edits)", AgentPermissionMode::WorkspaceWrite),
-                ("Full Access (Autonomous)", AgentPermissionMode::FullAccess),
-            ] {
-                let s = Rc::clone(&state);
-                let is_on = perm_mode == mode;
-                col = col.child(
-                    button()
-                        .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
-                        .background(Some(if is_on {
-                            brush_accent()
-                        } else {
-                            brush_bg_card()
-                        }))
-                        .foreground(Some(brush_text_primary()))
-                        .on_click(move |_| {
-                            s.controller.borrow_mut().set_agent_permission_mode(mode);
-                            s.refresh();
-                        })
-                        .child(text_block().text(label).font_size(10.5)),
-                );
-            }
-        }
-        _ => {
-            // Conversation tab with starter chips, attached @ref chips, prompt box, approvals, transcript
-            let mut starters = wrap_panel();
-            for prompt in [
-                "Summarize drawing stats",
-                "Check drawing health & orphans",
-                "List layers and blocks",
-            ] {
-                let s = Rc::clone(&state);
-                starters = starters.child(chrome_btn(prompt, move || {
-                    s.controller.borrow_mut().send_agent_prompt(prompt);
-                    s.refresh();
-                }));
-            }
-            let s_send = Rc::clone(&state);
-            let s_att = Rc::clone(&state);
-            col = col
-                .child(starters)
-                .child(text_box().text(state.agent_prompt_input.two_way()))
+    }));
+
+    grid()
+        .row_definitions("Auto,*,Auto")
+        .child(subtab_bar)
+        .child(tab_body)
+        .child(chat_composer)
+        .into()
+}
+
+/// Independent Shadow Studio Agent Dock body hosted inside a native `FerroDock` `ToolDock`
+/// with persistent header & focus-safe 7-tab workspace.
+pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
+    let s_new = Rc::clone(&state);
+
+    let toolbar = border()
+        .height(32.0)
+        .background(Some(theme::brush_linear_v(0x283241, 0x202630)))
+        .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
+        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+        .padding(Thickness::new(10.0, 0.0, 8.0, 0.0))
+        .child(
+            grid()
+                .column_definitions("Auto,*,Auto")
                 .child(
                     stack_panel()
                         .orientation(Orientation::Horizontal)
-                        .spacing(4.0)
-                        .child(accent_btn("Send Prompt", move || {
-                            let p = s_send.agent_prompt_input.get();
-                            if !p.trim().is_empty() {
-                                s_send.controller.borrow_mut().send_agent_prompt(&p);
-                                s_send.agent_prompt_input.set(String::new());
-                                s_send.refresh();
-                            }
-                        }))
-                        .child(chrome_btn(&format!("+ @Ref ({})", ref_chips.len()), move || {
-                            s_att.controller.borrow_mut().attach_selection_to_agent();
-                            s_att.refresh();
-                        })),
-                );
-
-            for (aid, tool_name) in approvals {
-                let s_ok = Rc::clone(&state);
-                let s_no = Rc::clone(&state);
-                let a1 = aid.clone();
-                let a2 = aid.clone();
-                col = col.child(
-                    border()
-                        .background(Some(brush_bg_card()))
-                        .padding(Thickness::uniform(6.0))
+                        .spacing(6.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .child(agent_icon("agent", 15.0, theme::COLOR_AGENT_ACCENT))
                         .child(
-                            stack_panel()
-                                .spacing(4.0)
-                                .child(
-                                    text_block()
-                                        .text(format!("Approval Required: {tool_name}"))
-                                        .font_size(11.0)
-                                        .foreground(Some(brush_text_accent())),
-                                )
-                                .child(
-                                    stack_panel()
-                                        .orientation(Orientation::Horizontal)
-                                        .spacing(4.0)
-                                        .child(accent_btn("Approve", move || {
-                                            s_ok.controller.borrow_mut().approve_agent_request(&a1, true);
-                                            s_ok.refresh();
-                                        }))
-                                        .child(chrome_btn("Deny", move || {
-                                            s_no.controller.borrow_mut().approve_agent_request(&a2, false);
-                                            s_no.refresh();
-                                        })),
-                                ),
-                        ),
-                );
-            }
-
-            for (role, text) in transcript {
-                col = col.child(
-                    border()
-                        .background(Some(brush_bg_card()))
-                        .padding(Thickness::uniform(5.0))
+                            border()
+                                .width(7.0)
+                                .height(7.0)
+                                .background(Some(theme::brush_rgb(theme::COLOR_STATUS_LOCAL)))
+                                .corner_radius(CornerRadius::uniform(4.0)),
+                        )
                         .child(
                             text_block()
-                                .text(format!("[{role}] {text}"))
+                                .text("Local CAD Workspace · Ready")
                                 .font_size(10.5)
-                                .foreground(Some(brush_text_primary())),
-                        ),
-                );
-            }
-        }
-    }
+                                .foreground(Some(brush_text_muted())),
+                        )
+                        .grid_column(0),
+                )
+                .child(
+                    button()
+                        .height(22.0)
+                        .padding(Thickness::new(7.0, 2.0, 7.0, 2.0))
+                        .class("cad-chrome-btn")
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                        .tool_tip_tip(Some(
+                            Rc::new("Start New Agent Conversation Thread".to_string())
+                                as ferroui_base::BoxedValue,
+                        ))
+                        .on_click(move |_| {
+                            if let Ok(mut ctrl) = s_new.controller.try_borrow_mut() {
+                                ctrl.reset_agent_conversation();
+                            }
+                            s_new.refresh();
+                        })
+                        .child(
+                            stack_panel()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(4.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .child(agent_icon("plus", 12.0, theme::COLOR_AGENT_TEXT))
+                                .child(
+                                    text_block()
+                                        .text("New")
+                                        .font_size(10.5)
+                                        .foreground(Some(brush_text_bright())),
+                                ),
+                        )
+                        .grid_column(2),
+                ),
+        );
 
-    col.into()
-}
-
-
-/// Independent Shadow Studio Agent Dock body hosted inside a native `FerroDock` `ToolDock`
-/// (`#202630` bg, `#272F3B` cards, `#7BCBFF` accent — matching `agents/workspace.mjs` & `agents/agents.css`).
-pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
-    let s = Rc::clone(&state);
-    dynamic(move || -> Element {
-        let _ = s.rev.get();
-        let s_new = Rc::clone(&s);
-
-        let toolbar = border()
-            .height(30.0)
-            .background(Some(theme::brush_linear_v(0x283241, 0x202630)))
-            .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
-            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-            .padding(Thickness::new(10.0, 0.0, 8.0, 0.0))
-            .child(
-                grid()
-                    .column_definitions("Auto,*,Auto")
-                    .child(
-                        stack_panel()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(6.0)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .child(agent_icon("agent", 15.0, theme::COLOR_AGENT_ACCENT))
-                            .child(
-                                border()
-                                    .width(7.0)
-                                    .height(7.0)
-                                    .background(Some(theme::brush_rgb(theme::COLOR_STATUS_LOCAL)))
-                                    .corner_radius(ferroui_base::CornerRadius::uniform(4.0)),
-                            )
-                            .child(
-                                text_block()
-                                    .text("Local CAD Workspace · Ready")
-                                    .font_size(10.5)
-                                    .foreground(Some(brush_text_muted())),
-                            )
-                            .grid_column(0),
-                    )
-                    .child(
-                        button()
-                            .height(22.0)
-                            .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                            .background(Some(brush_bg_agent_panel()))
-                            .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
-                            .border_thickness(Thickness::uniform(1.0))
-                            .tool_tip_tip(Some(
-                                Rc::new("Clear / New Conversation Context".to_string())
-                                    as ferroui_base::BoxedValue,
-                            ))
-                            .on_click(move |_| {
-                                s_new.controller.borrow_mut().clear_agent_references();
-                                s_new.refresh();
-                            })
-                            .child(
-                                stack_panel()
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(4.0)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .child(agent_icon("plus", 12.0, theme::COLOR_AGENT_TEXT))
-                                    .child(
-                                        text_block()
-                                            .text("New")
-                                            .font_size(10.5)
-                                            .foreground(Some(brush_text_bright())),
-                                    ),
-                            )
-                            .grid_column(2),
-                    ),
-            );
-
-        border()
-            .background(Some(brush_bg_agent()))
-            .child(
-                grid()
-                    .row_definitions("Auto,*")
-                    .child(toolbar.grid_row(0))
-                    .child(
-                        scroll_viewer()
-                            .grid_row(1)
-                            .padding(Thickness::uniform(10.0))
-                            .child(build_agents_tab_enhanced(Rc::clone(&s))),
-                    ),
-            )
-            .into()
-    })
+    border()
+        .background(Some(brush_bg_agent()))
+        .child(
+            grid()
+                .row_definitions("Auto,*")
+                .child(toolbar.grid_row(0))
+                .child(
+                    border()
+                        .grid_row(1)
+                        .padding(Thickness::uniform(8.0))
+                        .child(build_agents_tab_enhanced(state)),
+                ),
+        )
+        .into()
 }

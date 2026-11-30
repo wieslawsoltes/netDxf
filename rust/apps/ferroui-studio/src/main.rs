@@ -59,14 +59,15 @@ fn build_center_area(state: Rc<StudioAppState>, vp_ctrl: Ref<CadViewportControl>
     let layout_bar = build_layout_bar(Rc::clone(&state));
     let splitter = grid_splitter()
         .height(4.0)
+        .is_visible(state.cmd_line_visible)
         .resize_direction(GridResizeDirection::Rows)
         .background(Some(brush_splitter()))
         .grid_row(1);
     grid()
-        .row_definitions("*,4,104,Auto")
+        .row_definitions("*,Auto,Auto,Auto")
         .child(border().grid_row(0).child(viewport_host))
         .child(splitter)
-        .child(border().grid_row(2).child(cmd_bar))
+        .child(border().grid_row(2).max_height(150.0).child(cmd_bar))
         .child(border().grid_row(3).child(layout_bar))
         .into()
 }
@@ -187,8 +188,12 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
             }
             (true, false, Key::D1) => {
                 s.controller.borrow_mut().open_palette(PaletteId::Properties);
-                s.right_auto_hide.set(false);
                 s.sync_dock_active_palette();
+                s.refresh();
+                e.set_handled(true);
+            }
+            (true, true, Key::P) => {
+                s.quick_props_enabled.update(|v| *v = !*v);
                 s.refresh();
                 e.set_handled(true);
             }
@@ -383,8 +388,10 @@ fn main() {
         .use_managed_windows(true)
         .start(
             move |app, _| {
-                app.styles()
-                    .add(ferroui_themes_winui::WinUITheme::new().as_style());
+                let winui_theme = ferroui_themes_winui::WinUITheme::new();
+                winui_theme.set_density_style(ferroui_themes_winui::DensityStyle::Compact);
+                app.styles().add(winui_theme.as_style());
+                ferroui_cad_controls::theme::install_fluent_cad_styles(app);
                 install_treedatagrid_and_colorpicker_themes(app);
                 install_ribbon_theme(app);
                 install_dock_theme(app);

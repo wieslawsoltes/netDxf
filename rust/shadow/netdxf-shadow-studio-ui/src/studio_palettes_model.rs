@@ -1,14 +1,11 @@
 use crate::studio_controller::{aci_to_argb, fit_viewport_to_bounds, StudioController};
 use netdxf_shadow::{ObjectId, ShadowObject, ShadowObjectKind, ShadowValue, Vec3};
-use netdxf_shadow_agents::AgentPrompt;
+use netdxf_shadow_agents::{AgentPrompt, AgentSession};
 use netdxf_shadow_agents_hosting::ExternalAgentProcess;
 use netdxf_shadow_electrical::ElectricalSymbols;
 use netdxf_shadow_mcp::{ShadowMcpContext, ShadowMcpTools};
 use netdxf_shadow_pid::PidSymbols;
 use netdxf_shadow_piping::PipingSymbols;
-use netdxf_shadow_studio_core::{
-    CadModuleAnalysisRequest, CadModuleConnectivityRequest, CadModuleScheduleRequest,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -118,24 +115,62 @@ fn format_lineweight_label(raw: i16) -> String {
 
 impl StudioController {
     // -------------------------------------------------------------------------
-    // 1. Properties Palette
+    // 1. Properties Palette (Multi-Selection Intersection, Batch Edit & Quick Properties)
     // -------------------------------------------------------------------------
 
     pub fn selected_property_rows(&self) -> Vec<PropertyRow> {
+        self.selected_property_rows_filtered(None)
+    }
+
+    /// Returns categorized properties intersected across all selected entities matching
+    /// `type_filter` (or all selected entities when `None` / `"All"`). Differing values
+    /// across multiple selected entities display as `"*VARIES*"`.
+    pub fn selected_property_rows_filtered(&self, type_filter: Option<&str>) -> Vec<PropertyRow> {
         let tab = self.active_doc();
         let snap = tab.studio.current_snapshot();
-        let Some(id) = tab.studio.selection.first() else {
+        let filter_norm = type_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+
+        let matching: Vec<&ShadowObject> = tab
+            .studio
+            .selection
+            .iter()
+            .filter_map(|id| snap.objects.get(id).map(|o| o.as_ref()))
+            .filter(|o| filter_norm.map_or(true, |ft| o.short_type().eq_ignore_ascii_case(ft)))
+            .collect();
+        let Some(first) = matching.first() else {
             return Vec::new();
         };
-        let Some(obj) = snap.objects.get(id) else {
-            return Vec::new();
+
+        let multi = matching.len() > 1;
+        let obj_label = if multi {
+            filter_norm
+                .map(|s| format!("{s} ({})", matching.len()))
+                .unwrap_or_else(|| format!("All ({})", matching.len()))
+        } else {
+            first.short_type().to_string()
         };
+
         let mut rows = Vec::new();
-        for (prop, val) in &obj.properties {
+        for (prop, first_val) in &first.properties {
             if matches!(prop.as_str(), "LayerRef") {
                 continue;
             }
-            let text = format_shadow_value(val);
+            if multi && !matching.iter().all(|o| o.properties.contains_key(prop)) {
+                continue;
+            }
+            let first_text = format_shadow_value(first_val);
+            let value = if multi
+                && matching
+                    .iter()
+                    .skip(1)
+                    .any(|o| o.properties.get(prop).map(format_shadow_value).as_deref() != Some(first_text.as_str()))
+            {
+                "*VARIES*".to_string()
+            } else {
+                first_text
+            };
             let writable = matches!(
                 prop.as_str(),
                 "Layer"
@@ -152,13 +187,17 @@ impl StudioController {
                     | "Elevation"
                     | "WidthFactor"
                     | "ObliqueAngle"
-            ) || obj.writable_properties.contains(prop);
+                    | "PatternName"
+                    | "PatternScale"
+                    | "PatternAngle"
+                    | "IsClosed"
+            ) || first.writable_properties.contains(prop);
             rows.push(PropertyRow {
-                object_id: id.as_str().to_string(),
-                object_type: obj.short_type().to_string(),
+                object_id: first.id.as_str().to_string(),
+                object_type: obj_label.clone(),
                 category: categorize_property(prop).to_string(),
                 property: prop.clone(),
-                value: text,
+                value,
                 writable,
             });
         }
@@ -178,7 +217,150 @@ impl StudioController {
         rows
     }
 
-    /// Returns `(type_name, count)` summary across the current selection (for AutoCAD Properties type filter).
+    /// Compact essential properties for the floating Quick Properties card.
+    pub fn quick_property_rows(&self) -> Vec<PropertyRow> {
+        let all = self.selected_property_rows_filtered(None);
+        let priority = [
+            "Layer",
+            "Linetype",
+            "Lineweight",
+            "Radius",
+            "Height",
+            "Rotation",
+            "Value",
+            "PatternName",
+            "IsClosed",
+        ];
+        let mut out = Vec::new();
+        for key in priority {
+            if let Some(row) = all.iter().find(|r| r.property == key) {
+                out.push(row.clone());
+                if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns the primary display color (`0xFFRRGGBB`) for the current selection or active layer.
+    pub fn selected_primary_color_argb(&self) -> u32 {
+        let tab = self.active_doc();
+        let snap = tab.studio.current_snapshot();
+        if let Some(id) = tab.studio.selection.first() {
+            if let Some(item) = tab
+                .cached_scene
+                .as_ref()
+                .and_then(|sc| sc.items.iter().find(|it| it.entity == *id))
+            {
+                return item.paint.argb;
+            }
+            let r = snap.read(id.clone());
+            if r.field("ColorArgb").exists() {
+                return r.field("ColorArgb").number(0xFFE4_E8EFu32 as f64) as u32;
+            }
+        }
+        self.layer_rows("")
+            .into_iter()
+            .find(|l| l.is_current)
+            .map(|l| l.color_argb)
+            .unwrap_or(0xFFE4_E8EF)
+    }
+
+    /// Returns the common linetype across selection (or `"*VARIES*"` / `"ByLayer"`).
+    pub fn selected_common_linetype(&self) -> String {
+        let tab = self.active_doc();
+        let snap = tab.studio.current_snapshot();
+        let mut common: Option<String> = None;
+        for id in &tab.studio.selection {
+            let raw = snap.read(id.clone()).field("Linetype").text().to_string();
+            let lt = if raw.is_empty() { "ByLayer".to_string() } else { raw };
+            match &common {
+                None => common = Some(lt),
+                Some(prev) if !prev.eq_ignore_ascii_case(&lt) => return "*VARIES*".to_string(),
+                _ => {}
+            }
+        }
+        common.unwrap_or_else(|| "ByLayer".to_string())
+    }
+
+    /// Returns the common lineweight label across selection (or `"*VARIES*"` / `"ByLayer"`).
+    pub fn selected_common_lineweight(&self) -> String {
+        let tab = self.active_doc();
+        let snap = tab.studio.current_snapshot();
+        let mut common: Option<String> = None;
+        for id in &tab.studio.selection {
+            let r = snap.read(id.clone());
+            let lw = if r.field("Lineweight").exists() {
+                format_lineweight_label(r.field("Lineweight").number(-1.0) as i16)
+            } else {
+                "ByLayer".to_string()
+            };
+            match &common {
+                None => common = Some(lw),
+                Some(prev) if prev != &lw => return "*VARIES*".to_string(),
+                _ => {}
+            }
+        }
+        common.unwrap_or_else(|| "ByLayer".to_string())
+    }
+
+    /// Applies a linetype name to all selected entities (returns count updated).
+    pub fn apply_selected_linetype(&mut self, linetype: &str) -> usize {
+        let sel = self.active_doc().studio.selection.clone();
+        if sel.is_empty() {
+            return 0;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut upserts = Vec::new();
+        for id in &sel {
+            if let Some(obj) = snap.objects.get(id) {
+                let mut updated = (**obj).clone();
+                updated
+                    .properties
+                    .insert("Linetype".into(), ShadowValue::from_string(linetype));
+                upserts.push(updated);
+            }
+        }
+        let n = upserts.len();
+        if n > 0 && self.active_doc_mut().commit_patch_ops(upserts, Vec::new()) {
+            self.log_info(format!("Set Linetype '{linetype}' on {n} object(s)."));
+            n
+        } else {
+            0
+        }
+    }
+
+    /// Applies a DXF lineweight enum value (`-1`=ByLayer, `-3`=Default, `18`=0.18mm, etc.) to all selected entities.
+    pub fn apply_selected_lineweight(&mut self, raw_lw: i16) -> usize {
+        let sel = self.active_doc().studio.selection.clone();
+        if sel.is_empty() {
+            return 0;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut upserts = Vec::new();
+        for id in &sel {
+            if let Some(obj) = snap.objects.get(id) {
+                let mut updated = (**obj).clone();
+                updated
+                    .properties
+                    .insert("Lineweight".into(), ShadowValue::from_f64(raw_lw as f64));
+                upserts.push(updated);
+            }
+        }
+        let n = upserts.len();
+        if n > 0 && self.active_doc_mut().commit_patch_ops(upserts, Vec::new()) {
+            self.log_info(format!(
+                "Set Lineweight '{}' on {n} object(s).",
+                format_lineweight_label(raw_lw)
+            ));
+            n
+        } else {
+            0
+        }
+    }
+
+    /// Returns `(type_name, count)` summary across the current selection (for Properties type filter).
     pub fn selected_type_counts(&self) -> Vec<(String, usize)> {
         let tab = self.active_doc();
         let snap = tab.studio.current_snapshot();
@@ -236,7 +418,7 @@ impl StudioController {
         }
     }
 
-    /// AutoCAD Rollover Tooltip summary for a hovered entity: `(type_name, layer, argb, geometry_detail)`.
+    /// Rollover tooltip summary for a hovered entity: `(type_name, layer, argb, geometry_detail)`.
     pub fn rollover_entity_summary(&self, id: &ObjectId) -> Option<(String, String, u32, String)> {
         let tab = self.active_doc();
         let snap = tab.studio.current_snapshot();
@@ -296,20 +478,54 @@ impl StudioController {
     }
 
     pub fn apply_selected_property(&mut self, property: &str, raw_value: &str) -> bool {
-        let Some(id) = self.active_doc().studio.selection.first().cloned() else {
+        self.apply_selected_property_filtered(property, raw_value, None)
+    }
+
+    /// Batch-applies a property change atomically to all selected entities matching `type_filter`.
+    pub fn apply_selected_property_filtered(
+        &mut self,
+        property: &str,
+        raw_value: &str,
+        type_filter: Option<&str>,
+    ) -> bool {
+        let sel = self.active_doc().studio.selection.clone();
+        if sel.is_empty() {
             self.log_error("No entity selected.");
             return false;
-        };
-        let parsed: Value = if let Ok(n) = raw_value.trim().parse::<f64>() {
-            json!(n)
-        } else if raw_value.eq_ignore_ascii_case("true") {
-            json!(true)
-        } else if raw_value.eq_ignore_ascii_case("false") {
-            json!(false)
+        }
+        let filter_norm = type_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+        let trimmed = raw_value.trim();
+        let shadow_val = if let Ok(n) = trimmed.parse::<f64>() {
+            ShadowValue::from_f64(n)
+        } else if trimmed.eq_ignore_ascii_case("true") {
+            ShadowValue::from_bool(true)
+        } else if trimmed.eq_ignore_ascii_case("false") {
+            ShadowValue::from_bool(false)
         } else {
-            json!(raw_value)
+            ShadowValue::from_string(raw_value)
         };
-        self.set_entity_property_value(&id, property, parsed)
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut upserts = Vec::new();
+        for id in &sel {
+            if let Some(obj) = snap.objects.get(id) {
+                if filter_norm.map_or(true, |ft| obj.short_type().eq_ignore_ascii_case(ft)) {
+                    let mut updated = (**obj).clone();
+                    updated
+                        .properties
+                        .insert(property.to_string(), shadow_val.clone());
+                    upserts.push(updated);
+                }
+            }
+        }
+        let n = upserts.len();
+        if n > 0 && self.active_doc_mut().commit_patch_ops(upserts, Vec::new()) {
+            self.log_info(format!("Set {property} = '{raw_value}' on {n} object(s)."));
+            true
+        } else {
+            false
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -509,6 +725,103 @@ impl StudioController {
             ));
         }
         ok
+    }
+
+    pub fn set_layer_plot(&mut self, layer_name: &str, plot: bool) -> bool {
+        let snap = self.active_doc().studio.current_snapshot();
+        let Some(obj) = snap.objects.values().find(|o| {
+            o.short_type() == "Layer"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(layer_name)
+        }) else {
+            return false;
+        };
+        let mut updated = (**obj).clone();
+        updated
+            .properties
+            .insert("Plot".into(), ShadowValue::from_bool(plot));
+        let ok = self
+            .active_doc_mut()
+            .commit_patch_ops(vec![updated], Vec::new());
+        if ok {
+            self.log_info(format!("Layer '{layer_name}' Plot = {plot}."));
+        }
+        ok
+    }
+
+    pub fn set_layer_transparency(&mut self, layer_name: &str, pct: i16) -> bool {
+        let clamped = pct.clamp(0, 90);
+        let snap = self.active_doc().studio.current_snapshot();
+        let Some(obj) = snap.objects.values().find(|o| {
+            o.short_type() == "Layer"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(layer_name)
+        }) else {
+            return false;
+        };
+        let mut updated = (**obj).clone();
+        updated
+            .properties
+            .insert("Transparency".into(), ShadowValue::from_f64(clamped as f64));
+        let ok = self
+            .active_doc_mut()
+            .commit_patch_ops(vec![updated], Vec::new());
+        if ok {
+            self.log_info(format!("Layer '{layer_name}' Transparency = {clamped}%."));
+        }
+        ok
+    }
+
+    pub fn all_linetype_names(&self) -> Vec<String> {
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut set: BTreeSet<String> = BTreeSet::new();
+        for builtin in ["ByLayer", "Continuous", "DASHED", "CENTER", "HIDDEN", "PHANTOM", "DOT"] {
+            set.insert(builtin.to_string());
+        }
+        for obj in snap.objects.values() {
+            if obj.short_type() == "Linetype" {
+                let n = snap.read(obj.id.clone()).field("Name").text().to_string();
+                if !n.is_empty() {
+                    set.insert(n);
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn all_lineweight_options() -> &'static [(&'static str, i16)] {
+        &[
+            ("ByLayer", -1),
+            ("ByBlock", -2),
+            ("Default", -3),
+            ("0.00 mm", 0),
+            ("0.05 mm", 5),
+            ("0.09 mm", 9),
+            ("0.13 mm", 13),
+            ("0.15 mm", 15),
+            ("0.18 mm", 18),
+            ("0.20 mm", 20),
+            ("0.25 mm", 25),
+            ("0.30 mm", 30),
+            ("0.35 mm", 35),
+            ("0.40 mm", 40),
+            ("0.50 mm", 50),
+            ("0.53 mm", 53),
+            ("0.60 mm", 60),
+            ("0.70 mm", 70),
+            ("0.80 mm", 80),
+            ("0.90 mm", 90),
+            ("1.00 mm", 100),
+            ("1.20 mm", 120),
+            ("1.40 mm", 140),
+            ("2.11 mm", 211),
+        ]
     }
 
     pub fn delete_layer(&mut self, layer_name: &str) -> bool {
@@ -1120,30 +1433,80 @@ impl StudioController {
     }
 
     pub fn run_module_analysis(&mut self, module_id: &str) -> Value {
-        let studio = &self.active_doc().studio;
-        let analysis = studio.cad_analyze_module(&CadModuleAnalysisRequest {
-            module_id: module_id.to_string(),
-            module: module_id.to_string(),
-            ..Default::default()
-        });
-        let schedule = studio.cad_schedule_module(&CadModuleScheduleRequest {
-            module_id: module_id.to_string(),
-            module: module_id.to_string(),
-            ..Default::default()
-        });
-        let connectivity = studio.cad_connectivity_module(&CadModuleConnectivityRequest {
-            module_id: module_id.to_string(),
-            module: module_id.to_string(),
-            ..Default::default()
-        });
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut by_class: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_layer: BTreeMap<String, usize> = BTreeMap::new();
+        let mut inserts: Vec<String> = Vec::new();
+        let mut issues: Vec<String> = Vec::new();
+        let mut ref_links = 0usize;
+
+        for eid in &snap.entity_ids {
+            let Some(obj) = snap.objects.get(eid) else {
+                continue;
+            };
+            let ty = obj.short_type().to_string();
+            *by_class.entry(ty.clone()).or_insert(0) += 1;
+            let r = snap.read(eid.clone());
+            let layer = r.field("Layer").text().to_string();
+            let layer_k = if layer.is_empty() { "0".to_string() } else { layer };
+            *by_layer.entry(layer_k.clone()).or_insert(0) += 1;
+
+            if ty == "Insert" {
+                let bname = r.field("Block").field("Name").text().to_string();
+                inserts.push(format!("{} @ {}", if bname.is_empty() { "Block" } else { &bname }, layer_k));
+            }
+            if ty == "Line" {
+                let a = r.field("StartPoint").vector(Vec3::ZERO);
+                let b = r.field("EndPoint").vector(Vec3::ZERO);
+                if (b - a).length() < 1e-4 {
+                    issues.push(format!("Warning: Zero-length Line {} on layer {}", eid.as_str(), layer_k));
+                }
+            }
+            for v in obj.properties.values() {
+                if matches!(v, ShadowValue::Reference(_)) {
+                    ref_links += 1;
+                }
+            }
+        }
+        let schedule_rows: Vec<Value> = by_class
+            .iter()
+            .map(|(k, v)| json!({ "class": k, "count": v }))
+            .collect();
+        let layer_groups: Vec<Value> = by_layer
+            .iter()
+            .map(|(k, v)| json!({ "layer": k, "count": v }))
+            .collect();
+
         let out = json!({
             "module": module_id,
-            "analysis": analysis,
-            "schedule": schedule,
-            "connectivity": connectivity,
+            "enabled": self.enabled_modules.contains(module_id),
+            "totalEntities": snap.entity_ids.len(),
+            "blockInserts": inserts.len(),
+            "referenceLinks": ref_links,
+            "schedule": {
+                "rows": schedule_rows,
+                "layerGroups": layer_groups,
+                "sampleInserts": inserts.into_iter().take(25).collect::<Vec<_>>(),
+            },
+            "validation": {
+                "issueCount": issues.len(),
+                "status": if issues.is_empty() { "Clean" } else { "Warnings found" },
+                "issues": issues.into_iter().take(25).collect::<Vec<_>>(),
+            },
+            "connectivity": {
+                "module": module_id,
+                "entitiesScanned": snap.entity_ids.len(),
+                "links": ref_links,
+                "layers": by_layer.len(),
+            },
         });
         self.last_module_output = out.clone();
-        self.log_info(format!("Ran '{module_id}' module analysis & schedule."));
+        self.log_info(format!(
+            "Ran '{module_id}' module analysis ({} entities, {} classes, {} links).",
+            snap.entity_ids.len(),
+            by_class.len(),
+            ref_links
+        ));
         out
     }
 
@@ -1287,6 +1650,48 @@ impl StudioController {
         self.external_agent_status = format!("Connected to '{executable}' (MCP {proto})");
         self.log_info(self.external_agent_status.clone());
         Ok(())
+    }
+
+    pub fn reset_agent_conversation(&mut self) {
+        let opts = self.agent_session.options.clone();
+        self.agent_session = AgentSession::new(opts);
+        self.attached_agent_references.clear();
+        self.log_info("Started new Shadow Agent conversation thread.");
+    }
+
+    pub fn list_agent_files(&self) -> Vec<(String, usize)> {
+        self.agent_virtual_files
+            .iter()
+            .map(|(k, v)| (k.clone(), v.len()))
+            .collect()
+    }
+
+    pub fn write_agent_file(&mut self, path: &str, content: String) {
+        let clean = path.trim();
+        if !clean.is_empty() {
+            self.agent_virtual_files.insert(clean.to_string(), content);
+            self.log_info(format!("Saved Agent workspace file '{clean}'."));
+        }
+    }
+
+    pub fn agent_efficiency_rows(&self) -> Vec<(String, String, String)> {
+        let turns = self.agent_session.transcript().len();
+        let tools_called = self
+            .agent_session
+            .transcript()
+            .iter()
+            .filter(|t| t.role.eq_ignore_ascii_case("tool"))
+            .count();
+        let snap = self.active_doc().studio.current_snapshot();
+        vec![
+            ("Session".into(), "Transcript Events".into(), turns.to_string()),
+            ("Session".into(), "MCP Tool Calls".into(), tools_called.to_string()),
+            ("Session".into(), "Attached @Refs".into(), self.attached_agent_references.len().to_string()),
+            ("Session".into(), "Workspace Files".into(), self.agent_virtual_files.len().to_string()),
+            ("Drawing".into(), "Entities Indexed".into(), snap.entity_ids.len().to_string()),
+            ("Drawing".into(), "Shadow Objects".into(), snap.objects.len().to_string()),
+            ("Host".into(), "Execution Mode".into(), self.external_agent_status.clone()),
+        ]
     }
 
     pub fn disconnect_external_agent_host(&mut self) {

@@ -1,11 +1,16 @@
 use crate::chrome::{accent_btn, chrome_btn, muted_header};
+use crate::grids::{build_table3_treedatagrid, flatten_json_to_table_rows};
 use crate::state::{
     brush_accent, brush_bg_card, brush_border, brush_text_accent, brush_text_muted,
     brush_text_primary, solid_brush, with_ui_thread_state, StudioAppState, StudioModal,
 };
+use ferroui_base::input::{InputElement, Key};
+use ferroui_base::interactivity::RoutingStrategies;
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::threading::{Dispatcher, DispatcherPriority};
-use ferroui_base::Thickness;
+use ferroui_base::{CornerRadius, Thickness};
+use ferroui_cad_controls::theme;
+use ferroui_controls::{GridLength, GridUnitType};
 use ferroui_view::prelude::*;
 use netdxf::header::DxfVersion;
 use netdxf_shadow_exchange_dwg::DrawingEncoding;
@@ -43,38 +48,52 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
         };
 
         let s_close = Rc::clone(&s_dyn);
+        let s_backdrop = Rc::clone(&s_dyn);
         border()
-            .background(Some(solid_brush(0x9C, 0x11, 0x17, 0x22)))
+            .background(Some(solid_brush(0xA4, 0x10, 0x16, 0x20)))
             .horizontal_alignment(HorizontalAlignment::Stretch)
             .vertical_alignment(VerticalAlignment::Stretch)
+            .with(move |b| {
+                let sb = Rc::clone(&s_backdrop);
+                let _ = b.add_handler(InputElement::pointer_pressed_event(), move |_, e| {
+                    sb.modal.set(StudioModal::None);
+                    e.set_handled(true);
+                });
+            })
             .child(
                 border()
-                    .width(580.0)
-                    .max_height(600.0)
+                    .width(600.0)
+                    .max_height(620.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .vertical_alignment(VerticalAlignment::Center)
-                    .background(Some(ferroui_cad_controls::theme::brush_rgb(
-                        ferroui_cad_controls::theme::COLOR_DIALOG_BG,
-                    )))
-                    .border_brush(Some(ferroui_cad_controls::theme::brush_rgb(
-                        ferroui_cad_controls::theme::COLOR_DIALOG_BORDER,
-                    )))
+                    .background(Some(theme::brush_rgb(theme::COLOR_DIALOG_BG)))
+                    .border_brush(Some(theme::brush_rgb(theme::COLOR_DIALOG_BORDER)))
                     .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_OVERLAY))
+                    .with(|card| {
+                        let _ = card.add_handler(InputElement::pointer_pressed_event(), |_, e| {
+                            e.set_handled(true);
+                        });
+                    })
                     .child(
                         grid()
                             .row_definitions("Auto,*")
                             .child(
                                 border()
                                     .grid_row(0)
-                                    .background(Some(ferroui_cad_controls::theme::brush_rgb(
-                                        ferroui_cad_controls::theme::COLOR_DIALOG_HEADER,
-                                    )))
+                                    .background(Some(theme::brush_rgb(theme::COLOR_DIALOG_HEADER)))
                                     .border_brush(Some(brush_border()))
                                     .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                                    .padding(Thickness::new(12.0, 7.0, 8.0, 7.0))
+                                    .corner_radius(CornerRadius::new(
+                                        theme::RADIUS_OVERLAY,
+                                        theme::RADIUS_OVERLAY,
+                                        0.0,
+                                        0.0,
+                                    ))
+                                    .padding(Thickness::new(14.0, 8.0, 10.0, 8.0))
                                     .child(
                                         grid()
-                                            .column_definitions("*,Auto")
+                                            .column_definitions("*,Auto,Auto")
                                             .child(
                                                 text_block()
                                                     .grid_column(0)
@@ -84,10 +103,19 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
                                                     .vertical_alignment(VerticalAlignment::Center),
                                             )
                                             .child(
+                                                text_block()
+                                                    .grid_column(1)
+                                                    .text("Esc")
+                                                    .font_size(10.0)
+                                                    .foreground(Some(brush_text_muted()))
+                                                    .vertical_alignment(VerticalAlignment::Center)
+                                                    .margin(Thickness::new(0.0, 0.0, 8.0, 0.0)),
+                                            )
+                                            .child(
                                                 chrome_btn("× Close", move || {
                                                     s_close.modal.set(StudioModal::None);
                                                 })
-                                                .grid_column(1),
+                                                .grid_column(2),
                                             ),
                                     ),
                             )
@@ -214,7 +242,7 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                     }
                     s_bin.refresh();
                 }))
-                .child(chrome_btn("AutoCAD R12 DXF", move || {
+                .child(chrome_btn("DXF R12 (ASCII)", move || {
                     let p = s_r12.file_path_input.get();
                     let res = s_r12.controller.borrow_mut().save_active_file(
                         Path::new(&p),
@@ -298,11 +326,79 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
         .into()
 }
 
+fn dispatch_command_search_target(state: &StudioAppState, target: &str) {
+    match target {
+        "OPEN" | "LOADFONT" => state.modal.set(StudioModal::OpenFile),
+        "SAVE" | "SAVEBIN" | "SAVER12" | "EXPORTSVG" => state.modal.set(StudioModal::SaveFile),
+        "DEMO" => state.modal.set(StudioModal::SamplePicker),
+        "OPTIONS" => state.modal.set(StudioModal::DraftingSettings),
+        "HELP" => state.modal.set(StudioModal::Help),
+        "HATCH" => state.modal.set(StudioModal::HatchSettings),
+        "LAYERSTATE" => state.modal.set(StudioModal::LayerStateTransfer),
+        "LINETYPE" => state.modal.set(StudioModal::LinetypeManager),
+        "STYLE" => state.modal.set(StudioModal::TextStyleManager),
+        "BATTMAN" | "EATTEDIT" => state.modal.set(StudioModal::BlockManagerDialog),
+        "AGENTS" => {
+            state.modal.set(StudioModal::None);
+            state.toggle_agent_dock();
+        }
+        _ => {
+            state
+                .controller
+                .borrow_mut()
+                .dispatch_catalog_target(target, "");
+            state.modal.set(StudioModal::None);
+            if matches!(
+                target,
+                "PROPERTIES"
+                    | "LAYER"
+                    | "BLOCKS"
+                    | "SYMBOLS"
+                    | "EXPLORER"
+                    | "GRAPH"
+                    | "REFERENCES"
+                    | "AUDIT"
+                    | "MODULES"
+                    | "WORKSPACES"
+                    | "EDITPREVIEWS"
+                    | "WORKFLOWS"
+                    | "DIAGNOSTICS"
+            ) {
+                state.sync_dock_active_palette();
+            } else if matches!(target, "CLEANSCREEN" | "TOGGLEPALETTES") {
+                state.sync_dock_layout();
+            }
+            state.refresh();
+        }
+    }
+}
+
 fn build_command_search(state: Rc<StudioAppState>) -> Element {
     let s_list = Rc::clone(&state);
+    let s_enter = Rc::clone(&state);
     stack_panel()
         .spacing(8.0)
-        .child(text_box().text(state.cmd_search_query.two_way()))
+        .child(
+            text_box()
+                .text(state.cmd_search_query.two_way())
+                .with(move |tb| {
+                    let s = Rc::clone(&s_enter);
+                    let _ = tb.add_handler_with(
+                        InputElement::key_down_event(),
+                        move |_, e| {
+                            if e.key == Key::Return {
+                                let q = s.cmd_search_query.get_untracked();
+                                if let Some(top) = StudioCommandCatalog::search(&q, 1).first() {
+                                    dispatch_command_search_target(&s, top.target);
+                                    e.set_handled(true);
+                                }
+                            }
+                        },
+                        RoutingStrategies::TUNNEL,
+                        false,
+                    );
+                }),
+        )
         .child(dynamic(move || -> Element {
             let q = s_list.cmd_search_query.get();
             let hits = StudioCommandCatalog::search(&q, 18);
@@ -315,23 +411,7 @@ fn build_command_search(state: Rc<StudioAppState>) -> Element {
                     entry.category, entry.label, entry.target, entry.description
                 );
                 col = col.child(chrome_btn(&label, move || {
-                    match target {
-                        "OPEN" | "LOADFONT" => s_run.modal.set(StudioModal::OpenFile),
-                        "SAVE" | "SAVEBIN" | "SAVER12" | "EXPORTSVG" => {
-                            s_run.modal.set(StudioModal::SaveFile)
-                        }
-                        "DEMO" => s_run.modal.set(StudioModal::SamplePicker),
-                        "OPTIONS" => s_run.modal.set(StudioModal::DraftingSettings),
-                        "HELP" => s_run.modal.set(StudioModal::Help),
-                        _ => {
-                            s_run
-                                .controller
-                                .borrow_mut()
-                                .dispatch_catalog_target(target, "");
-                            s_run.modal.set(StudioModal::None);
-                            s_run.refresh();
-                        }
-                    }
+                    dispatch_command_search_target(&s_run, target);
                 }));
             }
             col.into()
@@ -363,10 +443,12 @@ fn build_sample_picker(state: Rc<StudioAppState>) -> Element {
 
 fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
     let s_dyn = Rc::clone(&state);
-    dynamic(move || -> Element {
+    let s_txt = Rc::clone(&state);
+    let s_save = Rc::clone(&state);
+
+    let dynamic_section = dynamic(move || -> Element {
         let _ = s_dyn.rev.get();
         let aids = s_dyn.controller.borrow().aids.clone();
-        let s_txt = Rc::clone(&s_dyn);
         let s_g1 = Rc::clone(&s_dyn);
         let s_g2 = Rc::clone(&s_dyn);
         let s_s1 = Rc::clone(&s_dyn);
@@ -377,7 +459,6 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
         let s_f2 = Rc::clone(&s_dyn);
         let s_pg1 = Rc::clone(&s_dyn);
         let s_pg2 = Rc::clone(&s_dyn);
-        let s_save = Rc::clone(&s_dyn);
 
         let mut osnap_wrap = wrap_panel();
         for (label, on, toggle_fn) in [
@@ -394,7 +475,9 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
             let s = Rc::clone(&s_dyn);
             osnap_wrap = osnap_wrap.child(
                 button()
-                    .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
+                    .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                    .margin(Thickness::new(0.0, 0.0, 4.0, 4.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                     .background(Some(if on { brush_accent() } else { brush_bg_card() }))
                     .foreground(Some(brush_text_primary()))
                     .on_click(move |_| {
@@ -407,7 +490,7 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
 
         stack_panel()
             .spacing(8.0)
-            .child(muted_header("Running OSNAP Modes (All 9 AutoCAD Modes)"))
+            .child(muted_header("Running OSNAP Modes (9 Geometric Modes)"))
             .child(osnap_wrap)
             .child(muted_header("Grid, Snap, Polar & Geometry Defaults"))
             .child(
@@ -475,26 +558,34 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
                         s_pg2.refresh();
                     })),
             )
-            .child(muted_header("Default Text String (TEXT / MTEXT)"))
-            .child(
-                stack_panel()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .child(text_box().width(320.0).text(s_dyn.text_draft_input.two_way()))
-                    .child(chrome_btn("Set Text", move || {
-                        let v = s_txt.text_draft_input.get();
-                        s_txt.controller.borrow_mut().pending_text = v;
-                        s_txt.refresh();
-                    })),
-            )
-            .child(accent_btn("Save Preferences to Disk", move || {
-                s_save.persist_preferences();
-                s_save.controller.borrow_mut().log_info("Preferences saved to ~/.config/netdxf-shadow-studio/preferences.json");
-                s_save.modal.set(StudioModal::None);
-                s_save.refresh();
-            }))
             .into()
-    })
+    });
+
+    // Mounted outside `dynamic(...)` so editing Default Text never loses keyboard focus
+    stack_panel()
+        .spacing(10.0)
+        .child(dynamic_section)
+        .child(muted_header("Default Text String (TEXT / MTEXT)"))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(text_box().width(340.0).text(state.text_draft_input.two_way()))
+                .child(chrome_btn("Set Text", move || {
+                    let v = s_txt.text_draft_input.get_untracked();
+                    s_txt.controller.borrow_mut().pending_text = v;
+                    s_txt.refresh();
+                })),
+        )
+        .child(accent_btn("Save Preferences to Disk", move || {
+            s_save.persist_preferences();
+            s_save.controller.borrow_mut().log_info(
+                "Preferences saved to ~/.config/netdxf-shadow-studio/preferences.json",
+            );
+            s_save.modal.set(StudioModal::None);
+            s_save.refresh();
+        }))
+        .into()
 }
 
 fn build_hatch_dialog(state: Rc<StudioAppState>) -> Element {
@@ -703,39 +794,47 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
         )
         .child(dynamic(move || -> Element {
             let _ = s_dyn.rev.get();
-            let (attrs_json, lib_json) = {
+            let (attrs_val, lib_val) = {
                 let ctrl = s_dyn.controller.borrow();
-                (
-                    serde_json::to_string_pretty(&ctrl.read_selected_insert_attributes())
-                        .unwrap_or_default(),
-                    ctrl.export_block_library_json(),
-                )
+                let attrs = ctrl.read_selected_insert_attributes();
+                let lib_raw = ctrl.export_block_library_json();
+                let lib_parsed = serde_json::from_str::<serde_json::Value>(&lib_raw)
+                    .unwrap_or(serde_json::Value::String(lib_raw));
+                (attrs, lib_parsed)
             };
+            let attr_rows = flatten_json_to_table_rows(&attrs_val, 80);
+            let lib_rows = flatten_json_to_table_rows(&lib_val, 120);
             stack_panel()
                 .spacing(8.0)
                 .child(muted_header("Selected Insert Attributes"))
                 .child(
                     border()
-                        .background(Some(brush_bg_card()))
-                        .padding(Thickness::uniform(6.0))
-                        .child(
-                            text_block()
-                                .text(attrs_json)
-                                .font_size(10.0)
-                                .foreground(Some(brush_text_primary())),
-                        ),
+                        .height(140.0)
+                        .child(build_table3_treedatagrid(
+                            ("Attribute", "Field", "Value"),
+                            (
+                                GridLength::from_pixels(120.0),
+                                GridLength::from_pixels(120.0),
+                                GridLength::new(1.0, GridUnitType::Star),
+                            ),
+                            attr_rows,
+                            None,
+                        )),
                 )
                 .child(muted_header("Block Library Summary"))
                 .child(
                     border()
-                        .background(Some(brush_bg_card()))
-                        .padding(Thickness::uniform(6.0))
-                        .child(
-                            text_block()
-                                .text(lib_json)
-                                .font_size(10.0)
-                                .foreground(Some(brush_text_muted())),
-                        ),
+                        .height(180.0)
+                        .child(build_table3_treedatagrid(
+                            ("Block", "Property", "Value"),
+                            (
+                                GridLength::from_pixels(120.0),
+                                GridLength::from_pixels(120.0),
+                                GridLength::new(1.0, GridUnitType::Star),
+                            ),
+                            lib_rows,
+                            None,
+                        )),
                 )
                 .into()
         }))
@@ -1036,8 +1135,7 @@ fn build_linetype_manager_dialog(state: Rc<StudioAppState>) -> Element {
         let _ = s_dyn.rev.get();
         let cur_lt = s_dyn.linetype_scale.get();
         let summary = s_dyn.controller.borrow().list_resources_summary();
-        let summary_text = serde_json::to_string_pretty(&summary)
-            .unwrap_or_else(|_| summary.to_string());
+        let rows = flatten_json_to_table_rows(&summary, 160);
         let s1 = Rc::clone(&s_dyn);
         let s2 = Rc::clone(&s_dyn);
         let s3 = Rc::clone(&s_dyn);
@@ -1067,14 +1165,17 @@ fn build_linetype_manager_dialog(state: Rc<StudioAppState>) -> Element {
             .child(muted_header("Drawing Linetypes & Resources"))
             .child(
                 border()
-                    .background(Some(brush_bg_card()))
-                    .padding(Thickness::uniform(8.0))
-                    .child(
-                        text_block()
-                            .text(summary_text)
-                            .font_size(11.0)
-                            .foreground(Some(brush_text_primary())),
-                    ),
+                    .height(280.0)
+                    .child(build_table3_treedatagrid(
+                        ("Category", "Item", "Details"),
+                        (
+                            GridLength::from_pixels(120.0),
+                            GridLength::from_pixels(140.0),
+                            GridLength::new(1.0, GridUnitType::Star),
+                        ),
+                        rows,
+                        None,
+                    )),
             )
             .into()
     })

@@ -9,7 +9,7 @@ use netdxf_shadow_studio_ui::{
 };
 
 #[test]
-fn command_catalog_search_aliases_and_autocad_coordinate_parsing() {
+fn command_catalog_search_aliases_and_cad_coordinate_parsing() {
     assert!(StudioCommandCatalog::entries().len() >= 70);
     assert_eq!(StudioCommandCatalog::resolve("L").unwrap().target, "LINE");
     assert_eq!(StudioCommandCatalog::resolve("DLI").unwrap().target, "DIMLINEAR");
@@ -47,7 +47,7 @@ fn studio_controller_drafting_modify_grips_undo_redo_and_command_line() {
     let mut ctrl = StudioController::new("empty");
     assert_eq!(ctrl.active_doc().studio.current_snapshot().entity_ids.len(), 0);
 
-    // 1. AutoCAD command line: LINE with coordinates
+    // 1. CAD command line: LINE with coordinates
     ctrl.execute_command_line("L");
     assert_eq!(ctrl.active_tool, ActiveTool::Line);
     ctrl.execute_command_line("0,0");

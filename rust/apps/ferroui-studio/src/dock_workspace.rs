@@ -138,17 +138,35 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     set_brush("DockSurfacePanelBrush", theme::COLOR_PANEL);
     set_brush("DockSurfaceEditorBrush", theme::COLOR_VIEWPORT_BG);
     set_brush("DockSurfaceHeaderBrush", theme::COLOR_DOCK_TITLE);
-    set_brush("DockSurfaceHeaderActiveBrush", 0x454E5A);
+    set_brush("DockSurfaceHeaderActiveBrush", theme::COLOR_DOCK_TITLE_ACTIVE);
     set_brush("DockBorderSubtleBrush", theme::COLOR_BORDER_SUBTLE);
     set_brush("DockBorderStrongBrush", theme::COLOR_BORDER_DOCK);
     set_brush("DockSplitterIdleBrush", theme::COLOR_SPLITTER);
     set_brush("DockSplitterHoverBrush", theme::COLOR_ACCENT);
-    set_brush("DockSplitterDragBrush", theme::COLOR_ACCENT);
-    set_brush("DockTabActiveIndicatorBrush", theme::COLOR_DOCK_TAB_ACTIVE);
+    set_brush("DockSplitterDragBrush", theme::COLOR_ACCENT_STRONG);
+    set_brush("DockTabActiveIndicatorBrush", theme::COLOR_DOCK_TAB_ACCENT);
     set_brush("DockTabForegroundBrush", theme::COLOR_TEXT_MUTED);
     set_brush("DockTabSelectedForegroundBrush", theme::COLOR_TEXT_BRIGHT);
     set_brush("DockTabActiveForegroundBrush", theme::COLOR_TEXT_BRIGHT);
     set_brush("DockDocumentTabStripBackgroundBrush", theme::COLOR_DOCK_TAB_STRIP);
+
+    // Add Fluent WinUI hover/pressed highlight on GridSplitter dividers
+    let gs_hover = Style::with_selector(
+        Selectors::of_type::<ferroui_controls::GridSplitter>().class(":pointerover"),
+    );
+    gs_hover.setters().add(Setter::new(
+        ferroui_controls::primitives::TemplatedControl::background_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    app.styles().add(gs_hover);
+    let gs_press = Style::with_selector(
+        Selectors::of_type::<ferroui_controls::GridSplitter>().class(":pressed"),
+    );
+    gs_press.setters().add(Setter::new(
+        ferroui_controls::primitives::TemplatedControl::background_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT_STRONG)),
+    ));
+    app.styles().add(gs_press);
 }
 
 /// Registers the application-wide `FuncDataTemplate` resolving FerroDock `Document` and `Tool`
@@ -448,7 +466,7 @@ impl StudioDockHost {
         }
     }
 
-    /// Applies AutoCAD `LOCKUI` bitmask (`2` = lock docked palettes, `8` = lock floating palettes)
+    /// Applies `LOCKUI` bitmask (`2` = lock docked palettes, `8` = lock floating palettes)
     /// directly onto the active FerroDock `IRootDock` capability policy.
     pub fn set_lock_policy(&self, mask: u8) {
         let root = self.root.borrow().clone();
