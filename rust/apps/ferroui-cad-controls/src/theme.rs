@@ -1,6 +1,7 @@
 //! Fluent WinUI 3 Dark CAD color tokens, typography, corner radii, and interactive hover styles
 //! harmonized with Shadow Studio's high-contrast engineering dark palette.
 
+use ferroui_base::layout::{Layoutable, VerticalAlignment};
 use ferroui_base::media::immutable::{
     ImmutableGradientStop, ImmutableLinearGradientBrush, ImmutableSolidColorBrush,
 };
@@ -8,7 +9,7 @@ use ferroui_base::media::{Color, FontFamily, GradientSpreadMethod, IBrush, Typef
 use ferroui_base::styling::{Selectors, Setter, Style};
 use ferroui_base::{BoxedValue, CornerRadius, Ref, RelativePoint, RelativeUnit};
 use ferroui_controls::primitives::TemplatedControl;
-use ferroui_controls::{Application, Button};
+use ferroui_controls::{Application, Button, ContentControl};
 use std::rc::Rc;
 
 // Unified Fluent WinUI 3 Corner Radii & Typography Scale
@@ -225,6 +226,13 @@ pub fn install_fluent_cad_styles(app: &Ref<Application>) {
         base_style
             .setters()
             .add(Setter::new(TemplatedControl::background_property(), Some(normal_bg)));
+        base_style.setters().add(Setter::new(
+            ContentControl::vertical_content_alignment_property(),
+            VerticalAlignment::Center,
+        ));
+        base_style
+            .setters()
+            .add(Setter::new(Layoutable::min_height_property(), 0.0_f64));
         if let Some(nb) = normal_border {
             base_style
                 .setters()

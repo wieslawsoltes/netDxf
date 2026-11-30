@@ -43,6 +43,9 @@ ferrodock-ferro-themes-fluent = { path = "../../../external/FerroUI/src/Dock/Fer
 ferrodock-serializer-system-text-json = { path = "../../../external/FerroUI/src/Dock/FerroDock.Serializer.SystemTextJson" }
 ferrodock-serializer-system-text-json-reactiveui = { path = "../../../external/FerroUI/src/Dock/FerroDock.Serializer.SystemTextJson.ReactiveUI" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+ferroui-x11 = { path = "../../../external/FerroUI/src/FerroUI.X11" }
+
 [profile.dev]
 debug = "line-tables-only"
 

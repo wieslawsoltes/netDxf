@@ -47,9 +47,14 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
     let s_enter = Rc::clone(&state);
     let cmd_box = text_box()
         .text(state.cmd_input.two_way())
+        .height(24.0)
+        .min_height(0.0)
+        .padding(Thickness::new(4.0, 0.0, 4.0, 0.0))
+        .vertical_alignment(VerticalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(brush_bg_cmd_input()))
         .foreground(Some(brush_text_bright()))
-        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+        .border_thickness(Thickness::uniform(0.0))
         .font_size(12.0)
         .with(move |tb| {
             let s_k = Rc::clone(&s_enter);
@@ -340,7 +345,11 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
         button()
             .width(22.0)
             .height(22.0)
-            .padding(Thickness::uniform(2.0))
+            .min_height(0.0)
+            .padding(Thickness::uniform(0.0))
+            .vertical_alignment(VerticalAlignment::Center)
+            .horizontal_content_alignment(HorizontalAlignment::Center)
+            .vertical_content_alignment(VerticalAlignment::Center)
             .classes("cad-icon-btn")
             .tool_tip_tip(Some(Rc::new("Recent Commands".to_string()) as BoxedValue))
             .flyout(Some(fly.upcast()))
@@ -348,6 +357,7 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                 text_block()
                     .text("◷")
                     .font_size(11.5)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .foreground(Some(brush_text_muted())),
             )
             .into()
@@ -359,6 +369,7 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
         text_block()
             .text(if open { "⌄" } else { "⌃" })
             .font_size(12.0)
+            .vertical_alignment(VerticalAlignment::Center)
             .foreground(Some(brush_text_muted()))
             .into()
     });
@@ -373,15 +384,20 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
         .background(Some(brush_bg_cmd_input()))
         .border_brush(Some(theme::brush_rgb(theme::COLOR_CMD_INPUT_BORDER)))
         .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+        .padding(Thickness::new(6.0, 0.0, 6.0, 0.0))
         .child(
             grid()
                 .column_definitions("Auto,Auto,Auto,Auto,Auto,*,Auto,Auto")
+                .vertical_alignment(VerticalAlignment::Center)
                 .child(
                     button()
                         .width(22.0)
                         .height(22.0)
-                        .padding(Thickness::uniform(2.0))
+                        .min_height(0.0)
+                        .padding(Thickness::uniform(0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .classes("cad-icon-btn")
                         .tool_tip_tip(Some(
                             Rc::new("Hide Command Line (Ctrl+9)".to_string()) as BoxedValue,
@@ -397,7 +413,11 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                     button()
                         .width(22.0)
                         .height(22.0)
-                        .padding(Thickness::uniform(2.0))
+                        .min_height(0.0)
+                        .padding(Thickness::uniform(0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .classes("cad-icon-btn")
                         .tool_tip_tip(Some(
                             Rc::new("Toggle Command History (F2)".to_string()) as BoxedValue,
@@ -406,24 +426,40 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                         .child(hist_chevron)
                         .grid_column(1),
                 )
-                .child(border().grid_column(2).child(recent_btn))
+                .child(
+                    border()
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(2)
+                        .child(recent_btn),
+                )
                 .child(
                     text_block()
                         .text("›")
-                        .font_size(15.0)
+                        .font_size(14.0)
                         .foreground(Some(theme::brush_rgb(theme::COLOR_CMD_PROMPT)))
                         .vertical_alignment(VerticalAlignment::Center)
                         .margin(Thickness::new(4.0, 0.0, 4.0, 0.0))
                         .grid_column(3),
                 )
-                .child(border().grid_column(4).child(prompt_widget))
+                .child(
+                    border()
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .grid_column(4)
+                        .child(prompt_widget),
+                )
                 .child(cmd_box.grid_column(5))
                 .child(
                     button()
                         .height(22.0)
-                        .padding(Thickness::new(6.0, 1.0, 6.0, 1.0))
+                        .min_height(0.0)
+                        .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
                         .margin(Thickness::new(4.0, 0.0, 3.0, 0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .classes("cad-chrome-btn")
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                         .tool_tip_tip(Some(
                             Rc::new("Open Command History Text Window (Ctrl+F2)".to_string())
                                 as BoxedValue,
@@ -433,6 +469,7 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                             text_block()
                                 .text("F2")
                                 .font_size(10.0)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_muted())),
                         )
                         .grid_column(6),
@@ -440,8 +477,14 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                 .child(
                     button()
                         .height(22.0)
-                        .padding(Thickness::new(8.0, 1.0, 8.0, 1.0))
+                        .min_height(0.0)
+                        .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .classes("cad-accent-btn")
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                         .foreground(Some(brush_text_bright()))
                         .tool_tip_tip(Some(
                             Rc::new("Execute Command (Enter)".to_string()) as BoxedValue,
@@ -452,7 +495,12 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                             s_exec.cmd_ac_index.set(0);
                             s_exec.execute_command(&raw);
                         })
-                        .child(text_block().text("↵").font_size(12.0))
+                        .child(
+                            text_block()
+                                .text("↵")
+                                .font_size(12.0)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        )
                         .grid_column(7),
                 ),
         );
@@ -539,13 +587,16 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
         row = row.child(
             button()
                 .width(24.0)
-                .height(23.0)
-                .padding(Thickness::uniform(2.0))
+                .height(22.0)
+                .min_height(0.0)
+                .padding(Thickness::uniform(0.0))
                 .classes("cad-icon-btn")
                 .vertical_alignment(VerticalAlignment::Center)
+                .horizontal_content_alignment(HorizontalAlignment::Center)
+                .vertical_content_alignment(VerticalAlignment::Center)
                 .tool_tip_tip(Some(Rc::new("All Layouts".to_string()) as BoxedValue))
                 .flyout(Some(list_fly.upcast()))
-                .child(shell_icon("layout", 14.0, theme::COLOR_TEXT_MUTED)),
+                .child(shell_icon("layout", 13.0, theme::COLOR_TEXT_MUTED)),
         );
 
         for layout_name in layouts {
@@ -610,9 +661,13 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
                     ))
                     .child(
                         button()
-                            .padding(Thickness::new(10.0, 2.0, 10.0, 2.0))
+                            .height(25.0)
+                            .min_height(0.0)
+                            .padding(Thickness::new(10.0, 0.0, 10.0, 0.0))
+                            .horizontal_content_alignment(HorizontalAlignment::Center)
+                            .vertical_content_alignment(VerticalAlignment::Center)
                             .background(Some(theme::brush_argb(0, 0)))
-                            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                            .border_thickness(Thickness::uniform(0.0))
                             .foreground(Some(if is_active {
                                 brush_text_bright()
                             } else {
@@ -636,7 +691,12 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
                                     s_set.refresh();
                                 }
                             })
-                            .child(text_block().text(layout_name).font_size(11.0)),
+                            .child(
+                                text_block()
+                                    .text(layout_name)
+                                    .font_size(11.0)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            ),
                     ),
             );
         }
@@ -647,8 +707,11 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
             button()
                 .width(24.0)
                 .height(22.0)
-                .padding(Thickness::uniform(1.0))
+                .min_height(0.0)
+                .padding(Thickness::uniform(0.0))
                 .vertical_alignment(VerticalAlignment::Center)
+                .horizontal_content_alignment(HorizontalAlignment::Center)
+                .vertical_content_alignment(VerticalAlignment::Center)
                 .classes("cad-icon-btn")
                 .tool_tip_tip(Some(Rc::new("New Paper Space Layout".to_string()) as BoxedValue))
                 .on_click(move |_| {
@@ -659,6 +722,7 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
                     text_block()
                         .text("+")
                         .font_size(13.0)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .foreground(Some(brush_text_muted())),
                 ),
         );
@@ -711,9 +775,11 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
             let s_cyc = Rc::clone(&s_coord);
             button()
                 .height(22.0)
+                .min_height(0.0)
                 .width(198.0)
-                .padding(Thickness::new(5.0, 1.0, 5.0, 1.0))
+                .padding(Thickness::new(5.0, 0.0, 5.0, 0.0))
                 .horizontal_content_alignment(HorizontalAlignment::Left)
+                .vertical_content_alignment(VerticalAlignment::Center)
                 .classes("cad-icon-btn")
                 .tool_tip_tip(Some(Rc::new(mode_tip.to_string()) as BoxedValue))
                 .on_click(move |_| {
@@ -800,8 +866,13 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                 .child(
                     button()
                         .height(22.0)
-                        .padding(Thickness::new(7.0, 2.0, 7.0, 2.0))
+                        .min_height(0.0)
+                        .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .classes("cad-chrome-btn")
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                         .tool_tip_tip(Some(
                             Rc::new("Switch Model / Paper Space Layout".to_string()) as BoxedValue,
                         ))
@@ -810,13 +881,18 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                             text_block()
                                 .text(format!("{space} ▴"))
                                 .font_size(10.0)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_primary())),
                         ),
                 )
-                .child(chrome_btn(proj, move || {
-                    s_pj.controller.borrow_mut().cycle_viewport_projection();
-                    s_pj.refresh();
-                }))
+                .child(
+                    chrome_btn(proj, move || {
+                        s_pj.controller.borrow_mut().cycle_viewport_projection();
+                        s_pj.refresh();
+                    })
+                    .height(22.0)
+                    .padding(Thickness::new(7.0, 0.0, 7.0, 0.0)),
+                )
                 .into()
         }))
         .into_element()
@@ -864,8 +940,11 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                 .child(aid_icon_toggle("selectionCycling", "CYCLE", "Selection Cycling (Shift+Space)", aids.selection_cycling, show_labels, Rc::clone(&s_right), |c| c.aids.selection_cycling = !c.aids.selection_cycling))
                 .child(
                     button()
-                        .height(23.0)
-                        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
+                        .height(22.0)
+                        .min_height(0.0)
+                        .padding(Thickness::new(6.0, 0.0, 6.0, 0.0))
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .background(Some(if qp_on {
                             brush_status_on()
                         } else {
@@ -890,6 +969,7 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                             text_block()
                                 .text("QP")
                                 .font_size(9.5)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(if qp_on {
                                     brush_text_bright()
                                 } else {
@@ -906,19 +986,26 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
             let s_be = Rc::clone(&s_right);
             let s_clean = Rc::clone(&s_right);
             row = row
-                .child(chrome_btn(backend.label(), move || {
-                    let mut ctrl = s_be.controller.borrow_mut();
-                    ctrl.render_backend = ctrl.render_backend.cycle();
-                    drop(ctrl);
-                    s_be.refresh();
-                }))
+                .child(
+                    chrome_btn(backend.label(), move || {
+                        let mut ctrl = s_be.controller.borrow_mut();
+                        ctrl.render_backend = ctrl.render_backend.cycle();
+                        drop(ctrl);
+                        s_be.refresh();
+                    })
+                    .height(22.0)
+                    .padding(Thickness::new(7.0, 0.0, 7.0, 0.0)),
+                )
                 .child(workspace_gear_flyout(Rc::clone(&s_right)))
                 .child(lock_ui_button_with_flyout(lock_mask, Rc::clone(&s_right)))
                 .child(
                     button()
-                        .width(26.0)
-                        .height(23.0)
-                        .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
+                        .width(25.0)
+                        .height(22.0)
+                        .min_height(0.0)
+                        .padding(Thickness::uniform(0.0))
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .background(Some(if clean_screen {
                             brush_status_on()
                         } else {
@@ -1037,9 +1124,12 @@ fn aid_icon_toggle(
     };
 
     button()
-        .min_width(if show_label { 46.0 } else { 26.0 })
-        .height(23.0)
-        .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
+        .min_width(if show_label { 46.0 } else { 25.0 })
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::new(if show_label { 5.0 } else { 0.0 }, 0.0, if show_label { 5.0 } else { 0.0 }, 0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(if active {
             brush_status_on()
         } else {
@@ -1069,8 +1159,11 @@ fn aid_text_toggle(
     toggle: impl Fn(&mut StudioController) + 'static,
 ) -> Element {
     button()
-        .height(23.0)
-        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::new(6.0, 0.0, 6.0, 0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(if active {
             brush_status_on()
         } else {
@@ -1092,6 +1185,7 @@ fn aid_text_toggle(
             text_block()
                 .text(label)
                 .font_size(9.5)
+                .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(if active {
                     brush_text_bright()
                 } else {
@@ -1151,8 +1245,11 @@ fn polar_button_with_flyout(
 
     let arrow_btn = button()
         .width(14.0)
-        .height(23.0)
-        .padding(Thickness::new(1.0, 2.0, 1.0, 2.0))
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border()))
         .border_thickness(Thickness::new(0.0, 1.0, 1.0, 1.0))
@@ -1165,6 +1262,7 @@ fn polar_button_with_flyout(
             text_block()
                 .text("▴")
                 .font_size(8.5)
+                .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_muted())),
         );
 
@@ -1202,8 +1300,11 @@ fn units_flyout(cur_units: &str, state: Rc<StudioAppState>) -> Element {
         _ => "DEC",
     };
     button()
-        .height(23.0)
-        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::new(6.0, 0.0, 6.0, 0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border()))
         .border_thickness(Thickness::uniform(1.0))
@@ -1216,6 +1317,7 @@ fn units_flyout(cur_units: &str, state: Rc<StudioAppState>) -> Element {
             text_block()
                 .text(format!("{short} ▴"))
                 .font_size(9.5)
+                .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_primary())),
         )
         .into()
@@ -1254,8 +1356,11 @@ fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element
     fly.items().add(Some(Control::boxed(mi_dlg)));
 
     button()
-        .height(23.0)
-        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::new(6.0, 0.0, 6.0, 0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border()))
         .border_thickness(Thickness::uniform(1.0))
@@ -1268,6 +1373,7 @@ fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element
             text_block()
                 .text(format!("1:{cur_scale:.0} ▴"))
                 .font_size(9.5)
+                .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_primary())),
         )
         .into()
@@ -1319,9 +1425,12 @@ fn workspace_gear_flyout(state: Rc<StudioAppState>) -> Element {
     fly.items().add(Some(Control::boxed(mi_cust)));
 
     button()
-        .width(26.0)
-        .height(23.0)
-        .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
+        .width(25.0)
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border_subtle()))
         .border_thickness(Thickness::uniform(1.0))
@@ -1381,8 +1490,11 @@ fn osnap_button_with_flyout(
 
     let arrow_btn = button()
         .width(14.0)
-        .height(23.0)
-        .padding(Thickness::new(1.0, 2.0, 1.0, 2.0))
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border()))
         .border_thickness(Thickness::new(0.0, 1.0, 1.0, 1.0))
@@ -1395,6 +1507,7 @@ fn osnap_button_with_flyout(
             text_block()
                 .text("▴")
                 .font_size(8.5)
+                .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_muted())),
         );
 
@@ -1444,9 +1557,12 @@ fn lock_ui_button_with_flyout(mask: u8, state: Rc<StudioAppState>) -> Element {
     fly.items().add(Some(Control::boxed(mi_all)));
 
     button()
-        .width(26.0)
-        .height(23.0)
-        .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
+        .width(25.0)
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(if locked {
             brush_lock_on()
         } else {
@@ -1517,8 +1633,11 @@ fn status_customize_button(state: Rc<StudioAppState>) -> Element {
 
     button()
         .width(24.0)
-        .height(23.0)
-        .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(brush_status_off()))
         .border_brush(Some(brush_border_subtle()))
         .border_thickness(Thickness::uniform(1.0))

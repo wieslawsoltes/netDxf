@@ -389,7 +389,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
         let mi_open = MenuItem::new();
         mi_open.set_header(Some(Rc::new("Open DXF / DWG… (Ctrl+O)".to_string())));
         let s_lo = Rc::clone(&s);
-        mi_open.click(move |_, _| s_lo.modal.set(StudioModal::OpenFile));
+        mi_open.click(move |_, _| s_lo.open_file_native());
         list_fly.items().add(Some(Control::boxed(mi_open)));
 
         let mi_samp = MenuItem::new();
@@ -402,10 +402,13 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             button()
                 .width(27.0)
                 .height(25.0)
-                .padding(Thickness::new(4.0, 4.0, 4.0, 4.0))
-                .background(Some(theme::brush_argb(0, 0)))
-                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
-                .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+                .padding(Thickness::uniform(0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .horizontal_content_alignment(HorizontalAlignment::Center)
+                .vertical_content_alignment(VerticalAlignment::Center)
+                .class("cad-icon-btn")
+                .border_thickness(Thickness::uniform(0.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                 .tool_tip_tip(Some(
                     Rc::new("Open Drawings & Samples".to_string()) as BoxedValue,
                 ))
@@ -433,14 +436,22 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             // Pro CAD right-click ContextMenu on every drawing tab
             let tab_ctx = ContextMenu::new();
             let cm_save = MenuItem::new();
-            cm_save.set_header(Some(Rc::new("Save Drawing…".to_string())));
+            cm_save.set_header(Some(Rc::new("Save Drawing".to_string())));
             let s_cs = Rc::clone(&s);
             cm_save.click(move |_, _| {
                 s_cs.controller.borrow_mut().switch_document(idx);
-                s_cs.modal.set(StudioModal::SaveFile);
-                s_cs.refresh();
+                s_cs.save_active_direct();
             });
             tab_ctx.items().add(Some(Control::boxed(cm_save)));
+
+            let cm_saveas = MenuItem::new();
+            cm_saveas.set_header(Some(Rc::new("Save As…".to_string())));
+            let s_csas = Rc::clone(&s);
+            cm_saveas.click(move |_, _| {
+                s_csas.controller.borrow_mut().switch_document(idx);
+                s_csas.save_file_as_native(None);
+            });
+            tab_ctx.items().add(Some(Control::boxed(cm_saveas)));
 
             let cm_saveall = MenuItem::new();
             cm_saveall.set_header(Some(Rc::new("Save All Open Drawings".to_string())));
@@ -477,6 +488,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
 
             tab_strip = tab_strip.child(
                 border()
+                    .height(26.0)
                     .background(Some(tab_bg))
                     .border_brush(Some(top_accent))
                     .border_thickness(Thickness::new(
@@ -486,17 +498,20 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                         0.0,
                     ))
                     .corner_radius(CornerRadius::new(3.0, 3.0, 0.0, 0.0))
-                    .padding(Thickness::new(8.0, 3.0, 4.0, 3.0))
+                    .padding(Thickness::new(8.0, 0.0, 4.0, 0.0))
                     .child(
                         stack_panel()
                             .orientation(Orientation::Horizontal)
-                            .spacing(6.0)
+                            .spacing(4.0)
                             .vertical_alignment(VerticalAlignment::Center)
                             .child(
                                 button()
-                                    .padding(Thickness::new(2.0, 1.0, 2.0, 1.0))
+                                    .height(22.0)
+                                    .min_height(0.0)
+                                    .padding(Thickness::new(2.0, 0.0, 2.0, 0.0))
+                                    .vertical_content_alignment(VerticalAlignment::Center)
                                     .background(Some(theme::brush_argb(0, 0)))
-                                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                                    .border_thickness(Thickness::uniform(0.0))
                                     .foreground(Some(if is_active {
                                         brush_text_bright()
                                     } else {
@@ -509,15 +524,24 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                                         s_sel.controller.borrow_mut().switch_document(idx);
                                         s_sel.refresh();
                                     })
-                                    .child(text_block().text(label).font_size(11.0)),
+                                    .child(
+                                        text_block()
+                                            .text(label)
+                                            .font_size(11.0)
+                                            .vertical_alignment(VerticalAlignment::Center),
+                                    ),
                             )
                             .child(
                                 button()
-                                    .width(20.0)
-                                    .height(20.0)
-                                    .padding(Thickness::new(2.0, 2.0, 2.0, 2.0))
-                                    .background(Some(theme::brush_argb(0, 0)))
-                                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+                                    .width(18.0)
+                                    .height(18.0)
+                                    .min_height(0.0)
+                                    .padding(Thickness::uniform(0.0))
+                                    .horizontal_content_alignment(HorizontalAlignment::Center)
+                                    .vertical_content_alignment(VerticalAlignment::Center)
+                                    .class("cad-icon-btn")
+                                    .border_thickness(Thickness::uniform(0.0))
+                                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                                     .tool_tip_tip(Some(
                                         Rc::new("Close Drawing".to_string()) as BoxedValue,
                                     ))
@@ -525,7 +549,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                                         s_close.controller.borrow_mut().close_document(idx);
                                         s_close.refresh();
                                     })
-                                    .child(shell_icon("close", 10.0, theme::COLOR_TEXT_MUTED)),
+                                    .child(shell_icon("close", 9.5, theme::COLOR_TEXT_MUTED)),
                             ),
                     ),
             );
@@ -555,12 +579,16 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
         tab_strip = tab_strip.child(
             button()
                 .height(24.0)
+                .min_height(0.0)
                 .margin(Thickness::new(6.0, 0.0, 0.0, 2.0))
-                .padding(Thickness::new(8.0, 2.0, 8.0, 2.0))
+                .padding(Thickness::new(8.0, 0.0, 7.0, 0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .horizontal_content_alignment(HorizontalAlignment::Center)
+                .vertical_content_alignment(VerticalAlignment::Center)
                 .background(Some(ag_bg))
                 .border_brush(Some(ag_border))
-                .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
                 .tool_tip_tip(Some(
                     Rc::new("Toggle Shadow Agent Workspace (Ctrl+Shift+A)".to_string())
                         as BoxedValue,
@@ -573,22 +601,26 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                         .orientation(Orientation::Horizontal)
                         .spacing(5.0)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .child(agent_icon("agent", 14.0, theme::COLOR_AGENT_ACCENT))
+                        .child(agent_icon("agent", 13.5, theme::COLOR_AGENT_ACCENT))
                         .child(
                             text_block()
                                 .text("Agents")
                                 .font_size(11.0)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_bright())),
                         )
                         .child(
                             border()
+                                .height(15.0)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .background(Some(theme::brush_rgb(theme::COLOR_AGENT_BG)))
-                                .corner_radius(CornerRadius::new(8.0, 8.0, 8.0, 8.0))
+                                .corner_radius(CornerRadius::uniform(7.5))
                                 .padding(Thickness::new(5.0, 0.0, 5.0, 0.0))
                                 .child(
                                     text_block()
                                         .text(format!("{agent_count}"))
                                         .font_size(9.5)
+                                        .vertical_alignment(VerticalAlignment::Center)
                                         .foreground(Some(theme::brush_rgb(
                                             theme::COLOR_AGENT_ACCENT,
                                         ))),
@@ -635,11 +667,14 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
 
         let pal_jump_btn = button()
             .height(24.0)
-            .padding(Thickness::new(6.0, 2.0, 7.0, 2.0))
+            .min_height(0.0)
+            .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
+            .horizontal_content_alignment(HorizontalAlignment::Center)
+            .vertical_content_alignment(VerticalAlignment::Center)
             .background(Some(theme::brush_rgb(theme::COLOR_STATUS_BTN_OFF)))
             .border_brush(Some(brush_border_subtle()))
-            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-            .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
             .tool_tip_tip(Some(
                 Rc::new("Jump to CAD Tool Palette".to_string()) as BoxedValue,
             ))
@@ -648,6 +683,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                 text_block()
                     .text("Palettes ▾")
                     .font_size(11.0)
+                    .vertical_alignment(VerticalAlignment::Center)
                     .foreground(Some(brush_text_primary())),
             );
 
@@ -729,15 +765,19 @@ pub fn icon_chrome_btn(
     on_click: impl Fn() + 'static,
 ) -> El<ferroui_controls::Button> {
     button()
-        .width(27.0)
-        .height(25.0)
-        .padding(Thickness::new(4.0, 4.0, 4.0, 4.0))
+        .width(26.0)
+        .height(24.0)
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .vertical_alignment(VerticalAlignment::Center)
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .class("cad-icon-btn")
-        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 0.0))
+        .border_thickness(Thickness::uniform(0.0))
         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .on_click(move |_| on_click())
-        .child(shell_icon(icon_name, 14.0, theme::COLOR_TEXT_PRIMARY))
+        .child(shell_icon(icon_name, 13.5, theme::COLOR_TEXT_PRIMARY))
 }
 
 pub fn icon_toggle_btn(
@@ -747,9 +787,13 @@ pub fn icon_toggle_btn(
     on_click: impl Fn() + 'static,
 ) -> El<ferroui_controls::Button> {
     button()
-        .width(27.0)
+        .width(26.0)
         .height(24.0)
-        .padding(Thickness::new(4.0, 3.0, 4.0, 3.0))
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .vertical_alignment(VerticalAlignment::Center)
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(if active {
             theme::brush_rgb(theme::COLOR_STATUS_BTN_ON)
         } else {
@@ -760,13 +804,13 @@ pub fn icon_toggle_btn(
         } else {
             brush_border_subtle()
         }))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .on_click(move |_| on_click())
         .child(shell_icon(
             icon_name,
-            14.0,
+            13.5,
             if active {
                 theme::COLOR_TEXT_BRIGHT
             } else {
@@ -784,14 +828,18 @@ pub fn icon_text_btn(
 ) -> El<ferroui_controls::Button> {
     button()
         .height(24.0)
-        .padding(Thickness::new(6.0, 2.0, 7.0, 2.0))
+        .min_height(0.0)
+        .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
+        .vertical_alignment(VerticalAlignment::Center)
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(if active {
             theme::brush_rgb(theme::COLOR_DOC_TAB_ACTIVE)
         } else {
             theme::brush_rgb(theme::COLOR_STATUS_BTN_OFF)
         }))
         .border_brush(Some(brush_border_subtle()))
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .on_click(move |_| on_click())
@@ -805,6 +853,7 @@ pub fn icon_text_btn(
                     text_block()
                         .text(label.to_string())
                         .font_size(11.0)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .foreground(Some(brush_text_primary())),
                 ),
         )
@@ -812,24 +861,40 @@ pub fn icon_text_btn(
 
 pub fn chrome_btn(label: &str, on_click: impl Fn() + 'static) -> El<ferroui_controls::Button> {
     button()
-        .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
+        .min_height(22.0)
+        .padding(Thickness::new(8.0, 2.0, 8.0, 2.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .class("cad-chrome-btn")
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .foreground(Some(brush_text_primary()))
         .on_click(move |_| on_click())
-        .child(text_block().text(label.to_string()).font_size(11.0))
+        .child(
+            text_block()
+                .text(label.to_string())
+                .font_size(11.0)
+                .vertical_alignment(VerticalAlignment::Center),
+        )
 }
 
 pub fn accent_btn(label: &str, on_click: impl Fn() + 'static) -> El<ferroui_controls::Button> {
     button()
-        .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
+        .min_height(24.0)
+        .padding(Thickness::new(10.0, 3.0, 10.0, 3.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .class("cad-accent-btn")
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .border_thickness(Thickness::uniform(1.0))
         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .foreground(Some(brush_text_bright()))
         .on_click(move |_| on_click())
-        .child(text_block().text(label.to_string()).font_size(11.5))
+        .child(
+            text_block()
+                .text(label.to_string())
+                .font_size(11.5)
+                .vertical_alignment(VerticalAlignment::Center),
+        )
 }
 
 pub fn muted_header(label: &str) -> El<ferroui_controls::TextBlock> {

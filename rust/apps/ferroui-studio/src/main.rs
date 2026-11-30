@@ -75,6 +75,7 @@ fn build_center_area(state: Rc<StudioAppState>, vp_ctrl: Ref<CadViewportControl>
 fn build_studio_shell(state: Rc<StudioAppState>, app: &Ref<Application>) -> Element {
     let ribbon_chrome = build_native_ribbon_chrome(Rc::clone(&state));
     *state.ribbon_control.borrow_mut() = Some(ribbon_chrome.ribbon.clone());
+    *state.title_bar_control.borrow_mut() = Some(ribbon_chrome.title_bar_ctrl.clone());
     let menubar = build_classic_menubar(Rc::clone(&state));
     let doc_tabs = build_document_tabs(Rc::clone(&state));
 
@@ -302,6 +303,7 @@ struct CliOptions {
     screenshot_path: Option<String>,
     agent_open: bool,
     initial_palette: Option<String>,
+    ribbon_tab: Option<String>,
     select_first: bool,
 }
 
@@ -312,6 +314,7 @@ fn parse_cli_args() -> CliOptions {
     let mut screenshot_path = None;
     let mut agent_open = false;
     let mut initial_palette = None;
+    let mut ribbon_tab = None;
     let mut select_first = false;
     let mut i = 0;
     while i < args.len() {
@@ -332,6 +335,10 @@ fn parse_cli_args() -> CliOptions {
                 initial_palette = Some(args[i + 1].clone());
                 i += 2;
             }
+            "--ribbon-tab" if i + 1 < args.len() => {
+                ribbon_tab = Some(args[i + 1].clone());
+                i += 2;
+            }
             "--agent-open" => {
                 agent_open = true;
                 i += 1;
@@ -342,7 +349,7 @@ fn parse_cli_args() -> CliOptions {
             }
             "--help" | "-h" => {
                 println!(
-                    "netdxf-ferroui-studio [file.dxf|.dwg] [--sample pid|electrical|piping|empty] [--palette properties|layers|blocks|graph|explorer|...] [--agent-open] [--select-first] [--screenshot out.png]"
+                    "netdxf-ferroui-studio [file.dxf|.dwg] [--sample pid|electrical|piping|empty] [--palette properties|layers|blocks|graph|explorer|...] [--ribbon-tab home|insert|annotate|graph|view|manage|output|modules|agents] [--agent-open] [--select-first] [--screenshot out.png]"
                 );
                 std::process::exit(0);
             }
@@ -366,6 +373,7 @@ fn parse_cli_args() -> CliOptions {
         screenshot_path,
         agent_open,
         initial_palette,
+        ribbon_tab,
         select_first,
     }
 }
@@ -396,11 +404,18 @@ fn main() {
         screenshot_path,
         agent_open,
         initial_palette,
+        ribbon_tab,
         select_first,
     } = parse_cli_args();
 
-    AppBuilder::configure::<Application>()
-        .with(Rc::new(ribbon_font_options()))
+    let builder = AppBuilder::configure::<Application>().with(Rc::new(ribbon_font_options()));
+    #[cfg(target_os = "linux")]
+    let builder = builder.with(Rc::new(ferroui_x11::X11PlatformOptions {
+        enable_drawn_decorations: Some(true),
+        ..Default::default()
+    }));
+
+    builder
         .use_platform_detect()
         .show_dockable_preview_on_drag(true)
         .set_drag_preview_opacity(0.6)
@@ -423,6 +438,7 @@ fn main() {
                 let sample_c = sample.clone();
                 let open_c = open_file.clone();
                 let pal_c = initial_palette.clone();
+                let tab_c = ribbon_tab.clone();
                 let app_for_view = app.clone();
 
                 let window = ferroui_view::mount_window(move || {
@@ -466,9 +482,12 @@ fn main() {
                     }
                     *holder_for_view.borrow_mut() = Some(Rc::clone(&state));
                     window()
-                        .title("netDxf Shadow Studio — FerroUI + FerroRibbon + FerroDock")
+                        .title("netDxf Shadow Studio")
                         .width(1480.0)
                         .height(920.0)
+                        .min_width(640.0)
+                        .min_height(480.0)
+                        .extend_client_area_title_bar_height_hint(38.0)
                         .requested_theme_variant(Some(ThemeVariant::dark()))
                         .child(build_studio_shell(state, &app_for_view))
                         .into()
@@ -476,6 +495,19 @@ fn main() {
 
                 if let Some(state) = state_holder.borrow().clone() {
                     *state.window.borrow_mut() = Some(window.clone());
+                    // Extend the RibbonTitleBar seamlessly into the OS client title bar area
+                    // across macOS (traffic-light inset), Windows (DWM + drawn caption buttons),
+                    // and Linux (Wayland CSD / X11 drawn decorations).
+                    if let Some(tb) = state.title_bar_control.borrow().clone()
+                        && let Err(err) = tb.attach_to_window(&window)
+                    {
+                        eprintln!("RibbonTitleBar client-area extension unavailable: {err}");
+                    }
+                    if let Some(ref tab_id) = tab_c
+                        && let Some(rb) = state.ribbon_control.borrow().clone()
+                    {
+                        rb.select_tab_id(tab_id.as_str());
+                    }
                     wire_global_shortcuts(&window, Rc::clone(&state));
                     let s_close = Rc::clone(&state);
                     window

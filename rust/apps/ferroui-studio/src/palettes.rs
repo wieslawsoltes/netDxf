@@ -206,9 +206,11 @@ fn prop_flyout_value_btn(
     );
     button()
         .height(22.0)
+        .min_height(0.0)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
-        .padding(Thickness::new(4.0, 1.0, 4.0, 1.0))
+        .vertical_content_alignment(VerticalAlignment::Center)
+        .padding(Thickness::new(4.0, 0.0, 4.0, 0.0))
         .class("cad-icon-btn")
         .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
         .flyout(Some(flyout.upcast()))
@@ -499,6 +501,10 @@ fn build_property_value_editor(
                 .is_checked(sw_sig.two_way())
                 .on_content("Yes")
                 .off_content("No")
+                .min_height(20.0)
+                .padding(Thickness::uniform(0.0))
+                .margin(Thickness::uniform(0.0))
+                .vertical_alignment(VerticalAlignment::Center)
                 .font_size(10.5)
                 .on_is_checked_changed(move |_| {
                     let next = sw_sig.get_untracked();
@@ -588,9 +594,11 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                     button()
                         .grid_column(0)
                         .height(26.0)
+                        .min_height(0.0)
                         .horizontal_alignment(HorizontalAlignment::Stretch)
                         .horizontal_content_alignment(HorizontalAlignment::Stretch)
-                        .padding(Thickness::new(8.0, 2.0, 8.0, 2.0))
+                        .vertical_content_alignment(VerticalAlignment::Center)
+                        .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
@@ -625,8 +633,11 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                         .grid_column(1)
                         .width(26.0)
                         .height(26.0)
+                        .min_height(0.0)
                         .margin(Thickness::new(4.0, 0.0, 0.0, 0.0))
-                        .padding(Thickness::uniform(2.0))
+                        .padding(Thickness::uniform(0.0))
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
@@ -637,15 +648,24 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                             }
                             s_all.refresh();
                         })
-                        .child(text_block().text("⊞").font_size(12.0).foreground(Some(brush_text_primary()))),
+                        .child(
+                            text_block()
+                                .text("⊞")
+                                .font_size(12.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .foreground(Some(brush_text_primary())),
+                        ),
                 )
                 .child(
                     button()
                         .grid_column(2)
                         .width(26.0)
                         .height(26.0)
+                        .min_height(0.0)
                         .margin(Thickness::new(3.0, 0.0, 0.0, 0.0))
-                        .padding(Thickness::uniform(2.0))
+                        .padding(Thickness::uniform(0.0))
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
@@ -656,15 +676,24 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                             }
                             s_qsel.refresh();
                         })
-                        .child(text_block().text("⚡").font_size(11.5).foreground(Some(brush_text_accent()))),
+                        .child(
+                            text_block()
+                                .text("⚡")
+                                .font_size(11.5)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .foreground(Some(brush_text_accent())),
+                        ),
                 )
                 .child(
                     button()
                         .grid_column(3)
                         .width(26.0)
                         .height(26.0)
+                        .min_height(0.0)
                         .margin(Thickness::new(3.0, 0.0, 0.0, 0.0))
-                        .padding(Thickness::uniform(2.0))
+                        .padding(Thickness::uniform(0.0))
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
@@ -676,7 +705,13 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                             s_clr.prop_type_filter.set("All".to_string());
                             s_clr.refresh();
                         })
-                        .child(text_block().text("✕").font_size(10.5).foreground(Some(brush_text_muted()))),
+                        .child(
+                            text_block()
+                                .text("✕")
+                                .font_size(10.5)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .foreground(Some(brush_text_muted())),
+                        ),
                 )
                 .into()
         }));
@@ -812,10 +847,15 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 .child(
                     border()
                         .grid_column(1)
-                        .child(chrome_btn("Extents", move || {
-                            s_fit.controller.borrow_mut().zoom_extents();
-                            s_fit.refresh();
-                        })),
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .child(
+                            chrome_btn("Extents", move || {
+                                s_fit.controller.borrow_mut().zoom_extents();
+                                s_fit.refresh();
+                            })
+                            .height(21.0)
+                            .padding(Thickness::new(7.0, 0.0, 7.0, 0.0)),
+                        ),
                 );
 
             let view_rows = stack_panel()
@@ -873,6 +913,10 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                     .is_checked(sig.two_way())
                     .on_content("On")
                     .off_content("Off")
+                    .min_height(20.0)
+                    .padding(Thickness::uniform(0.0))
+                    .margin(Thickness::uniform(0.0))
+                    .vertical_alignment(VerticalAlignment::Center)
                     .font_size(10.5)
                     .on_is_checked_changed(move |_| {
                         let next = sig.get_untracked();
@@ -892,6 +936,10 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                     .is_checked(sig_qp.two_way())
                     .on_content("On")
                     .off_content("Off")
+                    .min_height(20.0)
+                    .padding(Thickness::uniform(0.0))
+                    .margin(Thickness::uniform(0.0))
+                    .vertical_alignment(VerticalAlignment::Center)
                     .font_size(10.5)
                     .on_is_checked_changed(move |_| {
                         s_qp.quick_props_enabled.set(sig_qp.get_untracked());
@@ -985,13 +1033,23 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
         .padding(Thickness::new(8.0, 5.0, 8.0, 6.0))
         .child(dynamic(move || -> Element {
-            let pname = s_foot.selected_prop_name.get();
-            let desc = StudioController::property_description(&pname);
+            let _ = s_foot.rev.get();
+            let sel_count = s_foot.controller.borrow().active_doc().studio.selection.len();
+            let raw_name = s_foot.selected_prop_name.get();
+            let (title, desc) = if sel_count > 0 && raw_name == "Drawing" {
+                (
+                    "Selection".to_string(),
+                    "Edit any property above to update the selected CAD object(s). Numeric fields support math expressions (e.g. 25*2).",
+                )
+            } else {
+                let d = StudioController::property_description(&raw_name);
+                (raw_name, d)
+            };
             stack_panel()
                 .spacing(2.0)
                 .child(
                     text_block()
-                        .text(pname)
+                        .text(title)
                         .font_size(10.5)
                         .foreground(Some(brush_text_accent())),
                 )

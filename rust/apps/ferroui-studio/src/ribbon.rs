@@ -16,7 +16,7 @@
 
 use crate::cad_icons;
 use crate::state::{
-    brush_bg_card, brush_text_accent, brush_text_primary, StudioAppState, StudioModal,
+    brush_text_accent, brush_text_primary, StudioAppState, StudioModal,
 };
 use ferroribbon::controls::{
     Ribbon, RibbonApplicationMenu, RibbonApplicationMenuItem, RibbonApplicationMenuRecentItem,
@@ -36,11 +36,11 @@ use ferroui_base::animation::SignedDuration;
 use ferroui_base::controls::{resource_provider_ptr_eq, IResourceProvider, ResourceDictionary};
 use ferroui_base::data::core::ValueTypes;
 use ferroui_base::input::ICommand;
-use ferroui_base::layout::{Orientation, VerticalAlignment};
+use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::media::{Color, FontFamily, FontManagerOptions};
 use ferroui_base::metadata::MarkupDelegate;
 use ferroui_base::reactive::{Disposable, IDisposable};
-use ferroui_base::{BoxedValue, Ref, Thickness, WeakRef};
+use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness, WeakRef};
 use ferroui_controls::automation::AutomationProperties;
 use ferroui_controls::primitives::FlyoutBase;
 use ferroui_controls::{Application, Control, Flyout, MenuFlyout, PlacementMode};
@@ -237,6 +237,7 @@ impl ICommand for StudioCommand {
 /// Output handles from constructing the native `FerroRibbon` chrome.
 pub struct StudioRibbonChrome {
     pub title_bar: Element,
+    pub title_bar_ctrl: Ref<RibbonTitleBar>,
     pub ribbon_element: Element,
     pub ribbon: Ref<Ribbon>,
 }
@@ -445,13 +446,14 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     // Track split-button MenuFlyouts so we can clean them up on exit
     let mut flyouts: Vec<Ref<MenuFlyout>> = Vec::new();
     let mut tool_toggles: Vec<(ActiveTool, Ref<RibbonToggleButton>)> = Vec::new();
+    let mut perm_toggles: Vec<(AgentPermissionMode, Ref<RibbonToggleButton>)> = Vec::new();
 
     // Inline Current Layer combo in Home -> Layers
     let layer_combo = RibbonComboBox::new();
     layer_combo.set_id(Some("home.currentLayer".into()));
     layer_combo.set_label(Some("Current Layer".into()));
     layer_combo.set_is_editable(false);
-    layer_combo.set_input_width(136.0);
+    layer_combo.set_input_width(114.0);
     {
         let ctrl = state.controller.borrow();
         for l in ctrl.active_doc().studio.layers() {
@@ -488,7 +490,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     build_manage_tab(&ribbon, Rc::clone(&state));
     build_output_tab(&ribbon, Rc::clone(&state));
     build_modules_tab(&ribbon, Rc::clone(&state));
-    build_agents_tab(&ribbon, Rc::clone(&state));
+    build_agents_tab(&ribbon, Rc::clone(&state), &mut perm_toggles);
 
     // -------------------------------------------------------------------------
     // 5. Contextual Ribbon Tabs
@@ -568,13 +570,13 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     ribbon.select_tab_id("home");
 
     // -------------------------------------------------------------------------
-    // 7. RibbonTitleBar wired to Ribbon (Shadow Studio `#202328` titlebar + crimson `S` badge)
+    // 7. RibbonTitleBar wired to Ribbon (unified extended client title bar)
     // -------------------------------------------------------------------------
     let title_bar = RibbonTitleBar::new();
     title_bar.set_name(Some("ShadowCadTitleBar".into()));
     title_bar.set_title(Some(state.controller.borrow().active_doc().title.clone()));
     title_bar.set_subtitle(Some("netDxf Shadow Studio".into()));
-    title_bar.set_height(34.0);
+    title_bar.set_height(38.0);
     title_bar.set_search_width(240.0);
     title_bar.set_app_icon(cad_icons::app_logo());
     title_bar.set_is_app_icon_menu_enabled(true);
@@ -589,6 +591,8 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         .spacing(6.0)
         .child(
             border()
+                .height(22.0)
+                .vertical_alignment(VerticalAlignment::Center)
                 .background(Some(ferroui_cad_controls::theme::brush_rgb(
                     ferroui_cad_controls::theme::COLOR_CARD,
                 )))
@@ -596,45 +600,61 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
                     ferroui_cad_controls::theme::COLOR_BORDER_SUBTLE,
                 )))
                 .border_thickness(Thickness::uniform(1.0))
-                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                .corner_radius(CornerRadius::uniform(
+                    ferroui_cad_controls::theme::RADIUS_SM,
+                ))
+                .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
                 .child(
                     text_block()
                         .text("LOCAL CAD")
-                        .font_size(9.0)
+                        .font_size(9.5)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .foreground(Some(brush_text_accent())),
                 ),
         )
         .child(
             button()
-                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                .background(Some(brush_bg_card()))
-                .border_brush(Some(ferroui_cad_controls::theme::brush_rgb(
-                    ferroui_cad_controls::theme::COLOR_BORDER_SUBTLE,
-                )))
+                .height(24.0)
+                .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .horizontal_content_alignment(HorizontalAlignment::Center)
+                .vertical_content_alignment(VerticalAlignment::Center)
+                .class("cad-chrome-btn")
                 .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(
+                    ferroui_cad_controls::theme::RADIUS_MD,
+                ))
                 .foreground(Some(brush_text_primary()))
                 .tool_tip_tip(Some(Rc::new("Customize Ribbon (CUI)".to_string()) as BoxedValue))
                 .on_click(move |_| {
                     let _ = r_cui.show_customize_dialog(RibbonCustomizePage::Ribbon);
                     s_cui.persist_preferences();
                 })
-                .child(text_block().text("CUI").font_size(10.5)),
+                .child(
+                    text_block()
+                        .text("CUI")
+                        .font_size(10.5)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ),
         )
         .child(
             button()
                 .width(24.0)
                 .height(24.0)
-                .padding(Thickness::new(3.0, 3.0, 3.0, 3.0))
-                .background(Some(brush_bg_card()))
-                .border_brush(Some(ferroui_cad_controls::theme::brush_rgb(
-                    ferroui_cad_controls::theme::COLOR_BORDER_SUBTLE,
-                )))
+                .padding(Thickness::uniform(0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .horizontal_content_alignment(HorizontalAlignment::Center)
+                .vertical_content_alignment(VerticalAlignment::Center)
+                .class("cad-chrome-btn")
                 .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(
+                    ferroui_cad_controls::theme::RADIUS_MD,
+                ))
                 .tool_tip_tip(Some(Rc::new("Shortcuts & Command Help (F1)".to_string()) as BoxedValue))
                 .on_click(move |_| s_help.modal.set(StudioModal::Help))
                 .child(ferroui_cad_controls::shell_icon(
                     "help",
-                    14.0,
+                    13.0,
                     ferroui_cad_controls::theme::COLOR_TEXT_PRIMARY,
                 )),
         )
@@ -661,7 +681,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         let last_ws_names = RefCell::new(Vec::<String>::new());
         effect(move || {
             let _ = s_eff.rev.get();
-            let (title_text, active_tool, has_sel, in_bedit, cur_layer, layers, ws_name, ws_names, clean_screen) = {
+            let (title_text, active_tool, active_perm, has_sel, in_bedit, cur_layer, layers, ws_name, ws_names, clean_screen) = {
                 let ctrl = s_eff.controller.borrow();
                 let doc = ctrl.active_doc();
                 let t = if doc.dirty {
@@ -678,6 +698,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
                 (
                     t,
                     ctrl.active_tool,
+                    ctrl.agent_session.options.permission_mode,
                     !doc.studio.selection.is_empty(),
                     doc.studio.active_block.is_some(),
                     doc.current_layer.clone(),
@@ -696,6 +717,12 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
             // Sync checked state on tool toggle buttons
             for (tool, btn) in &tool_toggles {
                 let want = Some(*tool == active_tool);
+                if btn.is_checked() != want {
+                    btn.set_is_checked(want);
+                }
+            }
+            for (mode, btn) in &perm_toggles {
+                let want = Some(*mode == active_perm);
                 if btn.is_checked() != want {
                     btn.set_is_checked(want);
                 }
@@ -759,6 +786,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     });
 
     StudioRibbonChrome {
+        title_bar_ctrl: title_bar.clone(),
         title_bar: title_bar.into_element(),
         ribbon_element: ribbon.clone().into_element(),
         ribbon,
@@ -1101,10 +1129,12 @@ fn build_application_menu(
             }
             "app.util.previews" => {
                 s_inv.controller.borrow_mut().open_palette(PaletteId::EditPreviews);
+                s_inv.sync_dock_active_palette();
                 s_inv.refresh();
             }
             "app.util.workflows" => {
                 s_inv.controller.borrow_mut().open_palette(PaletteId::Workflows);
+                s_inv.sync_dock_active_palette();
                 s_inv.refresh();
             }
             "app.util.diag" => {
@@ -1245,7 +1275,7 @@ fn build_home_tab(
         "RC",
         "Creates a closed rectangular polyline (RECTANG).",
         cad_icons::RECTANGLE,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         ActiveTool::Rectangle,
         &[
             ("Rectangle (RECTANG)", cad_icons::RECTANGLE, "RECTANG"),
@@ -1260,11 +1290,11 @@ fn build_home_tab(
         "HA",
         "Fills an enclosed region with a hatch pattern (HATCH).",
         cad_icons::HATCH,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         ActiveTool::Hatch,
         &[
             ("Hatch Region (HATCH)", cad_icons::HATCH, "HATCH"),
-            ("Polygon Hatch (HATCHPOLY)", cad_icons::POLYGON, "HATCHPOLY"),
+            ("Polygon Hatch (HATCHPOLY)", cad_icons::HATCH_POLY, "HATCHPOLY"),
             ("Edit Selected Hatch (HATCHEDIT)", cad_icons::HATCH, "HATCHEDIT"),
         ],
         flyouts,
@@ -1276,7 +1306,7 @@ fn build_home_tab(
         "EL",
         "Creates an ellipse from center and axis endpoints (ELLIPSE).",
         cad_icons::ELLIPSE,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         ActiveTool::Ellipse,
         tool_toggles,
     )));
@@ -1289,7 +1319,7 @@ fn build_home_tab(
         "SP",
         "Draws a smooth curve through fit points (SPLINE).",
         cad_icons::SPLINE,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         ActiveTool::Spline,
         tool_toggles,
     )));
@@ -1300,7 +1330,7 @@ fn build_home_tab(
         "PO",
         "Places point markers (POINT).",
         cad_icons::POINT,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         ActiveTool::Point,
         tool_toggles,
     )));
@@ -1311,7 +1341,7 @@ fn build_home_tab(
         "SE",
         "Return to selection pointer (ESC).",
         cad_icons::SELECT,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         ActiveTool::Select,
         tool_toggles,
     )));
@@ -1401,7 +1431,7 @@ fn build_home_tab(
         Some("Del"),
         "Erase selected objects (ERASE).",
         cad_icons::ERASE,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "E",
         "ERASE",
     )));
@@ -1412,7 +1442,7 @@ fn build_home_tab(
         None,
         "Explode compound polylines into segments (EXPLODE).",
         cad_icons::EXPLODE,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "X",
         "EXPLODE",
     )));
@@ -1423,7 +1453,7 @@ fn build_home_tab(
         "O",
         "Create parallel lines or concentric circles (OFFSET).",
         cad_icons::OFFSET,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         ActiveTool::Offset,
         tool_toggles,
     )));
@@ -1436,7 +1466,7 @@ fn build_home_tab(
         "BR",
         "Break a line between two picked points (BREAK).",
         cad_icons::BREAK_CMD,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         ActiveTool::Break,
         tool_toggles,
     )));
@@ -1446,8 +1476,8 @@ fn build_home_tab(
         "Break at Point",
         "BP",
         "Split a line into two at one point (BREAKATPOINT).",
-        cad_icons::BREAK_CMD,
-        RibbonItemSize::Small,
+        cad_icons::BREAK_AT_POINT,
+        RibbonItemSize::Medium,
         ActiveTool::BreakAtPoint,
         tool_toggles,
     )));
@@ -1458,7 +1488,7 @@ fn build_home_tab(
         None,
         "Join connected lines into a polyline (JOIN).",
         cad_icons::JOIN_CMD,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "J",
         "JOIN",
     )));
@@ -1469,7 +1499,7 @@ fn build_home_tab(
         None,
         "Select all entities of the same type (QSELECT).",
         cad_icons::SELECT,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "QS",
         "QSELECT",
     )));
@@ -1513,10 +1543,10 @@ fn build_home_tab(
         ActiveTool::DimLinear,
         &[
             ("Linear (DIMLINEAR)", cad_icons::DIMENSION, "DIMLINEAR"),
-            ("Aligned (DIMALIGNED)", cad_icons::DIMENSION, "DIMALIGNED"),
-            ("Angular (DIMANGULAR)", cad_icons::DIMENSION, "DIMANGULAR"),
-            ("Radius (DIMRADIUS)", cad_icons::DIMENSION, "DIMRADIUS"),
-            ("Diameter (DIMDIAMETER)", cad_icons::DIMENSION, "DIMDIAMETER"),
+            ("Aligned (DIMALIGNED)", cad_icons::DIM_ALIGNED, "DIMALIGNED"),
+            ("Angular (DIMANGULAR)", cad_icons::DIM_ANGULAR, "DIMANGULAR"),
+            ("Radius (DIMRADIUS)", cad_icons::DIM_RADIUS, "DIMRADIUS"),
+            ("Diameter (DIMDIAMETER)", cad_icons::DIM_DIAMETER, "DIMDIAMETER"),
         ],
         flyouts,
     )));
@@ -1552,7 +1582,7 @@ fn build_home_tab(
         None,
         "Isolate layers of selected objects (LAYISO).",
         cad_icons::ISOLATE,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "LI",
         "LAYISO",
     )));
@@ -1562,8 +1592,8 @@ fn build_home_tab(
         "Unisolate",
         None,
         "Restore previously isolated layers (LAYUNISO).",
-        cad_icons::LAYERS,
-        RibbonItemSize::Small,
+        cad_icons::UNISOLATE,
+        RibbonItemSize::Medium,
         "LU",
         "LAYUNISO",
     )));
@@ -1573,8 +1603,8 @@ fn build_home_tab(
         "Match Layer",
         None,
         "Assign selected entities to the current layer (MATCHPROP).",
-        cad_icons::PROPERTIES,
-        RibbonItemSize::Small,
+        cad_icons::ASSIGN_LAYER,
+        RibbonItemSize::Medium,
         "ML",
         "MATCHPROP",
     )));
@@ -1584,8 +1614,8 @@ fn build_home_tab(
         "Layer Filters...",
         None,
         "Filter and search drawing layers (LAYERFILTER).",
-        cad_icons::LAYERS,
-        RibbonItemSize::Small,
+        cad_icons::LAYER_FILTERS,
+        RibbonItemSize::Medium,
         "LF",
         {
             let s = Rc::clone(&state);
@@ -1597,8 +1627,8 @@ fn build_home_tab(
         "Layer States & LAS...",
         None,
         "Capture, restore, import, or export .las layer states.",
-        cad_icons::LAYERS,
-        RibbonItemSize::Small,
+        cad_icons::LAYER_STATES,
+        RibbonItemSize::Medium,
         "LS",
         {
             let s = Rc::clone(&state);
@@ -1674,7 +1704,8 @@ fn build_home_tab(
     let lwt_combo = RibbonComboBox::new();
     lwt_combo.set_id(Some("prop.lineweight".into()));
     lwt_combo.set_label(Some("Lineweight".into()));
-    lwt_combo.set_width(98.0);
+    lwt_combo.set_is_editable(false);
+    lwt_combo.set_input_width(104.0);
     lwt_combo.set_text(Some("ByLayer".into()));
     for &(lw, _) in netdxf_shadow_studio_ui::StudioController::all_lineweight_options() {
         lwt_combo.items().add_native(Some(Rc::new(lw.to_string())));
@@ -1703,7 +1734,8 @@ fn build_home_tab(
     let lt_combo = RibbonComboBox::new();
     lt_combo.set_id(Some("prop.linetype.combo".into()));
     lt_combo.set_label(Some("Linetype".into()));
-    lt_combo.set_width(98.0);
+    lt_combo.set_is_editable(false);
+    lt_combo.set_input_width(104.0);
     lt_combo.set_text(Some("ByLayer".into()));
     for lt in state.controller.borrow().all_linetype_names() {
         lt_combo.items().add_native(Some(Rc::new(lt)));
@@ -1726,11 +1758,10 @@ fn build_home_tab(
         })));
     }
 
-    let prop_stack = RibbonStackPanel::new();
-    prop_stack.items().add(Some(color_picker.upcast()));
-    prop_stack.items().add(Some(lwt_combo.upcast()));
-    prop_stack.items().add(Some(lt_combo.upcast()));
-    props_grp.items().add(Some(prop_stack.upcast()));
+    // Stack Color, Lineweight, and Linetype vertically (3-high column matching CAD Properties panel)
+    props_grp.items().add(Some(color_picker.upcast()));
+    props_grp.items().add(Some(lwt_combo.upcast()));
+    props_grp.items().add(Some(lt_combo.upcast()));
 
     props_grp.slide_out_items().add(Some(action_btn(
         "prop.linetypes",
@@ -1802,7 +1833,7 @@ fn build_home_tab(
         None,
         "Create a block definition from selection (BLOCK).",
         cad_icons::BLOCK,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "BK",
         "BLOCK",
     )));
@@ -1813,7 +1844,7 @@ fn build_home_tab(
         None,
         "Edit a block definition in place (BEDIT).",
         cad_icons::BLOCK_EDIT,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "BE",
         "BEDIT",
     )));
@@ -1824,7 +1855,7 @@ fn build_home_tab(
         None,
         "Synchronize block insert attributes (ATTSYNC).",
         cad_icons::PROPERTIES,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "AS",
         "ATTSYNC",
     )));
@@ -1835,7 +1866,7 @@ fn build_home_tab(
         None,
         "Rename blocks, inspect attributes, and export block libraries.",
         cad_icons::BLOCK,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "BM",
         {
             let s = Rc::clone(&state);
@@ -1864,8 +1895,8 @@ fn build_home_tab(
         "Area",
         "AA",
         "Measure enclosed polygon area and perimeter (AREA).",
-        cad_icons::MEASURE,
-        RibbonItemSize::Small,
+        cad_icons::AREA,
+        RibbonItemSize::Medium,
         ActiveTool::MeasureArea,
         tool_toggles,
     )));
@@ -1876,7 +1907,7 @@ fn build_home_tab(
         Some("Ctrl+1"),
         "Open the Properties Inspector palette.",
         cad_icons::PROPERTIES,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "PR",
         "PROPERTIES",
     )));
@@ -1887,7 +1918,7 @@ fn build_home_tab(
         None,
         "Fit entire drawing in viewport (ZOOMEXTENTS).",
         cad_icons::ZOOM_EXTENTS,
-        RibbonItemSize::Small,
+        RibbonItemSize::Medium,
         "ZE",
         "ZOOMEXTENTS",
     )));
@@ -1915,15 +1946,15 @@ fn build_insert_tab(
 
     let g_sym = make_group("ins.sym", "Discipline Symbols", 20, cad_icons::SYMBOLS);
     g_sym.items().add(Some(dispatch_btn(Rc::clone(&state), "ins.sym.browser", "Symbol Browser", None, "Open P&ID / Electrical / Piping symbols.", cad_icons::SYMBOLS, RibbonItemSize::Large, "SY", "SYMBOLS")));
-    for (id, label, sym_id) in [
-        ("ins.sym.valve", "P&ID Gate Valve", "pid.valve.gate"),
-        ("ins.sym.pump", "P&ID Pump", "pid.pump.centrifugal"),
-        ("ins.sym.motor", "Electrical Motor", "elec.motor"),
-        ("ins.sym.flange", "Piping Flange", "piping.flange"),
+    for (id, label, sym_id, icon) in [
+        ("ins.sym.valve", "P&ID Gate Valve", "pid.valve.gate", cad_icons::SYM_VALVE),
+        ("ins.sym.pump", "P&ID Pump", "pid.pump.centrifugal", cad_icons::SYM_PUMP),
+        ("ins.sym.motor", "Electrical Motor", "elec.motor", cad_icons::SYM_MOTOR),
+        ("ins.sym.flange", "Piping Flange", "piping.flange", cad_icons::SYM_FLANGE),
     ] {
         let s = Rc::clone(&state);
         let sid = sym_id.to_string();
-        g_sym.items().add(Some(action_btn(id, label, None, "Place discipline symbol with ghost preview.", cad_icons::SYMBOLS, RibbonItemSize::Small, "", move || {
+        g_sym.items().add(Some(action_btn(id, label, None, "Place discipline symbol with ghost preview.", icon, RibbonItemSize::Medium, "", move || {
             let mut ctrl = s.controller.borrow_mut();
             ctrl.pending_symbol_id = Some(sid.clone());
             ctrl.set_tool(ActiveTool::InsertSymbol);
@@ -1934,9 +1965,13 @@ fn build_insert_tab(
     tab.groups().add(Some(g_sym));
 
     let g_ref = make_group("ins.ref", "Import & Fonts", 30, cad_icons::OPEN_DOC);
-    g_ref.items().add(Some(action_btn("ins.open", "Open DXF/DWG", Some("Ctrl+O"), "Open a DXF or DWG drawing.", cad_icons::OPEN_DOC, RibbonItemSize::Large, "O", {
+    g_ref.items().add(Some(action_btn("ins.open", "Open DXF/DWG", Some("Ctrl+O"), "Open a DXF or DWG drawing via native OS picker.", cad_icons::OPEN_DOC, RibbonItemSize::Large, "O", {
         let s = Rc::clone(&state);
-        move || s.modal.set(StudioModal::OpenFile)
+        move || s.open_file_native()
+    })));
+    g_ref.items().add(Some(action_btn("ins.font", "Load SHX Font…", None, "Load an external .shx CAD vector font via native OS picker.", cad_icons::TEXT, RibbonItemSize::Medium, "SF", {
+        let s = Rc::clone(&state);
+        move || s.open_shx_font_native()
     })));
     g_ref.items().add(Some(action_btn("ins.samples", "Built-in Samples", None, "Open built-in CAD samples.", cad_icons::NEW_DOC, RibbonItemSize::Medium, "SA", {
         let s = Rc::clone(&state);
@@ -1958,14 +1993,14 @@ fn build_annotate_tab(
     let g_txt = make_group("ann.txt", "Text", 10, cad_icons::MTEXT);
     g_txt.items().add(Some(tool_toggle(Rc::clone(&state), "ann.mtext", "Multiline Text", "MT", "Place formatted MText.", cad_icons::MTEXT, RibbonItemSize::Large, ActiveTool::MText, tool_toggles)));
     g_txt.items().add(Some(tool_toggle(Rc::clone(&state), "ann.text", "Single-Line", "T", "Place single-line Text.", cad_icons::TEXT, RibbonItemSize::Medium, ActiveTool::Text, tool_toggles)));
-    g_txt.items().add(Some(action_btn("ann.h_up", "Height +1", None, "Increase text height.", cad_icons::TEXT, RibbonItemSize::Small, "", {
+    g_txt.items().add(Some(action_btn("ann.h_up", "Height +1", None, "Increase text height.", cad_icons::TEXT_UP, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || {
             s.controller.borrow_mut().aids.text_height += 1.0;
             s.refresh();
         }
     })));
-    g_txt.items().add(Some(action_btn("ann.h_dn", "Height -1", None, "Decrease text height.", cad_icons::TEXT, RibbonItemSize::Small, "", {
+    g_txt.items().add(Some(action_btn("ann.h_dn", "Height -1", None, "Decrease text height.", cad_icons::TEXT_DOWN, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || {
             let mut ctrl = s.controller.borrow_mut();
@@ -1977,34 +2012,36 @@ fn build_annotate_tab(
     tab.groups().add(Some(g_txt));
 
     let g_dim = make_group("ann.dim", "Dimensions", 20, cad_icons::DIMENSION);
-    for (id, label, kt, tool) in [
-        ("ann.dli", "Linear", "DL", ActiveTool::DimLinear),
-        ("ann.dal", "Aligned", "DA", ActiveTool::DimAligned),
-        ("ann.dan", "Angular", "DG", ActiveTool::DimAngular),
-        ("ann.dra", "Radius", "DR", ActiveTool::DimRadial),
-        ("ann.ddi", "Diameter", "DD", ActiveTool::DimDiametric),
+    for (id, label, kt, icon, tool) in [
+        ("ann.dli", "Linear", "DL", cad_icons::DIMENSION, ActiveTool::DimLinear),
+        ("ann.dal", "Aligned", "DA", cad_icons::DIM_ALIGNED, ActiveTool::DimAligned),
+        ("ann.dan", "Angular", "DG", cad_icons::DIM_ANGULAR, ActiveTool::DimAngular),
+        ("ann.dra", "Radius", "DR", cad_icons::DIM_RADIUS, ActiveTool::DimRadial),
+        ("ann.ddi", "Diameter", "DD", cad_icons::DIM_DIAMETER, ActiveTool::DimDiametric),
     ] {
-        g_dim.items().add(Some(tool_toggle(Rc::clone(&state), id, label, kt, "Create CAD dimension.", cad_icons::DIMENSION, RibbonItemSize::Medium, tool, tool_toggles)));
+        g_dim.items().add(Some(tool_toggle(Rc::clone(&state), id, label, kt, "Create CAD dimension.", icon, RibbonItemSize::Medium, tool, tool_toggles)));
     }
     tab.groups().add(Some(g_dim));
 
     let g_hatch = make_group("ann.hatch", "Hatch & Scale", 30, cad_icons::HATCH);
     g_hatch.items().add(Some(tool_toggle(Rc::clone(&state), "ann.hatch.btn", "Hatch", "H", "Create hatch pattern.", cad_icons::HATCH, RibbonItemSize::Large, ActiveTool::Hatch, tool_toggles)));
-    g_hatch.items().add(Some(tool_toggle(Rc::clone(&state), "ann.hatchpoly", "Polygon Hatch", "HP", "Pick polygon boundary to hatch.", cad_icons::POLYGON, RibbonItemSize::Medium, ActiveTool::HatchPoly, tool_toggles)));
+    g_hatch.items().add(Some(tool_toggle(Rc::clone(&state), "ann.hatchpoly", "Polygon Hatch", "HP", "Pick polygon boundary to hatch.", cad_icons::HATCH_POLY, RibbonItemSize::Medium, ActiveTool::HatchPoly, tool_toggles)));
     g_hatch.items().add(Some(action_btn("ann.hatch.cfg", "Hatch Settings...", None, "Configure pattern, scale, and angle.", cad_icons::SETTINGS, RibbonItemSize::Medium, "HS", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::HatchSettings)
     })));
-    g_hatch.items().add(Some(action_btn("ann.scale1", "Anno 1:1", None, "Set annotation view scale to 1.0.", cad_icons::MEASURE, RibbonItemSize::Small, "", {
+    g_hatch.items().add(Some(action_btn("ann.scale1", "Anno 1:1", None, "Set annotation view scale to 1.0.", cad_icons::ANNO_SCALE, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || {
+            s.annotation_scale.set(1.0);
             s.controller.borrow_mut().set_annotation_scale(1.0);
             s.refresh();
         }
     })));
-    g_hatch.items().add(Some(action_btn("ann.scale2", "Anno 1:2", None, "Set annotation view scale to 2.0.", cad_icons::MEASURE, RibbonItemSize::Small, "", {
+    g_hatch.items().add(Some(action_btn("ann.scale2", "Anno 1:2", None, "Set annotation view scale to 2.0.", cad_icons::ANNO_SCALE, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || {
+            s.annotation_scale.set(2.0);
             s.controller.borrow_mut().set_annotation_scale(2.0);
             s.refresh();
         }
@@ -2018,20 +2055,21 @@ fn build_graph_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     let tab = make_tab("graph", "Graph", "G");
     let g_top = make_group("gr.top", "Topology Graph", 10, cad_icons::GRAPH);
     g_top.items().add(Some(dispatch_btn(Rc::clone(&state), "gr.palette", "Topology Palette", None, "Open Topology Graph workspace.", cad_icons::GRAPH, RibbonItemSize::Large, "TG", "GRAPH")));
-    g_top.items().add(Some(dispatch_btn(Rc::clone(&state), "gr.overlay", "Toggle Overlay", None, "Show or hide topology edges on viewport.", cad_icons::GRAPH, RibbonItemSize::Large, "OV", "GRAPHOVERLAY")));
-    for (id, label, op) in [
-        ("gr.summary", "Summary", "summary"),
-        ("gr.components", "Components", "components"),
-        ("gr.orphans", "Orphans", "orphans"),
-        ("gr.cycles", "Cycle Basis", "cycles"),
-        ("gr.bridges", "Bridges", "bridges"),
+    g_top.items().add(Some(dispatch_btn(Rc::clone(&state), "gr.overlay", "Toggle Overlay", None, "Show or hide topology edges on viewport.", cad_icons::GRAPH_OVERLAY, RibbonItemSize::Large, "OV", "GRAPHOVERLAY")));
+    for (id, label, op, icon) in [
+        ("gr.summary", "Summary", "summary", cad_icons::HEALTH),
+        ("gr.components", "Components", "components", cad_icons::GRAPH_COMPONENTS),
+        ("gr.orphans", "Orphans", "orphans", cad_icons::GRAPH_ORPHANS),
+        ("gr.cycles", "Cycle Basis", "cycles", cad_icons::GRAPH_CYCLES),
+        ("gr.bridges", "Bridges", "bridges", cad_icons::GRAPH_BRIDGES),
     ] {
         let s = Rc::clone(&state);
-        g_top.items().add(Some(action_btn(id, label, None, "Run topology graph query.", cad_icons::GRAPH, RibbonItemSize::Small, "", move || {
+        g_top.items().add(Some(action_btn(id, label, None, "Run topology graph query.", icon, RibbonItemSize::Medium, "", move || {
             let mut ctrl = s.controller.borrow_mut();
             ctrl.run_topology_operation(op);
             ctrl.open_palette(PaletteId::Graph);
             drop(ctrl);
+            s.sync_dock_active_palette();
             s.refresh();
         })));
     }
@@ -2046,6 +2084,7 @@ fn build_graph_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
             ctrl.run_reference_graph_query("impact", "");
             ctrl.open_palette(PaletteId::References);
             drop(ctrl);
+            s.sync_dock_active_palette();
             s.refresh();
         }
     })));
@@ -2053,17 +2092,18 @@ fn build_graph_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
 
     let g_diff = make_group("gr.diff", "Edit Previews", 30, cad_icons::PROPERTIES);
     g_diff.items().add(Some(dispatch_btn(Rc::clone(&state), "gr.previews", "Edit Previews", None, "Open Edit Previews & visual diff palette.", cad_icons::PROPERTIES, RibbonItemSize::Large, "EP", "EDITPREVIEWS")));
-    g_diff.items().add(Some(action_btn("gr.mkdiff", "Stage Move Diff", None, "Stage a +10,+10 move diff preview for selected objects.", cad_icons::MOVE, RibbonItemSize::Small, "", {
+    g_diff.items().add(Some(action_btn("gr.mkdiff", "Stage Move Diff", None, "Stage a +10,+10 move diff preview for selected objects.", cad_icons::MOVE, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || {
             let mut ctrl = s.controller.borrow_mut();
             ctrl.create_move_edit_preview(10.0, 10.0);
             ctrl.open_palette(PaletteId::EditPreviews);
             drop(ctrl);
+            s.sync_dock_active_palette();
             s.refresh();
         }
     })));
-    g_diff.items().add(Some(action_btn("gr.applydiff", "Apply Diff", None, "Apply active edit preview as one undoable edit.", cad_icons::HEALTH, RibbonItemSize::Small, "", {
+    g_diff.items().add(Some(action_btn("gr.applydiff", "Apply Diff", None, "Apply active edit preview as one undoable edit.", cad_icons::DIFF_APPLY, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || {
             s.controller.borrow_mut().apply_active_edit_preview();
@@ -2084,14 +2124,14 @@ fn build_view_tab(
     let g_nav = make_group("vw.nav", "Navigate", 10, cad_icons::ZOOM_EXTENTS);
     g_nav.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.fit", "Zoom Extents", None, "Fit all geometry in view.", cad_icons::ZOOM_EXTENTS, RibbonItemSize::Large, "ZE", "ZOOMEXTENTS")));
     g_nav.items().add(Some(tool_toggle(Rc::clone(&state), "vw.pan", "Pan", "P", "Pan viewport by dragging.", cad_icons::PAN, RibbonItemSize::Medium, ActiveTool::Pan, tool_toggles)));
-    g_nav.items().add(Some(tool_toggle(Rc::clone(&state), "vw.zw", "Zoom Window", "ZW", "Zoom to rectangular window.", cad_icons::ZOOM_EXTENTS, RibbonItemSize::Medium, ActiveTool::ZoomWindow, tool_toggles)));
-    g_nav.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.zi", "Zoom In", None, "Zoom in 25%.", cad_icons::ZOOM_EXTENTS, RibbonItemSize::Small, "ZI", "ZOOMIN")));
-    g_nav.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.zo", "Zoom Out", None, "Zoom out 20%.", cad_icons::ZOOM_EXTENTS, RibbonItemSize::Small, "ZO", "ZOOMOUT")));
-    g_nav.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.regen", "Regen", None, "Rebuild scene and render caches.", cad_icons::UNDO, RibbonItemSize::Small, "RE", "REGEN")));
+    g_nav.items().add(Some(tool_toggle(Rc::clone(&state), "vw.zw", "Zoom Window", "ZW", "Zoom to rectangular window.", cad_icons::ZOOM_WINDOW, RibbonItemSize::Medium, ActiveTool::ZoomWindow, tool_toggles)));
+    g_nav.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.zi", "Zoom In", None, "Zoom in 25%.", cad_icons::ZOOM_IN, RibbonItemSize::Medium, "ZI", "ZOOMIN")));
+    g_nav.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.zo", "Zoom Out", None, "Zoom out 20%.", cad_icons::ZOOM_OUT, RibbonItemSize::Medium, "ZO", "ZOOMOUT")));
+    g_nav.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.regen", "Regen", None, "Rebuild scene and render caches.", cad_icons::REGEN, RibbonItemSize::Medium, "RE", "REGEN")));
     tab.groups().add(Some(g_nav));
 
-    let g_ren = make_group("vw.ren", "Projection & Render", 20, cad_icons::SETTINGS);
-    g_ren.items().add(Some(action_btn("vw.proj", "Projection", None, "Cycle Top 2D / SE Isometric / Perspective projection.", cad_icons::WORKSPACES, RibbonItemSize::Large, "PJ", {
+    let g_ren = make_group("vw.ren", "Projection & Render", 20, cad_icons::UI_PROJECTION);
+    g_ren.items().add(Some(action_btn("vw.proj", "Projection", None, "Cycle Top 2D / SE Isometric / Perspective projection.", cad_icons::UI_PROJECTION, RibbonItemSize::Large, "PJ", {
         let s = Rc::clone(&state);
         move || {
             s.controller.borrow_mut().cycle_viewport_projection();
@@ -2114,11 +2154,11 @@ fn build_view_tab(
 
     let g_ui = make_group("vw.ui", "Interface", 30, cad_icons::CLEAN_SCREEN);
     g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.clean", "Clean Screen", Some("Ctrl+0"), "Maximize canvas by hiding chrome.", cad_icons::CLEAN_SCREEN, RibbonItemSize::Large, "CS", "CLEANSCREEN")));
-    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.pal", "Palettes", Some("Ctrl+Shift+H"), "Show or hide docked palettes.", cad_icons::WORKSPACES, RibbonItemSize::Small, "PL", "PALETTES")));
-    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.dock", "Dock L/R/Dual", None, "Cycle palette dock side: Right, Left, or Dual.", cad_icons::WORKSPACES, RibbonItemSize::Small, "DK", "DOCK")));
-    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.cmd", "Command Line", Some("Ctrl+9"), "Toggle command line bar.", cad_icons::TEXT, RibbonItemSize::Small, "CL", "COMMANDLINE")));
-    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.menu", "Menu Bar", None, "Toggle classic CAD menu bar (MENUBAR).", cad_icons::PROPERTIES, RibbonItemSize::Small, "MB", "MENUBAR")));
-    g_ui.items().add(Some(action_btn("vw.textwin", "Text Window", Some("Ctrl+F2"), "Open full scrollable command log window.", cad_icons::TEXT, RibbonItemSize::Small, "TW", {
+    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.pal", "Palettes", Some("Ctrl+Shift+H"), "Show or hide docked palettes.", cad_icons::UI_PALETTES, RibbonItemSize::Medium, "PL", "PALETTES")));
+    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.dock", "Dock L/R/Dual", None, "Cycle palette dock side: Right, Left, or Dual.", cad_icons::UI_DOCK, RibbonItemSize::Medium, "DK", "DOCK")));
+    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.cmd", "Command Line", Some("Ctrl+9"), "Toggle command line bar.", cad_icons::UI_CMDLINE, RibbonItemSize::Medium, "CL", "COMMANDLINE")));
+    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.menu", "Menu Bar", None, "Toggle classic CAD menu bar (MENUBAR).", cad_icons::UI_MENUBAR, RibbonItemSize::Medium, "MB", "MENUBAR")));
+    g_ui.items().add(Some(action_btn("vw.textwin", "Text Window", Some("Ctrl+F2"), "Open full scrollable command log window.", cad_icons::UI_TEXTWIN, RibbonItemSize::Medium, "TW", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::CommandTextWindow)
     })));
@@ -2158,11 +2198,11 @@ fn build_manage_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
         move || s.modal.set(StudioModal::DraftingSettings)
     })));
     let r_cui = ribbon.clone();
-    g_clean.items().add(Some(action_btn("mg.cui", "Customize Ribbon", None, "Open native FerroRibbon Customize Dialog.", cad_icons::SETTINGS, RibbonItemSize::Medium, "CU", move || {
+    g_clean.items().add(Some(action_btn("mg.cui", "Customize Ribbon", None, "Open native FerroRibbon Customize Dialog.", cad_icons::UI_PALETTES, RibbonItemSize::Medium, "CU", move || {
         let _ = r_cui.show_customize_dialog(RibbonCustomizePage::Ribbon);
     })));
-    g_clean.items().add(Some(dispatch_btn(Rc::clone(&state), "mg.reset", "Reset UI", None, "Reset interface layout and aids to defaults.", cad_icons::UNDO, RibbonItemSize::Small, "RS", "RESETUI")));
-    g_clean.items().add(Some(action_btn("mg.help", "Shortcuts", Some("F1"), "Show command reference and keyboard shortcuts.", cad_icons::HELP, RibbonItemSize::Small, "HP", {
+    g_clean.items().add(Some(dispatch_btn(Rc::clone(&state), "mg.reset", "Reset UI", None, "Reset interface layout and aids to defaults.", cad_icons::REGEN, RibbonItemSize::Medium, "RS", "RESETUI")));
+    g_clean.items().add(Some(action_btn("mg.help", "Shortcuts", Some("F1"), "Show command reference and keyboard shortcuts.", cad_icons::HELP, RibbonItemSize::Medium, "HP", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::Help)
     })));
@@ -2182,7 +2222,7 @@ fn build_output_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
         let s = Rc::clone(&state);
         move || s.save_file_as_native(None)
     })));
-    g_save.items().add(Some(dispatch_btn(Rc::clone(&state), "out.saveall", "Save All", None, "Save all modified drawings with existing paths.", cad_icons::SAVE_DOC, RibbonItemSize::Medium, "SA", "SAVEALL")));
+    g_save.items().add(Some(dispatch_btn(Rc::clone(&state), "out.saveall", "Save All", None, "Save all modified drawings with existing paths.", cad_icons::SAVE_ALL, RibbonItemSize::Medium, "SA", "SAVEALL")));
     g_save.items().add(Some(action_btn("out.save.opts", "Format Options", None, "Choose DXF Binary, R12, DWG, or batch export options.", cad_icons::SETTINGS, RibbonItemSize::Medium, "FO", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::SaveFile)
@@ -2194,7 +2234,7 @@ fn build_output_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
         let s = Rc::clone(&state);
         move || s.save_file_as_native(Some("svg"))
     })));
-    g_exp.items().add(Some(action_btn("out.png", "Export PNG…", None, "Export raster PNG (1600×1000) via OS save dialog.", cad_icons::EXPORT, RibbonItemSize::Medium, "PN", {
+    g_exp.items().add(Some(action_btn("out.png", "Export PNG…", None, "Export raster PNG (1600×1000) via OS save dialog.", cad_icons::EXPORT_PNG, RibbonItemSize::Medium, "PN", {
         let s = Rc::clone(&state);
         move || s.save_file_as_native(Some("png"))
     })));
@@ -2202,7 +2242,7 @@ fn build_output_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
         let s = Rc::clone(&state);
         move || s.save_file_as_native(Some("json"))
     })));
-    g_exp.items().add(Some(action_btn("out.csv", "Schedule CSV…", None, "Export active discipline schedule CSV via OS save dialog.", cad_icons::MODULES, RibbonItemSize::Medium, "CS", {
+    g_exp.items().add(Some(action_btn("out.csv", "Schedule CSV…", None, "Export active discipline schedule CSV via OS save dialog.", cad_icons::EXPORT_CSV, RibbonItemSize::Medium, "CS", {
         let s = Rc::clone(&state);
         move || s.save_file_as_native(Some("csv"))
     })));
@@ -2215,35 +2255,37 @@ fn build_modules_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     let tab = make_tab("modules", "Modules", "U");
     let g_disc = make_group("mod.disc", "Disciplines", 10, cad_icons::MODULES);
     g_disc.items().add(Some(dispatch_btn(Rc::clone(&state), "mod.open", "Modules Palette", None, "Open Discipline Modules palette.", cad_icons::MODULES, RibbonItemSize::Large, "MD", "MODULES")));
-    for (id, label, mod_key) in [
-        ("mod.pid", "P&ID Analysis", "pid"),
-        ("mod.elec", "Electrical Analysis", "electrical"),
-        ("mod.pipe", "Piping Analysis", "piping"),
+    for (id, label, mod_key, icon) in [
+        ("mod.pid", "P&ID Analysis", "pid", cad_icons::MOD_PID),
+        ("mod.elec", "Electrical Analysis", "electrical", cad_icons::MOD_ELEC),
+        ("mod.pipe", "Piping Analysis", "piping", cad_icons::MOD_PIPE),
     ] {
         let s = Rc::clone(&state);
-        g_disc.items().add(Some(action_btn(id, label, None, "Run discipline validation, schedule, and connectivity.", cad_icons::MODULES, RibbonItemSize::Medium, "", move || {
+        g_disc.items().add(Some(action_btn(id, label, None, "Run discipline validation, schedule, and connectivity.", icon, RibbonItemSize::Medium, "", move || {
             let mut ctrl = s.controller.borrow_mut();
             ctrl.active_module_id = mod_key.to_string();
             ctrl.run_module_analysis(mod_key);
             ctrl.open_palette(PaletteId::Modules);
             drop(ctrl);
+            s.sync_dock_active_palette();
             s.refresh();
         })));
     }
     tab.groups().add(Some(g_disc));
 
-    let g_views = make_group("mod.views", "Module Views", 20, cad_icons::SYMBOLS);
-    for (id, label, subtab) in [
-        ("mod.tab.sched", "Schedules / BOM", "schedules"),
-        ("mod.tab.val", "Validation", "validation"),
-        ("mod.tab.conn", "Connectivity", "connectivity"),
+    let g_views = make_group("mod.views", "Module Views", 20, cad_icons::MOD_SCHEDULE);
+    for (id, label, subtab, icon) in [
+        ("mod.tab.sched", "Schedules / BOM", "schedules", cad_icons::MOD_SCHEDULE),
+        ("mod.tab.val", "Validation", "validation", cad_icons::MOD_VALIDATE),
+        ("mod.tab.conn", "Connectivity", "connectivity", cad_icons::MOD_CONNECT),
     ] {
         let s = Rc::clone(&state);
-        g_views.items().add(Some(action_btn(id, label, None, "Switch discipline module view.", cad_icons::PROPERTIES, RibbonItemSize::Medium, "", move || {
+        g_views.items().add(Some(action_btn(id, label, None, "Switch discipline module view.", icon, RibbonItemSize::Medium, "", move || {
             let mut ctrl = s.controller.borrow_mut();
             ctrl.active_module_subtab = subtab.to_string();
             ctrl.open_palette(PaletteId::Modules);
             drop(ctrl);
+            s.sync_dock_active_palette();
             s.refresh();
         })));
     }
@@ -2252,43 +2294,82 @@ fn build_modules_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     ribbon.tabs().add(Some(tab));
 }
 
-fn build_agents_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
+fn build_agents_tab(
+    ribbon: &Ref<Ribbon>,
+    state: Rc<StudioAppState>,
+    perm_toggles: &mut Vec<(AgentPermissionMode, Ref<RibbonToggleButton>)>,
+) {
     let tab = make_tab("agents", "Agents", "T");
     let g_ai = make_group("ag.ai", "Shadow AI & MCP", 10, cad_icons::AGENTS);
-    g_ai.items().add(Some(dispatch_btn(Rc::clone(&state), "ag.open", "Agents Palette", None, "Open Shadow AI Agent & MCP palette.", cad_icons::AGENTS, RibbonItemSize::Large, "AI", "AGENTS")));
-    g_ai.items().add(Some(action_btn("ag.attach", "Attach @Ref", None, "Attach selected drawing objects to Agent prompt context.", cad_icons::INSERT, RibbonItemSize::Medium, "AT", {
+    g_ai.items().add(Some(dispatch_btn(Rc::clone(&state), "ag.open", "Agents Palette", Some("Ctrl+Shift+A"), "Open or close the Shadow AI Agent workspace dock.", cad_icons::AGENTS, RibbonItemSize::Large, "AI", "AGENTS")));
+    g_ai.items().add(Some(action_btn("ag.attach", "Attach @Ref", None, "Attach selected drawing objects to Agent prompt context.", cad_icons::ATTACH_REF, RibbonItemSize::Medium, "AT", {
         let s = Rc::clone(&state);
         move || {
-            let mut ctrl = s.controller.borrow_mut();
-            ctrl.attach_selection_to_agent();
-            ctrl.open_palette(PaletteId::Agents);
-            drop(ctrl);
+            s.controller.borrow_mut().attach_selection_to_agent();
+            if !s.agent_dock_open.get_untracked() {
+                s.agent_dock_open.set(true);
+                s.sync_dock_layout();
+            }
             s.refresh();
         }
     })));
-    g_ai.items().add(Some(action_btn("ag.mcp", "MCP Catalog", None, "Browse and execute all Shadow MCP tools.", cad_icons::GRAPH, RibbonItemSize::Medium, "MC", {
+    g_ai.items().add(Some(action_btn("ag.mcp", "MCP Catalog", None, "Browse and execute all Shadow MCP tools.", cad_icons::MCP_CATALOG, RibbonItemSize::Medium, "MC", {
         let s = Rc::clone(&state);
         move || {
-            let mut ctrl = s.controller.borrow_mut();
-            ctrl.active_agent_subtab = "mcp".to_string();
-            ctrl.open_palette(PaletteId::Agents);
-            drop(ctrl);
+            s.controller.borrow_mut().active_agent_subtab = "mcp".to_string();
+            if !s.agent_dock_open.get_untracked() {
+                s.agent_dock_open.set(true);
+                s.sync_dock_layout();
+            }
             s.refresh();
         }
     })));
     tab.groups().add(Some(g_ai));
 
-    let g_perm = make_group("ag.perm", "Permissions", 20, cad_icons::HEALTH);
-    for (id, label, mode) in [
-        ("ag.perm.ro", "Read Only", AgentPermissionMode::ReadOnly),
-        ("ag.perm.ws", "Approve Edits", AgentPermissionMode::WorkspaceWrite),
-        ("ag.perm.full", "Full Access", AgentPermissionMode::FullAccess),
+    let g_perm = make_group("ag.perm", "Permissions", 20, cad_icons::PERM_APPROVE);
+    for (id, label, kt, desc, icon, mode) in [
+        (
+            "ag.perm.ro",
+            "Read Only",
+            "RO",
+            "Inspect drawing & run read-only analysis tools without staging edits.",
+            cad_icons::PERM_READONLY,
+            AgentPermissionMode::ReadOnly,
+        ),
+        (
+            "ag.perm.ws",
+            "Approve Edits",
+            "AP",
+            "Stage non-destructive edit diffs for user approval before applying.",
+            cad_icons::PERM_APPROVE,
+            AgentPermissionMode::WorkspaceWrite,
+        ),
+        (
+            "ag.perm.full",
+            "Full Access",
+            "FA",
+            "Allow AI agent tools to apply undoable drawing edits directly.",
+            cad_icons::PERM_FULL,
+            AgentPermissionMode::FullAccess,
+        ),
     ] {
         let s = Rc::clone(&state);
-        g_perm.items().add(Some(action_btn(id, label, None, "Set AI agent permission mode.", cad_icons::HEALTH, RibbonItemSize::Small, "", move || {
+        let b = RibbonToggleButton::new();
+        b.set_id(Some(id.into()));
+        b.set_label(Some(label.into()));
+        b.set_key_tip(Some(kt.into()));
+        b.set_icon(cad_icons::icon_boxed(icon));
+        b.set_screen_tip(Some(make_screen_tip(label, desc, None)));
+        b.set_size(RibbonItemSize::Medium);
+        b.set_simplified_label(RibbonSimplifiedLabel::Show);
+        b.set_command(Some(StudioCommand::new(move || {
             s.controller.borrow_mut().set_agent_permission_mode(mode);
             s.refresh();
         })));
+        perm_toggles.push((mode, b.clone()));
+        let ctrl: Ref<Control> = b.upcast();
+        RibbonSearch::set_keywords(&ctrl, Some(format!("{label}, {desc}")));
+        g_perm.items().add(Some(ctrl));
     }
     tab.groups().add(Some(g_perm));
 
@@ -2305,8 +2386,8 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     g_sel.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.sel.copy", "Copy", None, "Copy selection.", cad_icons::COPY, RibbonItemSize::Medium, "CO", "COPY")));
     g_sel.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.sel.rot", "Rotate", None, "Rotate selection.", cad_icons::ROTATE, RibbonItemSize::Medium, "RO", "ROTATE")));
     g_sel.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.sel.scale", "Scale", None, "Scale selection.", cad_icons::SCALE, RibbonItemSize::Medium, "SC", "SCALE")));
-    g_sel.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.sel.iso", "Isolate Layer", None, "Isolate selected object layers.", cad_icons::ISOLATE, RibbonItemSize::Small, "IS", "LAYISO")));
-    g_sel.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.sel.exp", "Explode", None, "Explode selection.", cad_icons::EXPLODE, RibbonItemSize::Small, "X", "EXPLODE")));
+    g_sel.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.sel.iso", "Isolate Layer", None, "Isolate selected object layers.", cad_icons::ISOLATE, RibbonItemSize::Medium, "IS", "LAYISO")));
+    g_sel.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.sel.exp", "Explode", None, "Explode selection.", cad_icons::EXPLODE, RibbonItemSize::Medium, "X", "EXPLODE")));
     g_sel.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.sel.erase", "Erase", Some("Del"), "Delete selected objects.", cad_icons::ERASE, RibbonItemSize::Large, "E", "ERASE")));
     sel_tab.groups().add(Some(g_sel));
     ribbon.tabs().add(Some(sel_tab));
@@ -2442,9 +2523,10 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     }
 
     let h_spin_stack = RibbonStackPanel::new();
+    h_spin_stack.set_orientation(Orientation::Vertical);
     h_spin_stack.items().add(Some(h_scale.upcast()));
     h_spin_stack.items().add(Some(h_angle.upcast()));
-    h_spin_stack.items().add(Some(action_btn("ctx.hp.cfg", "More Options…", None, "Open Hatch Settings dialog.", cad_icons::SETTINGS, RibbonItemSize::Small, "", {
+    h_spin_stack.items().add(Some(action_btn("ctx.hp.cfg", "More Options…", None, "Open Hatch Settings dialog.", cad_icons::SETTINGS, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::HatchSettings)
     })));
@@ -2501,9 +2583,10 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
         })));
     }
     let tx_stack = RibbonStackPanel::new();
+    tx_stack.set_orientation(Orientation::Vertical);
     tx_stack.items().add(Some(tx_height.upcast()));
     tx_stack.items().add(Some(tx_rot.upcast()));
-    tx_stack.items().add(Some(action_btn("ctx.tx.mgr", "Text Styles…", None, "Open Text Style Manager.", cad_icons::TEXT, RibbonItemSize::Small, "", {
+    tx_stack.items().add(Some(action_btn("ctx.tx.mgr", "Text Styles…", None, "Open Text Style Manager.", cad_icons::TEXT, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::TextStyleManager)
     })));

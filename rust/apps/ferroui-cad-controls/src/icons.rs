@@ -14,17 +14,25 @@ use ferroui_view::prelude::*;
 pub fn icon_tone_color(name: &str) -> u32 {
     match name {
         "LINE" | "PLINE" | "CIRCLE" | "ARC" | "RECTANG" | "ELLIPSE" | "POLYGON" | "SPLINE"
-        | "POINT" | "fit" | "pan" => TONE_GEOMETRY,
-        "MOVE" | "COPY" | "STRETCH" | "BREAK" | "BREAKATPOINT" | "ERASE" | "ROTATE" | "MIRROR"
-        | "SCALE" | "TRIM" | "EXTEND" | "OFFSET" | "FILLET" | "CHAMFER" | "ARRAY" | "JOIN"
-        | "EXPLODE" => TONE_MODIFY,
+        | "POINT" | "fit" | "pan" | "ZOOMIN" | "ZOOMOUT" | "ZOOMWINDOW" | "REGEN"
+        | "ui-projection" | "attach-ref" | "perm-approve" | "sym-flange" | "graph-overlay"
+        | "graph-components" | "mod-pipe" | "mod-connect" => TONE_GEOMETRY,
+        "MOVE" | "COPY" | "STRETCH" | "BREAK" | "BREAKATPOINT" | "ERASE" | "PURGE" | "ROTATE"
+        | "MIRROR" | "SCALE" | "TRIM" | "EXTEND" | "OFFSET" | "FILLET" | "CHAMFER" | "ARRAY"
+        | "JOIN" | "EXPLODE" | "perm-full" | "sym-motor" | "graph-orphans" | "graph-bridges"
+        | "mod-elec" => TONE_MODIFY,
         n if n.starts_with("TEXT")
             || n.starts_with("MTEXT")
             || n.starts_with("DIM")
             || n == "font"
             || n.starts_with("attribute")
             || n == "annotation"
-            || n == "text-styles" =>
+            || n == "text-styles"
+            || n == "text-up"
+            || n == "text-down"
+            || n == "anno-scale"
+            || n == "mcp-catalog"
+            || n == "graph-cycles" =>
         {
             TONE_ANNOTATION
         }
@@ -33,7 +41,15 @@ pub fn icon_tone_color(name: &str) -> u32 {
             || n.starts_with("block")
             || n.starts_with("layer")
             || n.starts_with("HATCH")
-            || n.starts_with("hatch") =>
+            || n.starts_with("hatch")
+            || n == "sym-valve"
+            || n == "sym-pump"
+            || n == "mod-pid"
+            || n == "mod-validate"
+            || n == "diff-apply"
+            || n == "perm-readonly"
+            || n == "export-png"
+            || n == "export-csv" =>
         {
             TONE_RESOURCE
         }
@@ -136,6 +152,46 @@ pub fn cad_icon_path(name: &str) -> &'static str {
         "snapshot" => "M2 6h5l2-3h6l2 3h5v15H2zM17 13a5 5 0 1 1-10 0a5 5 0 1 1 10 0",
         "agent" => "M8 4h8l4 4v8l-4 4H8l-4-4V8zM8 10h2M14 10h2M8 15h8M12 1v3M12 20v3M1 12h3M20 12h3",
         "help" => "M9 8a3 3 0 1 1 5 2c-2 1-2 2-2 4M12 18h.01M22 12a10 10 0 1 1-20 0a10 10 0 1 1 20 0",
+        "SELECT" => "M5 3l14 9l-6 2l-3 6z",
+        "ZOOMIN" => "M10 4a6 6 0 1 1 0 12a6 6 0 1 1 0-12M14.5 14.5L21 21M7 10h6M10 7v6",
+        "ZOOMOUT" => "M10 4a6 6 0 1 1 0 12a6 6 0 1 1 0-12M14.5 14.5L21 21M7 10h6",
+        "ZOOMWINDOW" => "M2 6V2h4M10 2h4v4M2 9v4h4M19 15.5a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0M18 18l4 4",
+        "REGEN" => "M20 11a8 8 0 0 0-14.5-4.5M4 4v4h4M4 13a8 8 0 0 0 14.5 4.5M20 20v-4h-4",
+        "CLEAN" => "M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5M4 4l5 5M20 4l-5 5M20 20l-5-5M4 20l5-5",
+        "PURGE" => "M15 2l-4 7M6 9h10l2 12H4zM8 15v6M12 15v6M15 15v6",
+        "perm-readonly" => "M12 2l8 4v6c0 5-3.5 8.5-8 10c-4.5-1.5-8-5-8-10V6zM9 12a3 3 0 1 1 6 0a3 3 0 1 1-6 0",
+        "perm-approve" => "M12 2l8 4v6c0 5-3.5 8.5-8 10c-4.5-1.5-8-5-8-10V6zM8.5 12l2.5 2.5l4.5-5",
+        "perm-full" => "M13 2L4 14h7l-1 8l10-12h-7z",
+        "attach-ref" => "M10 7l3-3a5 5 0 0 1 7 7l-3 3M14 17l-3 3a5 5 0 0 1-7-7l3-3M8 16l8-8",
+        "mcp-catalog" => "M14.5 4.5a4.5 4.5 0 0 0-5.8 5.8L3 16l5 5l5.7-5.7a4.5 4.5 0 0 0 5.8-5.8l-3 3l-2-2z",
+        "sym-valve" => "M3 6v12l9-6zM21 6v12l-9-6zM12 12V5M9 5h6",
+        "sym-pump" => "M19 12a7 7 0 1 1-14 0a7 7 0 1 1 14 0M12 5h9M9 9l6 3l-6 3z",
+        "sym-motor" => "M20 12a8 8 0 1 1-16 0a8 8 0 1 1 16 0M8 16V8l4 4l4-4v8",
+        "sym-flange" => "M2 12h7M15 12h7M9 5v14M15 5v14M9 8h6M9 16h6",
+        "text-up" => "M3 19L8.5 5l5.5 14M5 14h7M18 7v6M15 10h6",
+        "text-down" => "M3 19L8.5 5l5.5 14M5 14h7M15 10h6",
+        "anno-scale" => "M3 19L19 3M3 19h16M3 19V3M9 19v-3M14 19v-3M3 9h3M3 14h3",
+        "graph-overlay" => "M3 3h18v18H3zM7 16l5-8l5 6M6 15h2v2H6zM11 7h2v2h-2zM16 13h2v2h-2z",
+        "graph-components" => "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6zM7 10v4M17 10v4",
+        "graph-orphans" => "M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0M4 4l3 3M20 4l-3 3M4 20l3-3M20 20l-3-3",
+        "graph-cycles" => "M12 4L4 19h16zM12 2v4M3 18h3M18 18h3",
+        "graph-bridges" => "M3 8h5v8H3zM16 8h5v8h-5zM8 12h8M11 9l3 3l-3 3",
+        "diff-apply" => "M4 4h16v16H4zM8 12l3 3l5-6",
+        "mod-pid" => "M3 5h6v5H3zM15 14h6v5h-6zM9 7.5h4v9h2M15 5h6v5h-6zM9 7.5h6",
+        "mod-elec" => "M13 2L5 13h6l-1 9l9-11h-6z",
+        "mod-pipe" => "M3 16h8a5 5 0 0 0 5-5V3M3 20h8a9 9 0 0 0 9-9V3M3 14v8M14 3h8",
+        "mod-schedule" => "M3 4h18v16H3zM3 9h18M3 14h18M9 9v11M15 9v11",
+        "mod-validate" => "M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0M8 12l3 3l5-6",
+        "mod-connect" => "M5 5h4v4H5zM15 5h4v4h-4zM10 15h4v4h-4zM9 7h6M7 9l4 6M17 9l-4 6",
+        "ui-palettes" => "M3 4h18v16H3zM14 4v16M16 8h3M16 12h3M16 16h3",
+        "ui-dock" => "M3 4h18v16H3zM8 4v16M16 4v16",
+        "ui-cmdline" => "M3 4h18v16H3zM7 10l3 2.5L7 15M12 15h5",
+        "ui-menubar" => "M3 4h18v16H3zM3 9h18M6 6.5h2M10 6.5h2M14 6.5h2",
+        "ui-textwin" => "M3 4h18v16H3zM6 8h12M6 12h10M6 16h8",
+        "ui-projection" => "M12 2l9 5v10l-9 5l-9-5V7zM12 22V12M12 12l9-5M12 12L3 7",
+        "save-all" => "M4 4h13l3 3v13H4zM8 4v5h7V4M8 20v-7h8v7M2 8v14h14",
+        "export-png" => "M3 4h18v16H3zM4 17l5-5l4 4l3-3l4 4M9 9a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0",
+        "export-csv" => "M3 4h18v16H3zM3 9h18M3 14h18M9 4v16M15 4v16",
         _ => "M12 4a8 8 0 1 1 0 16a8 8 0 1 1 0-16M12 9a3 3 0 1 1 0 6a3 3 0 1 1 0-6M12 1v3M12 20v3M1 12h3M20 12h3",
     }
 }

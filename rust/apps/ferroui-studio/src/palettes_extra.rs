@@ -1011,7 +1011,11 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         .border_thickness(Thickness::new(0.0, 0.0, 0.0, if is_on { 2.0 } else { 0.0 }))
                         .child(
                             button()
-                                .padding(Thickness::new(8.0, 4.0, 8.0, 5.0))
+                                .height(26.0)
+                                .min_height(0.0)
+                                .padding(Thickness::new(8.0, 0.0, 8.0, 0.0))
+                                .horizontal_content_alignment(HorizontalAlignment::Center)
+                                .vertical_content_alignment(VerticalAlignment::Center)
                                 .class("cad-icon-btn")
                                 .on_click(move |_| {
                                     if let Ok(mut c) = s.controller.try_borrow_mut() {
@@ -1023,6 +1027,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                                     text_block()
                                         .text(label)
                                         .font_size(10.5)
+                                        .vertical_alignment(VerticalAlignment::Center)
                                         .foreground(Some(if is_on {
                                             brush_text_accent()
                                         } else {
@@ -1100,8 +1105,11 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 button()
                     .grid_column(0)
                     .height(23.0)
-                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                    .min_height(0.0)
+                    .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
                     .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                    .horizontal_content_alignment(HorizontalAlignment::Center)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .class("cad-chrome-btn")
                     .border_thickness(Thickness::uniform(1.0))
                     .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
@@ -1111,6 +1119,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         text_block()
                             .text(format!("{perm_short} ▴"))
                             .font_size(10.0)
+                            .vertical_alignment(VerticalAlignment::Center)
                             .foreground(Some(brush_text_primary())),
                     ),
             )
@@ -1118,8 +1127,11 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 button()
                     .grid_column(1)
                     .height(23.0)
-                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                    .min_height(0.0)
+                    .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
                     .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                    .horizontal_content_alignment(HorizontalAlignment::Center)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .class("cad-chrome-btn")
                     .border_thickness(Thickness::uniform(1.0))
                     .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
@@ -1129,6 +1141,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         text_block()
                             .text("/ Tools")
                             .font_size(10.0)
+                            .vertical_alignment(VerticalAlignment::Center)
                             .foreground(Some(brush_text_accent())),
                     ),
             )
@@ -1136,7 +1149,10 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 button()
                     .grid_column(2)
                     .height(23.0)
-                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                    .min_height(0.0)
+                    .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
+                    .horizontal_content_alignment(HorizontalAlignment::Center)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .class("cad-chrome-btn")
                     .border_thickness(Thickness::uniform(1.0))
                     .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
@@ -1155,6 +1171,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                                 "+ @Sel".to_string()
                             })
                             .font_size(10.0)
+                            .vertical_alignment(VerticalAlignment::Center)
                             .foreground(Some(if ref_cnt > 0 {
                                 brush_text_accent()
                             } else {
@@ -1166,8 +1183,12 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 button()
                     .grid_column(4)
                     .height(23.0)
-                    .padding(Thickness::new(10.0, 2.0, 10.0, 2.0))
+                    .min_height(0.0)
+                    .padding(Thickness::new(10.0, 0.0, 10.0, 0.0))
+                    .horizontal_content_alignment(HorizontalAlignment::Center)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .class("cad-accent-btn")
+                    .border_thickness(Thickness::uniform(1.0))
                     .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
                     .tool_tip_tip(Some(Rc::new("Send Prompt (Enter)".to_string()) as BoxedValue))
                     .on_click(move |_| {
@@ -1184,6 +1205,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         text_block()
                             .text("Send ↑")
                             .font_size(10.5)
+                            .vertical_alignment(VerticalAlignment::Center)
                             .foreground(Some(brush_text_bright())),
                     ),
             )
@@ -2018,8 +2040,12 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                     button()
                         .width(24.0)
                         .height(22.0)
+                        .min_height(0.0)
                         .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
-                        .padding(Thickness::uniform(2.0))
+                        .padding(Thickness::uniform(0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
@@ -2041,6 +2067,7 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                             text_block()
                                 .text("⚙")
                                 .font_size(11.5)
+                                .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_primary())),
                         )
                         .grid_column(2),
@@ -2048,7 +2075,11 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                 .child(
                     button()
                         .height(22.0)
-                        .padding(Thickness::new(7.0, 2.0, 7.0, 2.0))
+                        .min_height(0.0)
+                        .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
@@ -2073,6 +2104,7 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                                     text_block()
                                         .text("New")
                                         .font_size(10.5)
+                                        .vertical_alignment(VerticalAlignment::Center)
                                         .foreground(Some(brush_text_bright())),
                                 ),
                         )

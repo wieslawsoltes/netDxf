@@ -1,7 +1,7 @@
 use crate::chrome::chrome_btn;
 use crate::grids::cad_color_picker;
 use crate::state::{
-    brush_accent, brush_bg_panel, brush_border, brush_info_bg, brush_ok_bg, brush_text_accent,
+    brush_accent, brush_bg_panel, brush_info_bg, brush_ok_bg, brush_text_accent,
     brush_text_bright, brush_text_muted, brush_text_primary, brush_warn_bg, StudioAppState,
     StudioModal,
 };
@@ -978,7 +978,10 @@ fn draw_contour(
 fn viewport_heading_flyout_btn(label: &str, tooltip: &str, flyout: Ref<MenuFlyout>) -> Element {
     button()
         .height(22.0)
-        .padding(Thickness::new(7.0, 2.0, 7.0, 2.0))
+        .min_height(0.0)
+        .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
         .background(Some(theme::brush_argb(0xCC, theme::COLOR_CHROME)))
         .border_brush(Some(theme::brush_argb(0xAA, theme::COLOR_BORDER_SUBTLE)))
         .border_thickness(Thickness::uniform(1.0))
@@ -986,7 +989,12 @@ fn viewport_heading_flyout_btn(label: &str, tooltip: &str, flyout: Ref<MenuFlyou
         .foreground(Some(brush_text_primary()))
         .tool_tip_tip(Some(Rc::new(tooltip.to_string()) as BoxedValue))
         .flyout(Some(flyout.upcast()))
-        .child(text_block().text(label.to_string()).font_size(10.5))
+        .child(
+            text_block()
+                .text(label.to_string())
+                .font_size(10.5)
+                .vertical_alignment(VerticalAlignment::Center),
+        )
         .into()
 }
 
@@ -1601,7 +1609,7 @@ pub fn build_viewport_overlay_host(
             stack.into()
         }));
 
-    // Bottom-center Toast Banner
+    // Bottom-center Toast Banner (Fluent WinUI dark card with subtle cyan accent stripe)
     let s_toast = Rc::clone(&state);
     let toast_overlay = border()
         .horizontal_alignment(HorizontalAlignment::Center)
@@ -1615,26 +1623,54 @@ pub fn build_viewport_overlay_host(
             };
             let s_x = Rc::clone(&s_toast);
             border()
-                .background(Some(brush_warn_bg()))
-                .border_brush(Some(brush_border()))
+                .background(Some(theme::brush_argb(0xF0, theme::COLOR_POPUP_BG)))
+                .border_brush(Some(theme::brush_rgb(theme::COLOR_POPUP_BORDER)))
                 .border_thickness(Thickness::uniform(1.0))
-                .padding(Thickness::new(10.0, 5.0, 8.0, 5.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                .padding(Thickness::new(0.0, 0.0, 8.0, 0.0))
                 .child(
                     stack_panel()
                         .orientation(Orientation::Horizontal)
                         .vertical_alignment(VerticalAlignment::Center)
                         .spacing(8.0)
                         .child(
+                            border()
+                                .width(3.0)
+                                .height(22.0)
+                                .margin(Thickness::new(4.0, 4.0, 0.0, 4.0))
+                                .corner_radius(CornerRadius::uniform(1.5))
+                                .background(Some(theme::brush_rgb(theme::COLOR_ACCENT))),
+                        )
+                        .child(
                             text_block()
                                 .text(text)
                                 .font_size(11.5)
-                                .foreground(Some(brush_text_primary()))
+                                .foreground(Some(brush_text_bright()))
                                 .vertical_alignment(VerticalAlignment::Center),
                         )
-                        .child(chrome_btn("×", move || {
-                            s_x.controller.borrow_mut().dismiss_toast();
-                            s_x.refresh();
-                        })),
+                        .child(
+                            button()
+                                .width(20.0)
+                                .height(20.0)
+                                .min_height(0.0)
+                                .padding(Thickness::uniform(0.0))
+                                .horizontal_content_alignment(HorizontalAlignment::Center)
+                                .vertical_content_alignment(VerticalAlignment::Center)
+                                .class("cad-icon-btn")
+                                .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                                .tool_tip_tip(Some(Rc::new("Dismiss".to_string()) as BoxedValue))
+                                .on_click(move |_| {
+                                    s_x.controller.borrow_mut().dismiss_toast();
+                                    s_x.refresh();
+                                })
+                                .child(
+                                    text_block()
+                                        .text("×")
+                                        .font_size(13.0)
+                                        .foreground(Some(brush_text_muted()))
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                ),
+                        ),
                 )
                 .into()
         }));

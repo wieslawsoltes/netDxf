@@ -947,6 +947,22 @@ impl StudioController {
     /// Concise engineering description displayed in the Properties Inspector footer.
     pub fn property_description(name: &str) -> &'static str {
         match name {
+            "Drawing" => "Active drawing summary, view projection, and drafting aids. Select objects to inspect geometry.",
+            "Document" => "File name or title of the currently active CAD document tab.",
+            "Layout" => "Active Model or Paper Space layout tab rendered in the viewport.",
+            "Revision" => "Immutable Shadow document snapshot revision counter incremented on each edit.",
+            "Entities" | "Total Objects" => "Total drawable CAD entities and indexed Shadow objects in this document.",
+            "Layers" | "Blocks" => "Number of layer table entries and reusable block definitions in the drawing.",
+            "Projection" => "Active viewport camera projection mode (Top 2D, SE Isometric, or Perspective).",
+            "Visual Style" => "Active viewport rendering engine (FerroUI Vector, Skia Raster, or SVG Preview).",
+            "Zoom" => "Current viewport magnification factor relative to world drawing units.",
+            "Display Grid (F7)" => "Toggles the viewport background engineering grid and origin axes.",
+            "Snap Mode (F9)" => "Constrains pointer input to discrete grid snap spacing increments.",
+            "Ortho Mode (F8)" => "Restricts cursor drafting movements strictly to horizontal or vertical axes.",
+            "Polar Tracking (F10)" => "Displays angular alignment guides along configured polar angle increments.",
+            "Object Snap (F3)" => "Snaps drafting points precisely to endpoints, midpoints, centers, and intersections.",
+            "Lineweight (LWT)" => "Displays true entity and layer lineweight thicknesses inside the viewport.",
+            "Quick Properties" => "Shows a compact floating inspector card near the top-left when objects are selected.",
             "Color" => "Specifies object display color (ByLayer, ByBlock, ACI index, or RGB TrueColor).",
             "Layer" => "Assigns object(s) to a drawing layer, inheriting ByLayer color, linetype, and lineweight.",
             "Linetype" => "Controls the dash-dot stroke pattern (ByLayer, Continuous, DASHED, CENTER, HIDDEN, etc.).",

@@ -1,6 +1,6 @@
 use crate::viewport_control::CadViewportControl;
 use ferrodock_model::core::IFactory;
-use ferroribbon::controls::{Ribbon, RibbonZoomControl};
+use ferroribbon::controls::{Ribbon, RibbonTitleBar, RibbonZoomControl};
 use ferroui_base::media::immutable::ImmutableSolidColorBrush;
 use ferroui_base::media::{Color, IBrush};
 use ferroui_base::platform::storage::{
@@ -114,6 +114,7 @@ pub struct StudioAppState {
     pub window: RefCell<Option<Ref<Window>>>,
     pub viewport_control: RefCell<Option<Ref<CadViewportControl>>>,
     pub ribbon_control: RefCell<Option<Ref<Ribbon>>>,
+    pub title_bar_control: RefCell<Option<Ref<RibbonTitleBar>>>,
     pub zoom_control: RefCell<Option<Ref<RibbonZoomControl>>>,
     pub dock_host: RefCell<Option<Rc<crate::dock_workspace::StudioDockHost>>>,
 }
@@ -169,7 +170,7 @@ impl StudioAppState {
             units_format: signal("Decimal".to_string()),
             quick_props_enabled: signal(false),
             prop_type_filter: signal("All".to_string()),
-            selected_prop_name: signal("Layer".to_string()),
+            selected_prop_name: signal("Drawing".to_string()),
             layer_filter_preset: signal("All".to_string()),
             viewport_show_viewcube: signal(true),
             viewport_show_navbar: signal(true),
@@ -192,6 +193,7 @@ impl StudioAppState {
             window: RefCell::new(None),
             viewport_control: RefCell::new(None),
             ribbon_control: RefCell::new(None),
+            title_bar_control: RefCell::new(None),
             zoom_control: RefCell::new(None),
             dock_host: RefCell::new(None),
         });
@@ -861,6 +863,9 @@ impl StudioAppState {
 
     /// Breaks Rc/Ref reference cycles cleanly on window shutdown.
     pub fn clear_ui_handles(&self) {
+        if let Some(tb) = self.title_bar_control.borrow_mut().take() {
+            tb.detach_from_window();
+        }
         *self.window.borrow_mut() = None;
         *self.viewport_control.borrow_mut() = None;
         *self.ribbon_control.borrow_mut() = None;
