@@ -31,8 +31,8 @@ use ferroui_base::styling::{Selectors, Setter, Style, ThemeVariant};
 use ferroui_base::{BoxedValue, Ref, Visual};
 use ferroui_cad_controls::theme;
 use ferroui_controls::templates::FuncDataTemplate;
-use ferroui_controls::{Application, Control};
-use ferroui_view::{ComponentHost, Owner};
+use ferroui_controls::Application;
+use ferroui_view::{ComponentHost, Element};
 use netdxf_shadow_studio_ui::{PaletteDockSide, PaletteId};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -152,10 +152,14 @@ pub fn install_dock_theme(app: &Ref<Application>) {
 
 /// Registers the application-wide `FuncDataTemplate` resolving FerroDock `Document` and `Tool`
 /// dockables into live FerroUI controls (`CadViewportControl` center + reactive CAD palettes).
+///
+/// Each invocation constructs a fresh `ComponentHost` so FerroDock layout rebuilds, side switches,
+/// floating/redocking, and fallback builds never attempt to attach a control that already has a
+/// visual parent `ContentPresenter`.
 pub fn register_dock_templates(
     app: &Ref<Application>,
     state: Rc<StudioAppState>,
-    center_ctrl: Ref<Control>,
+    make_center: Rc<dyn Fn() -> Element>,
 ) {
     let template = FuncDataTemplate::new(
         |data| {
@@ -170,7 +174,9 @@ pub fn register_dock_templates(
                 .and_then(|v| v.downcast_ref::<Rc<dyn IDockable>>().cloned())?;
             let id = dockable.id();
             if id == CANVAS_DOC_ID {
-                return Some(center_ctrl.clone());
+                let mc = Rc::clone(&make_center);
+                let host = ComponentHost::with_view(move || mc());
+                return Some(host.upcast());
             }
             if id == AGENT_TOOL_ID {
                 let s = Rc::clone(&state);
@@ -198,15 +204,13 @@ pub struct StudioDockHost {
     pub dock_control: Ref<DockControl>,
     pub factory: Rc<Factory>,
     pub root: RefCell<Rc<RootDock>>,
-    _recycling: Ref<ControlRecycling>,
-    _center_owner: Owner,
+    recycling: Ref<ControlRecycling>,
     _active_sub: Rc<dyn ferroui_system::IDisposable>,
 }
 
 impl StudioDockHost {
     pub fn new(
         state: Rc<StudioAppState>,
-        center_owner: Owner,
         initial_palette: PaletteId,
         initial_agent_open: bool,
     ) -> Rc<Self> {
@@ -251,8 +255,7 @@ impl StudioDockHost {
             dock_control,
             factory,
             root: RefCell::new(root),
-            _recycling: recycling,
-            _center_owner: center_owner,
+            recycling,
             _active_sub: active_sub,
         })
     }
@@ -313,11 +316,20 @@ impl StudioDockHost {
         let mut tool_list: Vec<Option<Rc<dyn IDockable>>> = Vec::with_capacity(palette_ids.len());
         let mut active_tool: Option<Rc<dyn IDockable>> = None;
         for pid in palette_ids {
+            // In Dual mode, Layers & Explorer live exclusively in LeftPalettesDock so every tool ID stays unique.
+            if dock_side == PaletteDockSide::Dual
+                && matches!(pid, PaletteId::Layers | PaletteId::Explorer)
+            {
+                continue;
+            }
             let t = Self::make_tool(palette_tool_id(pid), pid.short_label());
             if pid == active_palette {
                 active_tool = Some(t.clone());
             }
             tool_list.push(Some(t));
+        }
+        if active_tool.is_none() {
+            active_tool = tool_list.first().and_then(|t| t.clone());
         }
 
         let palette_dock = ToolDock::new();
@@ -357,17 +369,28 @@ impl StudioDockHost {
                 split_items.push(Some(document_dock.clone()));
             }
             PaletteDockSide::Dual => {
-                // Split primary tools right & Explorer/Layers left
-                let left_tool = Self::make_tool("tool.layers", "Layers");
+                // Split primary tools right & Layers/Explorer left (unique IDs, no duplication)
+                let layers_tool = Self::make_tool(palette_tool_id(PaletteId::Layers), PaletteId::Layers.short_label());
+                let explorer_tool = Self::make_tool(palette_tool_id(PaletteId::Explorer), PaletteId::Explorer.short_label());
+                let left_active: Rc<dyn IDockable> = if active_palette == PaletteId::Explorer {
+                    explorer_tool.clone()
+                } else {
+                    layers_tool.clone()
+                };
                 let left_dock = ToolDock::new();
                 left_dock.set_id("LeftPalettesDock".to_string());
                 left_dock.set_proportion(0.20);
                 left_dock.set_alignment(Alignment::Left);
                 left_dock.set_grip_mode(GripMode::Visible);
+                left_dock.set_auto_hide(true);
+                left_dock.set_is_collapsable(true);
                 left_dock.set_visible_dockables(Some(
-                    factory.create_list::<Option<Rc<dyn IDockable>>>(vec![Some(left_tool.clone())]),
+                    factory.create_list::<Option<Rc<dyn IDockable>>>(vec![
+                        Some(layers_tool),
+                        Some(explorer_tool),
+                    ]),
                 ));
-                left_dock.set_active_dockable(Some(left_tool));
+                left_dock.set_active_dockable(Some(left_active));
                 split_items.push(Some(left_dock));
                 split_items.push(Some(ProportionalDockSplitter::new()));
                 split_items.push(Some(document_dock.clone()));
@@ -425,8 +448,8 @@ impl StudioDockHost {
         }
     }
 
-    /// Rebuilds the FerroDock layout with the chosen side / agent open state while preserving
-    /// live `ControlRecycling` controls.
+    /// Rebuilds the FerroDock layout with the chosen side / agent open state after clearing
+    /// stale recycled controls so no control is ever attached to two ContentPresenters.
     pub fn rebuild_layout(
         &self,
         active_palette: PaletteId,
@@ -434,6 +457,7 @@ impl StudioDockHost {
         agent_open: bool,
     ) {
         self.dock_control.set_layout(None);
+        self.recycling.clear();
         let next = Self::build_default_root(&self.factory, active_palette, dock_side, agent_open);
         *self.root.borrow_mut() = next.clone();
         self.dock_control.set_layout(Some(next));
@@ -455,6 +479,7 @@ impl StudioDockHost {
             return false;
         };
         self.dock_control.set_layout(None);
+        self.recycling.clear();
         self.dock_control.set_layout(Some(restored));
         true
     }

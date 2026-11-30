@@ -70,24 +70,25 @@ fn build_center_area(state: Rc<StudioAppState>, vp_ctrl: Ref<CadViewportControl>
 }
 
 fn build_studio_shell(state: Rc<StudioAppState>, app: &Ref<Application>) -> Element {
-    let vp_ctrl: Ref<CadViewportControl> = CadViewportControl::with_state(Rc::clone(&state));
-    *state.viewport_control.borrow_mut() = Some(vp_ctrl.clone());
-
     let ribbon_chrome = build_native_ribbon_chrome(Rc::clone(&state));
     *state.ribbon_control.borrow_mut() = Some(ribbon_chrome.ribbon.clone());
     let menubar = build_classic_menubar(Rc::clone(&state));
     let doc_tabs = build_document_tabs(Rc::clone(&state));
 
-    // Pre-mount center CAD drawing area ONCE via mount_root() + ControlRecycling so FerroDock
-    // dragging/splitting/floating preserves live CadViewportControl state without reparenting panics.
-    let (center_ctrl, center_owner) = build_center_area(Rc::clone(&state), vp_ctrl).mount_root();
-    register_dock_templates(app, Rc::clone(&state), center_ctrl);
+    // Construct a fresh CAD center area per FerroDock Document template request so layout
+    // rebuilds, dock-side switches, and floating/redocking never reparent an attached Grid.
+    let s_center = Rc::clone(&state);
+    let make_center: Rc<dyn Fn() -> Element> = Rc::new(move || {
+        let vp_ctrl = CadViewportControl::with_state(Rc::clone(&s_center));
+        *s_center.viewport_control.borrow_mut() = Some(vp_ctrl.clone());
+        build_center_area(Rc::clone(&s_center), vp_ctrl)
+    });
+    register_dock_templates(app, Rc::clone(&state), make_center);
 
     let initial_palette = state.controller.borrow().active_palette;
     let initial_agent = state.agent_dock_open.get_untracked();
     let dock_host = StudioDockHost::new(
         Rc::clone(&state),
-        center_owner,
         initial_palette,
         initial_agent,
     );
