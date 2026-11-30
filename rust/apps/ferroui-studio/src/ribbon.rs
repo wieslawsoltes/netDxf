@@ -35,15 +35,17 @@ use ferroribbon_core::{
 use ferroui_base::animation::SignedDuration;
 use ferroui_base::controls::{resource_provider_ptr_eq, IResourceProvider, ResourceDictionary};
 use ferroui_base::data::core::ValueTypes;
-use ferroui_base::input::ICommand;
+use ferroui_base::input::{Cursor, ICommand, InputElement, KeyboardNavigation, StandardCursorType};
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
 use ferroui_base::media::{Color, FontFamily, FontManagerOptions};
 use ferroui_base::metadata::MarkupDelegate;
 use ferroui_base::reactive::{Disposable, IDisposable};
-use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness, WeakRef};
+use ferroui_base::styling::{Selectors, Setter, Style};
+use ferroui_base::threading::{Dispatcher, DispatcherPriority};
+use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness, Visual, WeakRef};
 use ferroui_controls::automation::AutomationProperties;
-use ferroui_controls::primitives::FlyoutBase;
-use ferroui_controls::{Application, Control, Flyout, MenuFlyout, PlacementMode};
+use ferroui_controls::primitives::{FlyoutBase, TemplatedControl};
+use ferroui_controls::{Application, Border, Button, Control, Flyout, MenuFlyout, PlacementMode, TextBox};
 use ferroui_view::prelude::*;
 use netdxf_shadow_agents::AgentPermissionMode;
 use netdxf_shadow_studio_ui::{ActiveTool, PaletteId, StudioCommandCatalog};
@@ -151,6 +153,85 @@ pub fn install_ribbon_theme(app: &Application) {
         )) as BoxedValue),
     );
     RibbonScreenTipService::set_extended_delay(SignedDuration::from_ticks(12_000_000));
+
+    // Non-editable CAD RibbonComboBox: strictly non-selectable/non-editable PART_TextBox
+    // (no I-beam cursor, no text selection/focus) with centered text.
+    let ro_tb = Style::with_selector(
+        Selectors::of_type::<RibbonComboBox>()
+            .class("cad-readonly-combo")
+            .template()
+            .of_type::<TextBox>()
+            .name("PART_TextBox"),
+    );
+    ro_tb
+        .setters()
+        .add(Setter::new(InputElement::is_hit_test_visible_property(), false));
+    ro_tb
+        .setters()
+        .add(Setter::new(InputElement::focusable_property(), false));
+    ro_tb
+        .setters()
+        .add(Setter::new(KeyboardNavigation::is_tab_stop_property(), false));
+    ro_tb
+        .setters()
+        .add(Setter::new(TextBox::is_read_only_property(), true));
+    ro_tb.setters().add(Setter::new(
+        TextBox::vertical_content_alignment_property(),
+        VerticalAlignment::Center,
+    ));
+    app.styles().add(ro_tb);
+}
+
+/// Configures a `RibbonComboBox` as a vertically centered, strictly non-editable/non-selectable
+/// CAD dropdown where clicking anywhere on the control opens/closes its popup.
+fn configure_readonly_ribbon_combo(combo: &Ref<RibbonComboBox>) {
+    combo.set_is_editable(false);
+    // Override RibbonControlBase's default VerticalAlignment::Top so the control centers cleanly
+    // inside the Quick Access Toolbar and ribbon rows.
+    combo.set_vertical_alignment(VerticalAlignment::Center);
+    combo.set_cursor(Some(Cursor::new(StandardCursorType::Arrow)));
+    combo.classes().add("cad-readonly-combo");
+
+    let _ = combo.add_handler(TemplatedControl::template_applied_event(), |_, e| {
+        if let Some(tb) = e.name_scope().find_as::<TextBox>("PART_TextBox") {
+            tb.set_is_read_only(true);
+            tb.set_is_hit_test_visible(false);
+            tb.set_focusable(false);
+            KeyboardNavigation::set_is_tab_stop(&tb, false);
+            tb.set_vertical_alignment(VerticalAlignment::Stretch);
+            tb.set_vertical_content_alignment(VerticalAlignment::Center);
+            tb.set_padding(Thickness::new(7.0, 0.0, 2.0, 0.0));
+            tb.set_cursor(Some(Cursor::new(StandardCursorType::Arrow)));
+        }
+        if let Some(b) = e.name_scope().find_as::<Border>("PART_InputBorder") {
+            b.set_cursor(Some(Cursor::new(StandardCursorType::Arrow)));
+        }
+    });
+
+    let c_press = combo.clone();
+    let _ = combo.add_handler(InputElement::pointer_pressed_event(), move |_, e| {
+        if e.handled() || !e.properties().is_left_button_pressed {
+            return;
+        }
+        // Let PART_DropDownButton handle clicks on the chevron button itself.
+        if let Some(src) = e.source().and_then(|s| s.cast::<Visual>()) {
+            let mut cur = Some(src);
+            while let Some(v) = cur {
+                if v.cast::<Button>().is_some() {
+                    return;
+                }
+                cur = v.visual_parent();
+            }
+        }
+        e.set_handled(true);
+        if c_press.is_drop_down_open() {
+            c_press.close_drop_down();
+        } else {
+            let c_open = c_press.clone();
+            Dispatcher::ui_thread()
+                .post_local(move || c_open.open_drop_down(), DispatcherPriority::NORMAL);
+        }
+    });
 }
 
 fn contains_merged_provider(
@@ -400,8 +481,9 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     let workspace_combo = RibbonComboBox::new();
     workspace_combo.set_id(Some("qat.workspace".into()));
     workspace_combo.set_label(Some("Workspace".into()));
-    workspace_combo.set_is_editable(false);
+    configure_readonly_ribbon_combo(&workspace_combo);
     workspace_combo.set_input_width(166.0);
+    workspace_combo.set_margin(Thickness::new(4.0, 0.0, 2.0, 0.0));
     workspace_combo.set_can_add_to_quick_access(false);
     {
         let ctrl = state.controller.borrow();
@@ -467,7 +549,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     let layer_combo = RibbonComboBox::new();
     layer_combo.set_id(Some("home.currentLayer".into()));
     layer_combo.set_label(Some("Current Layer".into()));
-    layer_combo.set_is_editable(false);
+    configure_readonly_ribbon_combo(&layer_combo);
     layer_combo.set_input_width(92.0);
     {
         let ctrl = state.controller.borrow();
@@ -1882,7 +1964,7 @@ fn build_home_tab(
     let lwt_combo = RibbonComboBox::new();
     lwt_combo.set_id(Some("prop.lineweight".into()));
     lwt_combo.set_label(Some("Lineweight".into()));
-    lwt_combo.set_is_editable(false);
+    configure_readonly_ribbon_combo(&lwt_combo);
     lwt_combo.set_input_width(92.0);
     lwt_combo.set_text(Some("ByLayer".into()));
     for &(lw, _) in netdxf_shadow_studio_ui::StudioController::all_lineweight_options() {
@@ -1914,7 +1996,7 @@ fn build_home_tab(
     let lt_combo = RibbonComboBox::new();
     lt_combo.set_id(Some("prop.linetype.combo".into()));
     lt_combo.set_label(Some("Linetype".into()));
-    lt_combo.set_is_editable(false);
+    configure_readonly_ribbon_combo(&lt_combo);
     lt_combo.set_input_width(92.0);
     lt_combo.set_text(Some("ByLayer".into()));
     for lt in state.controller.borrow().all_linetype_names() {

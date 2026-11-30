@@ -1048,12 +1048,10 @@ impl StudioAppState {
             .as_ref()
             .and_then(|r| r.save_state_to_json().ok())
             .and_then(|s| s.to_utf8().ok());
-        let recents = self.recent_files.get_untracked();
         if let Ok(mut ctrl) = self.controller.try_borrow_mut() {
             if ribbon_json.is_some() {
                 ctrl.ribbon_state_json = ribbon_json;
             }
-            ctrl.recent_files = recents;
             let _ = ctrl.save_preferences_to_disk();
         }
     }
