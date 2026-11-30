@@ -322,26 +322,26 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         "qat.open",
         "Open",
         Some("Ctrl+O"),
-        "Open a DXF, DWG, or SHX font file.",
+        "Open a DXF, DWG, or SHX font file via the native OS file picker.",
         cad_icons::OPEN_DOC,
         RibbonItemSize::Small,
         "",
         {
             let s = Rc::clone(&state);
-            move || s.modal.set(StudioModal::OpenFile)
+            move || s.open_file_native()
         },
     )));
     qat.items().add(Some(action_btn(
         "qat.save",
         "Save",
         Some("Ctrl+S"),
-        "Save or export the active drawing.",
+        "Save the active drawing (or open Save As if unsaved).",
         cad_icons::SAVE_DOC,
         RibbonItemSize::Small,
         "",
         {
             let s = Rc::clone(&state);
-            move || s.modal.set(StudioModal::SaveFile)
+            move || s.save_active_direct()
         },
     )));
     qat.items().add(Some(command_btn(
@@ -503,10 +503,16 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         let target = entry.target;
         let action = MarkupDelegate::action(move || {
             match target {
-                "OPEN" | "LOADFONT" => s_cmd.modal.set(StudioModal::OpenFile),
-                "SAVE" | "SAVEBIN" | "SAVER12" | "EXPORTSVG" | "EXPORTDWG" => {
-                    s_cmd.modal.set(StudioModal::SaveFile)
-                }
+                "OPEN" => s_cmd.open_file_native(),
+                "LOADFONT" => s_cmd.open_shx_font_native(),
+                "SAVE" => s_cmd.save_active_direct(),
+                "SAVEAS" => s_cmd.save_file_as_native(None),
+                "SAVEBIN" => s_cmd.save_file_as_native(Some("dxf-bin")),
+                "SAVER12" => s_cmd.save_file_as_native(Some("dxf-r12")),
+                "EXPORTDWG" => s_cmd.save_file_as_native(Some("dwg")),
+                "EXPORTSVG" => s_cmd.save_file_as_native(Some("svg")),
+                "EXPORTPNG" => s_cmd.save_file_as_native(Some("png")),
+                "EXPORTJSON" => s_cmd.save_file_as_native(Some("json")),
                 "DEMO" => s_cmd.modal.set(StudioModal::SamplePicker),
                 "CMDSEARCH" => s_cmd.modal.set(StudioModal::CommandSearch),
                 "OPTIONS" => s_cmd.modal.set(StudioModal::DraftingSettings),
@@ -810,9 +816,16 @@ fn build_application_menu(
     // Save / Save As
     menu.items().add(Some(app_menu_item(
         "app.save",
-        "Save / Save As...",
+        "Save",
         cad_icons::SAVE_DOC,
-        Some("Save active drawing as ASCII DXF, Binary DXF, or R12 DXF."),
+        Some("Save active drawing immediately (Ctrl+S)."),
+        false,
+    )));
+    menu.items().add(Some(app_menu_item(
+        "app.saveAs",
+        "Save As…",
+        cad_icons::SAVE_DOC,
+        Some("Save active drawing to a new file path via OS dialog (Ctrl+Shift+S)."),
         false,
     )));
     menu.items().add(Some(app_menu_item(
@@ -827,31 +840,52 @@ fn build_application_menu(
     let export_item = app_menu_item("app.export", "Export", cad_icons::EXPORT, None, true);
     export_item.items().add(Some(app_menu_item(
         "app.export.svg",
-        "Export SVG Vector...",
+        "Export SVG Vector…",
         cad_icons::EXPORT,
         Some("Export the current CAD viewport to scalable SVG."),
         false,
     )));
     export_item.items().add(Some(app_menu_item(
         "app.export.png",
-        "Export PNG Image",
+        "Export PNG Image…",
         cad_icons::EXPORT,
-        Some("Rasterize current viewport via Skia to viewport.png."),
+        Some("Rasterize current viewport via Skia to a PNG image."),
+        false,
+    )));
+    export_item.items().add(Some(app_menu_item(
+        "app.export.r12",
+        "Export DXF R12 (ASCII)…",
+        cad_icons::SAVE_DOC,
+        Some("Export active drawing in legacy DXF R12 ASCII format."),
+        false,
+    )));
+    export_item.items().add(Some(app_menu_item(
+        "app.export.dwg",
+        "Export DWG…",
+        cad_icons::SAVE_DOC,
+        Some("Export active drawing as binary DWG."),
         false,
     )));
     export_item.items().add(Some(app_menu_item(
         "app.export.json",
-        "Export Shadow Snapshot JSON",
+        "Export Shadow Snapshot JSON…",
         cad_icons::GRAPH,
-        Some("Export immutable Shadow Graph snapshot to snapshot.json."),
+        Some("Export immutable Shadow Graph snapshot to JSON."),
         false,
     )));
     export_item.items().add(Some(app_menu_item(
         "app.export.csv",
-        "Export P&ID Schedule CSV",
+        "Export Schedule CSV…",
         cad_icons::MODULES,
-        Some("Export P&ID discipline schedule table to schedule.csv."),
+        Some("Export active discipline schedule table to CSV."),
         false,
+    )));
+    export_item.items().add(Some(app_menu_item(
+        "app.export.options",
+        "Advanced Format & Export Options…",
+        cad_icons::SETTINGS,
+        Some("Open advanced format selector (DXF Binary, R12, DWG, SVG, PNG, JSON)."),
+        true,
     )));
     menu.items().add(Some(export_item));
 
@@ -912,19 +946,38 @@ fn build_application_menu(
     )));
     menu.items().add(Some(close_item));
 
-    // Recent / Quick-Launch sample items
-    for (title, path, pinned) in [
-        ("P&ID Process Plant", "Built-in Sample › pid", true),
-        ("Electrical One-Line", "Built-in Sample › electrical", true),
-        ("Piping Isometric", "Built-in Sample › piping", false),
-        ("Architectural Floor Plan", "Built-in Sample › architectural", false),
-        ("Mechanical Blocks", "Built-in Sample › mechanical", false),
-    ] {
-        let r = RibbonApplicationMenuRecentItem::new();
-        r.set_title(Some(title.into()));
-        r.set_path(Some(path.into()));
-        r.set_is_pinned(pinned);
-        menu.recent_items().add(Some(r));
+    // Reactive Recent Files + Pinned Built-in Samples list
+    {
+        let menu_rec = menu.clone();
+        let s_rec_sync = Rc::clone(&state);
+        effect(move || {
+            let recents = s_rec_sync.recent_files.get();
+            menu_rec.recent_items().clear();
+            for path_str in &recents {
+                let fname = std::path::Path::new(path_str)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(path_str);
+                let r = RibbonApplicationMenuRecentItem::new();
+                r.set_title(Some(fname.to_string()));
+                r.set_path(Some(path_str.clone()));
+                r.set_is_pinned(false);
+                menu_rec.recent_items().add(Some(r));
+            }
+            for (title, path, pinned) in [
+                ("P&ID Process Plant", "Built-in Sample › pid", true),
+                ("Electrical One-Line", "Built-in Sample › electrical", true),
+                ("Piping Isometric", "Built-in Sample › piping", false),
+                ("Architectural Floor Plan", "Built-in Sample › architectural", false),
+                ("Mechanical Blocks", "Built-in Sample › mechanical", false),
+            ] {
+                let r = RibbonApplicationMenuRecentItem::new();
+                r.set_title(Some(title.into()));
+                r.set_path(Some(path.into()));
+                r.set_is_pinned(pinned);
+                menu_rec.recent_items().add(Some(r));
+            }
+        });
     }
 
     // Footer buttons (close app_flyout cleanly before opening modals / resetting layout)
@@ -1001,33 +1054,42 @@ fn build_application_menu(
                 s_inv.controller.borrow_mut().open_sample_tab("typography");
                 s_inv.refresh();
             }
-            "app.open" | "app.open.file" | "app.open.font" => {
-                s_inv.modal.set(StudioModal::OpenFile);
+            "app.open" | "app.open.file" => {
+                s_inv.open_file_native();
             }
-            "app.save" | "app.export" | "app.export.svg" => {
-                s_inv.modal.set(StudioModal::SaveFile);
+            "app.open.font" => {
+                s_inv.open_shx_font_native();
+            }
+            "app.save" => {
+                s_inv.save_active_direct();
+            }
+            "app.saveAs" => {
+                s_inv.save_file_as_native(None);
             }
             "app.saveAll" => {
                 s_inv.controller.borrow_mut().dispatch_catalog_target("SAVEALL", "");
                 s_inv.refresh();
             }
+            "app.export" | "app.export.svg" => {
+                s_inv.save_file_as_native(Some("svg"));
+            }
             "app.export.png" => {
-                s_inv.controller.borrow_mut().dispatch_catalog_target("EXPORTPNG", "viewport.png");
-                s_inv.refresh();
+                s_inv.save_file_as_native(Some("png"));
+            }
+            "app.export.r12" => {
+                s_inv.save_file_as_native(Some("dxf-r12"));
+            }
+            "app.export.dwg" => {
+                s_inv.save_file_as_native(Some("dwg"));
             }
             "app.export.json" => {
-                s_inv.controller.borrow_mut().dispatch_catalog_target("EXPORTJSON", "snapshot.json");
-                s_inv.refresh();
+                s_inv.save_file_as_native(Some("json"));
             }
             "app.export.csv" => {
-                let res = s_inv
-                    .controller
-                    .borrow_mut()
-                    .export_schedule_csv("pid", std::path::Path::new("schedule.csv"));
-                if let Err(e) = res {
-                    s_inv.controller.borrow_mut().log_error(e);
-                }
-                s_inv.refresh();
+                s_inv.save_file_as_native(Some("csv"));
+            }
+            "app.export.options" => {
+                s_inv.modal.set(StudioModal::SaveFile);
             }
             "app.util.audit" => {
                 s_inv.controller.borrow_mut().dispatch_catalog_target("AUDIT", "");
@@ -1062,12 +1124,23 @@ fn build_application_menu(
         }
     });
 
-    // Handle recent sample click
+    // Handle recent document or built-in sample click
     let s_rec = Rc::clone(&state);
     let _ = menu.recent_item_invoked(move |_, item| {
         let p = item.path().unwrap_or_default();
-        let sample = p.rsplit('›').next().map(str::trim).unwrap_or("pid");
-        s_rec.controller.borrow_mut().open_sample_tab(sample);
+        if let Some(sample) = p.strip_prefix("Built-in Sample › ") {
+            s_rec.controller.borrow_mut().open_sample_tab(sample.trim());
+        } else if !p.is_empty() {
+            let res = s_rec
+                .controller
+                .borrow_mut()
+                .open_file_path(std::path::Path::new(&p));
+            if let Err(e) = res {
+                s_rec.controller.borrow_mut().log_error(e);
+            } else {
+                s_rec.record_recent_file(&p);
+            }
+        }
         s_rec.refresh();
     });
 
@@ -2101,36 +2174,37 @@ fn build_manage_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
 fn build_output_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     let tab = make_tab("output", "Output", "O");
     let g_save = make_group("out.save", "Save Drawings", 10, cad_icons::SAVE_DOC);
-    g_save.items().add(Some(action_btn("out.save.dlg", "Save / Export...", Some("Ctrl+S"), "Open Save & Export dialog (ASCII, Binary, R12, SVG, PNG, JSON).", cad_icons::SAVE_DOC, RibbonItemSize::Large, "SV", {
+    g_save.items().add(Some(action_btn("out.save.now", "Save", Some("Ctrl+S"), "Save active drawing in place (or Save As if unsaved).", cad_icons::SAVE_DOC, RibbonItemSize::Large, "SV", {
+        let s = Rc::clone(&state);
+        move || s.save_active_direct()
+    })));
+    g_save.items().add(Some(action_btn("out.save.as", "Save As…", Some("Ctrl+Shift+S"), "Save drawing to a new DXF/DWG path via OS dialog.", cad_icons::SAVE_DOC, RibbonItemSize::Medium, "AS", {
+        let s = Rc::clone(&state);
+        move || s.save_file_as_native(None)
+    })));
+    g_save.items().add(Some(dispatch_btn(Rc::clone(&state), "out.saveall", "Save All", None, "Save all modified drawings with existing paths.", cad_icons::SAVE_DOC, RibbonItemSize::Medium, "SA", "SAVEALL")));
+    g_save.items().add(Some(action_btn("out.save.opts", "Format Options", None, "Choose DXF Binary, R12, DWG, or batch export options.", cad_icons::SETTINGS, RibbonItemSize::Medium, "FO", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::SaveFile)
     })));
-    g_save.items().add(Some(dispatch_btn(Rc::clone(&state), "out.saveall", "Save All", None, "Save all modified drawings with existing paths.", cad_icons::SAVE_DOC, RibbonItemSize::Medium, "SA", "SAVEALL")));
     tab.groups().add(Some(g_save));
 
-    let g_exp = make_group("out.exp", "Quick Export", 20, cad_icons::EXPORT);
-    g_exp.items().add(Some(action_btn("out.svg", "Export SVG", None, "Export active viewport to drawing.svg.", cad_icons::EXPORT, RibbonItemSize::Large, "SG", {
+    let g_exp = make_group("out.exp", "Export", 20, cad_icons::EXPORT);
+    g_exp.items().add(Some(action_btn("out.svg", "Export SVG…", None, "Export active viewport to scalable SVG via OS save dialog.", cad_icons::EXPORT, RibbonItemSize::Large, "SG", {
         let s = Rc::clone(&state);
-        move || {
-            let res = s.controller.borrow_mut().export_active_svg(std::path::Path::new("drawing.svg"));
-            if let Err(e) = res {
-                s.controller.borrow_mut().log_error(e);
-            }
-            s.refresh();
-        }
+        move || s.save_file_as_native(Some("svg"))
     })));
-    g_exp.items().add(Some(dispatch_btn(Rc::clone(&state), "out.png", "Export PNG", None, "Export raster PNG via Skia to viewport.png.", cad_icons::EXPORT, RibbonItemSize::Medium, "PN", "EXPORTPNG")));
-    g_exp.items().add(Some(dispatch_btn(Rc::clone(&state), "out.json", "Snapshot JSON", None, "Export Shadow Graph JSON to snapshot.json.", cad_icons::GRAPH, RibbonItemSize::Medium, "JS", "EXPORTJSON")));
-    g_exp.items().add(Some(action_btn("out.csv", "Schedule CSV", None, "Export active discipline schedule to schedule.csv.", cad_icons::MODULES, RibbonItemSize::Medium, "CS", {
+    g_exp.items().add(Some(action_btn("out.png", "Export PNG…", None, "Export raster PNG (1600×1000) via OS save dialog.", cad_icons::EXPORT, RibbonItemSize::Medium, "PN", {
         let s = Rc::clone(&state);
-        move || {
-            let mod_id = s.controller.borrow().active_module_id.clone();
-            let res = s.controller.borrow_mut().export_schedule_csv(&mod_id, std::path::Path::new("schedule.csv"));
-            if let Err(e) = res {
-                s.controller.borrow_mut().log_error(e);
-            }
-            s.refresh();
-        }
+        move || s.save_file_as_native(Some("png"))
+    })));
+    g_exp.items().add(Some(action_btn("out.json", "Snapshot JSON…", None, "Export Shadow Graph JSON via OS save dialog.", cad_icons::GRAPH, RibbonItemSize::Medium, "JS", {
+        let s = Rc::clone(&state);
+        move || s.save_file_as_native(Some("json"))
+    })));
+    g_exp.items().add(Some(action_btn("out.csv", "Schedule CSV…", None, "Export active discipline schedule CSV via OS save dialog.", cad_icons::MODULES, RibbonItemSize::Medium, "CS", {
+        let s = Rc::clone(&state);
+        move || s.save_file_as_native(Some("csv"))
     })));
     tab.groups().add(Some(g_exp));
 

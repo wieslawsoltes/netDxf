@@ -2,18 +2,15 @@ use crate::chrome::{accent_btn, chrome_btn, muted_header};
 use crate::grids::{build_table3_treedatagrid, flatten_json_to_table_rows};
 use crate::state::{
     brush_accent, brush_bg_card, brush_border, brush_text_accent, brush_text_muted,
-    brush_text_primary, solid_brush, with_ui_thread_state, StudioAppState, StudioModal,
+    brush_text_primary, solid_brush, StudioAppState, StudioModal,
 };
 use ferroui_base::input::{InputElement, Key};
 use ferroui_base::interactivity::RoutingStrategies;
 use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
-use ferroui_base::threading::{Dispatcher, DispatcherPriority};
 use ferroui_base::{CornerRadius, Thickness};
 use ferroui_cad_controls::theme;
 use ferroui_controls::{GridLength, GridUnitType};
 use ferroui_view::prelude::*;
-use netdxf::header::DxfVersion;
-use netdxf_shadow_exchange_dwg::DrawingEncoding;
 use netdxf_shadow_studio_ui::StudioCommandCatalog;
 use std::path::Path;
 use std::rc::Rc;
@@ -132,23 +129,26 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
 }
 
 fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_browse = Rc::clone(&state);
     let s_open = Rc::clone(&state);
     let s_font = Rc::clone(&state);
     stack_panel()
         .spacing(8.0)
         .child(
             text_block()
-                .text("Enter path to a .dxf, .dwg, or .shx file (or browse native OS picker):")
+                .text("Select a drawing (.dxf, .dwg) or SHX font using the native OS file dialog, or enter a direct path:")
                 .font_size(11.5)
                 .foreground(Some(brush_text_muted())),
         )
         .child(text_box().text(state.file_path_input.two_way()))
         .child(
             wrap_panel()
-                .child(chrome_btn("Browse OS Picker…", move || {
-                    spawn_native_open_file_picker();
+                .item_spacing(6.0)
+                .child(accent_btn("Browse Files…", move || {
+                    s_browse.modal.set(StudioModal::None);
+                    s_browse.open_file_native();
                 }))
-                .child(accent_btn("Open Drawing", move || {
+                .child(chrome_btn("Open Path", move || {
                     let path_str = s_open.file_path_input.get();
                     let res = s_open
                         .controller
@@ -157,6 +157,7 @@ fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
                     if let Err(e) = res {
                         s_open.controller.borrow_mut().log_error(e);
                     } else {
+                        s_open.record_recent_file(&path_str);
                         s_open.modal.set(StudioModal::None);
                     }
                     s_open.refresh();
@@ -179,7 +180,6 @@ fn build_open_dialog(state: Rc<StudioAppState>) -> Element {
 }
 
 fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
-    let s_browse = Rc::clone(&state);
     let s_ascii = Rc::clone(&state);
     let s_bin = Rc::clone(&state);
     let s_r12 = Rc::clone(&state);
@@ -187,93 +187,35 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
     let s_svg = Rc::clone(&state);
     let s_png = Rc::clone(&state);
     let s_json = Rc::clone(&state);
+    let s_csv = Rc::clone(&state);
     let s_all = Rc::clone(&state);
     stack_panel()
-        .spacing(8.0)
+        .spacing(10.0)
         .child(
             text_block()
-                .text("Target output path:")
+                .text("Choose a drawing or export format below to launch the native OS Save dialog:")
                 .font_size(11.5)
                 .foreground(Some(brush_text_muted())),
         )
-        .child(
-            stack_panel()
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .child(text_box().width(390.0).text(state.file_path_input.two_way()))
-                .child(chrome_btn("Save As…", move || {
-                    let cur = s_browse.file_path_input.get_untracked();
-                    let default_name = Path::new(&cur)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("drawing.dxf")
-                        .to_string();
-                    spawn_native_save_file_picker(default_name);
-                })),
-        )
-        .child(muted_header("Save Drawing"))
+        .child(muted_header("Save CAD Drawing Format"))
         .child(
             wrap_panel()
-                .child(accent_btn("DXF ASCII (2018)", move || {
-                    let p = s_ascii.file_path_input.get();
-                    let res = s_ascii.controller.borrow_mut().save_active_file(
-                        Path::new(&p),
-                        DrawingEncoding::DxfAscii,
-                        Some(DxfVersion::AutoCad2018),
-                    );
-                    if let Err(e) = res {
-                        s_ascii.controller.borrow_mut().log_error(e);
-                    } else {
-                        s_ascii.modal.set(StudioModal::None);
-                    }
-                    s_ascii.refresh();
+                .item_spacing(6.0)
+                .child(accent_btn("DXF 2018 (ASCII)…", move || {
+                    s_ascii.modal.set(StudioModal::None);
+                    s_ascii.save_file_as_native(None);
                 }))
-                .child(chrome_btn("DXF Binary (2018)", move || {
-                    let p = s_bin.file_path_input.get();
-                    let res = s_bin.controller.borrow_mut().save_active_file(
-                        Path::new(&p),
-                        DrawingEncoding::DxfBinary,
-                        Some(DxfVersion::AutoCad2018),
-                    );
-                    if let Err(e) = res {
-                        s_bin.controller.borrow_mut().log_error(e);
-                    } else {
-                        s_bin.modal.set(StudioModal::None);
-                    }
-                    s_bin.refresh();
+                .child(chrome_btn("DXF 2018 (Binary)…", move || {
+                    s_bin.modal.set(StudioModal::None);
+                    s_bin.save_file_as_native(Some("dxf-bin"));
                 }))
-                .child(chrome_btn("DXF R12 (ASCII)", move || {
-                    let p = s_r12.file_path_input.get();
-                    let res = s_r12.controller.borrow_mut().save_active_file(
-                        Path::new(&p),
-                        DrawingEncoding::DxfAscii,
-                        Some(DxfVersion::AutoCad12),
-                    );
-                    if let Err(e) = res {
-                        s_r12.controller.borrow_mut().log_error(e);
-                    } else {
-                        s_r12.modal.set(StudioModal::None);
-                    }
-                    s_r12.refresh();
+                .child(chrome_btn("DXF R12 (ASCII)…", move || {
+                    s_r12.modal.set(StudioModal::None);
+                    s_r12.save_file_as_native(Some("dxf-r12"));
                 }))
-                .child(chrome_btn("Save DWG", move || {
-                    let p = s_dwg.file_path_input.get();
-                    let dwg_p = if p.to_ascii_lowercase().ends_with(".dwg") {
-                        p
-                    } else {
-                        format!("{p}.dwg")
-                    };
-                    let res = s_dwg.controller.borrow_mut().save_active_file(
-                        Path::new(&dwg_p),
-                        DrawingEncoding::Dwg,
-                        Some(DxfVersion::AutoCad2018),
-                    );
-                    if let Err(e) = res {
-                        s_dwg.controller.borrow_mut().log_error(e);
-                    } else {
-                        s_dwg.modal.set(StudioModal::None);
-                    }
-                    s_dwg.refresh();
+                .child(chrome_btn("DWG Drawing…", move || {
+                    s_dwg.modal.set(StudioModal::None);
+                    s_dwg.save_file_as_native(Some("dwg"));
                 }))
                 .child(chrome_btn("Save All Open", move || {
                     s_all.controller.borrow_mut().dispatch_catalog_target("SAVEALL", "");
@@ -281,55 +223,64 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
                     s_all.refresh();
                 })),
         )
-        .child(muted_header("Export Views & Data"))
+        .child(muted_header("Export Views & Engineering Data"))
         .child(
             wrap_panel()
-                .child(chrome_btn("Export SVG", move || {
-                    let p = s_svg.file_path_input.get();
-                    let res = s_svg.controller.borrow_mut().export_active_svg(Path::new(&p));
-                    if let Err(e) = res {
-                        s_svg.controller.borrow_mut().log_error(e);
-                    } else {
-                        s_svg.modal.set(StudioModal::None);
-                    }
-                    s_svg.refresh();
+                .item_spacing(6.0)
+                .child(chrome_btn("Export SVG Vector…", move || {
+                    s_svg.modal.set(StudioModal::None);
+                    s_svg.save_file_as_native(Some("svg"));
                 }))
-                .child(chrome_btn("Export PNG (1600×1000)", move || {
-                    let p = s_png.file_path_input.get();
-                    let png_path = if p.ends_with(".png") { p } else { format!("{p}.png") };
-                    let res = s_png
-                        .controller
-                        .borrow_mut()
-                        .export_active_png(Path::new(&png_path), 1600, 1000);
-                    if let Err(e) = res {
-                        s_png.controller.borrow_mut().log_error(e);
-                    } else {
-                        s_png.modal.set(StudioModal::None);
-                    }
-                    s_png.refresh();
+                .child(chrome_btn("Export PNG (1600×1000)…", move || {
+                    s_png.modal.set(StudioModal::None);
+                    s_png.save_file_as_native(Some("png"));
                 }))
-                .child(chrome_btn("Export Snapshot JSON", move || {
-                    let p = s_json.file_path_input.get();
-                    let jp = if p.ends_with(".json") { p } else { format!("{p}.json") };
-                    let res = s_json
-                        .controller
-                        .borrow()
-                        .export_active_snapshot_json(Path::new(&jp));
-                    if let Err(e) = res {
-                        s_json.controller.borrow_mut().log_error(e);
-                    } else {
-                        s_json.modal.set(StudioModal::None);
-                    }
-                    s_json.refresh();
+                .child(chrome_btn("Export Snapshot JSON…", move || {
+                    s_json.modal.set(StudioModal::None);
+                    s_json.save_file_as_native(Some("json"));
+                }))
+                .child(chrome_btn("Export Schedule CSV…", move || {
+                    s_csv.modal.set(StudioModal::None);
+                    s_csv.save_file_as_native(Some("csv"));
                 })),
         )
         .into()
 }
 
-fn dispatch_command_search_target(state: &StudioAppState, target: &str) {
+fn dispatch_command_search_target(state: &Rc<StudioAppState>, target: &str) {
     match target {
-        "OPEN" | "LOADFONT" => state.modal.set(StudioModal::OpenFile),
-        "SAVE" | "SAVEBIN" | "SAVER12" | "EXPORTSVG" => state.modal.set(StudioModal::SaveFile),
+        "OPEN" => {
+            state.modal.set(StudioModal::None);
+            state.open_file_native();
+        }
+        "LOADFONT" => {
+            state.modal.set(StudioModal::None);
+            state.open_shx_font_native();
+        }
+        "SAVE" => {
+            state.modal.set(StudioModal::None);
+            state.save_active_direct();
+        }
+        "SAVEAS" => {
+            state.modal.set(StudioModal::None);
+            state.save_file_as_native(None);
+        }
+        "SAVEBIN" => {
+            state.modal.set(StudioModal::None);
+            state.save_file_as_native(Some("dxf-bin"));
+        }
+        "SAVER12" => {
+            state.modal.set(StudioModal::None);
+            state.save_file_as_native(Some("dxf-r12"));
+        }
+        "EXPORTSVG" => {
+            state.modal.set(StudioModal::None);
+            state.save_file_as_native(Some("svg"));
+        }
+        "EXPORTPNG" => {
+            state.modal.set(StudioModal::None);
+            state.save_file_as_native(Some("png"));
+        }
         "DEMO" => state.modal.set(StudioModal::SamplePicker),
         "OPTIONS" => state.modal.set(StudioModal::DraftingSettings),
         "HELP" => state.modal.set(StudioModal::Help),
@@ -904,171 +855,6 @@ fn build_help_dialog() -> Element {
         );
     }
     col.into()
-}
-
-/// Spawns the native OS Open File picker on a background thread so the FerroUI message loop
-/// stays responsive, then dispatches the chosen path back onto the UI thread.
-fn spawn_native_open_file_picker() {
-    std::thread::spawn(move || {
-        if let Some(chosen) = pick_native_open_file() {
-            Dispatcher::ui_thread().post(
-                Box::new(move || {
-                    with_ui_thread_state(|state| {
-                        state.file_path_input.set(chosen);
-                    });
-                }),
-                DispatcherPriority::NORMAL,
-            );
-        }
-    });
-}
-
-/// Spawns the native OS Save File picker on a background thread so the FerroUI message loop
-/// stays responsive, then dispatches the chosen path back onto the UI thread.
-fn spawn_native_save_file_picker(default_name: String) {
-    std::thread::spawn(move || {
-        if let Some(chosen) = pick_native_save_file(&default_name) {
-            Dispatcher::ui_thread().post(
-                Box::new(move || {
-                    with_ui_thread_state(|state| {
-                        state.file_path_input.set(chosen);
-                    });
-                }),
-                DispatcherPriority::NORMAL,
-            );
-        }
-    });
-}
-
-/// Cross-platform native Open File picker (macOS `osascript`, Linux `zenity`, Windows PowerShell).
-fn pick_native_open_file() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let out = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "POSIX path of (choose file with prompt \"Open DXF, DWG, or SHX file\")",
-            ])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let out = std::process::Command::new("zenity")
-            .args(["--file-selection", "--title=Open DXF, DWG, or SHX file"])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; if ($f.ShowDialog() -eq 'OK') { $f.FileName }",
-            ])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
-            }
-        }
-        None
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        None
-    }
-}
-
-/// Cross-platform native Save File picker.
-fn pick_native_save_file(default_name: &str) -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        let safe_name: String = default_name
-            .chars()
-            .filter(|c| !c.is_control())
-            .map(|c| match c {
-                '"' | '\\' => '_',
-                other => other,
-            })
-            .collect();
-        let script = format!(
-            "POSIX path of (choose file name with prompt \"Save CAD Drawing\" default name \"{safe_name}\")"
-        );
-        let out = std::process::Command::new("osascript")
-            .args(["-e", &script])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let out = std::process::Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--save",
-                &format!("--filename={default_name}"),
-                "--title=Save CAD Drawing",
-            ])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
-            }
-        }
-        None
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let safe_name: String = default_name
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-            .collect();
-        let cmd = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.SaveFileDialog; $f.FileName = '{safe_name}'; if ($f.ShowDialog() -eq 'OK') {{ $f.FileName }}"
-        );
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &cmd])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !p.is_empty() {
-                return Some(p);
-            }
-        }
-        None
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        let _ = default_name;
-        None
-    }
 }
 
 fn build_layer_filters_dialog(state: Rc<StudioAppState>) -> Element {

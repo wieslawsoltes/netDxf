@@ -3,12 +3,19 @@ use ferrodock_model::core::IFactory;
 use ferroribbon::controls::{Ribbon, RibbonZoomControl};
 use ferroui_base::media::immutable::ImmutableSolidColorBrush;
 use ferroui_base::media::{Color, IBrush};
+use ferroui_base::platform::storage::{
+    FilePickerFileType, FilePickerOpenOptions, FilePickerSaveOptions, IStorageItem,
+};
+use ferroui_base::threading::Dispatcher;
 use ferroui_base::Ref;
 use ferroui_cad_controls::theme;
 use ferroui_controls::Window;
 use ferroui_view::prelude::*;
+use netdxf::header::DxfVersion;
+use netdxf_shadow_exchange_dwg::DrawingEncoding;
 use netdxf_shadow_studio_ui::StudioController;
 use std::cell::{Cell, RefCell};
+use std::path::Path;
 use std::rc::{Rc, Weak};
 
 thread_local! {
@@ -66,8 +73,6 @@ pub struct StudioAppState {
     pub explorer_tree_mode: Signal<bool>,
     pub symbol_filter: Signal<String>,
     pub symbol_discipline_filter: Signal<String>,
-    pub prop_edit_name: Signal<String>,
-    pub prop_edit_value: Signal<String>,
     pub new_snapshot_name: Signal<String>,
     pub new_workspace_name: Signal<String>,
     pub transfer_json_input: Signal<String>,
@@ -93,10 +98,12 @@ pub struct StudioAppState {
     pub units_format: Signal<String>,
     pub quick_props_enabled: Signal<bool>,
     pub prop_type_filter: Signal<String>,
+    pub selected_prop_name: Signal<String>,
     pub layer_filter_preset: Signal<String>,
     pub viewport_show_viewcube: Signal<bool>,
     pub viewport_show_navbar: Signal<bool>,
     pub viewport_show_ucs: Signal<bool>,
+    pub recent_files: Signal<Vec<String>>,
     pub agent_file_path: Signal<String>,
     pub agent_file_content: Signal<String>,
     pub lock_ui_mask: Signal<u8>,
@@ -138,8 +145,6 @@ impl StudioAppState {
             explorer_tree_mode: signal(true),
             symbol_filter: signal(String::new()),
             symbol_discipline_filter: signal("All".to_string()),
-            prop_edit_name: signal("Layer".to_string()),
-            prop_edit_value: signal("0".to_string()),
             new_snapshot_name: signal("Checkpoint1".to_string()),
             new_workspace_name: signal("My Workspace".to_string()),
             transfer_json_input: signal(String::new()),
@@ -164,10 +169,16 @@ impl StudioAppState {
             units_format: signal("Decimal".to_string()),
             quick_props_enabled: signal(false),
             prop_type_filter: signal("All".to_string()),
+            selected_prop_name: signal("Layer".to_string()),
             layer_filter_preset: signal("All".to_string()),
             viewport_show_viewcube: signal(true),
             viewport_show_navbar: signal(true),
             viewport_show_ucs: signal(true),
+            recent_files: signal(
+                initial_file
+                    .map(|p| vec![p.to_string()])
+                    .unwrap_or_default(),
+            ),
             agent_file_path: signal("notes/drawing-checklist.md".to_string()),
             agent_file_content: signal(
                 "# CAD Review Checklist\n- Verify layer standards and linetypes\n- Check orphan/health diagnostics\n- Validate block attributes (ATTSYNC)\n"
@@ -352,13 +363,42 @@ impl StudioAppState {
     }
 
     pub fn execute_command(&self, raw: &str) {
-        let upper = raw.trim().to_ascii_uppercase();
+        let trimmed = raw.trim();
+        let upper = trimmed.to_ascii_uppercase();
         if upper == "AGENTS" {
             self.toggle_agent_dock();
             return;
         }
         if upper == "DOCKRESET" || upper == "RESETDOCK" {
             self.reset_dock_layout();
+            return;
+        }
+        if upper == "OPEN" {
+            with_ui_thread_state(|s| s.open_file_native());
+            return;
+        }
+        if upper == "LOADFONT" {
+            with_ui_thread_state(|s| s.open_shx_font_native());
+            return;
+        }
+        if upper == "SAVE" || upper == "QSAVE" {
+            with_ui_thread_state(|s| s.save_active_direct());
+            return;
+        }
+        if upper == "SAVEAS" {
+            with_ui_thread_state(|s| s.save_file_as_native(None));
+            return;
+        }
+        if upper == "EXPORTSVG" {
+            with_ui_thread_state(|s| s.save_file_as_native(Some("svg")));
+            return;
+        }
+        if upper == "EXPORTPNG" {
+            with_ui_thread_state(|s| s.save_file_as_native(Some("png")));
+            return;
+        }
+        if upper == "EXPORTJSON" {
+            with_ui_thread_state(|s| s.save_file_as_native(Some("json")));
             return;
         }
         let (prev_pal, prev_open, prev_clean, prev_side) = {
@@ -376,6 +416,431 @@ impl StudioAppState {
             self.sync_dock_active_palette();
         }
         self.refresh();
+    }
+
+    /// Records a file path at the front of the deduplicated recent-files list (max 10).
+    pub fn record_recent_file(&self, path: &str) {
+        let p = path.trim().to_string();
+        if p.is_empty() {
+            return;
+        }
+        self.recent_files.update(|list| {
+            list.retain(|existing| existing != &p);
+            list.insert(0, p);
+            list.truncate(10);
+        });
+    }
+
+    /// Opens the native OS Open File sheet immediately (`.dxf`, `.dwg`, `.shx`) and loads
+    /// all selected drawings/fonts directly without any intermediate path-input modal.
+    pub fn open_file_native(self: &Rc<Self>) {
+        let Some(win) = self.window.borrow().clone() else {
+            self.modal.set(StudioModal::OpenFile);
+            return;
+        };
+        let sp = win.storage_provider();
+        if !sp.can_open() {
+            self.modal.set(StudioModal::OpenFile);
+            return;
+        }
+        let s = Rc::clone(self);
+        drop(Dispatcher::ui_thread().start_local(async move {
+            let cad_drawings = FilePickerFileType::new(Some("CAD Drawings (*.dxf, *.dwg)"))
+                .with_patterns(&["*.dxf", "*.DXF", "*.dwg", "*.DWG"])
+                .with_apple_uniform_type_identifiers(&["public.data", "public.item"]);
+            let shx_fonts = FilePickerFileType::new(Some("SHX Vector Fonts (*.shx, *.shp)"))
+                .with_patterns(&["*.shx", "*.SHX", "*.shp", "*.SHP"])
+                .with_apple_uniform_type_identifiers(&["public.data", "public.item"]);
+            let all_files = FilePickerFileType::new(Some("All Files (*.*)"))
+                .with_patterns(&["*.*"])
+                .with_apple_uniform_type_identifiers(&["public.item"]);
+            let mut opts = FilePickerOpenOptions::new()
+                .with_allow_multiple(true)
+                .with_file_type_filter(vec![cad_drawings, shx_fonts, all_files]);
+            opts.set_title(Some("Open Drawing or SHX Font".to_string()));
+            match sp.open_file_picker_async(opts).await {
+                Ok(files) if !files.is_empty() => {
+                    for file in files {
+                        let item: &dyn IStorageItem = file.as_ref();
+                        if let Some(local_path) = item.try_get_local_path() {
+                            let path = Path::new(&local_path);
+                            let ext = path
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            let res = if ext == "shx" || ext == "shp" {
+                                s.controller.borrow_mut().load_shx_font_file(path)
+                            } else {
+                                s.controller.borrow_mut().open_file_path(path)
+                            };
+                            match res {
+                                Ok(()) => {
+                                    s.file_path_input.set(local_path.clone());
+                                    if ext != "shx" && ext != "shp" {
+                                        s.record_recent_file(&local_path);
+                                    }
+                                    let fname = path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(&local_path);
+                                    s.controller.borrow_mut().toast_message =
+                                        Some(format!("Opened {fname}"));
+                                }
+                                Err(err) => {
+                                    s.controller.borrow_mut().log_error(err);
+                                }
+                            }
+                        }
+                    }
+                    s.modal.set(StudioModal::None);
+                    s.refresh();
+                }
+                Ok(_) => {} // user cancelled
+                Err(err) => {
+                    s.controller
+                        .borrow_mut()
+                        .log_error(format!("Open dialog failed: {err}"));
+                    s.refresh();
+                }
+            }
+        }));
+    }
+
+    /// Opens the native OS Open File sheet specifically for loading `.shx` / `.shp` vector fonts.
+    pub fn open_shx_font_native(self: &Rc<Self>) {
+        let Some(win) = self.window.borrow().clone() else {
+            self.modal.set(StudioModal::OpenFile);
+            return;
+        };
+        let sp = win.storage_provider();
+        if !sp.can_open() {
+            self.modal.set(StudioModal::OpenFile);
+            return;
+        }
+        let s = Rc::clone(self);
+        drop(Dispatcher::ui_thread().start_local(async move {
+            let shx_fonts = FilePickerFileType::new(Some("SHX Vector Fonts (*.shx, *.shp)"))
+                .with_patterns(&["*.shx", "*.SHX", "*.shp", "*.SHP"])
+                .with_apple_uniform_type_identifiers(&["public.data", "public.item"]);
+            let mut opts = FilePickerOpenOptions::new()
+                .with_allow_multiple(true)
+                .with_file_type_filter(vec![shx_fonts]);
+            opts.set_title(Some("Load SHX Vector Font".to_string()));
+            if let Ok(files) = sp.open_file_picker_async(opts).await {
+                for file in files {
+                    let item: &dyn IStorageItem = file.as_ref();
+                    if let Some(local_path) = item.try_get_local_path() {
+                        let path = Path::new(&local_path);
+                        let res = s.controller.borrow_mut().load_shx_font_file(path);
+                        if let Err(err) = res {
+                            s.controller.borrow_mut().log_error(err);
+                        } else {
+                            let fname = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&local_path);
+                            s.controller.borrow_mut().toast_message =
+                                Some(format!("Loaded SHX font {fname}"));
+                        }
+                    }
+                }
+                s.refresh();
+            }
+        }));
+    }
+
+    /// Saves the active drawing immediately in-place if it already has a path, or opens
+    /// the native OS Save File sheet if it is an unsaved drawing.
+    pub fn save_active_direct(self: &Rc<Self>) {
+        let existing_path = self.controller.borrow().active_doc().file_path.clone();
+        if let Some(path) = existing_path {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("dxf")
+                .to_ascii_lowercase();
+            let encoding = if ext == "dwg" {
+                DrawingEncoding::Dwg
+            } else {
+                DrawingEncoding::DxfAscii
+            };
+            let res = self.controller.borrow_mut().save_active_file(
+                &path,
+                encoding,
+                Some(DxfVersion::AutoCad2018),
+            );
+            match res {
+                Ok(_) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("drawing.dxf");
+                    self.controller.borrow_mut().toast_message = Some(format!("Saved {fname}"));
+                }
+                Err(err) => {
+                    self.controller.borrow_mut().log_error(err);
+                }
+            }
+            self.refresh();
+        } else {
+            self.save_file_as_native(None);
+        }
+    }
+
+    /// Opens the native OS Save File sheet (`NSSavePanel` / platform dialog) and immediately
+    /// saves or exports the active drawing upon confirmation.
+    ///
+    /// `preset`: `None` (DXF 2018 ASCII / auto by extension), `Some("dxf-bin")`, `Some("dxf-r12")`,
+    /// `Some("dwg")`, `Some("svg")`, `Some("png")`, `Some("json")`, `Some("csv")`.
+    pub fn save_file_as_native(self: &Rc<Self>, preset: Option<&'static str>) {
+        let Some(win) = self.window.borrow().clone() else {
+            self.modal.set(StudioModal::SaveFile);
+            return;
+        };
+        let sp = win.storage_provider();
+        if !sp.can_save() {
+            self.modal.set(StudioModal::SaveFile);
+            return;
+        }
+        let stem = {
+            let ctrl = self.controller.borrow();
+            let doc = ctrl.active_doc();
+            let raw_name = doc
+                .file_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or(&doc.title);
+            let cleaned: String = raw_name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ' ') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                "drawing".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let (dialog_title, default_ext, choices) = match preset {
+            Some("svg") => (
+                "Export SVG Vector",
+                "svg",
+                vec![
+                    FilePickerFileType::new(Some("SVG Vector (*.svg)"))
+                        .with_patterns(&["*.svg"])
+                        .with_apple_uniform_type_identifiers(&["public.svg-image"]),
+                ],
+            ),
+            Some("png") => (
+                "Export PNG Image (1600×1000)",
+                "png",
+                vec![
+                    FilePickerFileType::new(Some("PNG Image (*.png)"))
+                        .with_patterns(&["*.png"])
+                        .with_apple_uniform_type_identifiers(&["public.png"]),
+                ],
+            ),
+            Some("json") => (
+                "Export Shadow Snapshot JSON",
+                "json",
+                vec![
+                    FilePickerFileType::new(Some("JSON Snapshot (*.json)"))
+                        .with_patterns(&["*.json"])
+                        .with_apple_uniform_type_identifiers(&["public.json"]),
+                ],
+            ),
+            Some("csv") => (
+                "Export Discipline Schedule CSV",
+                "csv",
+                vec![
+                    FilePickerFileType::new(Some("CSV Table (*.csv)"))
+                        .with_patterns(&["*.csv"])
+                        .with_apple_uniform_type_identifiers(&["public.comma-separated-values-text"]),
+                ],
+            ),
+            Some("dwg") => (
+                "Save Drawing as DWG",
+                "dwg",
+                vec![
+                    FilePickerFileType::new(Some("DWG Drawing (*.dwg)"))
+                        .with_patterns(&["*.dwg"])
+                        .with_apple_uniform_type_identifiers(&["public.data"]),
+                ],
+            ),
+            Some("dxf-r12") => (
+                "Save Drawing as DXF R12 (ASCII)",
+                "dxf",
+                vec![
+                    FilePickerFileType::new(Some("DXF R12 ASCII (*.dxf)"))
+                        .with_patterns(&["*.dxf"])
+                        .with_apple_uniform_type_identifiers(&["public.data"]),
+                ],
+            ),
+            Some("dxf-bin") => (
+                "Save Drawing as DXF Binary (2018)",
+                "dxf",
+                vec![
+                    FilePickerFileType::new(Some("DXF Binary (*.dxf)"))
+                        .with_patterns(&["*.dxf"])
+                        .with_apple_uniform_type_identifiers(&["public.data"]),
+                ],
+            ),
+            _ => (
+                "Save Drawing As",
+                "dxf",
+                vec![
+                    FilePickerFileType::new(Some("DXF Drawing (*.dxf)"))
+                        .with_patterns(&["*.dxf"])
+                        .with_apple_uniform_type_identifiers(&["public.data"]),
+                    FilePickerFileType::new(Some("DWG Drawing (*.dwg)"))
+                        .with_patterns(&["*.dwg"])
+                        .with_apple_uniform_type_identifiers(&["public.data"]),
+                    FilePickerFileType::new(Some("SVG Vector (*.svg)"))
+                        .with_patterns(&["*.svg"])
+                        .with_apple_uniform_type_identifiers(&["public.svg-image"]),
+                    FilePickerFileType::new(Some("PNG Image (*.png)"))
+                        .with_patterns(&["*.png"])
+                        .with_apple_uniform_type_identifiers(&["public.png"]),
+                ],
+            ),
+        };
+
+        let suggested_name = format!("{stem}.{default_ext}");
+        let s = Rc::clone(self);
+        drop(Dispatcher::ui_thread().start_local(async move {
+            let mut opts = FilePickerSaveOptions::new()
+                .with_default_extension(default_ext)
+                .with_file_type_choices(choices)
+                .with_show_overwrite_prompt(true);
+            opts.set_title(Some(dialog_title.to_string()));
+            opts.set_suggested_file_name(Some(suggested_name));
+            match sp.save_file_picker_async(opts).await {
+                Ok(Some(file)) => {
+                    let item: &dyn IStorageItem = file.as_ref();
+                    if let Some(local_path) = item.try_get_local_path() {
+                        let path = Path::new(&local_path);
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or(default_ext)
+                            .to_ascii_lowercase();
+                        let res: Result<(), String> = match preset {
+                            Some("svg") => s.controller.borrow_mut().export_active_svg(path).map(|_| ()),
+                            Some("png") => s
+                                .controller
+                                .borrow_mut()
+                                .export_active_png(path, 1600, 1000)
+                                .map(|_| ()),
+                            Some("json") => s
+                                .controller
+                                .borrow()
+                                .export_active_snapshot_json(path)
+                                .map(|_| ()),
+                            Some("csv") => {
+                                let mod_id = s.controller.borrow().active_module_id.clone();
+                                s.controller
+                                    .borrow_mut()
+                                    .export_schedule_csv(&mod_id, path)
+                                    .map(|_| ())
+                            }
+                            Some("dwg") => s
+                                .controller
+                                .borrow_mut()
+                                .save_active_file(
+                                    path,
+                                    DrawingEncoding::Dwg,
+                                    Some(DxfVersion::AutoCad2018),
+                                )
+                                .map(|_| ()),
+                            Some("dxf-r12") => s
+                                .controller
+                                .borrow_mut()
+                                .save_active_file(
+                                    path,
+                                    DrawingEncoding::DxfAscii,
+                                    Some(DxfVersion::AutoCad12),
+                                )
+                                .map(|_| ()),
+                            Some("dxf-bin") => s
+                                .controller
+                                .borrow_mut()
+                                .save_active_file(
+                                    path,
+                                    DrawingEncoding::DxfBinary,
+                                    Some(DxfVersion::AutoCad2018),
+                                )
+                                .map(|_| ()),
+                            _ => match ext.as_str() {
+                                "svg" => s.controller.borrow_mut().export_active_svg(path).map(|_| ()),
+                                "png" => s
+                                    .controller
+                                    .borrow_mut()
+                                    .export_active_png(path, 1600, 1000)
+                                    .map(|_| ()),
+                                "json" => s
+                                    .controller
+                                    .borrow()
+                                    .export_active_snapshot_json(path)
+                                    .map(|_| ()),
+                                "dwg" => s
+                                    .controller
+                                    .borrow_mut()
+                                    .save_active_file(
+                                        path,
+                                        DrawingEncoding::Dwg,
+                                        Some(DxfVersion::AutoCad2018),
+                                    )
+                                    .map(|_| ()),
+                                _ => s
+                                    .controller
+                                    .borrow_mut()
+                                    .save_active_file(
+                                        path,
+                                        DrawingEncoding::DxfAscii,
+                                        Some(DxfVersion::AutoCad2018),
+                                    )
+                                    .map(|_| ()),
+                            },
+                        };
+                        match res {
+                            Ok(()) => {
+                                s.file_path_input.set(local_path.clone());
+                                if matches!(ext.as_str(), "dxf" | "dwg") {
+                                    s.record_recent_file(&local_path);
+                                }
+                                let fname = path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&local_path);
+                                s.controller.borrow_mut().toast_message =
+                                    Some(format!("Saved {fname}"));
+                                s.modal.set(StudioModal::None);
+                            }
+                            Err(err) => {
+                                s.controller.borrow_mut().log_error(err);
+                            }
+                        }
+                        s.refresh();
+                    }
+                }
+                Ok(None) => {} // user cancelled
+                Err(err) => {
+                    s.controller
+                        .borrow_mut()
+                        .log_error(format!("Save dialog failed: {err}"));
+                    s.refresh();
+                }
+            }
+        }));
     }
 
     pub fn toggle_lock_bit(&self, bit: u8) {

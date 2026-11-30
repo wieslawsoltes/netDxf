@@ -15,14 +15,15 @@ use crate::state::{
 };
 use ferroui_base::input::{InputElement, Key};
 use ferroui_base::interactivity::RoutingStrategies;
-use ferroui_base::layout::{Orientation, VerticalAlignment};
-use ferroui_base::{CornerRadius, Thickness};
+use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
+use ferroui_base::media::TextWrapping;
+use ferroui_base::{BoxedValue, CornerRadius, Thickness};
 use ferroui_cad_controls::icons::agent_icon;
 use ferroui_cad_controls::schematic::{
     CadSchematicCanvas, SchematicEdge, SchematicModel, SchematicNode, SchematicSegment,
 };
 use ferroui_cad_controls::theme;
-use ferroui_controls::{GridLength, GridUnitType};
+use ferroui_controls::{Control, GridLength, GridUnitType, MenuFlyout, MenuItem, PlacementMode};
 use ferroui_view::prelude::*;
 use netdxf_shadow_agents::AgentPermissionMode;
 use std::rc::Rc;
@@ -888,75 +889,326 @@ pub fn build_workspaces_tab_enhanced(state: Rc<StudioAppState>) -> Element {
 /// `Context`, `Efficiency`, `Settings`) with persistent composer `TextBox`es outside `dynamic`,
 /// Enter-to-send, real `New Thread` reset, role-styled Fluent chat bubbles, inline Edit Preview
 /// diff approval card, and `TreeDataGrid` MCP/Efficiency tables.
+/// Converts compact JSON blobs in assistant/tool messages into crisp readable lines.
+fn format_agent_body_readable(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let rows = flatten_json_to_table_rows(&val, 16);
+        if !rows.is_empty() {
+            return rows
+                .into_iter()
+                .map(|r| {
+                    if r.col1.is_empty() || r.col1 == "Info" {
+                        format!("• {}: {}", r.col2, r.col3)
+                    } else {
+                        format!("• {} · {}: {}", r.col1, r.col2, r.col3)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn agent_action_card(
+    badge: &str,
+    title: &str,
+    subtitle: &str,
+    on_click: impl Fn() + 'static,
+) -> Element {
+    button()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .horizontal_content_alignment(HorizontalAlignment::Stretch)
+        .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
+        .class("cad-chrome-btn")
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+        .on_click(move |_| on_click())
+        .child(
+            grid()
+                .column_definitions("Auto,*")
+                .child(
+                    border()
+                        .grid_column(0)
+                        .width(26.0)
+                        .height(26.0)
+                        .margin(Thickness::new(0.0, 0.0, 8.0, 0.0))
+                        .background(Some(theme::brush_rgb(0x1E2F42)))
+                        .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .child(
+                            text_block()
+                                .text(badge.to_string())
+                                .font_size(11.5)
+                                .foreground(Some(brush_text_accent()))
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        ),
+                )
+                .child(
+                    stack_panel()
+                        .grid_column(1)
+                        .spacing(1.5)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .child(
+                            text_block()
+                                .text(title.to_string())
+                                .font_size(11.0)
+                                .foreground(Some(brush_text_bright())),
+                        )
+                        .child(
+                            text_block()
+                                .text(subtitle.to_string())
+                                .font_size(10.0)
+                                .text_wrapping(TextWrapping::Wrap)
+                                .foreground(Some(brush_text_muted())),
+                        ),
+                ),
+        )
+        .into()
+}
+
 pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
     let s_tabs = Rc::clone(&state);
     let s_body = Rc::clone(&state);
     let s_send_enter = Rc::clone(&state);
     let s_send_btn = Rc::clone(&state);
     let s_att_btn = Rc::clone(&state);
-    let s_comp_vis = Rc::clone(&state);
+    let s_comp_bar = Rc::clone(&state);
 
+    // Single-row Fluent Pivot tab strip (zero wrapping!)
     let subtab_bar = border()
         .grid_row(0)
-        .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
+        .margin(Thickness::new(0.0, 0.0, 0.0, 8.0))
+        .border_brush(Some(theme::brush_rgb(theme::COLOR_BORDER_SUBTLE)))
+        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
         .child(dynamic(move || -> Element {
             let _ = s_tabs.rev.get();
             let subtab = s_tabs.controller.borrow().active_agent_subtab.clone();
-            let mut tabs_row = wrap_panel().item_spacing(3.0);
+            let mut tabs_row = stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(2.0);
             for (key, label) in [
                 ("conversation", "Chat"),
-                ("mcp", "MCP (22)"),
+                ("mcp", "Tools"),
                 ("files", "Files"),
-                ("local", "Local RPC"),
                 ("context", "Context"),
-                ("efficiency", "Efficiency"),
-                ("settings", "Settings"),
+                ("efficiency", "Metrics"),
+                ("local", "Host"),
             ] {
                 let s = Rc::clone(&s_tabs);
                 let is_on = subtab == key;
                 tabs_row = tabs_row.child(
-                    button()
-                        .padding(Thickness::new(7.0, 3.0, 7.0, 3.0))
-                        .class(if is_on { "cad-accent-btn" } else { "cad-chrome-btn" })
-                        .border_thickness(Thickness::uniform(1.0))
-                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
-                        .on_click(move |_| {
-                            if let Ok(mut c) = s.controller.try_borrow_mut() {
-                                c.active_agent_subtab = key.to_string();
-                            }
-                            s.refresh();
-                        })
+                    border()
+                        .border_brush(Some(if is_on {
+                            theme::brush_rgb(theme::COLOR_ACCENT)
+                        } else {
+                            theme::brush_argb(0, 0)
+                        }))
+                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, if is_on { 2.0 } else { 0.0 }))
                         .child(
-                            text_block()
-                                .text(label)
-                                .font_size(10.0)
-                                .foreground(Some(if is_on {
-                                    brush_text_bright()
-                                } else {
-                                    brush_text_primary()
-                                })),
+                            button()
+                                .padding(Thickness::new(8.0, 4.0, 8.0, 5.0))
+                                .class("cad-icon-btn")
+                                .on_click(move |_| {
+                                    if let Ok(mut c) = s.controller.try_borrow_mut() {
+                                        c.active_agent_subtab = key.to_string();
+                                    }
+                                    s.refresh();
+                                })
+                                .child(
+                                    text_block()
+                                        .text(label)
+                                        .font_size(10.5)
+                                        .foreground(Some(if is_on {
+                                            brush_text_accent()
+                                        } else {
+                                            brush_text_muted()
+                                        })),
+                                ),
                         ),
                 );
             }
             tabs_row.into()
         }));
 
-    // Persistent Chat composer (mounted ONCE outside dynamic so typing NEVER drops focus!)
+    // Persistent Modern Fluent Composer Card (mounted ONCE outside dynamic so typing NEVER drops focus!)
+    let composer_controls = dynamic(move || -> Element {
+        let _ = s_comp_bar.rev.get();
+        let (perm_mode, ref_cnt, mcp_tools) = {
+            let ctrl = s_comp_bar.controller.borrow();
+            (
+                ctrl.agent_session.options.permission_mode,
+                ctrl.attached_agent_references.len(),
+                ctrl.mcp_tool_catalog_list(),
+            )
+        };
+
+        // Permission mode quick flyout
+        let perm_fly = MenuFlyout::new();
+        perm_fly.set_placement(PlacementMode::TopEdgeAlignedLeft);
+        for (lbl, mode) in [
+            ("Read Only (Inspect)", AgentPermissionMode::ReadOnly),
+            ("Workspace (Approve Edits)", AgentPermissionMode::WorkspaceWrite),
+            ("Full Access (Auto)", AgentPermissionMode::FullAccess),
+        ] {
+            let mi = MenuItem::new();
+            mi.set_header(Some(Rc::new(format!(
+                "{} {lbl}",
+                if perm_mode == mode { "●" } else { "○" }
+            ))));
+            let s_p = Rc::clone(&s_comp_bar);
+            mi.click(move |_, _| {
+                if let Ok(mut ctrl) = s_p.controller.try_borrow_mut() {
+                    ctrl.set_agent_permission_mode(mode);
+                }
+                s_p.refresh();
+            });
+            perm_fly.items().add(Some(Control::boxed(mi)));
+        }
+        let perm_short = match perm_mode {
+            AgentPermissionMode::ReadOnly => "Safe",
+            AgentPermissionMode::WorkspaceWrite => "Preview",
+            AgentPermissionMode::FullAccess => "Auto",
+        };
+
+        // Slash MCP Tools picker flyout
+        let slash_fly = MenuFlyout::new();
+        slash_fly.set_placement(PlacementMode::TopEdgeAlignedLeft);
+        for (tname, _desc) in mcp_tools.into_iter().take(16) {
+            let mi = MenuItem::new();
+            mi.set_header(Some(Rc::new(format!("/{tname}"))));
+            let s_t = Rc::clone(&s_comp_bar);
+            let tc = tname.clone();
+            mi.click(move |_, _| {
+                if let Ok(mut ctrl) = s_t.controller.try_borrow_mut() {
+                    ctrl.send_agent_prompt(&format!("/tool {tc} {{}}"));
+                }
+                s_t.refresh();
+            });
+            slash_fly.items().add(Some(Control::boxed(mi)));
+        }
+
+        let s_att = Rc::clone(&s_att_btn);
+        let s_send = Rc::clone(&s_send_btn);
+        grid()
+            .column_definitions("Auto,Auto,Auto,*,Auto")
+            .child(
+                button()
+                    .grid_column(0)
+                    .height(23.0)
+                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                    .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                    .class("cad-chrome-btn")
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                    .tool_tip_tip(Some(Rc::new("Agent Permission Mode".to_string()) as BoxedValue))
+                    .flyout(Some(perm_fly.upcast()))
+                    .child(
+                        text_block()
+                            .text(format!("{perm_short} ▴"))
+                            .font_size(10.0)
+                            .foreground(Some(brush_text_primary())),
+                    ),
+            )
+            .child(
+                button()
+                    .grid_column(1)
+                    .height(23.0)
+                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                    .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                    .class("cad-chrome-btn")
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                    .tool_tip_tip(Some(Rc::new("Insert & Run MCP CAD Tool".to_string()) as BoxedValue))
+                    .flyout(Some(slash_fly.upcast()))
+                    .child(
+                        text_block()
+                            .text("/ Tools")
+                            .font_size(10.0)
+                            .foreground(Some(brush_text_accent())),
+                    ),
+            )
+            .child(
+                button()
+                    .grid_column(2)
+                    .height(23.0)
+                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                    .class("cad-chrome-btn")
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                    .tool_tip_tip(Some(Rc::new("Attach Selected Entities as @Ref".to_string()) as BoxedValue))
+                    .on_click(move |_| {
+                        if let Ok(mut ctrl) = s_att.controller.try_borrow_mut() {
+                            ctrl.attach_selection_to_agent();
+                        }
+                        s_att.refresh();
+                    })
+                    .child(
+                        text_block()
+                            .text(if ref_cnt > 0 {
+                                format!("@Sel ({ref_cnt})")
+                            } else {
+                                "+ @Sel".to_string()
+                            })
+                            .font_size(10.0)
+                            .foreground(Some(if ref_cnt > 0 {
+                                brush_text_accent()
+                            } else {
+                                brush_text_primary()
+                            })),
+                    ),
+            )
+            .child(
+                button()
+                    .grid_column(4)
+                    .height(23.0)
+                    .padding(Thickness::new(10.0, 2.0, 10.0, 2.0))
+                    .class("cad-accent-btn")
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                    .tool_tip_tip(Some(Rc::new("Send Prompt (Enter)".to_string()) as BoxedValue))
+                    .on_click(move |_| {
+                        let p = s_send.agent_prompt_input.get_untracked();
+                        if !p.trim().is_empty() {
+                            if let Ok(mut ctrl) = s_send.controller.try_borrow_mut() {
+                                ctrl.send_agent_prompt(&p);
+                            }
+                            s_send.agent_prompt_input.set(String::new());
+                            s_send.refresh();
+                        }
+                    })
+                    .child(
+                        text_block()
+                            .text("Send ↑")
+                            .font_size(10.5)
+                            .foreground(Some(brush_text_bright())),
+                    ),
+            )
+            .into()
+    });
+
     let chat_composer = border()
         .grid_row(2)
-        .margin(Thickness::new(0.0, 6.0, 0.0, 0.0))
+        .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
         .background(Some(brush_bg_agent_panel()))
         .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
         .border_thickness(Thickness::uniform(1.0))
         .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
-        .padding(Thickness::uniform(6.0))
+        .padding(Thickness::uniform(7.0))
         .child(
             stack_panel()
-                .spacing(5.0)
+                .spacing(6.0)
                 .child(
                     text_box()
-                        .placeholder_text("Ask Shadow Agent or /tool … (Enter)")
+                        .placeholder_text("Ask about drawing, layers, or /tool …")
                         .font_size(11.0)
+                        .background(Some(theme::brush_rgb(0x1B2027)))
+                        .border_brush(Some(theme::brush_rgb(0x313946)))
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
                         .text(state.agent_prompt_input.two_way())
                         .with(move |tb| {
                             let se = Rc::clone(&s_send_enter);
@@ -980,49 +1232,32 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             );
                         }),
                 )
-                .child(
-                    stack_panel()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(5.0)
-                        .child(accent_btn("Send", move || {
-                            let p = s_send_btn.agent_prompt_input.get_untracked();
-                            if !p.trim().is_empty() {
-                                if let Ok(mut ctrl) = s_send_btn.controller.try_borrow_mut() {
-                                    ctrl.send_agent_prompt(&p);
-                                }
-                                s_send_btn.agent_prompt_input.set(String::new());
-                                s_send_btn.refresh();
-                            }
-                        }))
-                        .child(chrome_btn("+ Attach @Ref", move || {
-                            if let Ok(mut ctrl) = s_att_btn.controller.try_borrow_mut() {
-                                ctrl.attach_selection_to_agent();
-                            }
-                            s_att_btn.refresh();
-                        }))
-                        .child(dynamic(move || -> Element {
-                            let _ = s_comp_vis.rev.get();
-                            let cnt = s_comp_vis.controller.borrow().attached_agent_references.len();
-                            text_block()
-                                .text(format!("{cnt} @ref(s)"))
-                                .font_size(10.0)
-                                .vertical_alignment(VerticalAlignment::Center)
-                                .foreground(Some(brush_text_muted()))
-                                .into()
-                        })),
-                ),
+                .child(composer_controls),
         );
 
     let tab_body = border().grid_row(1).child(dynamic(move || -> Element {
         let _ = s_body.rev.get();
-        let (subtab, transcript, approvals, ref_chips, mcp_tools, mcp_res, ext_status, perm_mode, active_ep, files, eff_rows) = {
+        let (
+            subtab,
+            transcript,
+            approvals,
+            ref_chips,
+            mcp_tools,
+            mcp_res,
+            ext_status,
+            perm_mode,
+            active_ep,
+            files,
+            eff_rows,
+            doc_stats,
+        ) = {
             let ctrl = s_body.controller.borrow();
             let tr: Vec<(String, String)> = ctrl
                 .agent_session
                 .transcript()
                 .iter()
                 .rev()
-                .take(18)
+                .take(24)
                 .rev()
                 .map(|e| {
                     let body = e
@@ -1030,13 +1265,10 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         .iter()
                         .map(|c| {
                             if let Some(ref tool) = c.name {
-                                format!(
-                                    "[tool:{tool}] {} {}",
-                                    c.arguments.as_deref().unwrap_or(""),
-                                    c.text
-                                )
+                                let formatted = format_agent_body_readable(&c.text);
+                                format!("Tool: {tool}\n{formatted}")
                             } else {
-                                c.text.clone()
+                                format_agent_body_readable(&c.text)
                             }
                         })
                         .collect::<Vec<_>>()
@@ -1052,6 +1284,14 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 .map(|a| (a.id.clone(), a.tool.clone()))
                 .collect();
             let ep_label = ctrl.active_edit_preview.as_ref().map(|e| e.label.clone());
+            let doc = ctrl.active_doc();
+            let snap = doc.studio.current_snapshot();
+            let stats = (
+                doc.title.clone(),
+                snap.entity_ids.len(),
+                doc.studio.layers().len(),
+                doc.studio.selection.len(),
+            );
             (
                 ctrl.active_agent_subtab.clone(),
                 tr,
@@ -1064,6 +1304,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 ep_label,
                 ctrl.list_agent_files(),
                 ctrl.agent_efficiency_rows(),
+                stats,
             )
         };
 
@@ -1076,7 +1317,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
                     .child(text_box().height(24.0).font_size(11.0).text(s_body.mcp_tool_name.two_way()))
                     .child(text_box().height(24.0).font_size(11.0).text(s_body.mcp_args_input.two_way()))
-                    .child(accent_btn("Invoke MCP Tool", move || {
+                    .child(accent_btn("Run MCP Tool", move || {
                         let tool = s_run.mcp_tool_name.get_untracked();
                         let args_s = s_run.mcp_args_input.get_untracked();
                         if let Ok(mut ctrl) = s_run.controller.try_borrow_mut()
@@ -1091,10 +1332,10 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 {
                     let res_rows = flatten_json_to_table_rows(&parsed, 120);
                     header = header.child(
-                        border().height(120.0).child(build_table3_treedatagrid(
+                        border().height(124.0).child(build_table3_treedatagrid(
                             ("Section", "Key", "Value"),
                             (
-                                GridLength::from_pixels(72.0),
+                                GridLength::from_pixels(68.0),
                                 GridLength::from_pixels(92.0),
                                 GridLength::new(1.5, GridUnitType::Star),
                             ),
@@ -1120,7 +1361,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     .child(header.grid_row(0))
                     .child(
                         border().grid_row(1).child(build_table3_treedatagrid(
-                            ("Tool", "Area", "Description"),
+                            ("MCP Tool (22)", "Area", "Description"),
                             (
                                 GridLength::new(1.4, GridUnitType::Star),
                                 GridLength::from_pixels(58.0),
@@ -1140,6 +1381,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
             }
             "files" => {
                 let s_save = Rc::clone(&s_body);
+                let s_rep = Rc::clone(&s_body);
                 let s_pick = Rc::clone(&s_body);
                 let file_rows: Vec<Rc<TableRow3>> = files
                     .into_iter()
@@ -1147,7 +1389,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         key: path.clone(),
                         col1: path,
                         col2: format!("{bytes} B"),
-                        col3: "Workspace file".into(),
+                        col3: "Note".into(),
                     }))
                     .collect();
                 grid()
@@ -1156,27 +1398,41 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         stack_panel()
                             .grid_row(0)
                             .spacing(4.0)
-                            .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
-                            .child(muted_header("Agent Virtual Workspace Files"))
+                            .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
+                            .child(muted_header("Agent Workspace Files & CAD Reports"))
                             .child(text_box().height(24.0).font_size(11.0).text(s_body.agent_file_path.two_way()))
-                            .child(text_box().height(90.0).font_size(10.5).text(s_body.agent_file_content.two_way()))
-                            .child(accent_btn("Save Workspace File", move || {
-                                let p = s_save.agent_file_path.get_untracked();
-                                let c = s_save.agent_file_content.get_untracked();
-                                if let Ok(mut ctrl) = s_save.controller.try_borrow_mut() {
-                                    ctrl.write_agent_file(&p, c);
-                                }
-                                s_save.refresh();
-                            })),
+                            .child(text_box().height(92.0).font_size(10.5).text(s_body.agent_file_content.two_way()))
+                            .child(
+                                wrap_panel()
+                                    .item_spacing(4.0)
+                                    .child(accent_btn("Save File", move || {
+                                        let p = s_save.agent_file_path.get_untracked();
+                                        let c = s_save.agent_file_content.get_untracked();
+                                        if let Ok(mut ctrl) = s_save.controller.try_borrow_mut() {
+                                            ctrl.write_agent_file(&p, c);
+                                        }
+                                        s_save.refresh();
+                                    }))
+                                    .child(chrome_btn("Generate Audit Report", move || {
+                                        let md = s_rep.controller.borrow().generate_drawing_audit_markdown();
+                                        let path = "reports/drawing-audit.md".to_string();
+                                        s_rep.agent_file_path.set(path.clone());
+                                        s_rep.agent_file_content.set(md.clone());
+                                        if let Ok(mut ctrl) = s_rep.controller.try_borrow_mut() {
+                                            ctrl.write_agent_file(&path, md);
+                                        }
+                                        s_rep.refresh();
+                                    })),
+                            ),
                     )
-                    .child(muted_header("Saved Files (click to load)").grid_row(1))
+                    .child(muted_header("Workspace Files (click to inspect)").grid_row(1))
                     .child(
                         border().grid_row(2).child(build_table3_treedatagrid(
                             ("Path", "Size", "Kind"),
                             (
-                                GridLength::new(1.8, GridUnitType::Star),
+                                GridLength::new(1.9, GridUnitType::Star),
                                 GridLength::from_pixels(54.0),
-                                GridLength::from_pixels(88.0),
+                                GridLength::from_pixels(64.0),
                             ),
                             file_rows,
                             Some(Rc::new(move |path| {
@@ -1225,19 +1481,33 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 let s_conn = Rc::clone(&s_body);
                 let s_disc = Rc::clone(&s_body);
                 stack_panel()
-                    .spacing(6.0)
+                    .spacing(8.0)
                     .child(
-                        text_block()
-                            .text(format!("Host status: {ext_status}"))
-                            .font_size(10.5)
-                            .foreground(Some(brush_text_muted())),
+                        border()
+                            .background(Some(brush_bg_card()))
+                            .border_brush(Some(brush_border()))
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                            .padding(Thickness::uniform(8.0))
+                            .child(
+                                stack_panel()
+                                    .spacing(4.0)
+                                    .child(muted_header("Local Stdio JSON-RPC Agent Host"))
+                                    .child(
+                                        text_block()
+                                            .text(format!("Status: {ext_status}"))
+                                            .font_size(10.5)
+                                            .text_wrapping(TextWrapping::Wrap)
+                                            .foreground(Some(brush_text_primary())),
+                                    ),
+                            ),
                     )
                     .child(text_box().text(s_body.external_host_path.two_way()))
                     .child(
                         stack_panel()
                             .orientation(Orientation::Horizontal)
-                            .spacing(4.0)
-                            .child(accent_btn("Spawn stdio RPC Host", move || {
+                            .spacing(5.0)
+                            .child(accent_btn("Connect RPC Host", move || {
                                 let bin = s_conn.external_host_path.get_untracked();
                                 if let Ok(mut ctrl) = s_conn.controller.try_borrow_mut()
                                     && let Err(e) = ctrl.connect_external_agent_host(&bin)
@@ -1258,11 +1528,11 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
             "context" => {
                 let s_att = Rc::clone(&s_body);
                 let s_clr = Rc::clone(&s_body);
-                let mut col = stack_panel().spacing(5.0).child(
+                let mut col = stack_panel().spacing(6.0).child(
                     stack_panel()
                         .orientation(Orientation::Horizontal)
-                        .spacing(4.0)
-                        .child(accent_btn("Attach Selected @Refs", move || {
+                        .spacing(5.0)
+                        .child(accent_btn("Attach Selection", move || {
                             if let Ok(mut ctrl) = s_att.controller.try_borrow_mut() {
                                 ctrl.attach_selection_to_agent();
                             }
@@ -1277,10 +1547,19 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 );
                 if ref_chips.is_empty() {
                     col = col.child(
-                        text_block()
-                            .text("No drawing object references attached yet. Select objects in the viewport and click Attach.")
-                            .font_size(10.5)
-                            .foreground(Some(brush_text_muted())),
+                        border()
+                            .background(Some(brush_bg_card()))
+                            .border_brush(Some(brush_border()))
+                            .border_thickness(Thickness::uniform(1.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                            .padding(Thickness::uniform(10.0))
+                            .child(
+                                text_block()
+                                    .text("No drawing entities attached yet. Select entities in the viewport and click Attach Selection to pin live @Ref handles into your prompt context.")
+                                    .font_size(10.5)
+                                    .text_wrapping(TextWrapping::Wrap)
+                                    .foreground(Some(brush_text_muted())),
+                            ),
                     );
                 } else {
                     for (oid, label, stale) in ref_chips {
@@ -1288,8 +1567,10 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                         col = col.child(
                             border()
                                 .background(Some(brush_bg_card()))
+                                .border_brush(Some(brush_border()))
+                                .border_thickness(Thickness::uniform(1.0))
                                 .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
-                                .padding(Thickness::uniform(5.0))
+                                .padding(Thickness::new(8.0, 5.0, 6.0, 5.0))
                                 .child(
                                     grid()
                                         .column_definitions("*,Auto")
@@ -1298,6 +1579,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                                                 .grid_column(0)
                                                 .text(label)
                                                 .font_size(10.5)
+                                                .vertical_alignment(VerticalAlignment::Center)
                                                 .foreground(Some(if stale {
                                                     brush_text_muted()
                                                 } else {
@@ -1320,25 +1602,53 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                 scroll_viewer().child(col).into()
             }
             "settings" => {
-                let mut col = stack_panel().spacing(6.0).child(
-                    text_block()
-                        .text(format!("Permission mode: {perm_mode:?}"))
-                        .font_size(11.0)
-                        .foreground(Some(brush_text_primary())),
-                );
-                for (label, mode) in [
-                    ("Read Only (Safe Inspection)", AgentPermissionMode::ReadOnly),
-                    ("Workspace Write (Approve Edits)", AgentPermissionMode::WorkspaceWrite),
-                    ("Full Access (Autonomous)", AgentPermissionMode::FullAccess),
+                let s_back = Rc::clone(&s_body);
+                let mut col = stack_panel()
+                    .spacing(6.0)
+                    .child(
+                        grid()
+                            .column_definitions("*,Auto")
+                            .child(
+                                muted_header("Agent Permissions & Safety")
+                                    .grid_column(0),
+                            )
+                            .child(
+                                chrome_btn("← Chat", move || {
+                                    if let Ok(mut c) = s_back.controller.try_borrow_mut() {
+                                        c.active_agent_subtab = "conversation".to_string();
+                                    }
+                                    s_back.refresh();
+                                })
+                                .grid_column(1),
+                            ),
+                    );
+                for (label, desc, mode) in [
+                    (
+                        "Read Only (Safe Inspection)",
+                        "Allows inspection, stats, graph & health audits without modifying geometry.",
+                        AgentPermissionMode::ReadOnly,
+                    ),
+                    (
+                        "Workspace Write (Approve Edits)",
+                        "Stages edits as reversible Visual Diff Previews for explicit user approval.",
+                        AgentPermissionMode::WorkspaceWrite,
+                    ),
+                    (
+                        "Full Access (Autonomous)",
+                        "Executes CAD tool mutations directly with full Undo stack protection.",
+                        AgentPermissionMode::FullAccess,
+                    ),
                 ] {
                     let s = Rc::clone(&s_body);
                     let is_on = perm_mode == mode;
                     col = col.child(
                         button()
-                            .padding(Thickness::new(8.0, 5.0, 8.0, 5.0))
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .horizontal_content_alignment(HorizontalAlignment::Left)
+                            .padding(Thickness::new(10.0, 8.0, 10.0, 8.0))
                             .class(if is_on { "cad-accent-btn" } else { "cad-chrome-btn" })
                             .border_thickness(Thickness::uniform(1.0))
-                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
                             .on_click(move |_| {
                                 if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
                                     ctrl.set_agent_permission_mode(mode);
@@ -1346,34 +1656,34 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                                 s.refresh();
                             })
                             .child(
-                                text_block()
-                                    .text(label)
-                                    .font_size(10.5)
-                                    .foreground(Some(brush_text_bright())),
+                                stack_panel()
+                                    .spacing(2.0)
+                                    .child(
+                                        text_block()
+                                            .text(label)
+                                            .font_size(11.0)
+                                            .foreground(Some(brush_text_bright())),
+                                    )
+                                    .child(
+                                        text_block()
+                                            .text(desc)
+                                            .font_size(10.0)
+                                            .text_wrapping(TextWrapping::Wrap)
+                                            .foreground(Some(if is_on {
+                                                brush_text_bright()
+                                            } else {
+                                                brush_text_muted()
+                                            })),
+                                    ),
                             ),
                     );
                 }
                 col.into()
             }
             _ => {
-                // Chat transcript with starter chips, @Ref pills, inline Edit Preview card, approvals & role bubbles
-                let mut starters = wrap_panel().item_spacing(4.0);
-                for prompt in [
-                    "Summarize drawing stats",
-                    "Check drawing health & orphans",
-                    "List layers and blocks",
-                ] {
-                    let s = Rc::clone(&s_body);
-                    starters = starters.child(chrome_btn(prompt, move || {
-                        if let Ok(mut ctrl) = s.controller.try_borrow_mut() {
-                            ctrl.send_agent_prompt(prompt);
-                        }
-                        s.refresh();
-                    }));
-                }
+                let mut col = stack_panel().spacing(8.0);
 
-                let mut col = stack_panel().spacing(6.0).child(starters);
-
+                // Attached @Ref pills strip (when present)
                 if !ref_chips.is_empty() {
                     let mut chip_row = wrap_panel().item_spacing(4.0);
                     for (oid, label, stale) in ref_chips {
@@ -1391,6 +1701,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     col = col.child(chip_row);
                 }
 
+                // Inline Pending Edit Preview Card
                 if let Some(ep_label) = active_ep {
                     let s_ap = Rc::clone(&s_body);
                     let s_dc = Rc::clone(&s_body);
@@ -1399,21 +1710,21 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             .background(Some(theme::brush_rgb(theme::COLOR_INFO_BG)))
                             .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
                             .border_thickness(Thickness::uniform(1.0))
-                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
-                            .padding(Thickness::uniform(6.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                            .padding(Thickness::uniform(8.0))
                             .child(
                                 stack_panel()
-                                    .spacing(4.0)
+                                    .spacing(5.0)
                                     .child(
                                         text_block()
-                                            .text(format!("Pending Edit Preview: {ep_label}"))
-                                            .font_size(10.5)
+                                            .text(format!("Staged Edit Preview · {ep_label}"))
+                                            .font_size(11.0)
                                             .foreground(Some(brush_text_bright())),
                                     )
                                     .child(
                                         stack_panel()
                                             .orientation(Orientation::Horizontal)
-                                            .spacing(4.0)
+                                            .spacing(5.0)
                                             .child(accent_btn("Apply Diff", move || {
                                                 if let Ok(mut ctrl) = s_ap.controller.try_borrow_mut() {
                                                     ctrl.apply_active_edit_preview();
@@ -1431,6 +1742,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     );
                 }
 
+                // Pending Tool Approval Cards
                 for (aid, tool_name) in approvals {
                     let s_ok = Rc::clone(&s_body);
                     let s_no = Rc::clone(&s_body);
@@ -1441,21 +1753,21 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                             .background(Some(brush_bg_card()))
                             .border_brush(Some(theme::brush_rgb(theme::COLOR_VIEW_NOTICE_BORDER)))
                             .border_thickness(Thickness::uniform(1.0))
-                            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
-                            .padding(Thickness::uniform(6.0))
+                            .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                            .padding(Thickness::uniform(8.0))
                             .child(
                                 stack_panel()
-                                    .spacing(4.0)
+                                    .spacing(5.0)
                                     .child(
                                         text_block()
-                                            .text(format!("Approval Required: {tool_name}"))
+                                            .text(format!("Approval Required · {tool_name}"))
                                             .font_size(11.0)
                                             .foreground(Some(brush_text_accent())),
                                     )
                                     .child(
                                         stack_panel()
                                             .orientation(Orientation::Horizontal)
-                                            .spacing(4.0)
+                                            .spacing(5.0)
                                             .child(accent_btn("Approve", move || {
                                                 if let Ok(mut ctrl) = s_ok.controller.try_borrow_mut() {
                                                     ctrl.approve_agent_request(&a1, true);
@@ -1473,47 +1785,185 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     );
                 }
 
-                for (role, text) in transcript {
-                    let is_user = role.eq_ignore_ascii_case("user");
-                    let is_tool = role.eq_ignore_ascii_case("tool");
-                    let bubble_bg = if is_user {
-                        theme::brush_rgb(0x213E59)
-                    } else if is_tool {
-                        theme::brush_rgb(0x1E2530)
-                    } else {
-                        brush_bg_card()
-                    };
-                    let badge_fg = if is_user {
-                        brush_text_accent()
-                    } else if is_tool {
-                        theme::brush_rgb(theme::COLOR_STATUS_LOCAL)
-                    } else {
-                        brush_text_bright()
-                    };
-                    col = col.child(
-                        border()
-                            .background(Some(bubble_bg))
-                            .border_brush(Some(brush_border()))
-                            .border_thickness(Thickness::uniform(1.0))
-                            .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
-                            .padding(Thickness::new(8.0, 6.0, 8.0, 6.0))
-                            .child(
-                                stack_panel()
-                                    .spacing(2.0)
-                                    .child(
-                                        text_block()
-                                            .text(role.to_ascii_uppercase())
-                                            .font_size(9.0)
-                                            .foreground(Some(badge_fg)),
-                                    )
-                                    .child(
-                                        text_block()
-                                            .text(text)
-                                            .font_size(10.5)
-                                            .foreground(Some(brush_text_primary())),
-                                    ),
-                            ),
-                    );
+                if transcript.is_empty() {
+                    // Rich Fluent WinUI 3 Welcome Hero & Structured CAD Action Cards
+                    let (doc_title, ent_cnt, lay_cnt, sel_cnt) = doc_stats;
+                    let hero = border()
+                        .background(Some(theme::brush_linear_v(0x262F3D, 0x202630)))
+                        .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                        .padding(Thickness::uniform(12.0))
+                        .child(
+                            stack_panel()
+                                .spacing(6.0)
+                                .child(
+                                    stack_panel()
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(8.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .child(agent_icon("agent", 20.0, theme::COLOR_AGENT_ACCENT))
+                                        .child(
+                                            stack_panel()
+                                                .spacing(1.0)
+                                                .child(
+                                                    text_block()
+                                                        .text("Shadow CAD Assistant")
+                                                        .font_size(13.0)
+                                                        .foreground(Some(brush_text_bright())),
+                                                )
+                                                .child(
+                                                    text_block()
+                                                        .text("22 MCP CAD tools · Non-destructive diff previews")
+                                                        .font_size(10.0)
+                                                        .foreground(Some(brush_text_muted())),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    wrap_panel()
+                                        .item_spacing(4.0)
+                                        .child(
+                                            border()
+                                                .background(Some(theme::brush_rgb(0x1B232E)))
+                                                .border_brush(Some(theme::brush_rgb(0x334155)))
+                                                .border_thickness(Thickness::uniform(1.0))
+                                                .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                                                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                                                .child(
+                                                    text_block()
+                                                        .text(doc_title)
+                                                        .font_size(10.0)
+                                                        .foreground(Some(brush_text_accent())),
+                                                ),
+                                        )
+                                        .child(
+                                            border()
+                                                .background(Some(theme::brush_rgb(0x1B232E)))
+                                                .border_brush(Some(theme::brush_rgb(0x334155)))
+                                                .border_thickness(Thickness::uniform(1.0))
+                                                .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                                                .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                                                .child(
+                                                    text_block()
+                                                        .text(format!(
+                                                            "{ent_cnt} ents · {lay_cnt} layers · {sel_cnt} sel"
+                                                        ))
+                                                        .font_size(10.0)
+                                                        .foreground(Some(brush_text_primary())),
+                                                ),
+                                        ),
+                                ),
+                        );
+                    col = col.child(hero);
+
+                    let s1 = Rc::clone(&s_body);
+                    let s2 = Rc::clone(&s_body);
+                    let s3 = Rc::clone(&s_body);
+                    let s4 = Rc::clone(&s_body);
+                    col = col
+                        .child(muted_header("Suggested CAD Actions"))
+                        .child(agent_action_card(
+                            "∑",
+                            "Drawing Summary & Stats",
+                            "Inspect entity counts, bounding extents, layers, and blocks.",
+                            move || {
+                                if let Ok(mut ctrl) = s1.controller.try_borrow_mut() {
+                                    ctrl.send_agent_prompt("Summarize drawing stats");
+                                }
+                                s1.refresh();
+                            },
+                        ))
+                        .child(agent_action_card(
+                            "✓",
+                            "Health & Purge Audit",
+                            "Detect tiny gaps, zero-length geometry, orphans, and unused layers.",
+                            move || {
+                                if let Ok(mut ctrl) = s2.controller.try_borrow_mut() {
+                                    ctrl.send_agent_prompt("Check drawing health & orphans");
+                                }
+                                s2.refresh();
+                            },
+                        ))
+                        .child(agent_action_card(
+                            "▤",
+                            "Layer & Block Inventory",
+                            "Review active layer standards, visibility flags, and block definitions.",
+                            move || {
+                                if let Ok(mut ctrl) = s3.controller.try_borrow_mut() {
+                                    ctrl.send_agent_prompt("List layers and blocks");
+                                }
+                                s3.refresh();
+                            },
+                        ))
+                        .child(agent_action_card(
+                            "✎",
+                            "Generate Markdown Audit Report",
+                            "Build a structured CAD review report in the Agent Files workspace.",
+                            move || {
+                                let md = s4.controller.borrow().generate_drawing_audit_markdown();
+                                let path = "reports/drawing-audit.md".to_string();
+                                s4.agent_file_path.set(path.clone());
+                                s4.agent_file_content.set(md.clone());
+                                if let Ok(mut ctrl) = s4.controller.try_borrow_mut() {
+                                    ctrl.write_agent_file(&path, md);
+                                    ctrl.active_agent_subtab = "files".to_string();
+                                }
+                                s4.refresh();
+                            },
+                        ));
+                } else {
+                    for (role, text) in transcript {
+                        let is_user = role.eq_ignore_ascii_case("user");
+                        let is_tool = role.eq_ignore_ascii_case("tool");
+                        let (bubble_bg, accent_bar, role_label, badge_fg) = if is_user {
+                            (
+                                theme::brush_rgb(0x1F3A54),
+                                theme::brush_rgb(theme::COLOR_ACCENT),
+                                "YOU",
+                                brush_text_accent(),
+                            )
+                        } else if is_tool {
+                            (
+                                theme::brush_rgb(0x1C262B),
+                                theme::brush_rgb(theme::COLOR_STATUS_LOCAL),
+                                "MCP TOOL",
+                                theme::brush_rgb(theme::COLOR_STATUS_LOCAL),
+                            )
+                        } else {
+                            (
+                                brush_bg_card(),
+                                theme::brush_rgb(0x64748B),
+                                "SHADOW AGENT",
+                                brush_text_bright(),
+                            )
+                        };
+                        col = col.child(
+                            border()
+                                .background(Some(bubble_bg))
+                                .border_brush(Some(accent_bar))
+                                .border_thickness(Thickness::new(3.0, 1.0, 1.0, 1.0))
+                                .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                                .padding(Thickness::new(9.0, 6.0, 9.0, 7.0))
+                                .child(
+                                    stack_panel()
+                                        .spacing(3.0)
+                                        .child(
+                                            text_block()
+                                                .text(role_label)
+                                                .font_size(9.0)
+                                                .foreground(Some(badge_fg)),
+                                        )
+                                        .child(
+                                            text_block()
+                                                .text(text)
+                                                .font_size(10.5)
+                                                .text_wrapping(TextWrapping::Wrap)
+                                                .foreground(Some(brush_text_primary())),
+                                        ),
+                                ),
+                        );
+                    }
                 }
                 scroll_viewer().child(col).into()
             }
@@ -1529,19 +1979,20 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
 }
 
 /// Independent Shadow Studio Agent Dock body hosted inside a native `FerroDock` `ToolDock`
-/// with persistent header & focus-safe 7-tab workspace.
+/// with persistent header (`⚙` Settings + `+ New`) & focus-safe Fluent workspace.
 pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
     let s_new = Rc::clone(&state);
+    let s_set = Rc::clone(&state);
 
     let toolbar = border()
-        .height(32.0)
+        .height(34.0)
         .background(Some(theme::brush_linear_v(0x283241, 0x202630)))
         .border_brush(Some(theme::brush_rgb(theme::COLOR_AGENT_EDGE)))
         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
         .padding(Thickness::new(10.0, 0.0, 8.0, 0.0))
         .child(
             grid()
-                .column_definitions("Auto,*,Auto")
+                .column_definitions("Auto,*,Auto,Auto")
                 .child(
                     stack_panel()
                         .orientation(Orientation::Horizontal)
@@ -1557,11 +2008,42 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                         )
                         .child(
                             text_block()
-                                .text("Local CAD Workspace · Ready")
+                                .text("CAD Copilot · Local MCP")
                                 .font_size(10.5)
-                                .foreground(Some(brush_text_muted())),
+                                .foreground(Some(brush_text_bright())),
                         )
                         .grid_column(0),
+                )
+                .child(
+                    button()
+                        .width(24.0)
+                        .height(22.0)
+                        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                        .padding(Thickness::uniform(2.0))
+                        .class("cad-chrome-btn")
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                        .tool_tip_tip(Some(
+                            Rc::new("Agent Permissions & Settings".to_string()) as BoxedValue,
+                        ))
+                        .on_click(move |_| {
+                            if let Ok(mut ctrl) = s_set.controller.try_borrow_mut() {
+                                ctrl.active_agent_subtab = if ctrl.active_agent_subtab == "settings"
+                                {
+                                    "conversation".to_string()
+                                } else {
+                                    "settings".to_string()
+                                };
+                            }
+                            s_set.refresh();
+                        })
+                        .child(
+                            text_block()
+                                .text("⚙")
+                                .font_size(11.5)
+                                .foreground(Some(brush_text_primary())),
+                        )
+                        .grid_column(2),
                 )
                 .child(
                     button()
@@ -1572,11 +2054,12 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
                         .tool_tip_tip(Some(
                             Rc::new("Start New Agent Conversation Thread".to_string())
-                                as ferroui_base::BoxedValue,
+                                as BoxedValue,
                         ))
                         .on_click(move |_| {
                             if let Ok(mut ctrl) = s_new.controller.try_borrow_mut() {
                                 ctrl.reset_agent_conversation();
+                                ctrl.active_agent_subtab = "conversation".to_string();
                             }
                             s_new.refresh();
                         })
@@ -1593,7 +2076,7 @@ pub fn build_independent_agent_dock(state: Rc<StudioAppState>) -> Element {
                                         .foreground(Some(brush_text_bright())),
                                 ),
                         )
-                        .grid_column(2),
+                        .grid_column(3),
                 ),
         );
 

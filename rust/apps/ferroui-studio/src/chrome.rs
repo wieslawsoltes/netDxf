@@ -41,27 +41,44 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
         }
 
         let s_open = Rc::clone(&s);
+        let s_font = Rc::clone(&s);
         let s_save = Rc::clone(&s);
         let s_saveas = Rc::clone(&s);
+        let s_svg = Rc::clone(&s);
+        let s_png = Rc::clone(&s);
+        let s_adv = Rc::clone(&s);
         let s_samples = Rc::clone(&s);
         let s_close = Rc::clone(&s);
         let file_menu = menu_item()
             .header("File")
             .child(cmd_menu_item("New Blank Drawing\tCtrl+N", "NEW", Rc::clone(&s)))
-            .child(fn_menu_item("Open DXF / DWG…\tCtrl+O", move || {
-                s_open.modal.set(StudioModal::OpenFile);
+            .child(fn_menu_item("Open…\tCtrl+O", move || {
+                s_open.open_file_native();
+            }))
+            .child(fn_menu_item("Load SHX Vector Font…", move || {
+                s_font.open_shx_font_native();
             }))
             .child(fn_menu_item("Open Sample Drawing…", move || {
                 s_samples.modal.set(StudioModal::SamplePicker);
             }))
             .child(separator())
-            .child(fn_menu_item("Save Drawing…\tCtrl+S", move || {
-                s_save.modal.set(StudioModal::SaveFile);
+            .child(fn_menu_item("Save\tCtrl+S", move || {
+                s_save.save_active_direct();
             }))
-            .child(fn_menu_item("Save As / Export (DXF/SVG/PNG/JSON)…", move || {
-                s_saveas.modal.set(StudioModal::SaveFile);
+            .child(fn_menu_item("Save As…\tCtrl+Shift+S", move || {
+                s_saveas.save_file_as_native(None);
             }))
             .child(cmd_menu_item("Save All Open Drawings", "SAVEALL", Rc::clone(&s)))
+            .child(separator())
+            .child(fn_menu_item("Export SVG…", move || {
+                s_svg.save_file_as_native(Some("svg"));
+            }))
+            .child(fn_menu_item("Export PNG…", move || {
+                s_png.save_file_as_native(Some("png"));
+            }))
+            .child(fn_menu_item("Advanced Format / Export Options…", move || {
+                s_adv.modal.set(StudioModal::SaveFile);
+            }))
             .child(separator())
             .child(fn_menu_item("Close Active Drawing", move || {
                 let idx = s_close.controller.borrow().active_doc_index;

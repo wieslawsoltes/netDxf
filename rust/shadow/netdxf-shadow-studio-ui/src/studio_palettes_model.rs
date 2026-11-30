@@ -153,8 +153,285 @@ impl StudioController {
         };
 
         let mut rows = Vec::new();
+        // 1. Standard General CAD properties (always presented cleanly at the top)
+        {
+            let first_r = snap.read(first.id.clone());
+            let mut add_gen = |prop: &str, value: String, writable: bool| {
+                rows.push(PropertyRow {
+                    object_id: first.id.as_str().to_string(),
+                    object_type: obj_label.clone(),
+                    category: "General".to_string(),
+                    property: prop.to_string(),
+                    value,
+                    writable,
+                });
+            };
+
+            let color_text_for = |obj: &ShadowObject| -> String {
+                let r = snap.read(obj.id.clone());
+                if r.field("Color").exists() {
+                    let cf = r.field("Color");
+                    if cf.field("IsByLayer").boolean(false) {
+                        return "ByLayer".to_string();
+                    }
+                    if cf.field("IsByBlock").boolean(false) {
+                        return "ByBlock".to_string();
+                    }
+                    if cf.field("UseTrueColor").boolean(false) {
+                        let rr = cf.field("R").number(228.0) as u8;
+                        let gg = cf.field("G").number(232.0) as u8;
+                        let bb = cf.field("B").number(239.0) as u8;
+                        return format!("#{:02X}{:02X}{:02X}", rr, gg, bb);
+                    }
+                    let idx = cf.field("Index").number(256.0) as i16;
+                    return match idx {
+                        256 => "ByLayer".to_string(),
+                        0 => "ByBlock".to_string(),
+                        1 => "Red (1)".to_string(),
+                        2 => "Yellow (2)".to_string(),
+                        3 => "Green (3)".to_string(),
+                        4 => "Cyan (4)".to_string(),
+                        5 => "Blue (5)".to_string(),
+                        6 => "Magenta (6)".to_string(),
+                        7 => "White (7)".to_string(),
+                        n => format!("ACI {n}"),
+                    };
+                }
+                if r.field("ColorArgb").exists() {
+                    let argb = r.field("ColorArgb").number(0xFFE4_E8EFu32 as f64) as u32;
+                    return format!("#{:06X}", argb & 0x00FF_FFFF);
+                }
+                "ByLayer".to_string()
+            };
+            let first_color = color_text_for(first);
+            let color_val = if multi
+                && matching
+                    .iter()
+                    .skip(1)
+                    .any(|o| color_text_for(o) != first_color)
+            {
+                "*VARIES*".to_string()
+            } else {
+                first_color
+            };
+            add_gen("Color", color_val, true);
+
+            let layer_for = |obj: &ShadowObject| -> String {
+                let s = snap.read(obj.id.clone()).field("Layer").text().to_string();
+                if s.is_empty() {
+                    "0".to_string()
+                } else {
+                    s
+                }
+            };
+            let first_layer = layer_for(first);
+            let layer_val = if multi
+                && matching
+                    .iter()
+                    .skip(1)
+                    .any(|o| !layer_for(o).eq_ignore_ascii_case(&first_layer))
+            {
+                "*VARIES*".to_string()
+            } else {
+                first_layer
+            };
+            add_gen("Layer", layer_val, true);
+            add_gen("Linetype", self.selected_common_linetype(), true);
+            add_gen("Lineweight", self.selected_common_lineweight(), true);
+
+            let lt_scale_for = |obj: &ShadowObject| -> String {
+                let v = snap
+                    .read(obj.id.clone())
+                    .field("LinetypeScale")
+                    .number(1.0);
+                format!("{v:.3}")
+            };
+            let first_lts = lt_scale_for(first);
+            let lts_val = if multi
+                && matching
+                    .iter()
+                    .skip(1)
+                    .any(|o| lt_scale_for(o) != first_lts)
+            {
+                "*VARIES*".to_string()
+            } else {
+                first_lts
+            };
+            add_gen("LinetypeScale", lts_val, true);
+
+            let transp_for = |obj: &ShadowObject| -> String {
+                let r = snap.read(obj.id.clone());
+                if r.field("Transparency").exists() {
+                    let v = r.field("Transparency").number(0.0).round() as i32;
+                    if v <= 0 {
+                        "ByLayer".to_string()
+                    } else {
+                        format!("{v}%")
+                    }
+                } else {
+                    "ByLayer".to_string()
+                }
+            };
+            let first_tr = transp_for(first);
+            let tr_val = if multi
+                && matching
+                    .iter()
+                    .skip(1)
+                    .any(|o| transp_for(o) != first_tr)
+            {
+                "*VARIES*".to_string()
+            } else {
+                first_tr
+            };
+            add_gen("Transparency", tr_val, true);
+
+            if !multi {
+                let raw_handle = first_r.field("Handle").text().to_string();
+                let handle_disp = if raw_handle.trim().is_empty() {
+                    first.id.as_str().to_string()
+                } else {
+                    raw_handle
+                };
+                add_gen("Handle", handle_disp, false);
+            }
+        }
+
+        // 2. Synthesized split-coordinate & computed CAD Geometry rows for single selections
+        let mut covered_props: BTreeSet<&'static str> = BTreeSet::from([
+            "Layer",
+            "LayerRef",
+            "Color",
+            "ColorArgb",
+            "Linetype",
+            "LinetypeScale",
+            "Lineweight",
+            "Transparency",
+            "Handle",
+            "Normal",
+            "Owner",
+        ]);
+        if !multi {
+            let r = snap.read(first.id.clone());
+            let mut push_geom = |prop: &str, val: String, writable: bool| {
+                rows.push(PropertyRow {
+                    object_id: first.id.as_str().to_string(),
+                    object_type: obj_label.clone(),
+                    category: "Geometry".to_string(),
+                    property: prop.to_string(),
+                    value: val,
+                    writable,
+                });
+            };
+            match first.short_type() {
+                "Line" => {
+                    covered_props.insert("StartPoint");
+                    covered_props.insert("EndPoint");
+                    let a = r.field("StartPoint").vector(Vec3::ZERO);
+                    let b = r.field("EndPoint").vector(Vec3::ZERO);
+                    let d = b - a;
+                    let len = d.length();
+                    let ang = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+                    push_geom("Start X", format!("{:.4}", a.x), true);
+                    push_geom("Start Y", format!("{:.4}", a.y), true);
+                    push_geom("End X", format!("{:.4}", b.x), true);
+                    push_geom("End Y", format!("{:.4}", b.y), true);
+                    push_geom("Delta X", format!("{:.4}", d.x), false);
+                    push_geom("Delta Y", format!("{:.4}", d.y), false);
+                    push_geom("Length", format!("{:.4}", len), false);
+                    push_geom("Angle", format!("{:.2}°", ang), false);
+                }
+                "Circle" => {
+                    covered_props.insert("Center");
+                    covered_props.insert("Radius");
+                    let c = r.field("Center").vector(Vec3::ZERO);
+                    let rad = r.field("Radius").number(0.0);
+                    let pi = std::f64::consts::PI;
+                    push_geom("Center X", format!("{:.4}", c.x), true);
+                    push_geom("Center Y", format!("{:.4}", c.y), true);
+                    push_geom("Radius", format!("{:.4}", rad), true);
+                    push_geom("Diameter", format!("{:.4}", rad * 2.0), true);
+                    push_geom("Circumference", format!("{:.4}", 2.0 * pi * rad), false);
+                    push_geom("Area", format!("{:.4}", pi * rad * rad), false);
+                }
+                "Arc" => {
+                    covered_props.insert("Center");
+                    covered_props.insert("Radius");
+                    covered_props.insert("StartAngle");
+                    covered_props.insert("EndAngle");
+                    let c = r.field("Center").vector(Vec3::ZERO);
+                    let rad = r.field("Radius").number(0.0);
+                    let sa = r.field("StartAngle").number(0.0);
+                    let ea = r.field("EndAngle").number(90.0);
+                    let mut sweep = (ea - sa).rem_euclid(360.0);
+                    if sweep <= 1e-6 {
+                        sweep = 360.0;
+                    }
+                    let arc_len = rad * sweep.to_radians();
+                    push_geom("Center X", format!("{:.4}", c.x), true);
+                    push_geom("Center Y", format!("{:.4}", c.y), true);
+                    push_geom("Radius", format!("{:.4}", rad), true);
+                    push_geom("StartAngle", format!("{:.2}", sa), true);
+                    push_geom("EndAngle", format!("{:.2}", ea), true);
+                    push_geom("Total Angle", format!("{:.2}°", sweep), false);
+                    push_geom("Arc Length", format!("{:.4}", arc_len), false);
+                }
+                "Polyline2D" | "LwPolyline" => {
+                    covered_props.insert("Vertexes");
+                    covered_props.insert("Vertices");
+                    let mut pts: Vec<Vec3> = Vec::new();
+                    if let Some(ShadowValue::Sequence(seq)) = first
+                        .properties
+                        .get("Vertexes")
+                        .or_else(|| first.properties.get("Vertices"))
+                    {
+                        for item in &seq.items {
+                            if let Some((x, y)) = extract_shadow_xy(item) {
+                                pts.push(Vec3::xy(x, y));
+                            }
+                        }
+                    }
+                    let closed = r.field("IsClosed").boolean(false);
+                    let mut total_len = 0.0;
+                    for pair in pts.windows(2) {
+                        total_len += (pair[1] - pair[0]).length();
+                    }
+                    if closed && pts.len() >= 3 {
+                        total_len += (pts[0] - pts[pts.len() - 1]).length();
+                    }
+                    let mut area2 = 0.0;
+                    if pts.len() >= 3 {
+                        for i in 0..pts.len() {
+                            let j = (i + 1) % pts.len();
+                            area2 += pts[i].x * pts[j].y - pts[j].x * pts[i].y;
+                        }
+                    }
+                    push_geom("Vertices", pts.len().to_string(), false);
+                    push_geom("Length", format!("{:.4}", total_len), false);
+                    if closed && pts.len() >= 3 {
+                        push_geom("Area", format!("{:.4}", area2.abs() * 0.5), false);
+                    }
+                }
+                "Text" | "MText" | "Attribute" | "Insert" => {
+                    if first.properties.contains_key("Position") {
+                        covered_props.insert("Position");
+                        let p = r.field("Position").vector(Vec3::ZERO);
+                        push_geom("Position X", format!("{:.4}", p.x), true);
+                        push_geom("Position Y", format!("{:.4}", p.y), true);
+                    }
+                    if first.properties.contains_key("Scale") {
+                        covered_props.insert("Scale");
+                        let sc = r.field("Scale").vector(Vec3::new(1.0, 1.0, 1.0));
+                        push_geom("Scale X", format!("{:.4}", sc.x), true);
+                        push_geom("Scale Y", format!("{:.4}", sc.y), true);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3. Remaining entity-specific properties (intersected across multi-selection)
         for (prop, first_val) in &first.properties {
-            if matches!(prop.as_str(), "LayerRef") {
+            if covered_props.contains(prop.as_str()) {
                 continue;
             }
             if multi && !matching.iter().all(|o| o.properties.contains_key(prop)) {
@@ -191,6 +468,8 @@ impl StudioController {
                     | "PatternScale"
                     | "PatternAngle"
                     | "IsClosed"
+                    | "StartAngle"
+                    | "EndAngle"
             ) || first.writable_properties.contains(prop);
             rows.push(PropertyRow {
                 object_id: first.id.as_str().to_string(),
@@ -210,9 +489,7 @@ impl StudioController {
                 "Block / Dim" => 4,
                 _ => 5,
             };
-            rank(&a.category)
-                .cmp(&rank(&b.category))
-                .then_with(|| a.property.cmp(&b.property))
+            rank(&a.category).cmp(&rank(&b.category))
         });
         rows
     }
@@ -497,26 +774,165 @@ impl StudioController {
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
         let trimmed = raw_value.trim();
-        let shadow_val = if let Ok(n) = trimmed.parse::<f64>() {
-            ShadowValue::from_f64(n)
-        } else if trimmed.eq_ignore_ascii_case("true") {
-            ShadowValue::from_bool(true)
-        } else if trimmed.eq_ignore_ascii_case("false") {
-            ShadowValue::from_bool(false)
-        } else {
-            ShadowValue::from_string(raw_value)
-        };
+
+        // Support lightweight arithmetic expressions (e.g. `25*2`, `10+5`, `pi*4`) in numeric property edits
+        let parsed_num: Option<f64> = trimmed
+            .parse::<f64>()
+            .ok()
+            .or_else(|| crate::studio_command_catalog::StudioCommandCatalog::eval_numeric(trimmed));
+
         let snap = self.active_doc().studio.current_snapshot();
         let mut upserts = Vec::new();
         for id in &sel {
             if let Some(obj) = snap.objects.get(id) {
-                if filter_norm.map_or(true, |ft| obj.short_type().eq_ignore_ascii_case(ft)) {
-                    let mut updated = (**obj).clone();
-                    updated
-                        .properties
-                        .insert(property.to_string(), shadow_val.clone());
-                    upserts.push(updated);
+                if !filter_norm.map_or(true, |ft| obj.short_type().eq_ignore_ascii_case(ft)) {
+                    continue;
                 }
+                let mut updated = (**obj).clone();
+                let r = snap.read(id.clone());
+                match property {
+                    "Start X" | "Start Y" | "End X" | "End Y" | "Center X" | "Center Y"
+                    | "Position X" | "Position Y" | "Scale X" | "Scale Y" => {
+                        let Some(num) = parsed_num else {
+                            continue;
+                        };
+                        let (vec_prop, is_x, def_v) = match property {
+                            "Start X" => ("StartPoint", true, Vec3::ZERO),
+                            "Start Y" => ("StartPoint", false, Vec3::ZERO),
+                            "End X" => ("EndPoint", true, Vec3::ZERO),
+                            "End Y" => ("EndPoint", false, Vec3::ZERO),
+                            "Center X" => ("Center", true, Vec3::ZERO),
+                            "Center Y" => ("Center", false, Vec3::ZERO),
+                            "Position X" => ("Position", true, Vec3::ZERO),
+                            "Position Y" => ("Position", false, Vec3::ZERO),
+                            "Scale X" => ("Scale", true, Vec3::new(1.0, 1.0, 1.0)),
+                            _ => ("Scale", false, Vec3::new(1.0, 1.0, 1.0)),
+                        };
+                        let mut v = r.field(vec_prop).vector(def_v);
+                        if is_x {
+                            v.x = num;
+                        } else {
+                            v.y = num;
+                        }
+                        updated
+                            .properties
+                            .insert(vec_prop.to_string(), ShadowValue::from_vec3(v, false));
+                    }
+                    "Diameter" => {
+                        let Some(d) = parsed_num else {
+                            continue;
+                        };
+                        if d > 0.0 {
+                            updated
+                                .properties
+                                .insert("Radius".into(), ShadowValue::from_f64(d * 0.5));
+                        }
+                    }
+                    "Lineweight" => {
+                        let lw_raw = if let Some(n) = parsed_num {
+                            n.round() as i16
+                        } else {
+                            Self::all_lineweight_options()
+                                .iter()
+                                .find(|(lbl, _)| lbl.eq_ignore_ascii_case(trimmed))
+                                .map(|(_, v)| *v)
+                                .unwrap_or(-1)
+                        };
+                        updated
+                            .properties
+                            .insert("Lineweight".into(), ShadowValue::from_f64(lw_raw as f64));
+                    }
+                    "Transparency" => {
+                        let clean = trimmed.trim_end_matches('%').trim();
+                        let val = if clean.eq_ignore_ascii_case("bylayer") {
+                            0.0
+                        } else {
+                            clean.parse::<f64>().unwrap_or(0.0).clamp(0.0, 90.0)
+                        };
+                        updated
+                            .properties
+                            .insert("Transparency".into(), ShadowValue::from_f64(val));
+                    }
+                    "Color" => {
+                        if trimmed.eq_ignore_ascii_case("bylayer") {
+                            updated.properties.remove("ColorArgb");
+                            let mut cfields = BTreeMap::new();
+                            cfields.insert("Index".into(), ShadowValue::from_f64(256.0));
+                            cfields.insert("IsByLayer".into(), ShadowValue::from_bool(true));
+                            cfields.insert("IsByBlock".into(), ShadowValue::from_bool(false));
+                            cfields.insert("UseTrueColor".into(), ShadowValue::from_bool(false));
+                            updated.properties.insert(
+                                "Color".into(),
+                                ShadowValue::Structure(netdxf_shadow::Structure {
+                                    type_name: "netDxf.AciColor".into(),
+                                    fields: cfields,
+                                }),
+                            );
+                        } else if let Some(hex) = trimmed.strip_prefix('#') {
+                            if let Ok(rgb) = u32::from_str_radix(hex, 16) {
+                                let rr = ((rgb >> 16) & 0xFF) as u8;
+                                let gg = ((rgb >> 8) & 0xFF) as u8;
+                                let bb = (rgb & 0xFF) as u8;
+                                let argb = 0xFF00_0000u32 | (rgb & 0x00FF_FFFF);
+                                updated
+                                    .properties
+                                    .insert("ColorArgb".into(), ShadowValue::from_f64(argb as f64));
+                                let mut cfields = BTreeMap::new();
+                                cfields.insert("Index".into(), ShadowValue::from_f64(7.0));
+                                cfields.insert("R".into(), ShadowValue::from_f64(rr as f64));
+                                cfields.insert("G".into(), ShadowValue::from_f64(gg as f64));
+                                cfields.insert("B".into(), ShadowValue::from_f64(bb as f64));
+                                cfields.insert("UseTrueColor".into(), ShadowValue::from_bool(true));
+                                cfields.insert("IsByLayer".into(), ShadowValue::from_bool(false));
+                                cfields.insert("IsByBlock".into(), ShadowValue::from_bool(false));
+                                updated.properties.insert(
+                                    "Color".into(),
+                                    ShadowValue::Structure(netdxf_shadow::Structure {
+                                        type_name: "netDxf.AciColor".into(),
+                                        fields: cfields,
+                                    }),
+                                );
+                            }
+                        } else if let Some(aci) = parsed_num {
+                            let idx = (aci.round() as i16).clamp(0, 256);
+                            let argb = aci_to_argb(idx);
+                            updated
+                                .properties
+                                .insert("ColorArgb".into(), ShadowValue::from_f64(argb as f64));
+                            let mut cfields = BTreeMap::new();
+                            cfields.insert("Index".into(), ShadowValue::from_f64(idx as f64));
+                            cfields.insert("IsByLayer".into(), ShadowValue::from_bool(idx == 256));
+                            cfields.insert("IsByBlock".into(), ShadowValue::from_bool(idx == 0));
+                            cfields.insert("UseTrueColor".into(), ShadowValue::from_bool(false));
+                            updated.properties.insert(
+                                "Color".into(),
+                                ShadowValue::Structure(netdxf_shadow::Structure {
+                                    type_name: "netDxf.AciColor".into(),
+                                    fields: cfields,
+                                }),
+                            );
+                        }
+                    }
+                    _ => {
+                        let shadow_val = if let Some(n) = parsed_num {
+                            ShadowValue::from_f64(n)
+                        } else if trimmed.eq_ignore_ascii_case("true")
+                            || trimmed.eq_ignore_ascii_case("yes")
+                        {
+                            ShadowValue::from_bool(true)
+                        } else if trimmed.eq_ignore_ascii_case("false")
+                            || trimmed.eq_ignore_ascii_case("no")
+                        {
+                            ShadowValue::from_bool(false)
+                        } else {
+                            ShadowValue::from_string(raw_value)
+                        };
+                        updated
+                            .properties
+                            .insert(property.to_string(), shadow_val);
+                    }
+                }
+                upserts.push(updated);
             }
         }
         let n = upserts.len();
@@ -525,6 +941,41 @@ impl StudioController {
             true
         } else {
             false
+        }
+    }
+
+    /// Concise engineering description displayed in the Properties Inspector footer.
+    pub fn property_description(name: &str) -> &'static str {
+        match name {
+            "Color" => "Specifies object display color (ByLayer, ByBlock, ACI index, or RGB TrueColor).",
+            "Layer" => "Assigns object(s) to a drawing layer, inheriting ByLayer color, linetype, and lineweight.",
+            "Linetype" => "Controls the dash-dot stroke pattern (ByLayer, Continuous, DASHED, CENTER, HIDDEN, etc.).",
+            "LinetypeScale" => "Per-object scale multiplier applied on top of global LTSCALE.",
+            "Lineweight" => "Specifies plotted & display stroke thickness (ByLayer, Default, or 0.00–2.11 mm).",
+            "Transparency" => "Controls object opacity transparency percentage (ByLayer or 0–90%).",
+            "Handle" => "Unique immutable DXF hexadecimal entity identifier inside this document.",
+            "Start X" | "Start Y" => "Coordinates of the line segment start endpoint in World Coordinate System (WCS).",
+            "End X" | "End Y" => "Coordinates of the line segment end endpoint in World Coordinate System (WCS).",
+            "Delta X" | "Delta Y" => "Signed horizontal/vertical span between start and end points (read-only).",
+            "Length" => "Computed total geometric length of the selected curve or polyline (read-only).",
+            "Angle" => "Computed orientation angle measured counter-clockwise from +X axis (read-only).",
+            "Center X" | "Center Y" => "WCS center point coordinates for circles, arcs, and ellipses.",
+            "Radius" => "Distance from center to perimeter; supports arithmetic expressions (e.g. 25*2).",
+            "Diameter" => "Full width through center (2 × Radius); editing automatically updates Radius.",
+            "Circumference" | "Arc Length" => "Computed perimeter or swept arc length (read-only).",
+            "Area" => "Computed enclosed 2D geometric area (read-only).",
+            "StartAngle" | "EndAngle" | "Total Angle" => "Start, end, and swept angular bounds of an arc in degrees.",
+            "Vertices" => "Number of control vertices along the polyline (read-only).",
+            "IsClosed" => "Connects the last vertex back to the first vertex to form a closed loop.",
+            "Value" => "Text string contents rendered for single-line TEXT, MTEXT, or block attributes.",
+            "Height" => "Nominal character height in drawing units.",
+            "Rotation" => "Rotation angle in degrees counter-clockwise around the insertion/base point.",
+            "Position X" | "Position Y" => "Insertion or anchor position coordinates in WCS.",
+            "Scale X" | "Scale Y" => "Non-uniform X/Y scale factors applied to the block reference.",
+            "PatternName" => "Hatch fill pattern identifier (SOLID, ANSI31, ANSI37, CROSS, DOTS, NET, BRICK).",
+            "PatternScale" => "Scale factor controlling spacing of hatch pattern lines.",
+            "PatternAngle" => "Rotation angle of the hatch pattern in degrees.",
+            _ => "Inspect or edit this CAD object property; numeric fields support math expressions.",
         }
     }
 
@@ -1099,6 +1550,162 @@ impl StudioController {
         }
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         rows
+    }
+
+    /// Extracts 2D preview line segments for a named Block definition so the Blocks palette
+    /// can render a crisp live vector preview.
+    pub fn block_preview_segments(&self, block_name: &str) -> Vec<((f64, f64), (f64, f64))> {
+        let snap = self.active_doc().studio.current_snapshot();
+        let block_obj = snap.objects.values().find(|o| {
+            o.short_type() == "Block"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(block_name)
+        });
+        let Some(block_obj) = block_obj else {
+            return Vec::new();
+        };
+        let mut segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
+        let Some(ShadowValue::Sequence(seq)) = block_obj.properties.get("Entities") else {
+            return segs;
+        };
+        for item in &seq.items {
+            let ShadowValue::Reference(rref) = item else {
+                continue;
+            };
+            let Some(ent) = snap.objects.get(&rref.id) else {
+                continue;
+            };
+            let er = snap.read(ent.id.clone());
+            match ent.short_type() {
+                "Line" => {
+                    let a = er.field("StartPoint").vector(Vec3::ZERO);
+                    let b = er.field("EndPoint").vector(Vec3::ZERO);
+                    segs.push(((a.x, a.y), (b.x, b.y)));
+                }
+                "Circle" => {
+                    let c = er.field("Center").vector(Vec3::ZERO);
+                    let rad = er.field("Radius").number(1.0).max(0.01);
+                    let steps = 28usize;
+                    for i in 0..steps {
+                        let t0 = (i as f64) * std::f64::consts::TAU / (steps as f64);
+                        let t1 = ((i + 1) as f64) * std::f64::consts::TAU / (steps as f64);
+                        segs.push((
+                            (c.x + rad * t0.cos(), c.y + rad * t0.sin()),
+                            (c.x + rad * t1.cos(), c.y + rad * t1.sin()),
+                        ));
+                    }
+                }
+                "Arc" => {
+                    let c = er.field("Center").vector(Vec3::ZERO);
+                    let rad = er.field("Radius").number(1.0).max(0.01);
+                    let sa = er.field("StartAngle").number(0.0);
+                    let ea = er.field("EndAngle").number(90.0);
+                    let mut sweep = (ea - sa).rem_euclid(360.0);
+                    if sweep <= 1e-6 {
+                        sweep = 360.0;
+                    }
+                    let steps = 16usize;
+                    for i in 0..steps {
+                        let a0 = (sa + sweep * (i as f64) / (steps as f64)).to_radians();
+                        let a1 = (sa + sweep * ((i + 1) as f64) / (steps as f64)).to_radians();
+                        segs.push((
+                            (c.x + rad * a0.cos(), c.y + rad * a0.sin()),
+                            (c.x + rad * a1.cos(), c.y + rad * a1.sin()),
+                        ));
+                    }
+                }
+                "Polyline2D" | "LwPolyline" => {
+                    let mut pts: Vec<(f64, f64)> = Vec::new();
+                    if let Some(ShadowValue::Sequence(vseq)) = ent
+                        .properties
+                        .get("Vertexes")
+                        .or_else(|| ent.properties.get("Vertices"))
+                    {
+                        for vi in &vseq.items {
+                            if let Some(pt) = extract_shadow_xy(vi) {
+                                pts.push(pt);
+                            }
+                        }
+                    }
+                    for w in pts.windows(2) {
+                        segs.push((w[0], w[1]));
+                    }
+                    if er.field("IsClosed").boolean(false) && pts.len() >= 3 {
+                        segs.push((pts[pts.len() - 1], pts[0]));
+                    }
+                }
+                _ => {
+                    if ent.properties.contains_key("Position") {
+                        let p = er.field("Position").vector(Vec3::ZERO);
+                        let d = 1.5;
+                        segs.push(((p.x - d, p.y), (p.x + d, p.y)));
+                        segs.push(((p.x, p.y - d), (p.x, p.y + d)));
+                    }
+                }
+            }
+            if segs.len() > 240 {
+                break;
+            }
+        }
+        segs
+    }
+
+    /// Generates a real engineering Markdown audit report for the active drawing (used by Agent Files).
+    pub fn generate_drawing_audit_markdown(&self) -> String {
+        let doc = self.active_doc();
+        let snap = doc.studio.current_snapshot();
+        let layers = self.layer_rows("");
+        let blocks = self.block_rows();
+        let issues = self.health_issue_rows("All");
+        let mut out = format!(
+            "# CAD Drawing Audit Report — {}\n\n- **Layout:** {}\n- **Revision:** r{}\n- **Entities:** {}\n- **Total Objects:** {}\n- **Layers:** {}\n- **Block Definitions:** {}\n\n## Layers\n| Layer | Entities | On | Frozen | Locked | Plot | Linetype | Lwt |\n| --- | ---: | :---: | :---: | :---: | :---: | --- | --- |\n",
+            doc.title,
+            doc.active_layout,
+            snap.revision,
+            snap.entity_ids.len(),
+            snap.objects.len(),
+            layers.len(),
+            blocks.len()
+        );
+        for l in layers.iter().take(40) {
+            out.push_str(&format!(
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} |\n",
+                l.name,
+                l.entity_count,
+                if l.visible { "Yes" } else { "No" },
+                if l.frozen { "Yes" } else { "No" },
+                if l.locked { "Yes" } else { "No" },
+                if l.plot { "Yes" } else { "No" },
+                l.linetype,
+                l.lineweight
+            ));
+        }
+        out.push_str("\n## Block Definitions\n");
+        if blocks.is_empty() {
+            out.push_str("- _(No user block definitions)_\n");
+        } else {
+            for b in blocks.iter().take(30) {
+                out.push_str(&format!(
+                    "- `{}` — {} entities, {} inserts\n",
+                    b.name, b.entity_count, b.insert_count
+                ));
+            }
+        }
+        out.push_str("\n## Health Findings\n");
+        if issues.is_empty() {
+            out.push_str("- No active health diagnostics (run `AUDIT` to scan).\n");
+        } else {
+            for h in issues.iter().take(30) {
+                out.push_str(&format!(
+                    "- **[{}]** `{}` — {} (`{}`)\n",
+                    h.severity, h.code, h.message, h.object_id
+                ));
+            }
+        }
+        out
     }
 
     pub fn create_block_from_selection(&mut self, name: &str) -> bool {
@@ -1700,6 +2307,21 @@ impl StudioController {
         }
         self.external_agent_status = "Disconnected (local in-process MCP active)".to_string();
     }
+}
+
+fn extract_shadow_xy(val: &ShadowValue) -> Option<(f64, f64)> {
+    let ShadowValue::Structure(st) = val else {
+        return None;
+    };
+    if let Some(pos) = st.fields.get("Position") {
+        return extract_shadow_xy(pos);
+    }
+    let (Some(ShadowValue::Atom(x)), Some(ShadowValue::Atom(y))) =
+        (st.fields.get("X"), st.fields.get("Y"))
+    else {
+        return None;
+    };
+    Some((x.text.parse::<f64>().ok()?, y.text.parse::<f64>().ok()?))
 }
 
 fn format_shadow_value(val: &ShadowValue) -> String {

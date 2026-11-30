@@ -152,11 +152,15 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
                 e.set_handled(true);
             }
             (true, false, Key::O) => {
-                s.modal.set(StudioModal::OpenFile);
+                s.open_file_native();
                 e.set_handled(true);
             }
             (true, false, Key::S) => {
-                s.modal.set(StudioModal::SaveFile);
+                s.save_active_direct();
+                e.set_handled(true);
+            }
+            (true, true, Key::S) => {
+                s.save_file_as_native(None);
                 e.set_handled(true);
             }
             (true, false, Key::N) => {
@@ -291,20 +295,24 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
     });
 }
 
-fn parse_cli_args() -> (
-    Vec<String>,
-    String,
-    Option<String>,
-    Option<String>,
-    bool,
-    Option<String>,
-) {
+struct CliOptions {
+    args: Vec<String>,
+    sample: String,
+    open_file: Option<String>,
+    screenshot_path: Option<String>,
+    agent_open: bool,
+    initial_palette: Option<String>,
+    select_first: bool,
+}
+
+fn parse_cli_args() -> CliOptions {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut sample = "pid".to_string();
     let mut open_file = None;
     let mut screenshot_path = None;
     let mut agent_open = false;
     let mut initial_palette = None;
+    let mut select_first = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -328,9 +336,13 @@ fn parse_cli_args() -> (
                 agent_open = true;
                 i += 1;
             }
+            "--select-first" => {
+                select_first = true;
+                i += 1;
+            }
             "--help" | "-h" => {
                 println!(
-                    "netdxf-ferroui-studio [file.dxf|.dwg] [--sample pid|electrical|piping|empty] [--palette layers|graph|explorer|...] [--agent-open] [--screenshot out.png]"
+                    "netdxf-ferroui-studio [file.dxf|.dwg] [--sample pid|electrical|piping|empty] [--palette properties|layers|blocks|graph|explorer|...] [--agent-open] [--select-first] [--screenshot out.png]"
                 );
                 std::process::exit(0);
             }
@@ -347,14 +359,15 @@ fn parse_cli_args() -> (
             }
         }
     }
-    (
+    CliOptions {
         args,
         sample,
         open_file,
         screenshot_path,
         agent_open,
         initial_palette,
-    )
+        select_first,
+    }
 }
 
 fn capture_window_png(window: &Ref<Window>, path: &str) -> std::io::Result<()> {
@@ -376,7 +389,15 @@ fn capture_window_png(window: &Ref<Window>, path: &str) -> std::io::Result<()> {
 }
 
 fn main() {
-    let (args, sample, open_file, screenshot_path, agent_open, initial_palette) = parse_cli_args();
+    let CliOptions {
+        args,
+        sample,
+        open_file,
+        screenshot_path,
+        agent_open,
+        initial_palette,
+        select_first,
+    } = parse_cli_args();
 
     AppBuilder::configure::<Application>()
         .with(Rc::new(ribbon_font_options()))
@@ -428,6 +449,19 @@ fn main() {
                         };
                         if let Some(p) = pid {
                             state.controller.borrow_mut().open_palette(p);
+                        }
+                    }
+                    if select_first {
+                        let mut ctrl = state.controller.borrow_mut();
+                        if let Some(first_id) = ctrl
+                            .active_doc()
+                            .studio
+                            .current_snapshot()
+                            .entity_ids
+                            .first()
+                            .cloned()
+                        {
+                            ctrl.active_doc_mut().studio.selection = vec![first_id];
                         }
                     }
                     *holder_for_view.borrow_mut() = Some(Rc::clone(&state));

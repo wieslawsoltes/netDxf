@@ -316,6 +316,7 @@ pub fn build_layers_treedatagrid(
 // 2. Inline-Editable Grouped Hierarchical Properties Inspector TreeDataGrid
 // =============================================================================
 
+#[allow(dead_code)]
 #[derive(PartialEq)]
 pub struct PropTreeNode {
     pub label: String,
@@ -325,6 +326,7 @@ pub struct PropTreeNode {
     pub children: Vec<Rc<PropTreeNode>>,
 }
 
+#[allow(dead_code)]
 pub fn build_properties_treedatagrid(
     roots: Vec<Rc<PropTreeNode>>,
     on_select: Rc<dyn Fn(String, String, bool)>,
