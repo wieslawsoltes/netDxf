@@ -371,6 +371,8 @@ pub struct DraftingAids {
     pub otrack: bool,
     pub dynamic_input: bool,
     pub lineweight_display: bool,
+    #[serde(default = "default_true_aid")]
+    pub transparency_display: bool,
     pub graph_overlay: bool,
     pub selection_cycling: bool,
     pub lock_ui: bool,
@@ -411,6 +413,7 @@ impl Default for DraftingAids {
             otrack: true,
             dynamic_input: true,
             lineweight_display: true,
+            transparency_display: true,
             graph_overlay: false,
             selection_cycling: true,
             lock_ui: false,
@@ -500,13 +503,18 @@ pub struct MarqueeRect {
     pub crossing: bool,
 }
 
-/// Polar tracking infinite ray + angle/distance readout for viewport rendering.
+/// Polar or Ortho tracking infinite ray + angle/distance readout for viewport rendering.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PolarGuideRay {
     pub origin: (f64, f64),
     pub end: (f64, f64),
     pub angle_deg: f64,
     pub distance: f64,
+    pub is_ortho: bool,
+}
+
+fn default_true_aid() -> bool {
+    true
 }
 
 /// Complete frame payload passed to the FerroUI `CadViewportControl` renderer.
@@ -516,11 +524,13 @@ pub struct ViewportFrameData {
     pub background_argb: u32,
     pub selection: BTreeSet<ObjectId>,
     pub grips: Vec<(ObjectId, usize, f64, f64)>,
+    pub grip_kinds: Vec<&'static str>,
     pub active_snap: Option<ActiveSnapHit>,
     pub marquee: Option<MarqueeRect>,
     pub preview_segments: Vec<((f64, f64), (f64, f64))>,
     pub preview_circles: Vec<((f64, f64), f64)>,
     pub preview_ghost_segments: Vec<((f64, f64), (f64, f64))>,
+    pub preview_labels: Vec<((f64, f64), String)>,
     pub otrack_guides: Vec<((f64, f64), (f64, f64))>,
     pub otrack_markers: Vec<(f64, f64)>,
     pub polar_guide: Option<PolarGuideRay>,
@@ -776,6 +786,7 @@ pub struct StudioController {
     pub last_diagnostics_report: Vec<String>,
     pub attached_agent_references: Vec<ObjectId>,
     pub ribbon_state_json: Option<String>,
+    pub recent_files: Vec<String>,
 
     // Embedded Skia backend, Agent session, and optional external child-process RPC host
     pub skia_backend: SkiaRenderBackend,
@@ -879,6 +890,7 @@ impl StudioController {
             last_diagnostics_report: Vec::new(),
             attached_agent_references: Vec::new(),
             ribbon_state_json: None,
+            recent_files: Vec::new(),
             skia_backend: SkiaRenderBackend::new(),
             agent_session: AgentSession::new(agent_opts),
             external_agent: None,
@@ -1299,6 +1311,8 @@ impl StudioController {
     pub fn cancel_tool(&mut self) {
         self.active_tool = ActiveTool::Select;
         self.tool_points.clear();
+        self.otrack_points.clear();
+        self.polar_guide_world = None;
         self.marquee = None;
         self.dragging_grip = None;
         self.pan_anchor = None;
@@ -1506,8 +1520,52 @@ impl StudioController {
                 }
             };
 
+            let snap_doc = self.active_doc().studio.current_snapshot();
+            let aperture_bounds = Bounds2 {
+                min_x: world.x - tol_world * 1.6,
+                min_y: world.y - tol_world * 1.6,
+                max_x: world.x + tol_world * 1.6,
+                max_y: world.y + tol_world * 1.6,
+            };
             let mut all_segments: Vec<(Vec3, Vec3)> = Vec::new();
             for item in &scene.items {
+                if !item.bounds.is_empty() && !bounds_intersects(item.bounds, aperture_bounds) {
+                    // Only skip per-segment loops if entity AABB is completely outside aperture,
+                    // except Center snap which can sit at the center of a large circle!
+                    let short_ty = snap_doc
+                        .objects
+                        .get(&item.entity)
+                        .map(|o| o.short_type())
+                        .unwrap_or("");
+                    if matches!(short_ty, "Circle" | "Arc" | "Ellipse") {
+                        let ctr = item.bounds.center();
+                        if want("Center", modes.center) {
+                            consider((ctr - world).length(), "Center", ctr);
+                        }
+                        if want("Tangent", modes.tangent) {
+                            if let Some(a) = anchor {
+                                let r = (item.bounds.width() * 0.5).max(0.01);
+                                let d_vec = a - ctr;
+                                let d_len = d_vec.length();
+                                if d_len > r + 1e-4 {
+                                    let base_ang = d_vec.y.atan2(d_vec.x);
+                                    let alpha = (r / d_len).acos();
+                                    for sign in [-1.0, 1.0] {
+                                        let t_ang = base_ang + sign * alpha;
+                                        let t_pt = Vec3::new(ctr.x + r * t_ang.cos(), ctr.y + r * t_ang.sin(), ctr.z);
+                                        consider((t_pt - world).length(), "Tangent", t_pt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let short_ty = snap_doc
+                    .objects
+                    .get(&item.entity)
+                    .map(|o| o.short_type())
+                    .unwrap_or("");
                 for c in item.contours.iter().chain(item.strokes.iter()) {
                     if want("Endpoint", modes.endpoint) {
                         for &pt in &c.points {
@@ -1515,7 +1573,13 @@ impl StudioController {
                         }
                     }
                     for win in c.points.windows(2) {
-                        if all_segments.len() < 400 {
+                        let seg_b = Bounds2 {
+                            min_x: win[0].x.min(win[1].x),
+                            min_y: win[0].y.min(win[1].y),
+                            max_x: win[0].x.max(win[1].x),
+                            max_y: win[0].y.max(win[1].y),
+                        };
+                        if bounds_intersects(seg_b, aperture_bounds) && all_segments.len() < 160 {
                             all_segments.push((win[0], win[1]));
                         }
                         if want("Midpoint", modes.midpoint) {
@@ -1535,44 +1599,51 @@ impl StudioController {
                     }
                 }
                 if !item.bounds.is_empty() {
-                    let ctr = item.bounds.center();
-                    if want("Center", modes.center) {
-                        consider((ctr - world).length(), "Center", ctr);
-                    }
-                    if want("Quadrant", modes.quadrant) {
-                        let quads = [
-                            Vec3::xy(item.bounds.min_x, ctr.y),
-                            Vec3::xy(item.bounds.max_x, ctr.y),
-                            Vec3::xy(ctr.x, item.bounds.min_y),
-                            Vec3::xy(ctr.x, item.bounds.max_y),
-                        ];
-                        for q in quads {
-                            consider((q - world).length(), "Quadrant", q);
+                    if matches!(short_ty, "Circle" | "Arc" | "Ellipse") {
+                        let ctr = item.bounds.center();
+                        if want("Center", modes.center) {
+                            consider((ctr - world).length(), "Center", ctr);
                         }
-                    }
-                    if want("Insertion", modes.insertion) {
-                        consider((Vec3::xy(item.bounds.min_x, item.bounds.min_y) - world).length(), "Insertion", Vec3::xy(item.bounds.min_x, item.bounds.min_y));
-                    }
-                    if want("Tangent", modes.tangent) {
-                        if let Some(a) = anchor {
-                            let r = (item.bounds.width() * 0.5).max(0.01);
-                            let d_vec = a - ctr;
-                            let d_len = d_vec.length();
-                            if d_len > r + 1e-4 {
-                                let base_ang = d_vec.y.atan2(d_vec.x);
-                                let alpha = (r / d_len).acos();
-                                for sign in [-1.0, 1.0] {
-                                    let t_ang = base_ang + sign * alpha;
-                                    let t_pt = Vec3::new(ctr.x + r * t_ang.cos(), ctr.y + r * t_ang.sin(), ctr.z);
-                                    consider((t_pt - world).length(), "Tangent", t_pt);
+                        if want("Quadrant", modes.quadrant) {
+                            let quads = [
+                                Vec3::xy(item.bounds.min_x, ctr.y),
+                                Vec3::xy(item.bounds.max_x, ctr.y),
+                                Vec3::xy(ctr.x, item.bounds.min_y),
+                                Vec3::xy(ctr.x, item.bounds.max_y),
+                            ];
+                            for q in quads {
+                                consider((q - world).length(), "Quadrant", q);
+                            }
+                        }
+                        if want("Tangent", modes.tangent) {
+                            if let Some(a) = anchor {
+                                let r = (item.bounds.width() * 0.5).max(0.01);
+                                let d_vec = a - ctr;
+                                let d_len = d_vec.length();
+                                if d_len > r + 1e-4 {
+                                    let base_ang = d_vec.y.atan2(d_vec.x);
+                                    let alpha = (r / d_len).acos();
+                                    for sign in [-1.0, 1.0] {
+                                        let t_ang = base_ang + sign * alpha;
+                                        let t_pt = Vec3::new(ctr.x + r * t_ang.cos(), ctr.y + r * t_ang.sin(), ctr.z);
+                                        consider((t_pt - world).length(), "Tangent", t_pt);
+                                    }
                                 }
                             }
                         }
+                    } else if matches!(short_ty, "Insert" | "Text" | "MText" | "Point")
+                        && want("Insertion", modes.insertion)
+                    {
+                        let ins = snap_doc
+                            .read(item.entity.clone())
+                            .field("Position")
+                            .vector(Vec3::xy(item.bounds.min_x, item.bounds.min_y));
+                        consider((ins - world).length(), "Insertion", ins);
                     }
                 }
             }
             if want("Intersection", modes.intersection) && all_segments.len() >= 2 {
-                let lim = all_segments.len().min(120);
+                let lim = all_segments.len().min(160);
                 for i in 0..lim {
                     for j in (i + 1)..lim {
                         if let Some(ip) = segment_intersection_2d(
@@ -1653,10 +1724,17 @@ impl StudioController {
         if let Some(&anchor) = self.tool_points.last() {
             let delta = world - anchor;
             if self.aids.ortho {
-                if delta.x.abs() >= delta.y.abs() {
+                let (deg, len) = if delta.x.abs() >= delta.y.abs() {
                     world.y = anchor.y;
+                    let deg = if delta.x >= 0.0 { 0.0 } else { 180.0 };
+                    (deg, delta.x.abs())
                 } else {
                     world.x = anchor.x;
+                    let deg = if delta.y >= 0.0 { 90.0 } else { 270.0 };
+                    (deg, delta.y.abs())
+                };
+                if len > 1e-4 {
+                    self.polar_guide_world = Some((anchor, world, deg, len));
                 }
             } else if self.aids.polar && self.aids.polar_angle_deg > 1.0 {
                 let len = (delta.x * delta.x + delta.y * delta.y).sqrt();
@@ -1787,10 +1865,16 @@ impl StudioController {
             return;
         }
 
-        // Right-click -> open context menu if in Select mode, or finish multi-point tool
+        // Right-click -> auto-select hovered entity if idle, open context menu, or finish active tool
         if button == CadMouseButton::Right {
             self.selection_cycling_popup = None;
             if self.active_tool == ActiveTool::Select {
+                if self.active_doc().studio.selection.is_empty() {
+                    let hits = self.hit_test_entities(screen_x, screen_y, 8.0);
+                    if let Some(first) = hits.into_iter().next() {
+                        self.active_doc_mut().studio.selection = vec![first];
+                    }
+                }
                 self.context_menu_pos = Some((screen_x, screen_y));
             } else {
                 self.finish_or_cancel_tool();
@@ -1878,6 +1962,44 @@ impl StudioController {
             return;
         }
 
+        // Verb-Noun selection: when a selection-requiring Modify command starts with empty selection,
+        // clicking an entity selects it (or starts a marquee) before picking base/target points.
+        let needs_selection_first = matches!(
+            self.active_tool,
+            ActiveTool::Move
+                | ActiveTool::Copy
+                | ActiveTool::Rotate
+                | ActiveTool::Scale
+                | ActiveTool::Mirror
+                | ActiveTool::Offset
+                | ActiveTool::Fillet
+                | ActiveTool::Chamfer
+                | ActiveTool::Break
+                | ActiveTool::BreakAtPoint
+                | ActiveTool::ArrayRect
+                | ActiveTool::ArrayPolar
+        ) && self.active_doc().studio.selection.is_empty()
+            && self.tool_points.is_empty();
+        if needs_selection_first {
+            let hits = self.hit_test_entities(screen_x, screen_y, 8.0);
+            if let Some(chosen) = hits.into_iter().next() {
+                self.active_doc_mut().studio.selection = vec![chosen];
+                self.log_info(format!(
+                    "Selected 1 object for {} — specify next point.",
+                    self.active_tool.name()
+                ));
+            } else {
+                self.marquee = Some(MarqueeRect {
+                    start_x: screen_x,
+                    start_y: screen_y,
+                    end_x: screen_x,
+                    end_y: screen_y,
+                    crossing: false,
+                });
+            }
+            return;
+        }
+
         // Active drafting/modify tool -> submit snapped world point
         let world = self.resolve_world_point(screen_x, screen_y);
         self.one_shot_osnap = None;
@@ -1886,6 +2008,16 @@ impl StudioController {
     }
 
     pub fn pointer_up(&mut self, screen_x: f64, screen_y: f64, button: CadMouseButton) {
+        self.pointer_up_with_mods(screen_x, screen_y, button, false);
+    }
+
+    pub fn pointer_up_with_mods(
+        &mut self,
+        screen_x: f64,
+        screen_y: f64,
+        button: CadMouseButton,
+        shift: bool,
+    ) {
         if self.pan_anchor.is_some()
             && (button == CadMouseButton::Middle || self.active_tool == ActiveTool::Pan)
         {
@@ -1929,7 +2061,21 @@ impl StudioController {
                             continue;
                         }
                         let matched = if m.crossing {
-                            bounds_intersects(item.bounds, box_bounds)
+                            if !bounds_intersects(item.bounds, box_bounds) {
+                                false
+                            } else if item.contours.is_empty() && item.strokes.is_empty() {
+                                true
+                            } else {
+                                item.contours
+                                    .iter()
+                                    .chain(item.strokes.iter())
+                                    .any(|c| {
+                                        c.points.iter().any(|p| point_in_bounds(*p, box_bounds))
+                                            || c.points.windows(2).any(|w| {
+                                                segment_intersects_bounds(w[0], w[1], box_bounds)
+                                            })
+                                    })
+                            }
                         } else {
                             bounds_contains(box_bounds, item.bounds)
                         };
@@ -1938,7 +2084,16 @@ impl StudioController {
                         }
                     }
                     let count = selected.len();
-                    self.active_doc_mut().studio.selection = selected;
+                    if shift {
+                        let cur = &mut self.active_doc_mut().studio.selection;
+                        for id in selected {
+                            if !cur.contains(&id) {
+                                cur.push(id);
+                            }
+                        }
+                    } else {
+                        self.active_doc_mut().studio.selection = selected;
+                    }
                     if count > 0 {
                         self.log_info(format!(
                             "Selected {count} object(s) ({}).",
@@ -2170,6 +2325,7 @@ impl StudioController {
     }
 
     fn submit_tool_point(&mut self, pt: Vec3) {
+        self.otrack_points.clear();
         if self.readonly_snapshot_rev.is_some()
             && !matches!(
                 self.active_tool,
@@ -2279,7 +2435,28 @@ impl StudioController {
                 self.commit_text(pt, &text, h, true);
                 self.active_tool = ActiveTool::Select;
             }
-            ActiveTool::DimLinear | ActiveTool::DimAligned => {
+            ActiveTool::DimLinear => {
+                self.tool_points.push(pt);
+                if self.tool_points.len() == 3 {
+                    let (p1, p2, loc) = (self.tool_points[0], self.tool_points[1], self.tool_points[2]);
+                    let mid = (p1 + p2) * 0.5;
+                    let horiz = (loc.y - mid.y).abs() >= (loc.x - mid.x).abs();
+                    if horiz {
+                        let dist = (p2.x - p1.x).abs();
+                        let d1 = Vec3::new(p1.x, loc.y, p1.z);
+                        let d2 = Vec3::new(p2.x, loc.y, p2.z);
+                        self.commit_dimension_linear_visual(p1, p2, d1, d2, &format!("{dist:.2}"));
+                    } else {
+                        let dist = (p2.y - p1.y).abs();
+                        let d1 = Vec3::new(loc.x, p1.y, p1.z);
+                        let d2 = Vec3::new(loc.x, p2.y, p2.z);
+                        self.commit_dimension_linear_visual(p1, p2, d1, d2, &format!("{dist:.2}"));
+                    }
+                    self.tool_points.clear();
+                    self.active_tool = ActiveTool::Select;
+                }
+            }
+            ActiveTool::DimAligned => {
                 self.tool_points.push(pt);
                 if self.tool_points.len() == 3 {
                     let (p1, p2, loc) = (self.tool_points[0], self.tool_points[1], self.tool_points[2]);
@@ -2369,8 +2546,7 @@ impl StudioController {
             ActiveTool::Copy => {
                 if let Some(&base) = self.tool_points.first() {
                     self.transform_selection(pt - base, 0.0, 1.0, true);
-                    self.tool_points.clear();
-                    self.active_tool = ActiveTool::Select;
+                    // Stay in Copy mode with the same base point for rapid multiple copies (Esc/Enter exits)
                 } else {
                     self.tool_points.push(pt);
                 }
@@ -2427,23 +2603,23 @@ impl StudioController {
                     .max(0.5);
                 self.offset_selection_toward(dist, Some(pt));
                 self.tool_points.clear();
-                self.active_tool = ActiveTool::Select;
+                // Keep Offset active for repeated offsets until Esc/Enter
             }
             ActiveTool::Trim => {
                 self.trim_at_point(pt);
-                self.active_tool = ActiveTool::Select;
+                // Keep Trim active for rapid multi-segment trimming until Esc/Enter
             }
             ActiveTool::Extend => {
                 self.extend_at_point(pt);
-                self.active_tool = ActiveTool::Select;
+                // Keep Extend active for rapid multi-segment extending until Esc/Enter
             }
             ActiveTool::Fillet => {
                 self.fillet_selection(self.aids.fillet_radius);
-                self.active_tool = ActiveTool::Select;
+                // Keep Fillet active until Esc/Enter
             }
             ActiveTool::Chamfer => {
                 self.chamfer_selection(self.aids.chamfer_dist1, self.aids.chamfer_dist2);
-                self.active_tool = ActiveTool::Select;
+                // Keep Chamfer active until Esc/Enter
             }
             ActiveTool::Break => {
                 self.tool_points.push(pt);
@@ -2554,14 +2730,23 @@ impl StudioController {
     pub fn commit_arc_three_point(&mut self, p1: Vec3, p2: Vec3, p3: Vec3) -> ObjectId {
         let (center, radius) = circumcircle_2d(p1, p2, p3).unwrap_or(((p1 + p3) * 0.5, (p3 - p1).length() * 0.5));
         let a1 = (p1.y - center.y).atan2(p1.x - center.x).to_degrees().rem_euclid(360.0);
+        let a2 = (p2.y - center.y).atan2(p2.x - center.x).to_degrees().rem_euclid(360.0);
         let a3 = (p3.y - center.y).atan2(p3.x - center.x).to_degrees().rem_euclid(360.0);
+        // DXF Arcs sweep CCW from StartAngle to EndAngle; swap when p2 lies on the CW side
+        let span_ccw = (a3 - a1).rem_euclid(360.0);
+        let mid_ccw = (a2 - a1).rem_euclid(360.0);
+        let (start_ang, end_ang) = if mid_ccw <= span_ccw {
+            (a1, a3)
+        } else {
+            (a3, a1)
+        };
         let mut props = self.base_entity_props();
         props.insert("Center".into(), ShadowValue::from_vec3(center, false));
         props.insert("Radius".into(), ShadowValue::from_f64(radius.max(0.1)));
-        props.insert("StartAngle".into(), ShadowValue::from_f64(a1));
-        props.insert("EndAngle".into(), ShadowValue::from_f64(a3));
+        props.insert("StartAngle".into(), ShadowValue::from_f64(start_ang));
+        props.insert("EndAngle".into(), ShadowValue::from_f64(end_ang));
         let id = self.commit_entity("Draw Arc", "netDxf.Entities.Arc", props);
-        self.log_info(format!("Created Arc r={radius:.2} ({a1:.1}°..{a3:.1}°)"));
+        self.log_info(format!("Created Arc r={radius:.2} ({start_ang:.1}°..{end_ang:.1}°)"));
         id
     }
 
@@ -2624,6 +2809,57 @@ impl StudioController {
             pos.x, pos.y, self.aids.text_rotation_deg
         ));
         id
+    }
+
+    fn commit_dimension_linear_visual(&mut self, p1: Vec3, p2: Vec3, d1: Vec3, d2: Vec3, label: &str) {
+        let dir = (d2 - d1).normalized();
+        let perp = if dir.length() > 1e-6 {
+            Vec3::new(-dir.y, dir.x, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let make_line = |ctrl: &StudioController, suffix: &str, a: Vec3, b: Vec3| {
+            let mut props = ctrl.base_entity_props();
+            props.insert("StartPoint".into(), ShadowValue::from_vec3(a, false));
+            props.insert("EndPoint".into(), ShadowValue::from_vec3(b, false));
+            let mut obj = ShadowObject::new(
+                ObjectId::new(format!(
+                    "O:Entity:DimLine:{}:{}",
+                    ctrl.active_doc().studio.current_snapshot().revision + 1,
+                    suffix
+                )),
+                "netDxf.Entities.Line",
+            );
+            obj.kind = ShadowObjectKind::ENTITY;
+            obj.properties = props;
+            obj
+        };
+        let mut tprops = self.base_entity_props();
+        tprops.insert("Value".into(), ShadowValue::from_string(label));
+        tprops.insert(
+            "Position".into(),
+            ShadowValue::from_vec3((d1 + d2) * 0.5 + perp * 2.0, false),
+        );
+        tprops.insert("Height".into(), ShadowValue::from_f64(3.0));
+        tprops.insert("Rotation".into(), ShadowValue::from_f64(0.0));
+        let mut tobj = ShadowObject::new(
+            ObjectId::new(format!(
+                "O:Entity:DimText:{}",
+                self.active_doc().studio.current_snapshot().revision + 1
+            )),
+            "netDxf.Entities.Text",
+        );
+        tobj.kind = ShadowObjectKind::ENTITY;
+        tobj.properties = tprops;
+
+        let ops = vec![
+            make_line(self, "ext1", p1, d1),
+            make_line(self, "ext2", p2, d2),
+            make_line(self, "dim", d1, d2),
+            tobj,
+        ];
+        let _ = self.active_doc_mut().commit_patch_ops(ops, Vec::new());
+        self.log_info(format!("Created linear dimension '{label}'."));
     }
 
     fn commit_dimension_visual(&mut self, p1: Vec3, p2: Vec3, loc: Vec3, label: &str) {
@@ -2790,12 +3026,33 @@ impl StudioController {
         let mut updated = (**orig).clone();
         match orig.short_type() {
             "Line" => {
-                let key = if grip_idx == 0 { "StartPoint" } else { "EndPoint" };
-                updated
-                    .properties
-                    .insert(key.into(), ShadowValue::from_vec3(new_pos, false));
+                let s = read_vec3(&updated.properties, "StartPoint").unwrap_or(Vec3::ZERO);
+                let e = read_vec3(&updated.properties, "EndPoint").unwrap_or(Vec3::ZERO);
+                match grip_idx {
+                    0 => {
+                        updated
+                            .properties
+                            .insert("StartPoint".into(), ShadowValue::from_vec3(new_pos, false));
+                    }
+                    1 => {
+                        // Midpoint grip translates the entire Line preserving length and angle
+                        let mid = (s + e) * 0.5;
+                        let delta = new_pos - mid;
+                        updated
+                            .properties
+                            .insert("StartPoint".into(), ShadowValue::from_vec3(s + delta, false));
+                        updated
+                            .properties
+                            .insert("EndPoint".into(), ShadowValue::from_vec3(e + delta, false));
+                    }
+                    _ => {
+                        updated
+                            .properties
+                            .insert("EndPoint".into(), ShadowValue::from_vec3(new_pos, false));
+                    }
+                }
             }
-            "Polyline2D" => {
+            "Polyline2D" | "LwPolyline" => {
                 if let Some(ShadowValue::Sequence(seq)) = updated.properties.get_mut("Vertexes") {
                     if let Some(ShadowValue::Structure(st)) = seq.items.get_mut(grip_idx) {
                         st.fields.insert(
@@ -2809,7 +3066,7 @@ impl StudioController {
                     return;
                 }
             }
-            "Circle" | "Arc" | "Ellipse" => {
+            "Circle" => {
                 if grip_idx == 0 {
                     updated
                         .properties
@@ -2820,6 +3077,52 @@ impl StudioController {
                         "Radius".into(),
                         ShadowValue::from_f64((new_pos - ctr).length().max(0.1)),
                     );
+                }
+            }
+            "Arc" => {
+                let ctr = read_vec3(&updated.properties, "Center").unwrap_or(Vec3::ZERO);
+                match grip_idx {
+                    0 => {
+                        updated
+                            .properties
+                            .insert("Center".into(), ShadowValue::from_vec3(new_pos, false));
+                    }
+                    1 => {
+                        let r = (new_pos - ctr).length().max(0.1);
+                        let deg = (new_pos.y - ctr.y).atan2(new_pos.x - ctr.x).to_degrees().rem_euclid(360.0);
+                        updated.properties.insert("Radius".into(), ShadowValue::from_f64(r));
+                        updated.properties.insert("StartAngle".into(), ShadowValue::from_f64(deg));
+                    }
+                    2 => {
+                        let r = (new_pos - ctr).length().max(0.1);
+                        updated.properties.insert("Radius".into(), ShadowValue::from_f64(r));
+                    }
+                    _ => {
+                        let r = (new_pos - ctr).length().max(0.1);
+                        let deg = (new_pos.y - ctr.y).atan2(new_pos.x - ctr.x).to_degrees().rem_euclid(360.0);
+                        updated.properties.insert("Radius".into(), ShadowValue::from_f64(r));
+                        updated.properties.insert("EndAngle".into(), ShadowValue::from_f64(deg));
+                    }
+                }
+            }
+            "Ellipse" => {
+                let ctr = read_vec3(&updated.properties, "Center").unwrap_or(Vec3::ZERO);
+                match grip_idx {
+                    0 => {
+                        updated
+                            .properties
+                            .insert("Center".into(), ShadowValue::from_vec3(new_pos, false));
+                    }
+                    1 | 2 => {
+                        let maj = ((new_pos - ctr).length() * 2.0).max(0.2);
+                        let rot = (new_pos.y - ctr.y).atan2(new_pos.x - ctr.x).to_degrees();
+                        updated.properties.insert("MajorAxis".into(), ShadowValue::from_f64(maj));
+                        updated.properties.insert("Rotation".into(), ShadowValue::from_f64(rot));
+                    }
+                    _ => {
+                        let min = ((new_pos - ctr).length() * 2.0).max(0.2);
+                        updated.properties.insert("MinorAxis".into(), ShadowValue::from_f64(min));
+                    }
                 }
             }
             "Text" | "MText" | "Insert" | "Point" => {
@@ -3471,10 +3774,12 @@ impl StudioController {
         let selection: BTreeSet<ObjectId> = tab.studio.selection.iter().cloned().collect();
 
         let mut grips = Vec::new();
+        let mut grip_kinds = Vec::new();
         for id in &tab.studio.selection {
-            for (idx, g) in tab.studio.cad_grips(id).into_iter().enumerate() {
+            for (idx, (kind, g)) in tab.studio.cad_typed_grips(id).into_iter().enumerate() {
                 let s = vp.world_to_screen(g);
                 grips.push((id.clone(), idx, s.x, s.y));
+                grip_kinds.push(kind);
             }
         }
 
@@ -3482,6 +3787,7 @@ impl StudioController {
         let mut preview_segments = Vec::new();
         let mut preview_circles = Vec::new();
         let mut preview_ghost_segments = Vec::new();
+        let mut preview_labels: Vec<((f64, f64), String)> = Vec::new();
         let mut otrack_guides = Vec::new();
 
         if !self.tool_points.is_empty() {
@@ -3490,7 +3796,6 @@ impl StudioController {
             match self.active_tool {
                 ActiveTool::Line
                 | ActiveTool::Polyline
-                | ActiveTool::Spline
                 | ActiveTool::HatchPoly
                 | ActiveTool::MeasureArea => {
                     for win in self.tool_points.windows(2) {
@@ -3509,6 +3814,43 @@ impl StudioController {
                         preview_ghost_segments.push(((cur_s.x, cur_s.y), (first.x, first.y)));
                     }
                 }
+                ActiveTool::Spline => {
+                    let mut ctrl_pts = self.tool_points.clone();
+                    ctrl_pts.push(cur_w);
+                    if ctrl_pts.len() == 2 {
+                        let a = vp.world_to_screen(ctrl_pts[0]);
+                        let b = vp.world_to_screen(ctrl_pts[1]);
+                        preview_segments.push(((a.x, a.y), (b.x, b.y)));
+                    } else {
+                        // Control polygon as faint ghost + smooth Catmull-Rom curve as preview
+                        for win in ctrl_pts.windows(2) {
+                            let a = vp.world_to_screen(win[0]);
+                            let b = vp.world_to_screen(win[1]);
+                            preview_ghost_segments.push(((a.x, a.y), (b.x, b.y)));
+                        }
+                        let n = ctrl_pts.len();
+                        for i in 0..(n - 1) {
+                            let p0 = ctrl_pts[i.saturating_sub(1)];
+                            let p1 = ctrl_pts[i];
+                            let p2 = ctrl_pts[i + 1];
+                            let p3 = ctrl_pts[(i + 2).min(n - 1)];
+                            let mut prev = vp.world_to_screen(p1);
+                            for s in 1..=10 {
+                                let t = (s as f64) / 10.0;
+                                let t2 = t * t;
+                                let t3 = t2 * t;
+                                let wp = (p1 * 2.0
+                                    + (p2 - p0) * t
+                                    + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
+                                    + (p1 * 3.0 - p0 - p2 * 3.0 + p3) * t3)
+                                    * 0.5;
+                                let sp = vp.world_to_screen(wp);
+                                preview_segments.push(((prev.x, prev.y), (sp.x, sp.y)));
+                                prev = sp;
+                            }
+                        }
+                    }
+                }
                 ActiveTool::Rectangle => {
                     let p0 = self.tool_points[0];
                     let corners = [
@@ -3521,6 +3863,14 @@ impl StudioController {
                         let a = vp.world_to_screen(corners[i]);
                         let b = vp.world_to_screen(corners[(i + 1) % 4]);
                         preview_segments.push(((a.x, a.y), (b.x, b.y)));
+                    }
+                    let rw = (cur_w.x - p0.x).abs();
+                    let rh = (cur_w.y - p0.y).abs();
+                    if rw > 1e-3 && rh > 1e-3 {
+                        let top_mid = vp.world_to_screen(Vec3::new((p0.x + cur_w.x) * 0.5, p0.y.max(cur_w.y), p0.z));
+                        let side_mid = vp.world_to_screen(Vec3::new(p0.x.max(cur_w.x), (p0.y + cur_w.y) * 0.5, p0.z));
+                        preview_labels.push(((top_mid.x, top_mid.y - 16.0), format!("W: {rw:.2}")));
+                        preview_labels.push(((side_mid.x + 8.0, side_mid.y - 8.0), format!("H: {rh:.2}")));
                     }
                 }
                 ActiveTool::Polygon => {
@@ -3650,14 +4000,129 @@ impl StudioController {
                         }
                     }
                 }
-                ActiveTool::Move
-                | ActiveTool::Copy
-                | ActiveTool::Rotate
-                | ActiveTool::Scale
-                | ActiveTool::Mirror
-                | ActiveTool::MeasureDistance
-                | ActiveTool::DimLinear
-                | ActiveTool::DimAligned
+                ActiveTool::Move | ActiveTool::Copy => {
+                    if let Some(&base) = self.tool_points.first() {
+                        let a = vp.world_to_screen(base);
+                        preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                        let delta = cur_w - base;
+                        for item in &scene.items {
+                            if selection.contains(&item.entity) {
+                                for c in item.contours.iter().chain(item.strokes.iter()) {
+                                    for win in c.points.windows(2) {
+                                        let sa = vp.world_to_screen(win[0] + delta);
+                                        let sb = vp.world_to_screen(win[1] + delta);
+                                        preview_ghost_segments.push(((sa.x, sa.y), (sb.x, sb.y)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ActiveTool::Rotate => {
+                    if let Some(&pivot) = self.tool_points.first() {
+                        let a = vp.world_to_screen(pivot);
+                        preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                        let ang = (cur_w.y - pivot.y).atan2(cur_w.x - pivot.x);
+                        let (sa, ca) = ang.sin_cos();
+                        let rot = |p: Vec3| {
+                            let dx = p.x - pivot.x;
+                            let dy = p.y - pivot.y;
+                            Vec3::new(pivot.x + dx * ca - dy * sa, pivot.y + dx * sa + dy * ca, p.z)
+                        };
+                        for item in &scene.items {
+                            if selection.contains(&item.entity) {
+                                for c in item.contours.iter().chain(item.strokes.iter()) {
+                                    for win in c.points.windows(2) {
+                                        let p0 = vp.world_to_screen(rot(win[0]));
+                                        let p1 = vp.world_to_screen(rot(win[1]));
+                                        preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ActiveTool::Scale => {
+                    if let Some(&pivot) = self.tool_points.first() {
+                        let a = vp.world_to_screen(pivot);
+                        preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                        let factor = ((cur_w - pivot).length() / 20.0).clamp(0.1, 20.0);
+                        let sc = |p: Vec3| pivot + (p - pivot) * factor;
+                        for item in &scene.items {
+                            if selection.contains(&item.entity) {
+                                for c in item.contours.iter().chain(item.strokes.iter()) {
+                                    for win in c.points.windows(2) {
+                                        let p0 = vp.world_to_screen(sc(win[0]));
+                                        let p1 = vp.world_to_screen(sc(win[1]));
+                                        preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ActiveTool::Mirror => {
+                    if let Some(&p1) = self.tool_points.first() {
+                        let a = vp.world_to_screen(p1);
+                        preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                        let dir = (cur_w - p1).normalized();
+                        if dir.length() > 1e-6 {
+                            let refl = |v: Vec3| {
+                                let rel = v - p1;
+                                p1 + dir * (2.0 * Vec3::dot(rel, dir)) - rel
+                            };
+                            for item in &scene.items {
+                                if selection.contains(&item.entity) {
+                                    for c in item.contours.iter().chain(item.strokes.iter()) {
+                                        for win in c.points.windows(2) {
+                                            let s0 = vp.world_to_screen(refl(win[0]));
+                                            let s1 = vp.world_to_screen(refl(win[1]));
+                                            preview_ghost_segments.push(((s0.x, s0.y), (s1.x, s1.y)));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ActiveTool::DimLinear | ActiveTool::DimAligned => {
+                    if self.tool_points.len() == 1 {
+                        let a = vp.world_to_screen(self.tool_points[0]);
+                        preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                    } else if self.tool_points.len() >= 2 {
+                        let (p1, p2) = (self.tool_points[0], self.tool_points[1]);
+                        let (d1, d2, val) = if self.active_tool == ActiveTool::DimLinear {
+                            let mid = (p1 + p2) * 0.5;
+                            if (cur_w.y - mid.y).abs() >= (cur_w.x - mid.x).abs() {
+                                (
+                                    Vec3::new(p1.x, cur_w.y, p1.z),
+                                    Vec3::new(p2.x, cur_w.y, p2.z),
+                                    (p2.x - p1.x).abs(),
+                                )
+                            } else {
+                                (
+                                    Vec3::new(cur_w.x, p1.y, p1.z),
+                                    Vec3::new(cur_w.x, p2.y, p2.z),
+                                    (p2.y - p1.y).abs(),
+                                )
+                            }
+                        } else {
+                            let dir = (p2 - p1).normalized();
+                            let perp = Vec3::new(-dir.y, dir.x, 0.0);
+                            let off = Vec3::dot(cur_w - p1, perp);
+                            (p1 + perp * off, p2 + perp * off, (p2 - p1).length())
+                        };
+                        let sp1 = vp.world_to_screen(p1);
+                        let sp2 = vp.world_to_screen(p2);
+                        let sd1 = vp.world_to_screen(d1);
+                        let sd2 = vp.world_to_screen(d2);
+                        preview_ghost_segments.push(((sp1.x, sp1.y), (sd1.x, sd1.y)));
+                        preview_ghost_segments.push(((sp2.x, sp2.y), (sd2.x, sd2.y)));
+                        preview_segments.push(((sd1.x, sd1.y), (sd2.x, sd2.y)));
+                        preview_labels.push((((sd1.x + sd2.x) * 0.5, (sd1.y + sd2.y) * 0.5 - 16.0), format!("{val:.2}")));
+                    }
+                }
+                ActiveTool::MeasureDistance
                 | ActiveTool::DimAngular
                 | ActiveTool::DimRadial
                 | ActiveTool::DimDiametric
@@ -3665,6 +4130,13 @@ impl StudioController {
                     if let Some(&last) = self.tool_points.last() {
                         let a = vp.world_to_screen(last);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
+                        let d = (cur_w - last).length();
+                        let lbl = match self.active_tool {
+                            ActiveTool::DimRadial => format!("R{d:.2}"),
+                            ActiveTool::DimDiametric => format!("Ø{d:.2}"),
+                            _ => format!("{d:.2}"),
+                        };
+                        preview_labels.push((((a.x + cur_s.x) * 0.5, (a.y + cur_s.y) * 0.5 - 16.0), lbl));
                     }
                 }
                 _ => {}
@@ -3697,7 +4169,8 @@ impl StudioController {
             }
         }
 
-        // Polar tracking infinite guide ray + live angle/distance readout
+        // Polar / Ortho tracking infinite guide ray + live angle/distance readout
+        let is_ortho_guide = self.aids.ortho;
         let polar_guide = self.polar_guide_world.map(|(a_w, b_w, deg, dist)| {
             let a_s = vp.world_to_screen(a_w);
             let b_s = vp.world_to_screen(b_w);
@@ -3711,14 +4184,23 @@ impl StudioController {
                 end: end_s,
                 angle_deg: deg,
                 distance: dist,
+                is_ortho: is_ortho_guide,
             }
         });
 
-        // Grip drag preview line
-        let grip_drag_preview = self.dragging_grip.as_ref().and_then(|(_, _, orig)| {
-            let cs = self.cursor_screen?;
+        // Snapped grip drag preview line + live delta label
+        let grip_drag_preview = self.dragging_grip.as_ref().map(|(_, _, orig)| {
             let os = vp.world_to_screen(*orig);
-            Some(((os.x, os.y), cs))
+            let target_s = vp.world_to_screen(self.cursor_world);
+            let d = (self.cursor_world - *orig).length();
+            let ang = (self.cursor_world.y - orig.y)
+                .atan2(self.cursor_world.x - orig.x)
+                .to_degrees();
+            preview_labels.push((
+                ((os.x + target_s.x) * 0.5, (os.y + target_s.y) * 0.5 - 16.0),
+                format!("Δ={d:.2} ∠{ang:.1}°"),
+            ));
+            ((os.x, os.y), (target_s.x, target_s.y))
         });
 
         // Optional topology graph overlay connecting referencing entity centers
@@ -3784,11 +4266,13 @@ impl StudioController {
             background_argb: self.background_argb,
             selection,
             grips,
+            grip_kinds,
             active_snap: self.active_snap,
             marquee: self.marquee,
             preview_segments,
             preview_circles,
             preview_ghost_segments,
+            preview_labels,
             otrack_guides,
             otrack_markers,
             polar_guide,
@@ -3923,6 +4407,24 @@ fn bounds_contains(outer: Bounds2, inner: Bounds2) -> bool {
         && inner.max_x <= outer.max_x
         && inner.min_y >= outer.min_y
         && inner.max_y <= outer.max_y
+}
+
+fn point_in_bounds(p: Vec3, b: Bounds2) -> bool {
+    p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y
+}
+
+fn segment_intersects_bounds(a: Vec3, b: Vec3, r: Bounds2) -> bool {
+    if point_in_bounds(a, r) || point_in_bounds(b, r) {
+        return true;
+    }
+    let c0 = Vec3::xy(r.min_x, r.min_y);
+    let c1 = Vec3::xy(r.max_x, r.min_y);
+    let c2 = Vec3::xy(r.max_x, r.max_y);
+    let c3 = Vec3::xy(r.min_x, r.max_y);
+    segment_intersection_2d(a, b, c0, c1).is_some()
+        || segment_intersection_2d(a, b, c1, c2).is_some()
+        || segment_intersection_2d(a, b, c2, c3).is_some()
+        || segment_intersection_2d(a, b, c3, c0).is_some()
 }
 
 pub(crate) fn point_to_segment_dist_2d(p: Vec3, a: Vec3, b: Vec3) -> f64 {

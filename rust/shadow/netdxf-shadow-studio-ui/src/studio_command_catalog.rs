@@ -96,6 +96,7 @@ impl StudioCommandCatalog {
     /// - Scalar: `25.5` or `10+5*2`
     pub fn parse_coordinate(input: &str, last_point: Option<Vec3>) -> Option<ParsedCoordInput> {
         let s = input.trim();
+        let explicit_abs = s.starts_with('#');
         let s = s.strip_prefix('#').unwrap_or(s);
         if s.is_empty() {
             return None;
@@ -134,10 +135,16 @@ impl StudioCommandCatalog {
             let dist = eval_expr(dist_s)?;
             let deg = eval_expr(ang_s)?;
             let rad = deg.to_radians();
+            // Relative polar by default when an active anchor point exists unless `#` forces absolute
+            let origin = if explicit_abs {
+                Vec3::ZERO
+            } else {
+                last_point.unwrap_or(Vec3::ZERO)
+            };
             return Some(ParsedCoordInput::Point(Vec3::new(
-                dist * rad.cos(),
-                dist * rad.sin(),
-                0.0,
+                origin.x + dist * rad.cos(),
+                origin.y + dist * rad.sin(),
+                origin.z,
             )));
         }
 

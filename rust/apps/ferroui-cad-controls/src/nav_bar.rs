@@ -65,7 +65,7 @@ pub fn cad_floating_nav_bar_with_state(cb: NavBarCallbacks, pan_active: bool) ->
             stack_panel()
                 .orientation(Orientation::Vertical)
                 .spacing(2.0)
-                .child(nav_btn("pan", "Pan (Space / Middle Drag)", pan_active, cb.on_pan))
+                .child(nav_btn("pan", "Pan (Middle Drag)", pan_active, cb.on_pan))
                 .child(nav_btn("plus", "Zoom In", false, cb.on_zoom_in))
                 .child(nav_btn("minus", "Zoom Out", false, cb.on_zoom_out))
                 .child(nav_btn("clean", "Zoom Extents", false, cb.on_zoom_extents))

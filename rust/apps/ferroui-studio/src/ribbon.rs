@@ -128,6 +128,9 @@ pub fn install_ribbon_theme(app: &Application) {
     set_rb("RibbonItemHoverBrush", 0x4A5360);
     set_rb("RibbonItemBorderHoverBrush", 0x8795A5);
     set_rb("RibbonItemPressedBrush", 0x235B83);
+    set_rb("RibbonItemCheckedBrush", 0x1B6698);
+    set_rb("RibbonItemCheckedHoverBrush", 0x2478B0);
+    set_rb("RibbonItemCheckedBorderBrush", 0x45A3DF);
     set_rb("RibbonGroupCaptionForegroundBrush", 0xD3D7DD);
     set_rb("RibbonPopupBackgroundBrush", 0x333B46);
     set_rb("RibbonPopupBorderBrush", 0x8391A2);
@@ -454,17 +457,18 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         RibbonContextualActivation::SelectOnShow,
     );
 
-    // Track split-button MenuFlyouts so we can clean them up on exit
+    // Track split-button MenuFlyouts & checkable active tool highlights
     let mut flyouts: Vec<Ref<MenuFlyout>> = Vec::new();
     let mut tool_toggles: Vec<(ActiveTool, Ref<RibbonToggleButton>)> = Vec::new();
+    let mut split_toggles: Vec<(Vec<ActiveTool>, Ref<RibbonSplitButton>)> = Vec::new();
     let mut perm_toggles: Vec<(AgentPermissionMode, Ref<RibbonToggleButton>)> = Vec::new();
 
-    // Inline Current Layer combo in Home -> Layers
+    // Inline Current Layer combo in Home -> Layers (92px so all Home groups fit with labels at 1480px)
     let layer_combo = RibbonComboBox::new();
     layer_combo.set_id(Some("home.currentLayer".into()));
     layer_combo.set_label(Some("Current Layer".into()));
     layer_combo.set_is_editable(false);
-    layer_combo.set_input_width(114.0);
+    layer_combo.set_input_width(92.0);
     {
         let ctrl = state.controller.borrow();
         for l in ctrl.active_doc().studio.layers() {
@@ -487,12 +491,13 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     // -------------------------------------------------------------------------
     // 4. Permanent Ribbon Tabs (Home, Insert, Annotate, Graph, View, Manage, Output, Modules, Agents)
     // -------------------------------------------------------------------------
-    build_home_tab(
+    let (prop_color_picker, prop_lwt_combo, prop_lt_combo) = build_home_tab(
         &ribbon,
         Rc::clone(&state),
         &layer_combo,
         &mut flyouts,
         &mut tool_toggles,
+        &mut split_toggles,
     );
     build_insert_tab(&ribbon, Rc::clone(&state), &mut tool_toggles);
     build_annotate_tab(&ribbon, Rc::clone(&state), &mut flyouts, &mut tool_toggles);
@@ -516,33 +521,33 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         let target = entry.target;
         let action = MarkupDelegate::action(move || {
             match target {
-                "OPEN" => s_cmd.open_file_native(),
-                "LOADFONT" => s_cmd.open_shx_font_native(),
-                "SAVE" => s_cmd.save_active_direct(),
-                "SAVEAS" => s_cmd.save_file_as_native(None),
                 "SAVEBIN" => s_cmd.save_file_as_native(Some("dxf-bin")),
                 "SAVER12" => s_cmd.save_file_as_native(Some("dxf-r12")),
                 "EXPORTDWG" => s_cmd.save_file_as_native(Some("dwg")),
-                "EXPORTSVG" => s_cmd.save_file_as_native(Some("svg")),
-                "EXPORTPNG" => s_cmd.save_file_as_native(Some("png")),
-                "EXPORTJSON" => s_cmd.save_file_as_native(Some("json")),
                 "DEMO" => s_cmd.modal.set(StudioModal::SamplePicker),
                 "CMDSEARCH" => s_cmd.modal.set(StudioModal::CommandSearch),
                 "OPTIONS" => s_cmd.modal.set(StudioModal::DraftingSettings),
-                "HATCHEDIT" => s_cmd.modal.set(StudioModal::HatchSettings),
                 "BATTMAN" | "ATTDEF" | "EATTEDIT" => {
                     s_cmd.modal.set(StudioModal::BlockManagerDialog)
                 }
                 "LAYERSTATE" => s_cmd.modal.set(StudioModal::LayerStateTransfer),
-                "LINETYPE" => s_cmd.modal.set(StudioModal::LinetypeManager),
-                "STYLE" => s_cmd.modal.set(StudioModal::TextStyleManager),
                 "WORKSPACE" => s_cmd.modal.set(StudioModal::WorkspaceTransfer),
-                "HELP" => s_cmd.modal.set(StudioModal::Help),
                 _ => {
-                    let prev_pal = s_cmd.controller.borrow().active_palette;
+                    if s_cmd.dispatch_catalog_target_ui(target) {
+                        return;
+                    }
+                    let (prev_pal, prev_open, prev_clean, prev_side) = {
+                        let c = s_cmd.controller.borrow();
+                        (c.active_palette, c.palette_open, c.clean_screen, c.palette_dock)
+                    };
                     s_cmd.controller.borrow_mut().dispatch_catalog_target(target, "");
-                    let next_pal = s_cmd.controller.borrow().active_palette;
-                    if next_pal != prev_pal {
+                    let (next_pal, next_open, next_clean, next_side) = {
+                        let c = s_cmd.controller.borrow();
+                        (c.active_palette, c.palette_open, c.clean_screen, c.palette_dock)
+                    };
+                    if next_open != prev_open || next_clean != prev_clean || next_side != prev_side {
+                        s_cmd.sync_dock_layout();
+                    } else if next_pal != prev_pal {
                         s_cmd.sync_dock_active_palette();
                     }
                     s_cmd.refresh();
@@ -574,9 +579,15 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         ribbon.additional_search_entries().add(Some(search_entry));
     }
 
-    // Restore saved ribbon customization if present
+    // Restore saved ribbon customization if present & persist whenever CUI customization changes
     if let Some(saved_json) = state.controller.borrow().ribbon_state_json.clone() {
         let _ = ribbon.load_state_from_json(Some(saved_json.into()));
+    }
+    {
+        let s_persist = Rc::clone(&state);
+        ribbon.add_state_changed(Some(MarkupDelegate::action(move || {
+            s_persist.persist_preferences();
+        })));
     }
     ribbon.select_tab_id("home");
 
@@ -593,7 +604,6 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     title_bar.set_is_app_icon_menu_enabled(true);
     title_bar.set_ribbon(Some(ribbon.clone()));
 
-    let s_cui = Rc::clone(&state);
     let r_cui = ribbon.clone();
     let s_help = Rc::clone(&state);
     let end_chrome = stack_panel()
@@ -639,7 +649,6 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
                 .tool_tip_tip(Some(Rc::new("Customize Ribbon (CUI)".to_string()) as BoxedValue))
                 .on_click(move |_| {
                     let _ = r_cui.show_customize_dialog(RibbonCustomizePage::Ribbon);
-                    s_cui.persist_preferences();
                 })
                 .child(
                     text_block()
@@ -677,7 +686,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     *state.ribbon_control.borrow_mut() = Some(ribbon.clone());
 
     // -------------------------------------------------------------------------
-    // 8. Reactive Effect synchronizing Title, Contextual Tabs, Layer/Workspace combos & Tool toggles
+    // 8. Reactive Effect synchronizing Title, Contextual Tabs, Layer/Workspace/Properties combos & Tool toggles
     // -------------------------------------------------------------------------
     {
         let s_eff = Rc::clone(&state);
@@ -685,14 +694,35 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         let tb_eff = title_bar.clone();
         let lay_eff = layer_combo.clone();
         let ws_eff = workspace_combo.clone();
+        let col_eff = prop_color_picker.clone();
+        let lwt_eff = prop_lwt_combo.clone();
+        let lt_eff = prop_lt_combo.clone();
         let undo_eff = undo_cmd.clone();
         let redo_eff = redo_cmd.clone();
         let last_ctx = RefCell::new(Vec::<&'static str>::new());
         let last_layers = RefCell::new(Vec::<String>::new());
+        let last_linetypes = RefCell::new(Vec::<String>::new());
         let last_ws_names = RefCell::new(Vec::<String>::new());
         effect(move || {
             let _ = s_eff.rev.get();
-            let (title_text, active_tool, active_perm, has_sel, in_bedit, cur_layer, layers, ws_name, ws_names, clean_screen) = {
+            let (
+                title_text,
+                active_tool,
+                active_perm,
+                has_sel,
+                in_bedit,
+                cur_layer,
+                layers,
+                linetypes,
+                sel_color_argb,
+                sel_color_label,
+                layer_color_argb,
+                sel_lwt_label,
+                sel_lt_label,
+                ws_name,
+                ws_names,
+                clean_screen,
+            ) = {
                 let ctrl = s_eff.controller.borrow();
                 let doc = ctrl.active_doc();
                 let t = if doc.dirty {
@@ -701,6 +731,44 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
                     doc.title.clone()
                 };
                 let ls = doc.studio.layers();
+                let lts = ctrl.all_linetype_names();
+                let layer_row = ctrl
+                    .layer_rows("")
+                    .into_iter()
+                    .find(|r| r.name.eq_ignore_ascii_case(&doc.current_layer));
+                let lay_argb = layer_row
+                    .as_ref()
+                    .map(|r| r.color_argb)
+                    .unwrap_or(0xFFE4_E8EF);
+                let has_selection = !doc.studio.selection.is_empty();
+                let (c_argb, c_lbl, lw_lbl, lt_lbl) = if has_selection {
+                    let argb = ctrl.selected_primary_color_argb();
+                    let col_lbl = ctrl
+                        .selected_property_rows()
+                        .into_iter()
+                        .find(|r| r.property == "Color")
+                        .map(|r| r.value)
+                        .unwrap_or_else(|| "ByLayer".to_string());
+                    (
+                        argb,
+                        col_lbl,
+                        ctrl.selected_common_lineweight(),
+                        ctrl.selected_common_linetype(),
+                    )
+                } else {
+                    (
+                        lay_argb,
+                        "ByLayer".to_string(),
+                        layer_row
+                            .as_ref()
+                            .map(|r| r.lineweight.clone())
+                            .unwrap_or_else(|| "ByLayer".to_string()),
+                        layer_row
+                            .as_ref()
+                            .map(|r| r.linetype.clone())
+                            .unwrap_or_else(|| "ByLayer".to_string()),
+                    )
+                };
                 let wn: Vec<String> = ctrl
                     .workspace_profiles
                     .iter()
@@ -710,10 +778,16 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
                     t,
                     ctrl.active_tool,
                     ctrl.agent_session.options.permission_mode,
-                    !doc.studio.selection.is_empty(),
+                    has_selection,
                     doc.studio.active_block.is_some(),
                     doc.current_layer.clone(),
                     ls,
+                    lts,
+                    c_argb,
+                    c_lbl,
+                    lay_argb,
+                    lw_lbl,
+                    lt_lbl,
                     ctrl.active_workspace_name.clone(),
                     wn,
                     ctrl.clean_screen,
@@ -725,9 +799,15 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
             undo_eff.notify();
             redo_eff.notify();
 
-            // Sync checked state on tool toggle buttons
+            // Sync checked state on tool toggle buttons & split buttons
             for (tool, btn) in &tool_toggles {
                 let want = Some(*tool == active_tool);
+                if btn.is_checked() != want {
+                    btn.set_is_checked(want);
+                }
+            }
+            for (tools, btn) in &split_toggles {
+                let want = Some(tools.contains(&active_tool));
                 if btn.is_checked() != want {
                     btn.set_is_checked(want);
                 }
@@ -737,6 +817,38 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
                 if btn.is_checked() != want {
                     btn.set_is_checked(want);
                 }
+            }
+
+            // Sync Home -> Properties ColorPicker, Lineweight, and Linetype controls
+            let col_rgb = Color::from_rgb(
+                ((sel_color_argb >> 16) & 0xFF) as u8,
+                ((sel_color_argb >> 8) & 0xFF) as u8,
+                (sel_color_argb & 0xFF) as u8,
+            );
+            let lay_rgb = Color::from_rgb(
+                ((layer_color_argb >> 16) & 0xFF) as u8,
+                ((layer_color_argb >> 8) & 0xFF) as u8,
+                (layer_color_argb & 0xFF) as u8,
+            );
+            col_eff.set_automatic_color(lay_rgb);
+            if col_eff.selected_color() != Some(col_rgb) {
+                col_eff.set_selected_color(Some(col_rgb));
+            }
+            if col_eff.label().as_deref() != Some(sel_color_label.as_str()) {
+                col_eff.set_label(Some(sel_color_label));
+            }
+            if lwt_eff.text().as_deref() != Some(sel_lwt_label.as_str()) {
+                lwt_eff.set_text(Some(sel_lwt_label));
+            }
+            if *last_linetypes.borrow() != linetypes {
+                *last_linetypes.borrow_mut() = linetypes.clone();
+                lt_eff.items().clear();
+                for lt in &linetypes {
+                    lt_eff.items().add_native(Some(Rc::new(lt.clone())));
+                }
+            }
+            if lt_eff.text().as_deref() != Some(sel_lt_label.as_str()) {
+                lt_eff.set_text(Some(sel_lt_label));
             }
 
             // Sync active contextual tab groups
@@ -931,11 +1043,25 @@ fn build_application_menu(
     // Drawing Utilities
     let util_item = app_menu_item("app.utilities", "Drawing Utilities", cad_icons::HEALTH, None, true);
     util_item.items().add(Some(app_menu_item(
+        "app.util.units",
+        "Drawing Units… (UNITS)",
+        cad_icons::UNITS,
+        Some("Configure linear display format (Decimal, Architectural, Fractional) and precision."),
+        false,
+    )));
+    util_item.items().add(Some(app_menu_item(
+        "app.util.dimstyle",
+        "Dimension Style… (DIMSTYLE)",
+        cad_icons::DIMENSION,
+        Some("Configure dimension text height, arrow size, and drafting standards."),
+        false,
+    )));
+    util_item.items().add(Some(app_menu_item(
         "app.util.audit",
         "Health & Audit",
         cad_icons::HEALTH,
         Some("Check drawing integrity, tiny gaps, and duplicate geometry."),
-        false,
+        true,
     )));
     util_item.items().add(Some(app_menu_item(
         "app.util.purge",
@@ -966,6 +1092,15 @@ fn build_application_menu(
         false,
     )));
     menu.items().add(Some(util_item));
+
+    // Print / Page Setup
+    menu.items().add(Some(app_menu_item(
+        "app.print",
+        "Print / Page Setup…",
+        cad_icons::EXPORT,
+        Some("Configure paper size, plot scale, CTB style, and plot to vector SVG or PNG."),
+        true,
+    )));
 
     // Close
     let close_item = app_menu_item("app.close", "Close", cad_icons::ERASE, None, true);
@@ -1130,8 +1265,18 @@ fn build_application_menu(
             "app.export.options" => {
                 s_inv.modal.set(StudioModal::SaveFile);
             }
+            "app.print" => {
+                s_inv.modal.set(StudioModal::PageSetup);
+            }
+            "app.util.units" => {
+                s_inv.modal.set(StudioModal::DrawingUnits);
+            }
+            "app.util.dimstyle" => {
+                s_inv.modal.set(StudioModal::DimensionStyleManager);
+            }
             "app.util.audit" => {
                 s_inv.controller.borrow_mut().dispatch_catalog_target("AUDIT", "");
+                s_inv.sync_dock_active_palette();
                 s_inv.refresh();
             }
             "app.util.purge" => {
@@ -1150,6 +1295,7 @@ fn build_application_menu(
             }
             "app.util.diag" => {
                 s_inv.controller.borrow_mut().dispatch_catalog_target("DIAGNOSTICS", "");
+                s_inv.sync_dock_active_palette();
                 s_inv.refresh();
             }
             "app.close" | "app.close.current" => {
@@ -1212,7 +1358,8 @@ fn build_home_tab(
     layer_combo: &Ref<RibbonComboBox>,
     flyouts: &mut Vec<Ref<MenuFlyout>>,
     tool_toggles: &mut Vec<(ActiveTool, Ref<RibbonToggleButton>)>,
-) {
+    split_toggles: &mut Vec<(Vec<ActiveTool>, Ref<RibbonSplitButton>)>,
+) -> (Ref<RibbonColorPicker>, Ref<RibbonComboBox>, Ref<RibbonComboBox>) {
     let tab = make_tab("home", "Home", "H");
 
     // 1. Draw Group + Split buttons + Slide-out drawer
@@ -1257,11 +1404,13 @@ fn build_home_tab(
         cad_icons::CIRCLE,
         RibbonItemSize::Large,
         ActiveTool::Circle,
+        &[ActiveTool::Circle, ActiveTool::Polygon],
         &[
             ("Center, Radius (CIRCLE)", cad_icons::CIRCLE, "CIRCLE"),
             ("Polygon (POLYGON)", cad_icons::POLYGON, "POLYGON"),
         ],
         flyouts,
+        split_toggles,
     )));
     draw.items().add(Some(split_btn(
         Rc::clone(&state),
@@ -1272,12 +1421,14 @@ fn build_home_tab(
         cad_icons::ARC,
         RibbonItemSize::Large,
         ActiveTool::Arc,
+        &[ActiveTool::Arc, ActiveTool::Ellipse, ActiveTool::Spline],
         &[
             ("3-Point Arc (ARC)", cad_icons::ARC, "ARC"),
             ("Ellipse (ELLIPSE)", cad_icons::ELLIPSE, "ELLIPSE"),
             ("Spline Fit (SPLINE)", cad_icons::SPLINE, "SPLINE"),
         ],
         flyouts,
+        split_toggles,
     )));
     draw.items().add(Some(split_btn(
         Rc::clone(&state),
@@ -1288,11 +1439,13 @@ fn build_home_tab(
         cad_icons::RECTANGLE,
         RibbonItemSize::Medium,
         ActiveTool::Rectangle,
+        &[ActiveTool::Rectangle, ActiveTool::Polygon],
         &[
             ("Rectangle (RECTANG)", cad_icons::RECTANGLE, "RECTANG"),
             ("Polygon (POLYGON)", cad_icons::POLYGON, "POLYGON"),
         ],
         flyouts,
+        split_toggles,
     )));
     draw.items().add(Some(split_btn(
         Rc::clone(&state),
@@ -1303,12 +1456,14 @@ fn build_home_tab(
         cad_icons::HATCH,
         RibbonItemSize::Medium,
         ActiveTool::Hatch,
+        &[ActiveTool::Hatch, ActiveTool::HatchPoly],
         &[
             ("Hatch Region (HATCH)", cad_icons::HATCH, "HATCH"),
             ("Polygon Hatch (HATCHPOLY)", cad_icons::HATCH_POLY, "HATCHPOLY"),
             ("Edit Selected Hatch (HATCHEDIT)", cad_icons::HATCH, "HATCHEDIT"),
         ],
         flyouts,
+        split_toggles,
     )));
     draw.items().add(Some(tool_toggle(
         Rc::clone(&state),
@@ -1399,11 +1554,13 @@ fn build_home_tab(
         cad_icons::TRIM,
         RibbonItemSize::Medium,
         ActiveTool::Trim,
+        &[ActiveTool::Trim, ActiveTool::Extend],
         &[
             ("Trim (TRIM)", cad_icons::TRIM, "TRIM"),
             ("Extend (EXTEND)", cad_icons::EXTEND, "EXTEND"),
         ],
         flyouts,
+        split_toggles,
     )));
     modify.items().add(Some(split_btn(
         Rc::clone(&state),
@@ -1414,11 +1571,13 @@ fn build_home_tab(
         cad_icons::FILLET,
         RibbonItemSize::Medium,
         ActiveTool::Fillet,
+        &[ActiveTool::Fillet, ActiveTool::Chamfer],
         &[
             ("Fillet (FILLET)", cad_icons::FILLET, "FILLET"),
             ("Chamfer (CHAMFER)", cad_icons::CHAMFER, "CHAMFER"),
         ],
         flyouts,
+        split_toggles,
     )));
     modify.items().add(Some(split_btn(
         Rc::clone(&state),
@@ -1429,11 +1588,13 @@ fn build_home_tab(
         cad_icons::ARRAY,
         RibbonItemSize::Medium,
         ActiveTool::ArrayRect,
+        &[ActiveTool::ArrayRect, ActiveTool::ArrayPolar],
         &[
             ("Rectangular Array (ARRAY)", cad_icons::ARRAY, "ARRAY"),
             ("Polar Array (ARRAYPOLAR)", cad_icons::ARRAY, "ARRAYPOLAR"),
         ],
         flyouts,
+        split_toggles,
     )));
     modify.items().add(Some(dispatch_btn(
         Rc::clone(&state),
@@ -1537,11 +1698,13 @@ fn build_home_tab(
         cad_icons::MTEXT,
         RibbonItemSize::Large,
         ActiveTool::MText,
+        &[ActiveTool::MText, ActiveTool::Text],
         &[
             ("Multiline Text (MTEXT)", cad_icons::MTEXT, "MTEXT"),
             ("Single-Line Text (TEXT)", cad_icons::TEXT, "TEXT"),
         ],
         flyouts,
+        split_toggles,
     )));
     annot.items().add(Some(split_btn(
         Rc::clone(&state),
@@ -1553,6 +1716,13 @@ fn build_home_tab(
         RibbonItemSize::Large,
         ActiveTool::DimLinear,
         &[
+            ActiveTool::DimLinear,
+            ActiveTool::DimAligned,
+            ActiveTool::DimAngular,
+            ActiveTool::DimRadial,
+            ActiveTool::DimDiametric,
+        ],
+        &[
             ("Linear (DIMLINEAR)", cad_icons::DIMENSION, "DIMLINEAR"),
             ("Aligned (DIMALIGNED)", cad_icons::DIM_ALIGNED, "DIMALIGNED"),
             ("Angular (DIMANGULAR)", cad_icons::DIM_ANGULAR, "DIMANGULAR"),
@@ -1560,6 +1730,7 @@ fn build_home_tab(
             ("Diameter (DIMDIAMETER)", cad_icons::DIM_DIAMETER, "DIMDIAMETER"),
         ],
         flyouts,
+        split_toggles,
     )));
     tab.groups().add(Some(annot));
 
@@ -1594,7 +1765,7 @@ fn build_home_tab(
         "Isolate layers of selected objects (LAYISO).",
         cad_icons::ISOLATE,
         RibbonItemSize::Medium,
-        "LI",
+        "IS",
         "LAYISO",
     )));
     layers.items().add(Some(dispatch_btn(
@@ -1607,17 +1778,6 @@ fn build_home_tab(
         RibbonItemSize::Medium,
         "LU",
         "LAYUNISO",
-    )));
-    layers.items().add(Some(dispatch_btn(
-        Rc::clone(&state),
-        "lay.match",
-        "Match Layer",
-        None,
-        "Assign selected entities to the current layer (MATCHPROP).",
-        cad_icons::ASSIGN_LAYER,
-        RibbonItemSize::Medium,
-        "ML",
-        "MATCHPROP",
     )));
     let lay_slide = RibbonStackPanel::new();
     lay_slide.items().add(Some(action_btn(
@@ -1669,6 +1829,7 @@ fn build_home_tab(
     let color_picker = RibbonColorPicker::new();
     color_picker.set_id(Some("prop.color".into()));
     color_picker.set_label(Some("ByLayer".into()));
+    color_picker.set_automatic_color(Color::from_rgb(0xE4, 0xE8, 0xEF));
     color_picker.set_selected_color(Some(Color::from_rgb(0xE4, 0xE8, 0xEF)));
     color_picker.set_show_automatic(true);
     color_picker.set_show_more_colors(true);
@@ -1689,13 +1850,19 @@ fn build_home_tab(
             pal.set_color_name(Color::from_rgb(rgb.0, rgb.1, rgb.2), Some(cname.into()));
         }
         let s_col = Rc::clone(&state);
+        let cp_ref = color_picker.clone();
         color_picker.set_command(Some(StudioCommand::with_param(move |param| {
             if let Some(c) = param.and_then(|p| p.downcast_ref::<Color>().copied()) {
+                let auto_c = cp_ref.automatic_color();
                 if let Ok(mut ctrl) = s_col.controller.try_borrow_mut() {
-                    let applied = ctrl.apply_selected_color_rgb(c.r, c.g, c.b);
-                    if applied == 0 {
-                        let layer = ctrl.active_doc().current_layer.clone();
-                        ctrl.set_layer_color_rgb(&layer, c.r, c.g, c.b);
+                    if !ctrl.active_doc().studio.selection.is_empty() && c == auto_c {
+                        ctrl.apply_selected_property_filtered("Color", "ByLayer", None);
+                    } else {
+                        let applied = ctrl.apply_selected_color_rgb(c.r, c.g, c.b);
+                        if applied == 0 {
+                            let layer = ctrl.active_doc().current_layer.clone();
+                            ctrl.set_layer_color_rgb(&layer, c.r, c.g, c.b);
+                        }
                     }
                 }
                 s_col.refresh();
@@ -1706,17 +1873,17 @@ fn build_home_tab(
         &color_picker,
         Some(make_screen_tip(
             "Object Color",
-            "Set TrueColor on selected entities (or current layer when nothing is selected).",
+            "Set TrueColor on selected entities (Automatic resets to ByLayer; edits current layer when nothing is selected).",
             None,
         )),
     );
 
-    // Lineweight ComboBox (edits selected entities first, falls back to current layer)
+    // Lineweight ComboBox (edits selected entities first, falls back to current layer for valid non-ByLayer weights)
     let lwt_combo = RibbonComboBox::new();
     lwt_combo.set_id(Some("prop.lineweight".into()));
     lwt_combo.set_label(Some("Lineweight".into()));
     lwt_combo.set_is_editable(false);
-    lwt_combo.set_input_width(114.0);
+    lwt_combo.set_input_width(92.0);
     lwt_combo.set_text(Some("ByLayer".into()));
     for &(lw, _) in netdxf_shadow_studio_ui::StudioController::all_lineweight_options() {
         lwt_combo.items().add_native(Some(Rc::new(lw.to_string())));
@@ -1733,6 +1900,8 @@ fn build_home_tab(
                 .unwrap_or(-3);
             if let Ok(mut ctrl) = s_lw.controller.try_borrow_mut()
                 && ctrl.apply_selected_lineweight(raw) == 0
+                && raw != -1
+                && raw != -2
             {
                 let layer = ctrl.active_doc().current_layer.clone();
                 ctrl.set_layer_lineweight(&layer, raw);
@@ -1746,7 +1915,7 @@ fn build_home_tab(
     lt_combo.set_id(Some("prop.linetype.combo".into()));
     lt_combo.set_label(Some("Linetype".into()));
     lt_combo.set_is_editable(false);
-    lt_combo.set_input_width(114.0);
+    lt_combo.set_input_width(92.0);
     lt_combo.set_text(Some("ByLayer".into()));
     for lt in state.controller.borrow().all_linetype_names() {
         lt_combo.items().add_native(Some(Rc::new(lt)));
@@ -1760,6 +1929,7 @@ fn build_home_tab(
                 if let Ok(mut ctrl) = s_lt.controller.try_borrow_mut()
                     && ctrl.apply_selected_linetype(&txt) == 0
                     && !txt.eq_ignore_ascii_case("ByLayer")
+                    && !txt.eq_ignore_ascii_case("ByBlock")
                 {
                     let layer = ctrl.active_doc().current_layer.clone();
                     ctrl.set_layer_linetype(&layer, &txt);
@@ -1769,10 +1939,21 @@ fn build_home_tab(
         })));
     }
 
-    // Stack Color, Lineweight, and Linetype vertically (3-high column matching CAD Properties panel)
-    props_grp.items().add(Some(color_picker.upcast()));
-    props_grp.items().add(Some(lwt_combo.upcast()));
-    props_grp.items().add(Some(lt_combo.upcast()));
+    // Match Properties (Large) + Color/Lineweight/Linetype 3-high column (gives Properties caption room & frees Layers width)
+    props_grp.items().add(Some(dispatch_btn(
+        Rc::clone(&state),
+        "prop.match",
+        "Match Prop",
+        None,
+        "Copy Layer, Color, Linetype, Lineweight, and Transparency from first selected object to others (MATCHPROP).",
+        cad_icons::MATCH_PROP,
+        RibbonItemSize::Large,
+        "MA",
+        "MATCHPROP",
+    )));
+    props_grp.items().add(Some(color_picker.clone().upcast()));
+    props_grp.items().add(Some(lwt_combo.clone().upcast()));
+    props_grp.items().add(Some(lt_combo.clone().upcast()));
 
     props_grp.slide_out_items().add(Some(action_btn(
         "prop.linetypes",
@@ -1867,7 +2048,7 @@ fn build_home_tab(
         "Synchronize block insert attributes (ATTSYNC).",
         cad_icons::PROPERTIES,
         RibbonItemSize::Medium,
-        "AS",
+        "AT",
         "ATTSYNC",
     )));
     let blk_slide = RibbonStackPanel::new();
@@ -1936,6 +2117,7 @@ fn build_home_tab(
     tab.groups().add(Some(util));
 
     ribbon.tabs().add(Some(tab));
+    (color_picker, lwt_combo, lt_combo)
 }
 
 fn build_insert_tab(
@@ -1945,6 +2127,15 @@ fn build_insert_tab(
 ) {
     let tab = make_tab("insert", "Insert", "N");
     let g_blk = make_group("ins.blk", "Blocks & Attributes", 10, cad_icons::BLOCK);
+    attach_dialog_launcher(
+        &g_blk,
+        "Block & Attribute Manager",
+        "Rename block definitions, edit insert attributes (BATTMAN/EATTEDIT), and sync references.",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::BlockManagerDialog)
+        },
+    );
     g_blk.items().add(Some(dispatch_btn(Rc::clone(&state), "ins.insert", "Insert Block", None, "Insert a block instance.", cad_icons::INSERT, RibbonItemSize::Large, "I", "INSERT")));
     g_blk.items().add(Some(dispatch_btn(Rc::clone(&state), "ins.create", "Create Block", None, "Create block from selection.", cad_icons::BLOCK, RibbonItemSize::Medium, "B", "BLOCK")));
     g_blk.items().add(Some(dispatch_btn(Rc::clone(&state), "ins.bedit", "Block Editor", None, "Open Block Editor.", cad_icons::BLOCK_EDIT, RibbonItemSize::Medium, "BE", "BEDIT")));
@@ -2002,6 +2193,15 @@ fn build_annotate_tab(
 ) {
     let tab = make_tab("annotate", "Annotate", "A");
     let g_txt = make_group("ann.txt", "Text", 10, cad_icons::MTEXT);
+    attach_dialog_launcher(
+        &g_txt,
+        "Text Style Manager",
+        "Configure default text height, drafting string, and SHX vector fonts (STYLE).",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::TextStyleManager)
+        },
+    );
     g_txt.items().add(Some(tool_toggle(Rc::clone(&state), "ann.mtext", "Multiline Text", "MT", "Place formatted MText.", cad_icons::MTEXT, RibbonItemSize::Large, ActiveTool::MText, tool_toggles)));
     g_txt.items().add(Some(tool_toggle(Rc::clone(&state), "ann.text", "Single-Line", "T", "Place single-line Text.", cad_icons::TEXT, RibbonItemSize::Medium, ActiveTool::Text, tool_toggles)));
     g_txt.items().add(Some(action_btn("ann.h_up", "Height +1", None, "Increase text height.", cad_icons::TEXT_UP, RibbonItemSize::Medium, "", {
@@ -2023,6 +2223,15 @@ fn build_annotate_tab(
     tab.groups().add(Some(g_txt));
 
     let g_dim = make_group("ann.dim", "Dimensions", 20, cad_icons::DIMENSION);
+    attach_dialog_launcher(
+        &g_dim,
+        "Dimension Style Manager",
+        "Configure dimension text height, arrow size, and drafting standards (DIMSTYLE).",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::DimensionStyleManager)
+        },
+    );
     for (id, label, kt, icon, tool) in [
         ("ann.dli", "Linear", "DL", cad_icons::DIMENSION, ActiveTool::DimLinear),
         ("ann.dal", "Aligned", "DA", cad_icons::DIM_ALIGNED, ActiveTool::DimAligned),
@@ -2455,14 +2664,15 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     hatch_gal.set_max_columns(5);
     hatch_gal.set_rows(1);
     for (pat, cat, icon_spec) in [
-        ("SOLID", "Solid", cad_icons::RECTANGLE),
-        ("ANSI31", "ANSI", cad_icons::HATCH),
-        ("ANSI32", "ANSI", cad_icons::HATCH),
-        ("ANSI37", "ANSI", cad_icons::ARRAY),
-        ("CROSS", "ISO", cad_icons::ARRAY),
-        ("DOTS", "ISO", cad_icons::POINT),
-        ("NET", "Architectural", cad_icons::HATCH),
-        ("BRICK", "Architectural", cad_icons::HATCH),
+        ("SOLID", "Solid", cad_icons::HATCH_SOLID),
+        ("ANSI31", "ANSI", cad_icons::HATCH_ANSI31),
+        ("ANSI37", "ANSI", cad_icons::HATCH_ANSI37),
+        ("CROSS", "ISO", cad_icons::HATCH_CROSS),
+        ("DOTS", "ISO", cad_icons::HATCH_DOTS),
+        ("DASH", "ISO", cad_icons::HATCH_DASH),
+        ("LINE", "ISO", cad_icons::HATCH_LINE),
+        ("NET", "Architectural", cad_icons::HATCH_NET),
+        ("BRICK", "Architectural", cad_icons::HATCH_BRICK),
     ] {
         let item = RibbonGalleryItem::new();
         item.set_label(Some(pat.into()));
@@ -2550,6 +2760,15 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     let text_tab = make_tab("ctx.text.tab", "Text Editor", "JT");
     text_tab.set_contextual_group_id(Some("ctx.text".into()));
     let g_tx = make_group("ctx.tx.style", "Text Height & Rotation", 10, cad_icons::MTEXT);
+    attach_dialog_launcher(
+        &g_tx,
+        "Text Style Manager",
+        "Manage default text style, height, and SHX vector fonts (STYLE).",
+        {
+            let s = Rc::clone(&state);
+            move || s.modal.set(StudioModal::TextStyleManager)
+        },
+    );
     let tx_height = RibbonSpinner::new();
     tx_height.set_id(Some("ctx.tx.height".into()));
     tx_height.set_label(Some("Height:".into()));
@@ -2732,10 +2951,6 @@ fn dispatch_btn(
     target: &'static str,
 ) -> Ref<Control> {
     action_btn(id, label, shortcut, desc, icon_spec, size, key_tip, move || {
-        if target.eq_ignore_ascii_case("AGENTS") {
-            state.toggle_agent_dock();
-            return;
-        }
         if target.eq_ignore_ascii_case("OPTIONS") {
             state.modal.set(StudioModal::DraftingSettings);
             return;
@@ -2745,6 +2960,9 @@ fn dispatch_btn(
             "BATTMAN" | "ATTDEF" | "EATTEDIT"
         ) {
             state.modal.set(StudioModal::BlockManagerDialog);
+            return;
+        }
+        if state.dispatch_catalog_target_ui(target) {
             return;
         }
         let (prev_pal, prev_open, prev_clean, prev_side) = {
@@ -2810,8 +3028,10 @@ fn split_btn(
     icon_spec: &str,
     size: RibbonItemSize,
     primary_tool: ActiveTool,
+    match_tools: &[ActiveTool],
     variants: &[(&str, &str, &'static str)],
     flyouts: &mut Vec<Ref<MenuFlyout>>,
+    split_toggles: &mut Vec<(Vec<ActiveTool>, Ref<RibbonSplitButton>)>,
 ) -> Ref<Control> {
     let b = RibbonSplitButton::new();
     b.set_id(Some(id.into()));
@@ -2823,6 +3043,7 @@ fn split_btn(
     b.set_large_icon(cad_icons::icon_large_boxed(icon_spec));
     b.set_screen_tip(Some(make_screen_tip(label, desc, None)));
     b.set_size(size);
+    b.set_is_checkable(true);
     b.set_follow_last_choice(true);
     let s_prim = Rc::clone(&state);
     b.set_command(Some(StudioCommand::new(move || {
@@ -2834,8 +3055,7 @@ fn split_btn(
     for &(item_label, item_icon, target) in variants {
         let s_v = Rc::clone(&state);
         let act = MarkupDelegate::action(move || {
-            s_v.controller.borrow_mut().dispatch_catalog_target(target, "");
-            s_v.refresh();
+            s_v.execute_command(target);
         });
         if let Ok(mi) = RibbonMenu::item(
             Some(item_label.to_string()),
@@ -2848,6 +3068,7 @@ fn split_btn(
     }
     b.set_flyout(Some(flyout.clone().upcast::<FlyoutBase>()));
     flyouts.push(flyout);
+    split_toggles.push((match_tools.to_vec(), b.clone()));
     let ctrl: Ref<Control> = b.upcast();
     RibbonSearch::set_keywords(&ctrl, Some(format!("{label}, {desc}")));
     ctrl

@@ -24,7 +24,7 @@ use ferroui_controls::{Application, Border, Control, GridLength, GridUnitType, T
 use ferroui_controls_color_picker::{
     ColorChangedEventArgs, ColorSpectrumShape, FluentColorPalette, IColorPalette,
 };
-use ferroui_controls_treedatagrid::primitives::TreeDataGridRow;
+use ferroui_controls_treedatagrid::primitives::{TreeDataGridColumnHeader, TreeDataGridRow};
 use ferroui_controls_treedatagrid::{
     HierarchicalTreeDataGridSourceExtensions, TreeDataGridSelectionMode,
     TreeDataGridSourceExtensions, TreeDataGridSourceRef,
@@ -81,13 +81,40 @@ pub fn install_treedatagrid_and_colorpicker_themes(app: &Ref<Application>) {
     set_brush("TreeDataGridHeaderForegroundPointerOverBrush", theme::COLOR_TEXT_BRIGHT);
     set_brush("TreeDataGridHeaderForegroundPressedBrush", 0xFFFFFF);
 
-    // Subtle Fluent row hover highlight on TreeDataGridRow:pointerover
+    // Crisp dark graphite column headers + Fluent hover/selected row accents
+    let col_hdr = Style::with_selector(Selectors::of_type::<TreeDataGridColumnHeader>());
+    col_hdr.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(0x272E38)),
+    ));
+    col_hdr.setters().add(Setter::new(
+        TemplatedControl::foreground_property(),
+        Some(theme::brush_rgb(theme::COLOR_TEXT_MUTED)),
+    ));
+    col_hdr.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(0x36404F)),
+    ));
+    col_hdr.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::new(0.0, 0.0, 0.0, 1.0),
+    ));
+    app.styles().add(col_hdr);
+
+    // Subtle Fluent row hover & selected highlights on TreeDataGridRow
     let row_hover = Style::with_selector(Selectors::of_type::<TreeDataGridRow>().class(":pointerover"));
     row_hover.setters().add(Setter::new(
         TemplatedControl::background_property(),
         Some(theme::brush_argb(0x38, theme::COLOR_ACCENT)),
     ));
     app.styles().add(row_hover);
+
+    let row_sel = Style::with_selector(Selectors::of_type::<TreeDataGridRow>().class(":selected"));
+    row_sel.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(theme::brush_rgb(theme::COLOR_SELECTED_ROW)),
+    ));
+    app.styles().add(row_sel);
 }
 
 #[inline]
@@ -181,7 +208,7 @@ pub fn build_layers_treedatagrid(
             hdr(""),
             Accessor::member("Status", |r: &Rc<LayerGridRow>| r.status.clone()),
             |o| {
-                o.width = GridLength::from_pixels(22.0);
+                o.width = GridLength::from_pixels(20.0);
                 o.can_user_resize = Some(false);
                 o.is_read_only = true;
             },
@@ -190,8 +217,8 @@ pub fn build_layers_treedatagrid(
             hdr("Name"),
             Accessor::member("Name", |r: &Rc<LayerGridRow>| r.name.clone()),
             |o| {
-                o.width = GridLength::from_pixels(96.0);
-                o.min_width = GridLength::from_pixels(72.0);
+                o.width = GridLength::from_pixels(92.0);
+                o.min_width = GridLength::from_pixels(68.0);
                 o.is_read_only = true;
             },
         )
@@ -206,7 +233,7 @@ pub fn build_layers_treedatagrid(
                 },
             ),
             |o| {
-                o.width = GridLength::from_pixels(30.0);
+                o.width = GridLength::from_pixels(28.0);
                 o.can_user_resize = Some(false);
             },
         )
@@ -241,14 +268,15 @@ pub fn build_layers_treedatagrid(
             },
         )
         .with_template_column(hdr("Clr"), swatch_tpl, None, |o| {
-            o.width = GridLength::from_pixels(30.0);
+            o.width = GridLength::from_pixels(26.0);
             o.can_user_resize = Some(false);
         })
         .with_text_column(
             hdr("Linetype"),
             Accessor::member("Linetype", |r: &Rc<LayerGridRow>| r.linetype.clone()),
             |o| {
-                o.width = GridLength::from_pixels(62.0);
+                o.width = GridLength::from_pixels(82.0);
+                o.min_width = GridLength::from_pixels(72.0);
                 o.is_read_only = true;
             },
         )
@@ -256,7 +284,8 @@ pub fn build_layers_treedatagrid(
             hdr("Lwt"),
             Accessor::member("Lineweight", |r: &Rc<LayerGridRow>| r.lineweight.clone()),
             |o| {
-                o.width = GridLength::from_pixels(50.0);
+                o.width = GridLength::from_pixels(62.0);
+                o.min_width = GridLength::from_pixels(54.0);
                 o.is_read_only = true;
             },
         )
@@ -271,7 +300,7 @@ pub fn build_layers_treedatagrid(
                 },
             ),
             |o| {
-                o.width = GridLength::from_pixels(28.0);
+                o.width = GridLength::from_pixels(32.0);
                 o.can_user_resize = Some(false);
             },
         )
@@ -281,7 +310,7 @@ pub fn build_layers_treedatagrid(
                 r.transparency_text.clone()
             }),
             |o| {
-                o.width = GridLength::from_pixels(34.0);
+                o.width = GridLength::from_pixels(36.0);
                 o.is_read_only = true;
             },
         )
@@ -289,7 +318,7 @@ pub fn build_layers_treedatagrid(
             hdr("#"),
             Accessor::member("Count", |r: &Rc<LayerGridRow>| r.entity_count),
             |o| {
-                o.width = GridLength::from_pixels(34.0);
+                o.width = GridLength::from_pixels(32.0);
                 o.is_read_only = true;
             },
         );

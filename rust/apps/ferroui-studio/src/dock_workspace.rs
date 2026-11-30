@@ -16,8 +16,8 @@ use ferrodock_controls_proportional_stack_panel::ProportionalStackPanel;
 use ferrodock_controls_recycling::{ControlRecycling, ControlRecyclingDataTemplate};
 use ferrodock_ferro::controls::{
     DockControl, DockTarget, DockTargetBase, DocumentTabStrip, DragPreviewControl,
-    GlobalDockTarget, MdiDocumentWindow, ToolControl, ToolPinItemControl, ToolPinnedControl,
-    ToolTabStrip, ToolTabStripItem,
+    GlobalDockTarget, MdiDocumentWindow, ToolChromeControl, ToolControl, ToolPinItemControl,
+    ToolPinnedControl, ToolTabStrip, ToolTabStripItem,
 };
 use ferrodock_ferro::themes::{DockDensityStyle, IDockThemeManager};
 use ferrodock_ferro_themes_fluent::{DockFluentTheme, DockFluentThemeManager};
@@ -474,46 +474,79 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     ));
     app.styles().add(tab_item_sel_hover);
 
-    // Sleek vertical auto-hide edge pinned rail (ToolPinnedControl + ToolPinItemControl)
-    let pinned_rail = Style::with_selector(Selectors::of_type::<ToolPinnedControl>());
-    pinned_rail.setters().add(Setter::new(
-        TemplatedControl::background_property(),
+    // Inactive ToolChromeControl header grip contrast (DockSurfaceHeaderBrush vs panel body)
+    let chrome_grip = Style::with_selector(
+        Selectors::of_type::<ToolChromeControl>()
+            .template()
+            .of_type::<Grid>()
+            .name("PART_Grip"),
+    );
+    chrome_grip.setters().add(Setter::new(
+        ferroui_controls::Panel::background_property(),
+        Some(theme::brush_rgb(0x2B323E)),
+    ));
+    app.styles().add(chrome_grip);
+
+    // Sleek vertical auto-hide edge pinned rail (ToolPinnedControl + ToolPinItemControl template borders)
+    let pinned_rail_panel = Style::with_selector(
+        Selectors::of_type::<ToolPinnedControl>()
+            .template()
+            .descendant()
+            .of_type::<StackPanel>(),
+    );
+    pinned_rail_panel.setters().add(Setter::new(
+        ferroui_controls::Panel::background_property(),
         Some(theme::brush_rgb(0x181D24)),
     ));
-    pinned_rail.setters().add(Setter::new(
-        TemplatedControl::border_brush_property(),
-        Some(theme::brush_rgb(0x36404F)),
+    app.styles().add(pinned_rail_panel);
+
+    let pin_item_border = Style::with_selector(
+        Selectors::of_type::<ToolPinItemControl>()
+            .template()
+            .of_type::<Border>(),
+    );
+    pin_item_border.setters().add(Setter::new(
+        Border::background_property(),
+        Some(theme::brush_rgb(0x222933)),
     ));
-    pinned_rail.setters().add(Setter::new(
-        TemplatedControl::border_thickness_property(),
-        Thickness::new(0.0, 0.0, 1.0, 0.0),
+    pin_item_border.setters().add(Setter::new(
+        Border::border_brush_property(),
+        Some(theme::brush_rgb(0x3A4556)),
     ));
-    pinned_rail.setters().add(Setter::new(
-        TemplatedControl::padding_property(),
-        Thickness::new(2.0, 6.0, 2.0, 6.0),
+    pin_item_border.setters().add(Setter::new(
+        Border::border_thickness_property(),
+        Thickness::uniform(1.0),
     ));
-    app.styles().add(pinned_rail);
+    pin_item_border.setters().add(Setter::new(
+        Border::corner_radius_property(),
+        CornerRadius::uniform(3.0),
+    ));
+    pin_item_border.setters().add(Setter::new(
+        ferroui_controls::Decorator::padding_property(),
+        Thickness::new(4.0, 2.0, 4.0, 2.0),
+    ));
+    app.styles().add(pin_item_border);
+
+    let pin_item_border_hover = Style::with_selector(
+        Selectors::of_type::<ToolPinItemControl>()
+            .class(":pointerover")
+            .template()
+            .of_type::<Border>(),
+    );
+    pin_item_border_hover.setters().add(Setter::new(
+        Border::background_property(),
+        Some(theme::brush_rgb(0x2B384A)),
+    ));
+    pin_item_border_hover.setters().add(Setter::new(
+        Border::border_brush_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    app.styles().add(pin_item_border_hover);
 
     let pin_item = Style::with_selector(Selectors::of_type::<ToolPinItemControl>());
     pin_item.setters().add(Setter::new(
-        TemplatedControl::background_property(),
-        Some(theme::brush_rgb(0x222933)),
-    ));
-    pin_item.setters().add(Setter::new(
-        TemplatedControl::border_brush_property(),
-        Some(theme::brush_rgb(0x3A4556)),
-    ));
-    pin_item.setters().add(Setter::new(
-        TemplatedControl::border_thickness_property(),
-        Thickness::uniform(1.0),
-    ));
-    pin_item.setters().add(Setter::new(
-        TemplatedControl::corner_radius_property(),
-        CornerRadius::uniform(3.0),
-    ));
-    pin_item.setters().add(Setter::new(
         Layoutable::margin_property(),
-        Thickness::new(0.0, 3.0, 0.0, 3.0),
+        Thickness::new(2.0, 3.0, 2.0, 3.0),
     ));
     pin_item.setters().add(Setter::new(
         TemplatedControl::font_size_property(),
@@ -527,14 +560,6 @@ pub fn install_dock_theme(app: &Ref<Application>) {
 
     let pin_item_hover =
         Style::with_selector(Selectors::of_type::<ToolPinItemControl>().class(":pointerover"));
-    pin_item_hover.setters().add(Setter::new(
-        TemplatedControl::background_property(),
-        Some(theme::brush_rgb(0x2B384A)),
-    ));
-    pin_item_hover.setters().add(Setter::new(
-        TemplatedControl::border_brush_property(),
-        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
-    ));
     pin_item_hover.setters().add(Setter::new(
         TemplatedControl::foreground_property(),
         Some(theme::brush_rgb(theme::COLOR_TEXT_BRIGHT)),
@@ -557,17 +582,21 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     ));
     app.styles().add(sel_hover);
 
-    // Crisp luminous cyan outline on floating DragPreviewControl cards
-    let drag_preview_style = Style::with_selector(Selectors::of_type::<DragPreviewControl>());
-    drag_preview_style.setters().add(Setter::new(
-        TemplatedControl::border_brush_property(),
+    // Crisp luminous cyan outline on floating DragPreviewControl card's inner template Border
+    let drag_preview_border = Style::with_selector(
+        Selectors::of_type::<DragPreviewControl>()
+            .template()
+            .of_type::<Border>(),
+    );
+    drag_preview_border.setters().add(Setter::new(
+        Border::border_brush_property(),
         Some(theme::brush_rgb(theme::COLOR_ACCENT)),
     ));
-    drag_preview_style.setters().add(Setter::new(
-        TemplatedControl::border_thickness_property(),
+    drag_preview_border.setters().add(Setter::new(
+        Border::border_thickness_property(),
         Thickness::uniform(1.5),
     ));
-    app.styles().add(drag_preview_style);
+    app.styles().add(drag_preview_border);
 
     // Crisp border highlight for floating CAD tool windows (MdiDocumentWindow)
     let mdi_style = Style::with_selector(Selectors::of_type::<MdiDocumentWindow>());

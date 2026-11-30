@@ -35,6 +35,8 @@ pub struct StudioPreferencesFile {
     pub palette_dock: PaletteDockSide,
     pub palette_width: f64,
     pub ribbon_state_json: Option<String>,
+    #[serde(default)]
+    pub recent_files: Vec<String>,
 }
 
 impl StudioController {
@@ -1130,8 +1132,8 @@ impl StudioController {
         self.active_doc().studio.cad_resources()
     }
 
-    pub fn cycle_viewport_projection(&mut self) {
-        self.viewport_projection = self.viewport_projection.cycle();
+    pub fn set_viewport_projection(&mut self, projection: ViewportProjectionMode) {
+        self.viewport_projection = projection;
         let mode = match self.viewport_projection {
             ViewportProjectionMode::Top2D => "plan",
             ViewportProjectionMode::Isometric => "isometric",
@@ -1149,6 +1151,11 @@ impl StudioController {
             "Viewport projection: {}",
             self.viewport_projection.label()
         ));
+    }
+
+    pub fn cycle_viewport_projection(&mut self) {
+        let next = self.viewport_projection.cycle();
+        self.set_viewport_projection(next);
     }
 
     pub fn set_annotation_scale(&mut self, scale: f64) {
@@ -1826,6 +1833,7 @@ impl StudioController {
             palette_dock: self.palette_dock,
             palette_width: self.palette_width,
             ribbon_state_json: self.ribbon_state_json.clone(),
+            recent_files: self.recent_files.clone(),
         };
         let text = serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?;
         std::fs::write(&path, text).map_err(|e| format!("Save prefs failed: {e}"))?;
@@ -1855,6 +1863,7 @@ impl StudioController {
         self.palette_dock = prefs.palette_dock;
         self.palette_width = prefs.palette_width.clamp(240.0, 620.0);
         self.ribbon_state_json = prefs.ribbon_state_json;
+        self.recent_files = prefs.recent_files.into_iter().take(10).collect();
         let _ = self.apply_workspace_profile(&prefs.active_workspace_name);
         true
     }

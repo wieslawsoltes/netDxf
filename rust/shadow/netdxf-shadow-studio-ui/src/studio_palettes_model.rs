@@ -236,8 +236,38 @@ impl StudioController {
                 first_layer
             };
             add_gen("Layer", layer_val, true);
-            add_gen("Linetype", self.selected_common_linetype(), true);
-            add_gen("Lineweight", self.selected_common_lineweight(), true);
+            let lt_for = |obj: &ShadowObject| -> String {
+                let lt = snap.read(obj.id.clone()).field("Linetype").text().to_string();
+                if lt.trim().is_empty() {
+                    "ByLayer".to_string()
+                } else {
+                    lt
+                }
+            };
+            let first_lt = lt_for(first);
+            let lt_val = if multi
+                && matching
+                    .iter()
+                    .skip(1)
+                    .any(|o| !lt_for(o).eq_ignore_ascii_case(&first_lt))
+            {
+                "*VARIES*".to_string()
+            } else {
+                first_lt
+            };
+            add_gen("Linetype", lt_val, true);
+
+            let lw_for = |obj: &ShadowObject| -> String {
+                let raw = snap.read(obj.id.clone()).field("Lineweight").number(-1.0).round() as i16;
+                format_lineweight_label(raw)
+            };
+            let first_lw = lw_for(first);
+            let lw_val = if multi && matching.iter().skip(1).any(|o| lw_for(o) != first_lw) {
+                "*VARIES*".to_string()
+            } else {
+                first_lw
+            };
+            add_gen("Lineweight", lw_val, true);
 
             let lt_scale_for = |obj: &ShadowObject| -> String {
                 let v = snap
@@ -310,6 +340,76 @@ impl StudioController {
             "Normal",
             "Owner",
         ]);
+        let all_same_type = matching
+            .iter()
+            .all(|o| o.short_type() == first.short_type());
+        if multi && all_same_type {
+            let mut push_common = |prop: &str, f: &dyn Fn(&ShadowObject) -> String, writable: bool| {
+                let v0 = f(first);
+                let val = if matching.iter().skip(1).any(|o| f(o) != v0) {
+                    "*VARIES*".to_string()
+                } else {
+                    v0
+                };
+                rows.push(PropertyRow {
+                    object_id: first.id.as_str().to_string(),
+                    object_type: obj_label.clone(),
+                    category: "Geometry".to_string(),
+                    property: prop.to_string(),
+                    value: val,
+                    writable,
+                });
+            };
+            match first.short_type() {
+                "Line" => {
+                    covered_props.insert("StartPoint");
+                    covered_props.insert("EndPoint");
+                    push_common("Start X", &|o| format!("{:.4}", snap.read(o.id.clone()).field("StartPoint").vector(Vec3::ZERO).x), true);
+                    push_common("Start Y", &|o| format!("{:.4}", snap.read(o.id.clone()).field("StartPoint").vector(Vec3::ZERO).y), true);
+                    push_common("End X", &|o| format!("{:.4}", snap.read(o.id.clone()).field("EndPoint").vector(Vec3::ZERO).x), true);
+                    push_common("End Y", &|o| format!("{:.4}", snap.read(o.id.clone()).field("EndPoint").vector(Vec3::ZERO).y), true);
+                }
+                "Circle" => {
+                    covered_props.insert("Center");
+                    covered_props.insert("Radius");
+                    push_common("Center X", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Center").vector(Vec3::ZERO).x), true);
+                    push_common("Center Y", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Center").vector(Vec3::ZERO).y), true);
+                    push_common("Radius", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Radius").number(0.0)), true);
+                    push_common("Diameter", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Radius").number(0.0) * 2.0), true);
+                }
+                "Arc" => {
+                    covered_props.insert("Center");
+                    covered_props.insert("Radius");
+                    covered_props.insert("StartAngle");
+                    covered_props.insert("EndAngle");
+                    push_common("Center X", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Center").vector(Vec3::ZERO).x), true);
+                    push_common("Center Y", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Center").vector(Vec3::ZERO).y), true);
+                    push_common("Radius", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Radius").number(0.0)), true);
+                    push_common("StartAngle", &|o| format!("{:.2}", snap.read(o.id.clone()).field("StartAngle").number(0.0)), true);
+                    push_common("EndAngle", &|o| format!("{:.2}", snap.read(o.id.clone()).field("EndAngle").number(0.0)), true);
+                }
+                "Text" | "MText" => {
+                    covered_props.insert("Position");
+                    covered_props.insert("Height");
+                    covered_props.insert("Rotation");
+                    push_common("Position X", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Position").vector(Vec3::ZERO).x), true);
+                    push_common("Position Y", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Position").vector(Vec3::ZERO).y), true);
+                    push_common("Height", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Height").number(2.5)), true);
+                    push_common("Rotation", &|o| format!("{:.2}", snap.read(o.id.clone()).field("Rotation").number(0.0)), true);
+                }
+                "Insert" => {
+                    covered_props.insert("Position");
+                    covered_props.insert("Scale");
+                    covered_props.insert("Rotation");
+                    push_common("Position X", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Position").vector(Vec3::ZERO).x), true);
+                    push_common("Position Y", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Position").vector(Vec3::ZERO).y), true);
+                    push_common("Scale X", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Scale").vector(Vec3::new(1.0, 1.0, 1.0)).x), true);
+                    push_common("Scale Y", &|o| format!("{:.4}", snap.read(o.id.clone()).field("Scale").vector(Vec3::new(1.0, 1.0, 1.0)).y), true);
+                    push_common("Rotation", &|o| format!("{:.2}", snap.read(o.id.clone()).field("Rotation").number(0.0)), true);
+                }
+                _ => {}
+            }
+        }
         if !multi {
             let r = snap.read(first.id.clone());
             let mut push_geom = |prop: &str, val: String, writable: bool| {
@@ -584,14 +684,27 @@ impl StudioController {
 
     /// Applies a linetype name to all selected entities (returns count updated).
     pub fn apply_selected_linetype(&mut self, linetype: &str) -> usize {
+        self.apply_selected_linetype_filtered(linetype, None)
+    }
+
+    /// Applies a linetype name to selected entities optionally filtered by short type name.
+    pub fn apply_selected_linetype_filtered(
+        &mut self,
+        linetype: &str,
+        type_filter: Option<&str>,
+    ) -> usize {
         let sel = self.active_doc().studio.selection.clone();
         if sel.is_empty() {
             return 0;
         }
+        let tf = type_filter.filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"));
         let snap = self.active_doc().studio.current_snapshot();
         let mut upserts = Vec::new();
         for id in &sel {
             if let Some(obj) = snap.objects.get(id) {
+                if tf.is_some_and(|req| !obj.short_type().eq_ignore_ascii_case(req)) {
+                    continue;
+                }
                 let mut updated = (**obj).clone();
                 updated
                     .properties
@@ -610,14 +723,27 @@ impl StudioController {
 
     /// Applies a DXF lineweight enum value (`-1`=ByLayer, `-3`=Default, `18`=0.18mm, etc.) to all selected entities.
     pub fn apply_selected_lineweight(&mut self, raw_lw: i16) -> usize {
+        self.apply_selected_lineweight_filtered(raw_lw, None)
+    }
+
+    /// Applies a DXF lineweight enum value to selected entities optionally filtered by short type name.
+    pub fn apply_selected_lineweight_filtered(
+        &mut self,
+        raw_lw: i16,
+        type_filter: Option<&str>,
+    ) -> usize {
         let sel = self.active_doc().studio.selection.clone();
         if sel.is_empty() {
             return 0;
         }
+        let tf = type_filter.filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"));
         let snap = self.active_doc().studio.current_snapshot();
         let mut upserts = Vec::new();
         for id in &sel {
             if let Some(obj) = snap.objects.get(id) {
+                if tf.is_some_and(|req| !obj.short_type().eq_ignore_ascii_case(req)) {
+                    continue;
+                }
                 let mut updated = (**obj).clone();
                 updated
                     .properties
@@ -652,15 +778,30 @@ impl StudioController {
 
     /// Applies an explicit RGB TrueColor (`0xFFRRGGBB`) to all currently selected entities.
     pub fn apply_selected_color_rgb(&mut self, r: u8, g: u8, b: u8) -> usize {
+        self.apply_selected_color_rgb_filtered(r, g, b, None)
+    }
+
+    /// Applies an explicit RGB TrueColor (`0xFFRRGGBB`) to selected entities optionally filtered by type.
+    pub fn apply_selected_color_rgb_filtered(
+        &mut self,
+        r: u8,
+        g: u8,
+        b: u8,
+        type_filter: Option<&str>,
+    ) -> usize {
         let sel = self.active_doc().studio.selection.clone();
         if sel.is_empty() {
             return 0;
         }
+        let tf = type_filter.filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all"));
         let argb = 0xFF00_0000u32 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
         let snap = self.active_doc().studio.current_snapshot();
         let mut upserts = Vec::new();
         for id in &sel {
             if let Some(obj) = snap.objects.get(id) {
+                if tf.is_some_and(|req| !obj.short_type().eq_ignore_ascii_case(req)) {
+                    continue;
+                }
                 let mut updated = (**obj).clone();
                 updated
                     .properties
@@ -860,6 +1001,20 @@ impl StudioController {
                             cfields.insert("Index".into(), ShadowValue::from_f64(256.0));
                             cfields.insert("IsByLayer".into(), ShadowValue::from_bool(true));
                             cfields.insert("IsByBlock".into(), ShadowValue::from_bool(false));
+                            cfields.insert("UseTrueColor".into(), ShadowValue::from_bool(false));
+                            updated.properties.insert(
+                                "Color".into(),
+                                ShadowValue::Structure(netdxf_shadow::Structure {
+                                    type_name: "netDxf.AciColor".into(),
+                                    fields: cfields,
+                                }),
+                            );
+                        } else if trimmed.eq_ignore_ascii_case("byblock") {
+                            updated.properties.remove("ColorArgb");
+                            let mut cfields = BTreeMap::new();
+                            cfields.insert("Index".into(), ShadowValue::from_f64(0.0));
+                            cfields.insert("IsByLayer".into(), ShadowValue::from_bool(false));
+                            cfields.insert("IsByBlock".into(), ShadowValue::from_bool(true));
                             cfields.insert("UseTrueColor".into(), ShadowValue::from_bool(false));
                             updated.properties.insert(
                                 "Color".into(),
@@ -1315,6 +1470,203 @@ impl StudioController {
             .commit_patch_ops(Vec::new(), vec![id]);
         if ok {
             self.log_info(format!("Deleted layer '{layer_name}'."));
+        }
+        ok
+    }
+
+    /// Renames a non-zero layer and updates all entity `Layer` references + `current_layer`.
+    pub fn rename_layer(&mut self, old_name: &str, new_name: &str) -> bool {
+        let new_trimmed = new_name.trim();
+        if old_name.eq_ignore_ascii_case("0") {
+            self.log_error("Cannot rename layer '0'.");
+            return false;
+        }
+        if new_trimmed.is_empty() || new_trimmed.eq_ignore_ascii_case(old_name) {
+            return false;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let exists = snap.objects.values().any(|o| {
+            o.short_type() == "Layer"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(new_trimmed)
+        });
+        if exists {
+            self.log_error(format!("Layer '{new_trimmed}' already exists."));
+            return false;
+        }
+        let mut upserts = Vec::new();
+        let mut removals = Vec::new();
+        if let Some(orig) = snap.objects.values().find(|o| {
+            o.short_type() == "Layer"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(old_name)
+        }) {
+            removals.push(orig.id.clone());
+            let mut renamed = (**orig).clone();
+            renamed.id = ObjectId::new(format!("O:Layer:{new_trimmed}"));
+            renamed
+                .properties
+                .insert("Name".into(), ShadowValue::from_string(new_trimmed));
+            upserts.push(renamed);
+        }
+        for eid in &snap.entity_ids {
+            if snap
+                .read(eid.clone())
+                .field("Layer")
+                .text()
+                .eq_ignore_ascii_case(old_name)
+            {
+                if let Some(orig) = snap.objects.get(eid) {
+                    let mut u = (**orig).clone();
+                    u.properties
+                        .insert("Layer".into(), ShadowValue::from_string(new_trimmed));
+                    upserts.push(u);
+                }
+            }
+        }
+        if upserts.is_empty() {
+            return false;
+        }
+        let ok = self.active_doc_mut().commit_patch_ops(upserts, removals);
+        if ok {
+            if self.active_doc().current_layer.eq_ignore_ascii_case(old_name) {
+                self.active_doc_mut().current_layer = new_trimmed.to_string();
+            }
+            self.log_info(format!("Renamed layer '{old_name}' -> '{new_trimmed}'."));
+        }
+        ok
+    }
+
+    /// Real Quick Select (`QSELECT`) filtering entities by Type + Property + Operator + Value.
+    pub fn quick_select(
+        &mut self,
+        entity_type: &str,
+        property: &str,
+        operator: &str,
+        value: &str,
+        include_in_new: bool,
+    ) -> usize {
+        let snap = self.active_doc().studio.current_snapshot();
+        let type_all = entity_type.trim().is_empty() || entity_type.eq_ignore_ascii_case("All");
+        let val_trim = value.trim();
+        let val_num = val_trim.parse::<f64>().ok();
+        let mut matched_ids = Vec::new();
+        for eid in &snap.entity_ids {
+            let Some(obj) = snap.objects.get(eid) else {
+                continue;
+            };
+            if !type_all && !obj.short_type().eq_ignore_ascii_case(entity_type) {
+                continue;
+            }
+            let r = snap.read(eid.clone());
+            let cond = if operator.eq_ignore_ascii_case("Select All") || val_trim.is_empty() {
+                true
+            } else {
+                let (str_val, num_val) = match property {
+                    "Layer" => {
+                        let l = r.field("Layer").text().to_string();
+                        (if l.is_empty() { "0".to_string() } else { l }, None)
+                    }
+                    "Linetype" => {
+                        let lt = r.field("Linetype").text().to_string();
+                        (if lt.is_empty() { "ByLayer".to_string() } else { lt }, None)
+                    }
+                    "Radius" => {
+                        let n = r.field("Radius").number(f64::NAN);
+                        (format!("{n:.4}"), if n.is_finite() { Some(n) } else { None })
+                    }
+                    "Length" => {
+                        if obj.short_type() == "Line" {
+                            let d = (r.field("EndPoint").vector(Vec3::ZERO)
+                                - r.field("StartPoint").vector(Vec3::ZERO))
+                            .length();
+                            (format!("{d:.4}"), Some(d))
+                        } else {
+                            (String::new(), None)
+                        }
+                    }
+                    "Height" => {
+                        let n = r.field("Height").number(f64::NAN);
+                        (format!("{n:.4}"), if n.is_finite() { Some(n) } else { None })
+                    }
+                    "Value" | "Text" => (r.field("Value").text().to_string(), None),
+                    _ => (r.field(property).text().to_string(), None),
+                };
+                match operator {
+                    "=" | "Equals" => match (num_val, val_num) {
+                        (Some(a), Some(b)) => (a - b).abs() < 1e-4,
+                        _ => str_val.eq_ignore_ascii_case(val_trim),
+                    },
+                    "!=" | "Not Equal" => match (num_val, val_num) {
+                        (Some(a), Some(b)) => (a - b).abs() >= 1e-4,
+                        _ => !str_val.eq_ignore_ascii_case(val_trim),
+                    },
+                    ">" | "Greater Than" => match (num_val, val_num) {
+                        (Some(a), Some(b)) => a > b,
+                        _ => false,
+                    },
+                    "<" | "Less Than" => match (num_val, val_num) {
+                        (Some(a), Some(b)) => a < b,
+                        _ => false,
+                    },
+                    _ => str_val
+                        .to_ascii_lowercase()
+                        .contains(&val_trim.to_ascii_lowercase()),
+                }
+            };
+            if (include_in_new && cond) || (!include_in_new && !cond) {
+                matched_ids.push(eid.clone());
+            }
+        }
+        let count = matched_ids.len();
+        self.active_doc_mut().studio.selection = matched_ids;
+        self.log_info(format!(
+            "QSELECT selected {count} object(s) ({entity_type} · {property} {operator} '{val_trim}')."
+        ));
+        count
+    }
+
+    /// Matches Layer, Color, Linetype, LinetypeScale, and Lineweight from the first selected
+    /// entity onto all other selected entities (or assigns current layer if only 1 is selected).
+    pub fn apply_match_properties(&mut self) -> bool {
+        let sel = self.active_doc().studio.selection.clone();
+        if sel.is_empty() {
+            self.log_info("MATCHPROP: Select source and target objects first.");
+            return false;
+        }
+        if sel.len() == 1 {
+            return self.assign_current_layer_to_selection() > 0;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let Some(src) = snap.objects.get(&sel[0]) else {
+            return false;
+        };
+        let mut upserts = Vec::new();
+        for id in sel.iter().skip(1) {
+            if let Some(orig) = snap.objects.get(id) {
+                let mut u = (**orig).clone();
+                for k in ["Layer", "Color", "ColorArgb", "Linetype", "LinetypeScale", "Lineweight", "Transparency"] {
+                    if let Some(v) = src.properties.get(k) {
+                        u.properties.insert(k.to_string(), v.clone());
+                    } else if k == "ColorArgb" {
+                        u.properties.remove(k);
+                    }
+                }
+                upserts.push(u);
+            }
+        }
+        let count = upserts.len();
+        let ok = !upserts.is_empty() && self.active_doc_mut().commit_patch_ops(upserts, Vec::new());
+        if ok {
+            self.log_info(format!(
+                "MATCHPROP copied Layer/Color/Linetype/Lineweight to {count} object(s)."
+            ));
         }
         ok
     }
@@ -1816,7 +2168,61 @@ impl StudioController {
         out
     }
 
-    /// Inserts a discipline symbol's real vector strokes & label into the active drawing at `pos`.
+    /// Extracts 2D vector preview line segments for a catalog symbol so Tool Palettes
+    /// can render crisp geometric vector thumbnails on every symbol card.
+    pub fn symbol_preview_segments(&self, symbol_id: &str) -> Vec<((f64, f64), (f64, f64))> {
+        let all = PidSymbols::catalog()
+            .into_iter()
+            .chain(ElectricalSymbols::catalog())
+            .chain(PipingSymbols::catalog());
+        let Some(sym) = all.into_iter().find(|s| s.id.eq_ignore_ascii_case(symbol_id)) else {
+            return Vec::new();
+        };
+        let mut segs = Vec::new();
+        for stroke in &sym.strokes {
+            match stroke.kind {
+                netdxf_shadow_symbols::SymbolStrokeKind::Line => {
+                    if stroke.points.len() >= 2 {
+                        for win in stroke.points.windows(2) {
+                            segs.push(((win[0].x, win[0].y), (win[1].x, win[1].y)));
+                        }
+                    } else if (stroke.end - stroke.start).length() > 1e-6 {
+                        segs.push(((stroke.start.x, stroke.start.y), (stroke.end.x, stroke.end.y)));
+                    }
+                }
+                netdxf_shadow_symbols::SymbolStrokeKind::Polyline => {
+                    for win in stroke.points.windows(2) {
+                        segs.push(((win[0].x, win[0].y), (win[1].x, win[1].y)));
+                    }
+                }
+                netdxf_shadow_symbols::SymbolStrokeKind::Circle
+                | netdxf_shadow_symbols::SymbolStrokeKind::Arc => {
+                    let c = stroke.points.first().copied().unwrap_or(stroke.start);
+                    let r = stroke.radius.max(0.5);
+                    let steps = 20usize;
+                    for i in 0..steps {
+                        let a0 = (i as f64 / steps as f64) * std::f64::consts::TAU;
+                        let a1 = ((i + 1) as f64 / steps as f64) * std::f64::consts::TAU;
+                        segs.push((
+                            (c.x + r * a0.cos(), c.y + r * a0.sin()),
+                            (c.x + r * a1.cos(), c.y + r * a1.sin()),
+                        ));
+                    }
+                }
+                netdxf_shadow_symbols::SymbolStrokeKind::Text => {}
+            }
+        }
+        for port in &sym.ports {
+            let p = port.position;
+            let s = 0.45;
+            segs.push(((p.x - s, p.y), (p.x + s, p.y)));
+            segs.push(((p.x, p.y - s), (p.x, p.y + s)));
+        }
+        segs
+    }
+
+    /// Inserts a discipline symbol's real vector strokes & label into the active drawing at `pos`,
+    /// applying active `insert_scale` and `insert_rotation_deg`.
     pub fn insert_symbol_at(&mut self, symbol_id: &str, pos: Vec3) -> usize {
         let all = PidSymbols::catalog()
             .into_iter()
@@ -1827,23 +2233,32 @@ impl StudioController {
             return 0;
         };
 
+        let sc = self.aids.insert_scale.clamp(0.05, 100.0);
+        let rad = self.aids.insert_rotation_deg.to_radians();
+        let (sin_r, cos_r) = rad.sin_cos();
+        let xform = |p: Vec3| -> Vec3 {
+            let sx = p.x * sc;
+            let sy = p.y * sc;
+            Vec3::new(pos.x + sx * cos_r - sy * sin_r, pos.y + sx * sin_r + sy * cos_r, pos.z + p.z * sc)
+        };
+
         let mut created = 0usize;
         for stroke in &sym.strokes {
             match stroke.kind {
                 netdxf_shadow_symbols::SymbolStrokeKind::Line => {
                     if stroke.points.len() >= 2 {
                         for win in stroke.points.windows(2) {
-                            self.commit_line(pos + win[0], pos + win[1]);
+                            self.commit_line(xform(win[0]), xform(win[1]));
                             created += 1;
                         }
                     } else if (stroke.end - stroke.start).length() > 1e-6 {
-                        self.commit_line(pos + stroke.start, pos + stroke.end);
+                        self.commit_line(xform(stroke.start), xform(stroke.end));
                         created += 1;
                     }
                 }
                 netdxf_shadow_symbols::SymbolStrokeKind::Polyline => {
                     if stroke.points.len() >= 2 {
-                        let pts: Vec<Vec3> = stroke.points.iter().map(|&p| pos + p).collect();
+                        let pts: Vec<Vec3> = stroke.points.iter().map(|&p| xform(p)).collect();
                         self.commit_polyline(&pts, false);
                         created += 1;
                     }
@@ -1851,12 +2266,12 @@ impl StudioController {
                 netdxf_shadow_symbols::SymbolStrokeKind::Circle
                 | netdxf_shadow_symbols::SymbolStrokeKind::Arc => {
                     let ctr = stroke.points.first().copied().unwrap_or(stroke.start);
-                    self.commit_circle(pos + ctr, stroke.radius.max(1.0));
+                    self.commit_circle(xform(ctr), (stroke.radius * sc).max(0.5));
                     created += 1;
                 }
                 netdxf_shadow_symbols::SymbolStrokeKind::Text => {
                     if let Some(ref txt) = stroke.text {
-                        self.commit_text(pos + stroke.start, txt, 2.5, false);
+                        self.commit_text(xform(stroke.start), txt, (2.5 * sc).max(0.5), false);
                         created += 1;
                     }
                 }

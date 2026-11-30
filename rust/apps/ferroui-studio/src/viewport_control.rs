@@ -146,13 +146,53 @@ impl InputElementImpl for CadViewportControl {
             e.pointer().capture(Some(&element));
         }
         let shift = e.key_modifiers().contains(KeyModifiers::SHIFT);
-        let double_click = e.click_count() >= 2 && mb == MouseButton::Middle;
+        let mid_double_click = e.click_count() >= 2 && mb == MouseButton::Middle;
+        let left_double_click = e.click_count() >= 2 && mb == MouseButton::Left;
+        let mut open_modal: Option<StudioModal> = None;
+        let mut focus_props = false;
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
-            if double_click {
+            if mid_double_click {
                 ctrl.zoom_extents();
+            } else if left_double_click && ctrl.active_tool == ActiveTool::Select {
+                ctrl.pointer_down(pos.x, pos.y, btn, shift);
+                if let Some(first_id) = ctrl.active_doc().studio.selection.first().cloned() {
+                    let snap = ctrl.active_doc().studio.current_snapshot();
+                    let short_ty = snap
+                        .objects
+                        .get(&first_id)
+                        .map(|o| o.short_type().to_string())
+                        .unwrap_or_default();
+                    match short_ty.as_str() {
+                        "Insert" => {
+                            let bname = snap
+                                .read(first_id)
+                                .field("Block")
+                                .text()
+                                .to_string();
+                            if !bname.is_empty() {
+                                ctrl.dispatch_catalog_target("BEDIT", &bname);
+                            } else {
+                                focus_props = true;
+                            }
+                        }
+                        "Hatch" => {
+                            open_modal = Some(StudioModal::HatchSettings);
+                        }
+                        _ => {
+                            ctrl.open_palette(netdxf_shadow_studio_ui::PaletteId::Properties);
+                            focus_props = true;
+                        }
+                    }
+                }
             } else {
                 ctrl.pointer_down(pos.x, pos.y, btn, shift);
             }
+        }
+        if let Some(m) = open_modal {
+            state.modal.set(m);
+        }
+        if focus_props {
+            state.sync_dock_active_palette();
         }
         e.set_handled(true);
         this.sync_os_cursor();
@@ -184,8 +224,9 @@ impl InputElementImpl for CadViewportControl {
             MouseButton::Right => CadMouseButton::Right,
             _ => CadMouseButton::Left,
         };
+        let shift = e.key_modifiers().contains(KeyModifiers::SHIFT);
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
-            ctrl.pointer_up(pos.x, pos.y, btn);
+            ctrl.pointer_up_with_mods(pos.x, pos.y, btn, shift);
         }
         e.set_handled(true);
         this.sync_os_cursor();
@@ -242,10 +283,24 @@ impl InputElementImpl for CadViewportControl {
                         e.set_handled(true);
                         return;
                     }
-                    Key::Return | Key::Space if !shift_mod => {
+                    Key::Return if !shift_mod => {
                         state.cmd_input.set(String::new());
                         state.cmd_ac_index.set(0);
                         state.execute_command(&buffered);
+                        e.set_handled(true);
+                        return;
+                    }
+                    Key::Space if !shift_mod => {
+                        let up = buffered.trim_start().to_ascii_uppercase();
+                        if up.starts_with("TEXT ") || up.starts_with("MTEXT ") {
+                            let mut cur = buffered;
+                            cur.push(' ');
+                            state.cmd_input.set(cur);
+                        } else {
+                            state.cmd_input.set(String::new());
+                            state.cmd_ac_index.set(0);
+                            state.execute_command(&buffered);
+                        }
                         e.set_handled(true);
                         return;
                     }
@@ -317,6 +372,7 @@ impl InputElementImpl for CadViewportControl {
                 Key::X => Some('X'),
                 Key::Y => Some('Y'),
                 Key::Z => Some('Z'),
+                Key::D0 if shift_mod => Some(')'),
                 Key::D0 | Key::NumPad0 => Some('0'),
                 Key::D1 | Key::NumPad1 => Some('1'),
                 Key::D2 if shift_mod => Some('@'),
@@ -327,8 +383,11 @@ impl InputElementImpl for CadViewportControl {
                 Key::D5 | Key::NumPad5 => Some('5'),
                 Key::D6 | Key::NumPad6 => Some('6'),
                 Key::D7 | Key::NumPad7 => Some('7'),
+                Key::D8 if shift_mod => Some('*'),
                 Key::D8 | Key::NumPad8 => Some('8'),
+                Key::D9 if shift_mod => Some('('),
                 Key::D9 | Key::NumPad9 => Some('9'),
+                Key::Multiply => Some('*'),
                 Key::OemComma if shift_mod => Some('<'),
                 Key::OemComma => Some(','),
                 Key::OemPeriod | Key::Decimal => Some('.'),
@@ -458,12 +517,12 @@ impl VisualImpl for CadViewportControl {
                 Point::new(ray.origin.0, ray.origin.1),
                 Point::new(ray.end.0, ray.end.1),
             );
-            let lbl = format!("Polar: {:.1}° · {:.2}", ray.angle_deg, ray.distance);
-            let pw = (lbl.len() as f64 * 6.5 + 12.0).clamp(110.0, 220.0);
-            let px = (ray.origin.0 * 0.35 + ray.end.0 * 0.65)
-                .clamp(6.0, (w - pw - 6.0).max(6.0));
-            let py = (ray.origin.1 * 0.35 + ray.end.1 * 0.65 - 24.0)
-                .clamp(6.0, (h - 24.0).max(6.0));
+            let prefix = if ray.is_ortho { "Ortho" } else { "Polar" };
+            let lbl = format!("{prefix}: {:.2} < {:.1}°", ray.distance, ray.angle_deg);
+            let pw = (lbl.len() as f64 * 6.5 + 12.0).clamp(112.0, 230.0);
+            let (anchor_x, anchor_y) = frame.cursor_screen.unwrap_or(ray.origin);
+            let px = (anchor_x + 16.0).clamp(6.0, (w - pw - 6.0).max(6.0));
+            let py = (anchor_y - 26.0).clamp(6.0, (h - 24.0).max(6.0));
             let pill = Rect::new(px, py, pw, 19.0);
             context.fill_rectangle(&make_brush(0xE81C_262E), pill, 3.0);
             context.draw_rectangle_outline(&make_pen(0xFF5E_EAD4, 1.0, None), pill, 3.0);
@@ -489,20 +548,35 @@ impl VisualImpl for CadViewportControl {
                 );
             }
         }
+        if !frame.preview_labels.is_empty() {
+            let lbl_bg = make_brush(0xEA1B_2430);
+            let lbl_pen = make_pen(0xCC60_CDFF, 1.0, None);
+            for &((lx, ly), ref txt) in &frame.preview_labels {
+                let lw = (txt.len() as f64 * 6.4 + 12.0).clamp(48.0, 180.0);
+                let px = (lx - lw * 0.5).clamp(4.0, (w - lw - 4.0).max(4.0));
+                let py = ly.clamp(4.0, (h - 22.0).max(4.0));
+                let r = Rect::new(px, py, lw, 18.0);
+                context.fill_rectangle(&lbl_bg, r, 3.0);
+                context.draw_rectangle_outline(&lbl_pen, r, 3.0);
+                draw_label(context, txt, px + 6.0, py + 2.5, 10.0, 0xFFF2_F7FC);
+            }
+        }
         if let Some(((gx0, gy0), (gx1, gy1))) = frame.grip_drag_preview {
             let dash = Rc::new(ImmutableDashStyle::new(Some(&[4.0, 3.0]), 0.0));
             let drag_pen = make_pen(0xFFFF_E58C, 1.5, Some(dash));
             context.draw_line(&drag_pen, Point::new(gx0, gy0), Point::new(gx1, gy1));
         }
 
-        // 6. Selected entity grips (6x6px `#429CED`, or Hot Grip 8x8px warm coral `#FB7185` on hover)
+        // 6. Selected entity typed grips (squares for endpoints/centers/vertices, bars for midpoints,
+        //    diamonds for quadrants/axes, and 8x8 coral `#FB7185` Hot Grips on hover)
         let mut hovering_grip = false;
         if !frame.grips.is_empty() {
             let grip_fill = make_brush(0xFF42_9CED);
             let grip_pen = make_pen(0xFFBD_DEFC, 1.0, None);
             let hot_fill = make_brush(0xFFFB_7185);
             let hot_pen = make_pen(0xFFFF_FFFF, 1.25, None);
-            for &(_, _, gx, gy) in &frame.grips {
+            for (gi, &(_, _, gx, gy)) in frame.grips.iter().enumerate() {
+                let kind = frame.grip_kinds.get(gi).copied().unwrap_or("Endpoint");
                 let is_hot = frame
                     .cursor_screen
                     .is_some_and(|(cx, cy)| (cx - gx).hypot(cy - gy) <= 8.0);
@@ -511,6 +585,15 @@ impl VisualImpl for CadViewportControl {
                     let r = Rect::new(gx - 4.0, gy - 4.0, 8.0, 8.0);
                     context.fill_rectangle(&hot_fill, r, 0.0);
                     context.draw_rectangle_outline(&hot_pen, r, 0.0);
+                } else if kind == "Midpoint" {
+                    let r = Rect::new(gx - 5.0, gy - 2.5, 10.0, 5.0);
+                    context.fill_rectangle(&grip_fill, r, 0.0);
+                    context.draw_rectangle_outline(&grip_pen, r, 0.0);
+                } else if matches!(kind, "Quadrant" | "Axis") {
+                    // Crisp diamond radius/axis grip
+                    let r = Rect::new(gx - 3.5, gy - 3.5, 7.0, 7.0);
+                    context.fill_rectangle(&grip_fill, r, 3.5);
+                    context.draw_rectangle_outline(&grip_pen, r, 3.5);
                 } else {
                     let r = Rect::new(gx - 3.0, gy - 3.0, 6.0, 6.0);
                     context.fill_rectangle(&grip_fill, r, 0.0);
@@ -594,6 +677,14 @@ impl VisualImpl for CadViewportControl {
                     ctx.draw_line(pen, Point::new(sx + 5.0, sy - 5.0), Point::new(sx - 5.0, sy + 5.0));
                     ctx.draw_line(pen, Point::new(sx - 5.0, sy + 5.0), Point::new(sx + 5.0, sy + 5.0));
                     ctx.draw_line(pen, Point::new(sx + 5.0, sy + 5.0), Point::new(sx - 5.0, sy - 5.0));
+                }
+                "Insertion" => {
+                    ctx.draw_rectangle_outline(pen, Rect::new(sx - 5.5, sy - 5.5, 6.5, 6.5), 0.0);
+                    ctx.draw_rectangle_outline(pen, Rect::new(sx - 1.0, sy - 1.0, 6.5, 6.5), 0.0);
+                }
+                "Grid" => {
+                    ctx.draw_line(pen, Point::new(sx - 5.0, sy), Point::new(sx + 5.0, sy));
+                    ctx.draw_line(pen, Point::new(sx, sy - 5.0), Point::new(sx, sy + 5.0));
                 }
                 _ => {
                     ctx.draw_rectangle_outline(pen, Rect::new(sx - 5.0, sy - 5.0, 10.0, 10.0), 0.0);
@@ -698,16 +789,27 @@ impl VisualImpl for CadViewportControl {
                 context.draw_rectangle_outline(&sq_pen, Rect::new(bx + 4.0, by + 4.0, 9.0, 9.0), 0.0);
             }
 
-            if let Some(ref hud) = frame.dynamic_hud {
-                let hud_bg = make_brush(0xF5F0_F3F7);
-                let hud_border = make_pen(0xFF7A_9BBB, 1.0, None);
-                let box_w = (hud.len() as f64 * 6.8 + 14.0).clamp(110.0, 360.0);
+            let typed_buf = state.cmd_input.get_untracked();
+            let hud_display = if !typed_buf.is_empty() && frame.aids.dynamic_input {
+                Some(match &frame.dynamic_hud {
+                    Some(base) => format!("{base}  ▸ {typed_buf}▌"),
+                    None => format!("▸ {typed_buf}▌"),
+                })
+            } else {
+                frame.dynamic_hud.clone()
+            };
+            if let Some(ref hud) = hud_display {
+                let is_typing = !typed_buf.is_empty();
+                let hud_bg = make_brush(if is_typing { 0xFA1B_2D42 } else { 0xF5F0_F3F7 });
+                let hud_border = make_pen(if is_typing { 0xFF60_CDFF } else { 0xFF7A_9BBB }, if is_typing { 1.4 } else { 1.0 }, None);
+                let hud_fg = if is_typing { 0xFFF5_F9FF } else { 0xFF1B_2531 };
+                let box_w = (hud.len() as f64 * 6.8 + 16.0).clamp(110.0, 420.0);
                 let hx = (px + 18.0).clamp(4.0, (w - box_w - 4.0).max(4.0));
                 let hy = (py + 22.0).clamp(4.0, (h - 26.0).max(4.0));
                 let rect = Rect::new(hx, hy, box_w, 22.0);
                 context.fill_rectangle(&hud_bg, rect, 3.0);
                 context.draw_rectangle_outline(&hud_border, rect, 3.0);
-                draw_label(context, hud, hx + 6.0, hy + 4.0, 11.0, 0xFF1B_2531);
+                draw_label(context, hud, hx + 6.0, hy + 4.0, 11.0, hud_fg);
             } else if let Some((ref ty, ref layer, argb, ref detail)) = rollover {
                 // Dark translucent Fluent Rollover Entity Tooltip (auto-clears AutoSnap pill above cursor)
                 let line1 = format!("{ty}  ·  Layer: {layer}");
@@ -1321,7 +1423,7 @@ pub fn build_viewport_overlay_host(
                 ))));
                 let s = Rc::clone(&s_hdr);
                 mi.click(move |_, _| {
-                    s.controller.borrow_mut().viewport_projection = mode;
+                    s.controller.borrow_mut().set_viewport_projection(mode);
                     s.refresh();
                 });
                 proj_fly.items().add(Some(Control::boxed(mi)));
@@ -2104,19 +2206,20 @@ pub fn build_viewport_overlay_host(
                     (b.width.max(320.0), b.height.max(240.0))
                 })
                 .unwrap_or((1000.0, 640.0));
-            let est_h = if has_sel { 360.0 } else { 220.0 };
-            let mx = (cx + 6.0).clamp(8.0, (vw - 190.0).max(8.0));
+            let est_h = if has_sel { 440.0 } else { 240.0 };
+            let mx = (cx + 6.0).clamp(8.0, (vw - 200.0).max(8.0));
             let my = (cy + 6.0).clamp(8.0, (vh - est_h).max(8.0));
             return border()
                 .horizontal_alignment(HorizontalAlignment::Left)
                 .vertical_alignment(VerticalAlignment::Top)
                 .margin(Thickness::new(mx, my, 0.0, 0.0))
-                .background(Some(theme::brush_argb(0xF0, theme::COLOR_POPUP_BG)))
+                .max_height((vh - 16.0).max(200.0))
+                .background(Some(theme::brush_argb(0xF2, theme::COLOR_POPUP_BG)))
                 .border_brush(Some(theme::brush_rgb(theme::COLOR_POPUP_BORDER)))
                 .border_thickness(Thickness::uniform(1.0))
                 .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
                 .padding(Thickness::uniform(7.0))
-                .child(col)
+                .child(scroll_viewer().child(col))
                 .into();
         }
 

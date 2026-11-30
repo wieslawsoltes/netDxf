@@ -40,6 +40,7 @@ use crate::state::{brush_bg_root, brush_splitter, StudioAppState, StudioModal};
 use crate::viewport_control::{build_viewport_overlay_host, CadViewportControl};
 use ferrodock_settings::AppBuilderExtensions as DockAppBuilderExtensions;
 use ferroui_base::input::{InputElement, Key, KeyModifiers};
+use ferroui_base::interactivity::RoutingStrategies;
 use ferroui_base::media::imaging::{
     BitmapEncoderOptions, PngBitmapEncoderOptions, RenderTargetBitmap,
 };
@@ -126,13 +127,24 @@ fn build_studio_shell(state: Rc<StudioAppState>, app: &Ref<Application>) -> Elem
 }
 
 fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
+    // Tunnel Escape so an open modal ALWAYS dismisses even when a TextBox inside it has focus.
+    let s_esc = Rc::clone(&state);
+    let _ = window.add_handler_with(
+        InputElement::key_down_event(),
+        move |_, e| {
+            if e.key == Key::Escape && s_esc.modal.get_untracked() != StudioModal::None {
+                s_esc.modal.set(StudioModal::None);
+                e.set_handled(true);
+            }
+        },
+        RoutingStrategies::TUNNEL,
+        false,
+    );
+
     let s = Rc::clone(&state);
     let win_ref = window.clone();
     let _ = window.add_handler(InputElement::key_down_event(), move |_, e| {
-        // Escape always dismisses an open modal dialog first.
-        if e.key == Key::Escape && s.modal.get_untracked() != StudioModal::None {
-            s.modal.set(StudioModal::None);
-            e.set_handled(true);
+        if e.handled() {
             return;
         }
         // Block background CAD shortcuts while a modal dialog is open.
@@ -142,11 +154,39 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
         let typing_in_text_box = win_ref
             .focus_manager()
             .get_focused_element()
-            .is_some_and(|el| el.cast::<TextBox>().is_some());
+            .is_some_and(|el| {
+                if el.cast::<TextBox>().is_some()
+                    || el.cast::<ferroui_controls::ComboBox>().is_some()
+                {
+                    return true;
+                }
+                let mut cur = el.cast::<Visual>().and_then(|v| v.visual_parent());
+                while let Some(v) = cur {
+                    if v.cast::<TextBox>().is_some()
+                        || v.cast::<ferroui_controls::ComboBox>().is_some()
+                    {
+                        return true;
+                    }
+                    cur = v.visual_parent();
+                }
+                false
+            });
 
         let mods = e.key_modifiers;
         let ctrl = mods.contains(KeyModifiers::CONTROL) || mods.contains(KeyModifiers::META);
         let shift = mods.contains(KeyModifiers::SHIFT);
+        let alt = mods.contains(KeyModifiers::ALT);
+
+        // Alt+Q always focuses TitleBar Search even when Ribbon is hidden in Clean Screen mode.
+        if alt && !ctrl && !shift && e.key == Key::Q
+            && let Some(tb) = s.title_bar_control.borrow().clone()
+            && let Some(sb) = tb.search_box()
+        {
+            let _ = sb.focus();
+            e.set_handled(true);
+            return;
+        }
+
         match (ctrl, shift, e.key) {
             (true, false, Key::K) => {
                 s.modal.set(StudioModal::CommandSearch);
@@ -166,6 +206,19 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
             }
             (true, false, Key::N) => {
                 s.controller.borrow_mut().new_blank_document();
+                s.refresh();
+                e.set_handled(true);
+            }
+            (true, false, Key::W) => {
+                let idx = s.controller.borrow().active_doc_index;
+                s.controller.borrow_mut().close_document(idx);
+                s.refresh();
+                e.set_handled(true);
+            }
+            (true, true, Key::W) => {
+                let mut c = s.controller.borrow_mut();
+                c.aids.selection_cycling = !c.aids.selection_cycling;
+                drop(c);
                 s.refresh();
                 e.set_handled(true);
             }
@@ -284,14 +337,99 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
                 s.refresh();
                 e.set_handled(true);
             }
-            (false, true, Key::Space) if !typing_in_text_box => {
-                let mut c = s.controller.borrow_mut();
-                c.aids.selection_cycling = !c.aids.selection_cycling;
-                drop(c);
+            (false, false, Key::Escape) if !typing_in_text_box => {
+                s.cmd_input.set(String::new());
+                s.cmd_ac_index.set(0);
+                s.controller.borrow_mut().cancel_tool();
                 s.refresh();
                 e.set_handled(true);
             }
-            _ => {}
+            _ => {
+                // Window-level Type-Anywhere CAD Command & Coordinate Capture when no TextBox has focus
+                // (so typing `L`, `C`, `50<45`, etc. works immediately even right after clicking a Ribbon button!)
+                if !typing_in_text_box && !ctrl && !alt {
+                    let buffered = s.cmd_input.get_untracked();
+                    if !buffered.is_empty() {
+                        match e.key {
+                            Key::Back => {
+                                let mut cur = buffered;
+                                cur.pop();
+                                s.cmd_input.set(cur);
+                                s.cmd_ac_index.set(0);
+                                e.set_handled(true);
+                                return;
+                            }
+                            Key::Return | Key::Space if !shift => {
+                                s.cmd_input.set(String::new());
+                                s.cmd_ac_index.set(0);
+                                s.execute_command(&buffered);
+                                e.set_handled(true);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let ch = match e.key {
+                        Key::A => Some('A'),
+                        Key::B => Some('B'),
+                        Key::C => Some('C'),
+                        Key::D => Some('D'),
+                        Key::E => Some('E'),
+                        Key::F => Some('F'),
+                        Key::G => Some('G'),
+                        Key::H => Some('H'),
+                        Key::I => Some('I'),
+                        Key::J => Some('J'),
+                        Key::K => Some('K'),
+                        Key::L => Some('L'),
+                        Key::M => Some('M'),
+                        Key::N => Some('N'),
+                        Key::O => Some('O'),
+                        Key::P => Some('P'),
+                        Key::Q => Some('Q'),
+                        Key::R => Some('R'),
+                        Key::S => Some('S'),
+                        Key::T => Some('T'),
+                        Key::U => Some('U'),
+                        Key::V => Some('V'),
+                        Key::W => Some('W'),
+                        Key::X => Some('X'),
+                        Key::Y => Some('Y'),
+                        Key::Z => Some('Z'),
+                        Key::D0 if shift => Some(')'),
+                        Key::D0 | Key::NumPad0 => Some('0'),
+                        Key::D1 | Key::NumPad1 => Some('1'),
+                        Key::D2 if shift => Some('@'),
+                        Key::D2 | Key::NumPad2 => Some('2'),
+                        Key::D3 if shift => Some('#'),
+                        Key::D3 | Key::NumPad3 => Some('3'),
+                        Key::D4 | Key::NumPad4 => Some('4'),
+                        Key::D5 | Key::NumPad5 => Some('5'),
+                        Key::D6 | Key::NumPad6 => Some('6'),
+                        Key::D7 | Key::NumPad7 => Some('7'),
+                        Key::D8 if shift => Some('*'),
+                        Key::D8 | Key::NumPad8 => Some('8'),
+                        Key::D9 if shift => Some('('),
+                        Key::D9 | Key::NumPad9 => Some('9'),
+                        Key::OemComma if shift => Some('<'),
+                        Key::OemComma => Some(','),
+                        Key::OemPeriod | Key::Decimal => Some('.'),
+                        Key::OemMinus | Key::Subtract => Some('-'),
+                        Key::OemPlus | Key::Add => Some('+'),
+                        Key::Oem2 | Key::Divide => Some('/'),
+                        Key::Multiply => Some('*'),
+                        _ => None,
+                    };
+                    if let Some(c) = ch {
+                        let mut cur = buffered;
+                        cur.push(c);
+                        s.cmd_input.set(cur);
+                        s.cmd_ac_index.set(0);
+                        s.invalidate_viewport();
+                        e.set_handled(true);
+                    }
+                }
+            }
         }
     });
 }
@@ -941,7 +1079,7 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
         // Stage 13: Verify Graph Analysis workspace curated 4-tab layout + pinned edge rail
         let c13 = check.clone();
         let s13 = save_shot.clone();
-        q.push_back(Box::new(move |win, _st| {
+        q.push_back(Box::new(move |win, st| {
             let strip_info = find_primary_tool_tab_strip(win);
             let items_len = strip_info.as_ref().map_or(0, |(_, items)| items.len());
             let content = find_palette_presenter_content_id(win);
@@ -951,6 +1089,88 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
                 format!("items={items_len} content={content:?}"),
             );
             s13(win, "14_workspace_graph_analysis.png");
+
+            // Wave 1-3 parity assertions: typed grips at (0,0), prompt option parsing, units, layer rename, QSELECT
+            {
+                let mut ctrl = st.controller.borrow_mut();
+                let line_id = ctrl.commit_line(
+                    netdxf_shadow::Vec3::new(0.0, 0.0, 0.0),
+                    netdxf_shadow::Vec3::new(10.0, 0.0, 0.0),
+                );
+                let line_grips = ctrl.active_doc().studio.cad_typed_grips(&line_id);
+                c13(
+                    "Line at (0,0,0) has 3 typed grips (Start/Mid/End)",
+                    line_grips.len() == 3
+                        && line_grips[0].0 == "Endpoint"
+                        && line_grips[1].0 == "Midpoint"
+                        && line_grips[2].0 == "Endpoint",
+                    format!("grips={line_grips:?}"),
+                );
+                let circ_id = ctrl.commit_circle(netdxf_shadow::Vec3::new(0.0, 0.0, 0.0), 5.0);
+                let circ_grips = ctrl.active_doc().studio.cad_typed_grips(&circ_id);
+                c13(
+                    "Circle at (0,0,0) has 5 typed grips (Center + 4 Quadrants)",
+                    circ_grips.len() == 5 && circ_grips[0].0 == "Center",
+                    format!("circ_grips={}", circ_grips.len()),
+                );
+                let sym_segs = ctrl.symbol_preview_segments("pid.valve.gate");
+                c13(
+                    "Symbol catalog provides 2D vector preview segments",
+                    !sym_segs.is_empty(),
+                    format!("segments={}", sym_segs.len()),
+                );
+                ctrl.create_layer("TMP_RENAME_SRC", 3);
+                let renamed = ctrl.rename_layer("TMP_RENAME_SRC", "TMP_RENAME_DST");
+                c13(
+                    "Layer rename succeeds cleanly",
+                    renamed,
+                    format!("renamed={renamed}"),
+                );
+                let qsel_cnt = ctrl.quick_select("Line", "Layer", "Select All", "", true);
+                c13(
+                    "Quick Select (QSELECT) filters entities by type",
+                    qsel_cnt >= 1,
+                    format!("selected={qsel_cnt}"),
+                );
+            }
+            let (_, opts) = crate::command_bar::parse_prompt_options(
+                "Specify next point or [Close(C)/Undo(U)]:",
+            );
+            c13(
+                "Command prompt option pills strip hotkey suffix (Close(C) -> C)",
+                opts.len() == 2 && opts[0].1 == "C" && opts[1].1 == "U",
+                format!("opts={opts:?}"),
+            );
+            let arch = crate::state::format_linear_units(14.5, "Architectural", 4);
+            c13(
+                "Drawing units format Architectural feet-inches",
+                arch == "1'-2 1/2\"",
+                format!("arch={arch}"),
+            );
+
+            // Switch back to Drafting & Annotation -> Symbols to capture vector thumbnails
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.apply_workspace_profile("Drafting & Annotation");
+                ctrl.open_palette(netdxf_shadow_studio_ui::PaletteId::Symbols);
+            }
+            st.sync_dock_layout();
+            st.refresh();
+        }));
+
+        // Stage 14: Capture Symbols Tool Palette with live 2D vector thumbnails, then open Quick Select modal
+        let s14 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            s14(win, "15_symbols_vector_thumbnails.png");
+            st.modal.set(StudioModal::QuickSelect);
+            st.refresh();
+        }));
+
+        // Stage 15: Capture Quick Select modal, then close cleanly
+        let s15 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            s15(win, "16_qselect_modal.png");
+            st.modal.set(StudioModal::None);
+            st.refresh();
         }));
     }
 

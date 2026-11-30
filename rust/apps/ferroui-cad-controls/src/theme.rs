@@ -206,6 +206,33 @@ pub fn install_fluent_cad_styles(app: &Ref<Application>) {
     set_brush("AccentFillColorTertiaryBrush", COLOR_PRIMARY_BTN_PRESSED);
     set_brush("AccentTextFillColorPrimaryBrush", COLOR_ACCENT);
 
+    // Fluent WinUI 3 dark input, flyout, checkbox, toggle, and scrollbar surface harmonization
+    set_brush("TextControlBackground", COLOR_INPUT_BG);
+    set_brush("TextControlBackgroundPointerOver", 0x252C35);
+    set_brush("TextControlBackgroundFocused", 0x1A1F26);
+    set_brush("TextControlBorderBrush", COLOR_INPUT_BORDER);
+    set_brush("TextControlBorderBrushPointerOver", 0x627084);
+    set_brush("TextControlBorderBrushFocused", COLOR_ACCENT);
+    set_brush("TextControlForeground", COLOR_TEXT_BRIGHT);
+    set_brush("TextControlPlaceholderForeground", COLOR_TEXT_MUTED);
+    set_brush("ComboBoxBackground", COLOR_CARD);
+    set_brush("ComboBoxBackgroundPointerOver", COLOR_HOVER_BG);
+    set_brush("ComboBoxBorderBrush", COLOR_BORDER_SUBTLE);
+    set_brush("ComboBoxDropDownBackground", COLOR_POPUP_BG);
+    set_brush("ComboBoxDropDownBorderBrush", COLOR_POPUP_BORDER);
+    set_brush("MenuFlyoutPresenterBackground", COLOR_POPUP_BG);
+    set_brush("MenuFlyoutPresenterBorderBrush", COLOR_POPUP_BORDER);
+    set_brush("CheckBoxCheckBackgroundFillChecked", COLOR_PRIMARY_BTN);
+    set_brush("CheckBoxCheckBackgroundFillCheckedPointerOver", COLOR_PRIMARY_BTN_HOVER);
+    set_brush("CheckBoxCheckBackgroundStrokeChecked", COLOR_ACCENT);
+    set_brush("ToggleSwitchFillOn", COLOR_PRIMARY_BTN);
+    set_brush("ToggleSwitchFillOnPointerOver", COLOR_PRIMARY_BTN_HOVER);
+    set_brush("ToggleSwitchKnobFillOn", COLOR_TEXT_BRIGHT);
+    set_brush("ScrollBarThumbFill", 0x4A5566);
+    set_brush("ScrollBarThumbFillPointerOver", 0x64748B);
+    set_brush("ScrollBarThumbFillPressed", COLOR_ACCENT);
+    set_brush("FocusStrokeColorOuterBrush", COLOR_ACCENT);
+
     res.set(
         "ControlCornerRadius".to_string(),
         Some(Rc::new(CornerRadius::uniform(RADIUS_MD)) as BoxedValue),
@@ -307,7 +334,7 @@ pub fn install_fluent_cad_styles(app: &Ref<Application>) {
         Some(brush_rgb(COLOR_ACCENT)),
     );
 
-    // Compact vertically centered Fluent TextBox defaults so 22-26px CAD inputs never clip text
+    // Compact vertically centered Fluent TextBox defaults + hover/focus/disabled states
     let tb_base = Style::with_selector(Selectors::of_type::<TextBox>());
     tb_base
         .setters()
@@ -320,7 +347,29 @@ pub fn install_fluent_cad_styles(app: &Ref<Application>) {
         TemplatedControl::padding_property(),
         Thickness::new(7.0, 2.0, 7.0, 2.0),
     ));
+    tb_base.setters().add(Setter::new(
+        TemplatedControl::background_property(),
+        Some(brush_rgb(COLOR_INPUT_BG)),
+    ));
+    tb_base.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(brush_rgb(COLOR_INPUT_BORDER)),
+    ));
     app.styles().add(tb_base);
+
+    let tb_hover = Style::with_selector(Selectors::of_type::<TextBox>().class(":pointerover"));
+    tb_hover.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(brush_rgb(0x627084)),
+    ));
+    app.styles().add(tb_hover);
+
+    let tb_focus = Style::with_selector(Selectors::of_type::<TextBox>().class(":focus"));
+    tb_focus.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(brush_rgb(COLOR_ACCENT)),
+    ));
+    app.styles().add(tb_focus);
 
     let tb_multi = Style::with_selector(Selectors::of_type::<TextBox>().class("cad-multiline"));
     tb_multi.setters().add(Setter::new(
@@ -332,6 +381,21 @@ pub fn install_fluent_cad_styles(app: &Ref<Application>) {
         Thickness::new(7.0, 5.0, 7.0, 5.0),
     ));
     app.styles().add(tb_multi);
+
+    // Crisp keyboard focus ring on interactive buttons
+    let btn_focus = Style::with_selector(Selectors::of_type::<Button>().class(":focus-visible"));
+    btn_focus.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(brush_rgb(COLOR_ACCENT)),
+    ));
+    app.styles().add(btn_focus);
+
+    let btn_disabled = Style::with_selector(Selectors::of_type::<Button>().class(":disabled"));
+    btn_disabled.setters().add(Setter::new(
+        ferroui_base::Visual::opacity_property(),
+        0.48_f64,
+    ));
+    app.styles().add(btn_disabled);
 }
 
 #[inline]

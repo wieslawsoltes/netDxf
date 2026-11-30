@@ -1,8 +1,9 @@
 use crate::chrome::{accent_btn, chrome_btn, muted_header};
-use crate::grids::{build_table3_treedatagrid, flatten_json_to_table_rows};
+use crate::grids::{build_table3_treedatagrid, flatten_json_to_table_rows, TableRow3};
 use crate::state::{
-    brush_accent, brush_bg_card, brush_border, brush_text_accent, brush_text_muted,
-    brush_text_primary, solid_brush, StudioAppState, StudioModal,
+    brush_accent, brush_bg_card, brush_border, brush_text_accent, brush_text_bright,
+    brush_text_muted, brush_text_primary, format_linear_units, solid_brush, StudioAppState,
+    StudioModal,
 };
 use ferroui_base::input::{InputElement, Key};
 use ferroui_base::interactivity::RoutingStrategies;
@@ -40,6 +41,11 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
             StudioModal::WorkspaceTransfer => ("UI Workspaces JSON Transfer", build_workspace_transfer_dialog(Rc::clone(&s_dyn))),
             StudioModal::BlockManagerDialog => ("Block & Attribute Manager (BATTMAN / EATTEDIT)", build_block_manager_dialog(Rc::clone(&s_dyn))),
             StudioModal::CommandTextWindow => ("Command History Text Window (Ctrl+F2)", build_command_text_window(Rc::clone(&s_dyn))),
+            StudioModal::QuickSelect => ("Quick Select Filter (QSELECT)", build_quick_select_dialog(Rc::clone(&s_dyn))),
+            StudioModal::DrawingUnits => ("Drawing Units & Precision (UNITS)", build_drawing_units_dialog(Rc::clone(&s_dyn))),
+            StudioModal::DimensionStyleManager => ("Dimension Style Manager (DIMSTYLE)", build_dimstyle_dialog(Rc::clone(&s_dyn))),
+            StudioModal::PageSetup => ("Plot & Page Setup Manager (PAGESETUP)", build_page_setup_dialog(Rc::clone(&s_dyn))),
+            StudioModal::RenameLayout => ("Rename Paper Space Layout", build_rename_layout_dialog(Rc::clone(&s_dyn))),
             StudioModal::Help => ("Shadow CAD Studio — Shortcuts & Help", build_help_dialog()),
             StudioModal::None => unreachable!(),
         };
@@ -249,79 +255,67 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
 
 fn dispatch_command_search_target(state: &Rc<StudioAppState>, target: &str) {
     match target {
-        "OPEN" => {
-            state.modal.set(StudioModal::None);
-            state.open_file_native();
-        }
-        "LOADFONT" => {
-            state.modal.set(StudioModal::None);
-            state.open_shx_font_native();
-        }
-        "SAVE" => {
-            state.modal.set(StudioModal::None);
-            state.save_active_direct();
-        }
-        "SAVEAS" => {
-            state.modal.set(StudioModal::None);
-            state.save_file_as_native(None);
-        }
         "SAVEBIN" => {
             state.modal.set(StudioModal::None);
             state.save_file_as_native(Some("dxf-bin"));
+            return;
         }
         "SAVER12" => {
             state.modal.set(StudioModal::None);
             state.save_file_as_native(Some("dxf-r12"));
+            return;
         }
-        "EXPORTSVG" => {
-            state.modal.set(StudioModal::None);
-            state.save_file_as_native(Some("svg"));
+        "DEMO" => {
+            state.modal.set(StudioModal::SamplePicker);
+            return;
         }
-        "EXPORTPNG" => {
-            state.modal.set(StudioModal::None);
-            state.save_file_as_native(Some("png"));
+        "OPTIONS" => {
+            state.modal.set(StudioModal::DraftingSettings);
+            return;
         }
-        "DEMO" => state.modal.set(StudioModal::SamplePicker),
-        "OPTIONS" => state.modal.set(StudioModal::DraftingSettings),
-        "HELP" => state.modal.set(StudioModal::Help),
-        "HATCH" => state.modal.set(StudioModal::HatchSettings),
-        "LAYERSTATE" => state.modal.set(StudioModal::LayerStateTransfer),
-        "LINETYPE" => state.modal.set(StudioModal::LinetypeManager),
-        "STYLE" => state.modal.set(StudioModal::TextStyleManager),
-        "BATTMAN" | "EATTEDIT" => state.modal.set(StudioModal::BlockManagerDialog),
-        "AGENTS" => {
-            state.modal.set(StudioModal::None);
-            state.toggle_agent_dock();
+        "HATCH" => {
+            state.modal.set(StudioModal::HatchSettings);
+            return;
         }
-        _ => {
-            state
-                .controller
-                .borrow_mut()
-                .dispatch_catalog_target(target, "");
-            state.modal.set(StudioModal::None);
-            if matches!(
-                target,
-                "PROPERTIES"
-                    | "LAYER"
-                    | "BLOCKS"
-                    | "SYMBOLS"
-                    | "EXPLORER"
-                    | "GRAPH"
-                    | "REFERENCES"
-                    | "AUDIT"
-                    | "MODULES"
-                    | "WORKSPACES"
-                    | "EDITPREVIEWS"
-                    | "WORKFLOWS"
-                    | "DIAGNOSTICS"
-            ) {
-                state.sync_dock_active_palette();
-            } else if matches!(target, "CLEANSCREEN" | "TOGGLEPALETTES") {
-                state.sync_dock_layout();
-            }
-            state.refresh();
+        "LAYERSTATE" => {
+            state.modal.set(StudioModal::LayerStateTransfer);
+            return;
         }
+        "BATTMAN" | "EATTEDIT" => {
+            state.modal.set(StudioModal::BlockManagerDialog);
+            return;
+        }
+        _ => {}
     }
+    state.modal.set(StudioModal::None);
+    if state.dispatch_catalog_target_ui(target) {
+        return;
+    }
+    state
+        .controller
+        .borrow_mut()
+        .dispatch_catalog_target(target, "");
+    if matches!(
+        target,
+        "PROPERTIES"
+            | "LAYER"
+            | "BLOCKS"
+            | "SYMBOLS"
+            | "EXPLORER"
+            | "GRAPH"
+            | "REFERENCES"
+            | "AUDIT"
+            | "MODULES"
+            | "WORKSPACES"
+            | "EDITPREVIEWS"
+            | "WORKFLOWS"
+            | "DIAGNOSTICS"
+    ) {
+        state.sync_dock_active_palette();
+    } else if matches!(target, "CLEANSCREEN" | "TOGGLEPALETTES" | "PALETTES" | "DOCK") {
+        state.sync_dock_layout();
+    }
+    state.refresh();
 }
 
 fn build_command_search(state: Rc<StudioAppState>) -> Element {
@@ -404,8 +398,6 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
         let s_g2 = Rc::clone(&s_dyn);
         let s_s1 = Rc::clone(&s_dyn);
         let s_s2 = Rc::clone(&s_dyn);
-        let s_p1 = Rc::clone(&s_dyn);
-        let s_p2 = Rc::clone(&s_dyn);
         let s_f1 = Rc::clone(&s_dyn);
         let s_f2 = Rc::clone(&s_dyn);
         let s_pg1 = Rc::clone(&s_dyn);
@@ -439,13 +431,122 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
             );
         }
 
+        let s_all_os = Rc::clone(&s_dyn);
+        let s_clr_os = Rc::clone(&s_dyn);
+        let s_dyn_tog = Rc::clone(&s_dyn);
+        let s_ot_tog = Rc::clone(&s_dyn);
+        let s_tpy_tog = Rc::clone(&s_dyn);
+        let mut polar_row = wrap_panel().item_spacing(4.0).line_spacing(4.0).child(
+            text_block()
+                .text(format!("Polar: {:.0}° ", aids.polar_angle_deg))
+                .font_size(11.0)
+                .foreground(Some(brush_text_primary()))
+                .vertical_alignment(VerticalAlignment::Center),
+        );
+        for deg in [5.0, 15.0, 30.0, 45.0, 90.0] {
+            let sp = Rc::clone(&s_dyn);
+            let active = (aids.polar_angle_deg - deg).abs() < 0.1;
+            let lbl = format!("{deg:.0}°");
+            polar_row = polar_row.child(if active {
+                accent_btn(&lbl, move || {
+                    sp.controller.borrow_mut().aids.polar_angle_deg = deg;
+                    sp.refresh();
+                })
+            } else {
+                chrome_btn(&lbl, move || {
+                    sp.controller.borrow_mut().aids.polar_angle_deg = deg;
+                    sp.refresh();
+                })
+            });
+        }
+
         stack_panel()
             .spacing(8.0)
             .child(muted_header("Running OSNAP Modes (9 Geometric Modes)"))
             .child(osnap_wrap)
+            .child(
+                wrap_panel()
+                    .item_spacing(4.0)
+                    .line_spacing(4.0)
+                    .child(chrome_btn("Select All OSNAP", move || {
+                        let mut c = s_all_os.controller.borrow_mut();
+                        c.aids.osnap = true;
+                        c.aids.osnap_modes.endpoint = true;
+                        c.aids.osnap_modes.midpoint = true;
+                        c.aids.osnap_modes.center = true;
+                        c.aids.osnap_modes.quadrant = true;
+                        c.aids.osnap_modes.intersection = true;
+                        c.aids.osnap_modes.perpendicular = true;
+                        c.aids.osnap_modes.nearest = true;
+                        c.aids.osnap_modes.insertion = true;
+                        c.aids.osnap_modes.tangent = true;
+                        drop(c);
+                        s_all_os.refresh();
+                    }))
+                    .child(chrome_btn("Clear All OSNAP", move || {
+                        let mut c = s_clr_os.controller.borrow_mut();
+                        c.aids.osnap_modes.endpoint = false;
+                        c.aids.osnap_modes.midpoint = false;
+                        c.aids.osnap_modes.center = false;
+                        c.aids.osnap_modes.quadrant = false;
+                        c.aids.osnap_modes.intersection = false;
+                        c.aids.osnap_modes.perpendicular = false;
+                        c.aids.osnap_modes.nearest = false;
+                        c.aids.osnap_modes.insertion = false;
+                        c.aids.osnap_modes.tangent = false;
+                        drop(c);
+                        s_clr_os.refresh();
+                    }))
+                    .child(if aids.dynamic_input {
+                        accent_btn("Dynamic Input: ON", move || {
+                            let mut c = s_dyn_tog.controller.borrow_mut();
+                            c.aids.dynamic_input = !c.aids.dynamic_input;
+                            drop(c);
+                            s_dyn_tog.refresh();
+                        })
+                    } else {
+                        chrome_btn("Dynamic Input: OFF", move || {
+                            let mut c = s_dyn_tog.controller.borrow_mut();
+                            c.aids.dynamic_input = !c.aids.dynamic_input;
+                            drop(c);
+                            s_dyn_tog.refresh();
+                        })
+                    })
+                    .child(if aids.otrack {
+                        accent_btn("OTRACK: ON", move || {
+                            let mut c = s_ot_tog.controller.borrow_mut();
+                            c.aids.otrack = !c.aids.otrack;
+                            drop(c);
+                            s_ot_tog.refresh();
+                        })
+                    } else {
+                        chrome_btn("OTRACK: OFF", move || {
+                            let mut c = s_ot_tog.controller.borrow_mut();
+                            c.aids.otrack = !c.aids.otrack;
+                            drop(c);
+                            s_ot_tog.refresh();
+                        })
+                    })
+                    .child(if aids.transparency_display {
+                        accent_btn("Transparency: ON", move || {
+                            let mut c = s_tpy_tog.controller.borrow_mut();
+                            c.aids.transparency_display = !c.aids.transparency_display;
+                            drop(c);
+                            s_tpy_tog.refresh();
+                        })
+                    } else {
+                        chrome_btn("Transparency: OFF", move || {
+                            let mut c = s_tpy_tog.controller.borrow_mut();
+                            c.aids.transparency_display = !c.aids.transparency_display;
+                            drop(c);
+                            s_tpy_tog.refresh();
+                        })
+                    }),
+            )
             .child(muted_header("Grid, Snap, Polar & Geometry Defaults"))
             .child(
                 wrap_panel()
+                    .item_spacing(4.0)
                     .child(text_block().text(format!("Grid: {:.1} ", aids.grid_spacing)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
                     .child(chrome_btn("÷2", move || {
                         let mut c = s_g1.controller.borrow_mut();
@@ -473,18 +574,11 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
                         s_s2.refresh();
                     })),
             )
+            .child(polar_row)
             .child(
                 wrap_panel()
-                    .child(text_block().text(format!("Polar: {:.0}° ", aids.polar_angle_deg)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
-                    .child(chrome_btn("15°", move || {
-                        s_p1.controller.borrow_mut().aids.polar_angle_deg = 15.0;
-                        s_p1.refresh();
-                    }))
-                    .child(chrome_btn("45°", move || {
-                        s_p2.controller.borrow_mut().aids.polar_angle_deg = 45.0;
-                        s_p2.refresh();
-                    }))
-                    .child(text_block().text(format!("  Fillet R={:.1} ", aids.fillet_radius)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
+                    .item_spacing(4.0)
+                    .child(text_block().text(format!("Fillet R={:.1} ", aids.fillet_radius)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
                     .child(chrome_btn("R-1", move || {
                         let mut c = s_f1.controller.borrow_mut();
                         c.aids.fillet_radius = (c.aids.fillet_radius - 1.0).max(0.0);
@@ -541,77 +635,154 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
 
 fn build_hatch_dialog(state: Rc<StudioAppState>) -> Element {
     let s_dyn = Rc::clone(&state);
-    dynamic(move || -> Element {
-        let _ = s_dyn.rev.get();
-        let (pat, sc, ang) = {
-            let c = s_dyn.controller.borrow();
-            (c.aids.hatch_pattern.clone(), c.aids.hatch_scale, c.aids.hatch_angle_deg)
-        };
-        let mut pat_row = wrap_panel();
-        for p in ["ANSI31", "SOLID", "CROSS", "DOTS", "ANSI37", "DASH", "LINE"] {
-            let s = Rc::clone(&s_dyn);
-            let is_on = pat == p;
-            pat_row = pat_row.child(
-                button()
-                    .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
-                    .background(Some(if is_on { brush_accent() } else { brush_bg_card() }))
-                    .foreground(Some(brush_text_primary()))
-                    .on_click(move |_| {
-                        s.controller.borrow_mut().aids.hatch_pattern = p.to_string();
-                        s.refresh();
-                    })
-                    .child(text_block().text(p).font_size(11.0)),
-            );
-        }
-        let s_sc1 = Rc::clone(&s_dyn);
-        let s_sc2 = Rc::clone(&s_dyn);
-        let s_a1 = Rc::clone(&s_dyn);
-        let s_a2 = Rc::clone(&s_dyn);
-        let s_apply = Rc::clone(&s_dyn);
-        stack_panel()
-            .spacing(8.0)
-            .child(muted_header("Hatch Pattern"))
-            .child(pat_row)
-            .child(
-                text_block()
-                    .text(format!("Active: {pat} · Scale={sc:.2} · Angle={ang:.1}°"))
-                    .font_size(11.5)
-                    .foreground(Some(brush_text_primary())),
-            )
-            .child(
-                wrap_panel()
-                    .child(chrome_btn("Scale ÷2", move || {
-                        let mut c = s_sc1.controller.borrow_mut();
-                        c.aids.hatch_scale = (c.aids.hatch_scale * 0.5).max(0.1);
-                        drop(c);
-                        s_sc1.refresh();
-                    }))
-                    .child(chrome_btn("Scale ×2", move || {
-                        let mut c = s_sc2.controller.borrow_mut();
-                        c.aids.hatch_scale = (c.aids.hatch_scale * 2.0).min(50.0);
-                        drop(c);
-                        s_sc2.refresh();
-                    }))
-                    .child(chrome_btn("Angle -15°", move || {
-                        let mut c = s_a1.controller.borrow_mut();
-                        c.aids.hatch_angle_deg = (c.aids.hatch_angle_deg - 15.0).rem_euclid(360.0);
-                        drop(c);
-                        s_a1.refresh();
-                    }))
-                    .child(chrome_btn("Angle +15°", move || {
-                        let mut c = s_a2.controller.borrow_mut();
-                        c.aids.hatch_angle_deg = (c.aids.hatch_angle_deg + 15.0) % 360.0;
-                        drop(c);
-                        s_a2.refresh();
-                    }))
-                    .child(accent_btn("Apply to Selected Hatch", move || {
-                        s_apply.controller.borrow_mut().apply_hatch_edit_to_selection();
-                        s_apply.modal.set(StudioModal::None);
-                        s_apply.refresh();
-                    })),
-            )
-            .into()
-    })
+    let s_num = Rc::clone(&state);
+    let s_apply = Rc::clone(&state);
+    stack_panel()
+        .spacing(10.0)
+        .child(dynamic(move || -> Element {
+            let _ = s_dyn.rev.get();
+            let (pat, sc, ang) = {
+                let c = s_dyn.controller.borrow();
+                (
+                    c.aids.hatch_pattern.clone(),
+                    c.aids.hatch_scale,
+                    c.aids.hatch_angle_deg,
+                )
+            };
+            let mut pat_row = wrap_panel().item_spacing(4.0).line_spacing(4.0);
+            for p in [
+                "ANSI31", "SOLID", "ANSI37", "CROSS", "DOTS", "DASH", "LINE", "NET", "BRICK",
+            ] {
+                let s = Rc::clone(&s_dyn);
+                let is_on = pat == p;
+                pat_row = pat_row.child(
+                    button()
+                        .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                        .background(Some(if is_on { brush_accent() } else { brush_bg_card() }))
+                        .foreground(Some(brush_text_primary()))
+                        .on_click(move |_| {
+                            s.controller.borrow_mut().aids.hatch_pattern = p.to_string();
+                            s.refresh();
+                        })
+                        .child(text_block().text(p).font_size(11.0)),
+                );
+            }
+            let s_sc1 = Rc::clone(&s_dyn);
+            let s_sc2 = Rc::clone(&s_dyn);
+            let s_a1 = Rc::clone(&s_dyn);
+            let s_a2 = Rc::clone(&s_dyn);
+            stack_panel()
+                .spacing(8.0)
+                .child(muted_header("Hatch Pattern (9 Built-In CAD Patterns)"))
+                .child(pat_row)
+                .child(
+                    text_block()
+                        .text(format!("Active: {pat} · Scale={sc:.2} · Angle={ang:.1}°"))
+                        .font_size(11.5)
+                        .foreground(Some(brush_text_accent())),
+                )
+                .child(
+                    wrap_panel()
+                        .item_spacing(5.0)
+                        .child(chrome_btn("Scale ÷2", move || {
+                            let mut c = s_sc1.controller.borrow_mut();
+                            c.aids.hatch_scale = (c.aids.hatch_scale * 0.5).max(0.1);
+                            let v = c.aids.hatch_scale;
+                            drop(c);
+                            s_sc1.hatch_scale_input.set(format!("{v:.2}"));
+                            s_sc1.refresh();
+                        }))
+                        .child(chrome_btn("Scale ×2", move || {
+                            let mut c = s_sc2.controller.borrow_mut();
+                            c.aids.hatch_scale = (c.aids.hatch_scale * 2.0).min(50.0);
+                            let v = c.aids.hatch_scale;
+                            drop(c);
+                            s_sc2.hatch_scale_input.set(format!("{v:.2}"));
+                            s_sc2.refresh();
+                        }))
+                        .child(chrome_btn("Angle -15°", move || {
+                            let mut c = s_a1.controller.borrow_mut();
+                            c.aids.hatch_angle_deg = (c.aids.hatch_angle_deg - 15.0).rem_euclid(360.0);
+                            let v = c.aids.hatch_angle_deg;
+                            drop(c);
+                            s_a1.hatch_angle_input.set(format!("{v:.1}"));
+                            s_a1.refresh();
+                        }))
+                        .child(chrome_btn("Angle +15°", move || {
+                            let mut c = s_a2.controller.borrow_mut();
+                            c.aids.hatch_angle_deg = (c.aids.hatch_angle_deg + 15.0) % 360.0;
+                            let v = c.aids.hatch_angle_deg;
+                            drop(c);
+                            s_a2.hatch_angle_input.set(format!("{v:.1}"));
+                            s_a2.refresh();
+                        })),
+                )
+                .into()
+        }))
+        .child(muted_header("Exact Numeric Scale & Angle"))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(
+                    text_block()
+                        .text("Scale:")
+                        .font_size(11.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .foreground(Some(brush_text_primary())),
+                )
+                .child(
+                    text_box()
+                        .width(96.0)
+                        .height(25.0)
+                        .text(state.hatch_scale_input.two_way()),
+                )
+                .child(
+                    text_block()
+                        .text("Angle (°):")
+                        .font_size(11.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .foreground(Some(brush_text_primary())),
+                )
+                .child(
+                    text_box()
+                        .width(96.0)
+                        .height(25.0)
+                        .text(state.hatch_angle_input.two_way()),
+                )
+                .child(chrome_btn("Set Values", move || {
+                    if let Ok(sc) = s_num.hatch_scale_input.get_untracked().trim().parse::<f64>()
+                        && sc.is_finite()
+                        && sc > 0.0
+                    {
+                        s_num.controller.borrow_mut().aids.hatch_scale = sc.clamp(0.05, 100.0);
+                    }
+                    if let Ok(ang) = s_num.hatch_angle_input.get_untracked().trim().parse::<f64>()
+                        && ang.is_finite()
+                    {
+                        s_num.controller.borrow_mut().aids.hatch_angle_deg = ang.rem_euclid(360.0);
+                    }
+                    s_num.refresh();
+                }))
+                .child(accent_btn("Apply to Selected Hatch", move || {
+                    if let Ok(sc) = s_apply.hatch_scale_input.get_untracked().trim().parse::<f64>()
+                        && sc.is_finite()
+                        && sc > 0.0
+                    {
+                        s_apply.controller.borrow_mut().aids.hatch_scale = sc.clamp(0.05, 100.0);
+                    }
+                    if let Ok(ang) = s_apply.hatch_angle_input.get_untracked().trim().parse::<f64>()
+                        && ang.is_finite()
+                    {
+                        s_apply.controller.borrow_mut().aids.hatch_angle_deg = ang.rem_euclid(360.0);
+                    }
+                    s_apply.controller.borrow_mut().apply_hatch_edit_to_selection();
+                    s_apply.modal.set(StudioModal::None);
+                    s_apply.refresh();
+                })),
+        )
+        .into()
 }
 
 fn build_las_dialog(state: Rc<StudioAppState>) -> Element {
@@ -755,9 +926,11 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
             };
             let attr_rows = flatten_json_to_table_rows(&attrs_val, 80);
             let lib_rows = flatten_json_to_table_rows(&lib_val, 120);
+            let s_pick_attr = Rc::clone(&s_dyn);
+            let s_pick_blk = Rc::clone(&s_dyn);
             stack_panel()
                 .spacing(8.0)
-                .child(muted_header("Selected Insert Attributes"))
+                .child(muted_header("Selected Insert Attributes (click row to populate editor)"))
                 .child(
                     border()
                         .height(140.0)
@@ -769,10 +942,12 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
                                 GridLength::new(1.0, GridUnitType::Star),
                             ),
                             attr_rows,
-                            None,
+                            Some(Rc::new(move |key| {
+                                s_pick_attr.attr_edit_id.set(key);
+                            })),
                         )),
                 )
-                .child(muted_header("Block Library Summary"))
+                .child(muted_header("Block Library Summary (click row to populate rename)"))
                 .child(
                     border()
                         .height(180.0)
@@ -784,7 +959,9 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
                                 GridLength::new(1.0, GridUnitType::Star),
                             ),
                             lib_rows,
-                            None,
+                            Some(Rc::new(move |key| {
+                                s_pick_blk.new_block_name.set(key);
+                            })),
                         )),
                 )
                 .into()
@@ -796,20 +973,47 @@ fn build_command_text_window(state: Rc<StudioAppState>) -> Element {
     let s_dyn = Rc::clone(&state);
     dynamic(move || -> Element {
         let _ = s_dyn.rev.get();
-        let lines: Vec<String> = s_dyn
+        let entries: Vec<(String, String)> = s_dyn
             .controller
             .borrow()
             .command_log
             .iter()
-            .map(|e| format!("[{}] {}", e.kind, e.text))
+            .map(|e| (e.kind.clone(), e.text.clone()))
             .collect();
-        let mut col = stack_panel().spacing(2.0);
-        for line in lines {
+        let s_clr = Rc::clone(&s_dyn);
+        let mut col = stack_panel().spacing(3.0).child(
+            grid()
+                .column_definitions("*,Auto")
+                .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
+                .child(
+                    muted_header(&format!("Command Log ({} lines)", entries.len())).grid_column(0),
+                )
+                .child(
+                    chrome_btn("Clear History", move || {
+                        s_clr.controller.borrow_mut().command_log.clear();
+                        s_clr.refresh();
+                    })
+                    .grid_column(1),
+                ),
+        );
+        for (kind, text) in entries {
+            let fg = match kind.as_str() {
+                "cmd" => theme::brush_rgb(theme::COLOR_CMD_ECHO),
+                "error" => theme::brush_rgb(theme::COLOR_CMD_ERR),
+                _ if text.contains("Saved")
+                    || text.contains("created")
+                    || text.contains("Applied")
+                    || text.contains("Exported") =>
+                {
+                    theme::brush_rgb(theme::COLOR_CMD_OK)
+                }
+                _ => brush_text_primary(),
+            };
             col = col.child(
                 text_block()
-                    .text(line)
+                    .text(format!("[{kind}] {text}"))
                     .font_size(10.5)
-                    .foreground(Some(brush_text_primary())),
+                    .foreground(Some(fg)),
             );
         }
         col.into()
@@ -917,59 +1121,132 @@ fn build_layer_filters_dialog(state: Rc<StudioAppState>) -> Element {
 
 fn build_linetype_manager_dialog(state: Rc<StudioAppState>) -> Element {
     let s_dyn = Rc::clone(&state);
-    dynamic(move || -> Element {
-        let _ = s_dyn.rev.get();
-        let cur_lt = s_dyn.linetype_scale.get();
-        let summary = s_dyn.controller.borrow().list_resources_summary();
-        let rows = flatten_json_to_table_rows(&summary, 160);
-        let s1 = Rc::clone(&s_dyn);
-        let s2 = Rc::clone(&s_dyn);
-        let s3 = Rc::clone(&s_dyn);
-        stack_panel()
-            .spacing(8.0)
-            .child(muted_header(&format!("Global Linetype Scale (LTSCALE): {cur_lt:.2}")))
-            .child(
-                stack_panel()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .child(chrome_btn("0.5×", move || {
-                        s1.linetype_scale.set(0.5);
-                        s1.controller.borrow_mut().set_linetype_scale(0.5);
-                        s1.refresh();
-                    }))
-                    .child(chrome_btn("1.0×", move || {
-                        s2.linetype_scale.set(1.0);
-                        s2.controller.borrow_mut().set_linetype_scale(1.0);
-                        s2.refresh();
-                    }))
-                    .child(chrome_btn("2.0×", move || {
-                        s3.linetype_scale.set(2.0);
-                        s3.controller.borrow_mut().set_linetype_scale(2.0);
-                        s3.refresh();
-                    })),
-            )
-            .child(muted_header("Drawing Linetypes & Resources"))
-            .child(
-                border()
-                    .height(280.0)
-                    .child(build_table3_treedatagrid(
-                        ("Category", "Item", "Details"),
-                        (
-                            GridLength::from_pixels(120.0),
-                            GridLength::from_pixels(140.0),
-                            GridLength::new(1.0, GridUnitType::Star),
-                        ),
-                        rows,
-                        None,
-                    )),
-            )
-            .into()
-    })
+    let s_num = Rc::clone(&state);
+    stack_panel()
+        .spacing(8.0)
+        .child(muted_header("Global Linetype Scale (LTSCALE)"))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(
+                    text_box()
+                        .width(110.0)
+                        .height(25.0)
+                        .placeholder_text("1.0")
+                        .text(state.ltscale_input.two_way()),
+                )
+                .child(accent_btn("Apply LTSCALE", move || {
+                    if let Ok(v) = s_num.ltscale_input.get_untracked().trim().parse::<f64>()
+                        && v.is_finite()
+                        && v > 0.0
+                    {
+                        let clamped = v.clamp(0.05, 100.0);
+                        s_num.linetype_scale.set(clamped);
+                        s_num.controller.borrow_mut().set_linetype_scale(clamped);
+                        s_num.refresh();
+                    }
+                })),
+        )
+        .child(dynamic(move || -> Element {
+            let _ = s_dyn.rev.get();
+            let cur_lt = s_dyn.linetype_scale.get();
+            let linetypes = s_dyn.controller.borrow().all_linetype_names();
+            let rows: Vec<Rc<TableRow3>> = linetypes
+                .into_iter()
+                .map(|lt| {
+                    let upper = lt.to_ascii_uppercase();
+                    let preview = match upper.as_str() {
+                        "DASHED" | "DASHED2" => "── ── ── ──",
+                        "CENTER" | "CENTER2" => "──── ─ ────",
+                        "HIDDEN" | "HIDDEN2" => "- - - - - -",
+                        "PHANTOM" => "──── - - ──",
+                        "DOT" | "DOTTED" => "· · · · · ·",
+                        "BYLAYER" => "(Inherit Layer)",
+                        "BYBLOCK" => "(Inherit Block)",
+                        _ => "───────────",
+                    };
+                    let desc = match upper.as_str() {
+                        "DASHED" | "DASHED2" => "Dashed line",
+                        "CENTER" | "CENTER2" => "Centerline long-short",
+                        "HIDDEN" | "HIDDEN2" => "Hidden edge short dashes",
+                        "PHANTOM" => "Phantom long-short-short",
+                        "DOT" | "DOTTED" => "Dotted pattern",
+                        "BYLAYER" => "Uses assigned layer linetype",
+                        "BYBLOCK" => "Uses parent block linetype",
+                        _ => "Solid continuous stroke",
+                    };
+                    Rc::new(TableRow3 {
+                        key: lt.clone(),
+                        col1: lt,
+                        col2: preview.to_string(),
+                        col3: desc.to_string(),
+                    })
+                })
+                .collect();
+            let s1 = Rc::clone(&s_dyn);
+            let s2 = Rc::clone(&s_dyn);
+            let s3 = Rc::clone(&s_dyn);
+            let s_pick = Rc::clone(&s_dyn);
+            stack_panel()
+                .spacing(8.0)
+                .child(
+                    stack_panel()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .child(
+                            text_block()
+                                .text(format!("Current: {cur_lt:.2}×"))
+                                .font_size(11.0)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .foreground(Some(brush_text_accent())),
+                        )
+                        .child(chrome_btn("0.5×", move || {
+                            s1.linetype_scale.set(0.5);
+                            s1.ltscale_input.set("0.5".to_string());
+                            s1.controller.borrow_mut().set_linetype_scale(0.5);
+                            s1.refresh();
+                        }))
+                        .child(chrome_btn("1.0×", move || {
+                            s2.linetype_scale.set(1.0);
+                            s2.ltscale_input.set("1.0".to_string());
+                            s2.controller.borrow_mut().set_linetype_scale(1.0);
+                            s2.refresh();
+                        }))
+                        .child(chrome_btn("2.0×", move || {
+                            s3.linetype_scale.set(2.0);
+                            s3.ltscale_input.set("2.0".to_string());
+                            s3.controller.borrow_mut().set_linetype_scale(2.0);
+                            s3.refresh();
+                        })),
+                )
+                .child(muted_header("Drawing Linetypes (click row to apply to selection)"))
+                .child(
+                    border()
+                        .height(260.0)
+                        .child(build_table3_treedatagrid(
+                            ("Linetype", "Appearance", "Description"),
+                            (
+                                GridLength::from_pixels(120.0),
+                                GridLength::from_pixels(130.0),
+                                GridLength::new(1.0, GridUnitType::Star),
+                            ),
+                            rows,
+                            Some(Rc::new(move |lt| {
+                                s_pick.controller.borrow_mut().apply_selected_linetype(&lt);
+                                s_pick.refresh();
+                            })),
+                        )),
+                )
+                .into()
+        }))
+        .into()
 }
 
 fn build_text_style_manager_dialog(state: Rc<StudioAppState>) -> Element {
     let s_dyn = Rc::clone(&state);
     let s_apply = Rc::clone(&state);
+    let s_shx = Rc::clone(&state);
     stack_panel()
         .spacing(8.0)
         .child(dynamic(move || -> Element {
@@ -978,38 +1255,46 @@ fn build_text_style_manager_dialog(state: Rc<StudioAppState>) -> Element {
             let s1 = Rc::clone(&s_dyn);
             let s2 = Rc::clone(&s_dyn);
             let s3 = Rc::clone(&s_dyn);
+            let s4 = Rc::clone(&s_dyn);
             stack_panel()
                 .spacing(6.0)
-                .child(muted_header(&format!("Default Text Height: {cur_h:.2}")))
+                .child(muted_header(&format!("Active Text Style: Standard · Height: {cur_h:.2}")))
                 .child(
                     stack_panel()
                         .orientation(Orientation::Horizontal)
                         .spacing(6.0)
-                        .child(chrome_btn("2.5", move || {
-                            s1.controller.borrow_mut().aids.text_height = 2.5;
+                        .child(chrome_btn("1.8", move || {
+                            s1.controller.borrow_mut().aids.text_height = 1.8;
                             s1.refresh();
                         }))
-                        .child(chrome_btn("3.5", move || {
-                            s2.controller.borrow_mut().aids.text_height = 3.5;
+                        .child(chrome_btn("2.5", move || {
+                            s2.controller.borrow_mut().aids.text_height = 2.5;
                             s2.refresh();
                         }))
-                        .child(chrome_btn("5.0", move || {
-                            s3.controller.borrow_mut().aids.text_height = 5.0;
+                        .child(chrome_btn("3.5", move || {
+                            s3.controller.borrow_mut().aids.text_height = 3.5;
                             s3.refresh();
+                        }))
+                        .child(chrome_btn("5.0", move || {
+                            s4.controller.borrow_mut().aids.text_height = 5.0;
+                            s4.refresh();
                         })),
                 )
                 .into()
         }))
-        .child(muted_header("Default Drafting Text String"))
+        .child(muted_header("Default Drafting Text String & Vector Fonts"))
         .child(
             stack_panel()
                 .orientation(Orientation::Horizontal)
                 .spacing(6.0)
-                .child(text_box().width(360.0).text(state.text_draft_input.two_way()))
-                .child(accent_btn("Apply", move || {
+                .child(text_box().width(320.0).text(state.text_draft_input.two_way()))
+                .child(accent_btn("Apply Text", move || {
                     let v = s_apply.text_draft_input.get_untracked();
                     s_apply.controller.borrow_mut().pending_text = v;
                     s_apply.refresh();
+                }))
+                .child(chrome_btn("Load SHX Font…", move || {
+                    s_shx.open_shx_font_native();
                 })),
         )
         .into()
@@ -1017,38 +1302,521 @@ fn build_text_style_manager_dialog(state: Rc<StudioAppState>) -> Element {
 
 fn build_annotation_scale_dialog(state: Rc<StudioAppState>) -> Element {
     let s_dyn = Rc::clone(&state);
+    let s_cust = Rc::clone(&state);
+    stack_panel()
+        .spacing(10.0)
+        .child(dynamic(move || -> Element {
+            let cur_scale = s_dyn.annotation_scale.get();
+            let mut row = wrap_panel().item_spacing(5.0).line_spacing(5.0);
+            for (label, val) in [
+                ("1:1", 1.0),
+                ("1:2", 2.0),
+                ("1:5", 5.0),
+                ("1:10", 10.0),
+                ("1:20", 20.0),
+                ("1:50", 50.0),
+                ("1:100", 100.0),
+            ] {
+                let s = Rc::clone(&s_dyn);
+                let is_active = (cur_scale - val).abs() < 0.01;
+                row = row.child(if is_active {
+                    accent_btn(label, move || {
+                        s.annotation_scale.set(val);
+                        s.controller.borrow_mut().set_annotation_scale(val);
+                        s.refresh();
+                    })
+                } else {
+                    chrome_btn(label, move || {
+                        s.annotation_scale.set(val);
+                        s.controller.borrow_mut().set_annotation_scale(val);
+                        s.refresh();
+                    })
+                });
+            }
+            stack_panel()
+                .spacing(8.0)
+                .child(muted_header(&format!("Active Annotation Scale: 1:{cur_scale:.2}")))
+                .child(row)
+                .into()
+        }))
+        .child(muted_header("Custom Scale Ratio (Paper Units : Drawing Units)"))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(text_box().width(80.0).height(25.0).text(state.custom_anno_paper.two_way()))
+                .child(
+                    text_block()
+                        .text(":")
+                        .font_size(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .foreground(Some(brush_text_bright())),
+                )
+                .child(text_box().width(80.0).height(25.0).text(state.custom_anno_drawing.two_way()))
+                .child(accent_btn("Apply Custom Scale", move || {
+                    let p = s_cust
+                        .custom_anno_paper
+                        .get_untracked()
+                        .trim()
+                        .parse::<f64>()
+                        .unwrap_or(1.0)
+                        .max(0.01);
+                    let d = s_cust
+                        .custom_anno_drawing
+                        .get_untracked()
+                        .trim()
+                        .parse::<f64>()
+                        .unwrap_or(1.0)
+                        .max(0.01);
+                    let ratio = (d / p).clamp(0.05, 500.0);
+                    s_cust.annotation_scale.set(ratio);
+                    s_cust.controller.borrow_mut().set_annotation_scale(ratio);
+                    s_cust.modal.set(StudioModal::None);
+                    s_cust.refresh();
+                })),
+        )
+        .into()
+}
+
+fn build_quick_select_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_dyn = Rc::clone(&state);
+    let s_run = Rc::clone(&state);
+    let s_enter = Rc::clone(&state);
+    let s_cancel = Rc::clone(&state);
+
+    let run_qselect = |s: &Rc<StudioAppState>| {
+        let et = s.qselect_entity_type.get_untracked();
+        let prop = s.qselect_property.get_untracked();
+        let op = s.qselect_operator.get_untracked();
+        let val = s.qselect_value.get_untracked();
+        let inc = s.qselect_include.get_untracked();
+        s.controller
+            .borrow_mut()
+            .quick_select(&et, &prop, &op, &val, inc);
+        s.modal.set(StudioModal::None);
+        s.refresh();
+    };
+
+    stack_panel()
+        .spacing(10.0)
+        .child(dynamic(move || -> Element {
+            let cur_et = s_dyn.qselect_entity_type.get();
+            let cur_prop = s_dyn.qselect_property.get();
+            let cur_op = s_dyn.qselect_operator.get();
+            let cur_inc = s_dyn.qselect_include.get();
+
+            let mut et_wrap = wrap_panel().item_spacing(4.0).line_spacing(4.0);
+            for et in [
+                "All", "Line", "Circle", "Arc", "Polyline2D", "Ellipse", "Text", "MText", "Insert",
+                "Hatch",
+            ] {
+                let s = Rc::clone(&s_dyn);
+                et_wrap = et_wrap.child(if cur_et == et {
+                    accent_btn(et, move || s.qselect_entity_type.set(et.to_string()))
+                } else {
+                    chrome_btn(et, move || s.qselect_entity_type.set(et.to_string()))
+                });
+            }
+
+            let mut prop_wrap = wrap_panel().item_spacing(4.0).line_spacing(4.0);
+            for pr in ["Layer", "Linetype", "Radius", "Length", "Height", "Text", "Block"] {
+                let s = Rc::clone(&s_dyn);
+                prop_wrap = prop_wrap.child(if cur_prop == pr {
+                    accent_btn(pr, move || s.qselect_property.set(pr.to_string()))
+                } else {
+                    chrome_btn(pr, move || s.qselect_property.set(pr.to_string()))
+                });
+            }
+
+            let mut op_wrap = wrap_panel().item_spacing(4.0).line_spacing(4.0);
+            for op in [
+                "= Equals",
+                "!= Not Equal",
+                "> Greater Than",
+                "< Less Than",
+                "Select All",
+            ] {
+                let s = Rc::clone(&s_dyn);
+                op_wrap = op_wrap.child(if cur_op == op {
+                    accent_btn(op, move || s.qselect_operator.set(op.to_string()))
+                } else {
+                    chrome_btn(op, move || s.qselect_operator.set(op.to_string()))
+                });
+            }
+
+            let s_inc = Rc::clone(&s_dyn);
+            let s_exc = Rc::clone(&s_dyn);
+            stack_panel()
+                .spacing(8.0)
+                .child(muted_header("Object Type"))
+                .child(et_wrap)
+                .child(muted_header("Property"))
+                .child(prop_wrap)
+                .child(muted_header("Operator"))
+                .child(op_wrap)
+                .child(muted_header("How to Apply"))
+                .child(
+                    stack_panel()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .child(if cur_inc {
+                            accent_btn("Include in new selection set", move || {
+                                s_inc.qselect_include.set(true);
+                            })
+                        } else {
+                            chrome_btn("Include in new selection set", move || {
+                                s_inc.qselect_include.set(true);
+                            })
+                        })
+                        .child(if !cur_inc {
+                            accent_btn("Exclude from new selection set", move || {
+                                s_exc.qselect_include.set(false);
+                            })
+                        } else {
+                            chrome_btn("Exclude from new selection set", move || {
+                                s_exc.qselect_include.set(false);
+                            })
+                        }),
+                )
+                .into()
+        }))
+        .child(muted_header("Match Value"))
+        .child(
+            text_box()
+                .placeholder_text("Layer name, numeric threshold, block name, or text…")
+                .height(26.0)
+                .text(state.qselect_value.two_way())
+                .with(move |tb| {
+                    let se = Rc::clone(&s_enter);
+                    let _ = tb.add_handler_with(
+                        InputElement::key_down_event(),
+                        move |_, e| {
+                            if e.key == Key::Return {
+                                run_qselect(&se);
+                                e.set_handled(true);
+                            }
+                        },
+                        RoutingStrategies::TUNNEL,
+                        false,
+                    );
+                }),
+        )
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .child(chrome_btn("Cancel", move || {
+                    s_cancel.modal.set(StudioModal::None);
+                }))
+                .child(accent_btn("OK (Select Matching)", move || {
+                    run_qselect(&s_run);
+                })),
+        )
+        .into()
+}
+
+fn build_drawing_units_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_dyn = Rc::clone(&state);
     dynamic(move || -> Element {
-        let cur_scale = s_dyn.annotation_scale.get();
-        let mut row = wrap_panel();
-        for (label, val) in [
-            ("1:1", 1.0),
-            ("1:2", 2.0),
-            ("1:5", 5.0),
-            ("1:10", 10.0),
-            ("1:20", 20.0),
-            ("1:50", 50.0),
-            ("1:100", 100.0),
-        ] {
+        let cur_fmt = s_dyn.units_format.get();
+        let cur_prec = s_dyn.units_precision.get();
+        let sample = format_linear_units(14.525, &cur_fmt, cur_prec);
+
+        let mut fmt_row = wrap_panel().item_spacing(5.0);
+        for fmt in ["Decimal", "Architectural", "Fractional"] {
             let s = Rc::clone(&s_dyn);
-            let is_active = (cur_scale - val).abs() < 0.01;
-            row = row.child(if is_active {
-                accent_btn(label, move || {
-                    s.annotation_scale.set(val);
-                    s.controller.borrow_mut().set_annotation_scale(val);
-                    s.refresh();
+            fmt_row = fmt_row.child(if cur_fmt == fmt {
+                accent_btn(fmt, move || {
+                    s.units_format.set(fmt.to_string());
+                    s.update_cursor_hud();
                 })
             } else {
-                chrome_btn(label, move || {
-                    s.annotation_scale.set(val);
-                    s.controller.borrow_mut().set_annotation_scale(val);
-                    s.refresh();
+                chrome_btn(fmt, move || {
+                    s.units_format.set(fmt.to_string());
+                    s.update_cursor_hud();
                 })
             });
         }
+
+        let mut prec_row = wrap_panel().item_spacing(5.0);
+        for (lbl, p) in [("0", 0usize), ("0.0", 1), ("0.00", 2), ("0.000", 3), ("0.0000", 4)] {
+            let s = Rc::clone(&s_dyn);
+            prec_row = prec_row.child(if cur_prec == p {
+                accent_btn(lbl, move || {
+                    s.units_precision.set(p);
+                    s.update_cursor_hud();
+                })
+            } else {
+                chrome_btn(lbl, move || {
+                    s.units_precision.set(p);
+                    s.update_cursor_hud();
+                })
+            });
+        }
+
+        let s_ok = Rc::clone(&s_dyn);
         stack_panel()
-            .spacing(8.0)
-            .child(muted_header(&format!("Active Annotation Scale: 1:{cur_scale:.0}")))
-            .child(row)
+            .spacing(10.0)
+            .child(muted_header("Length Format"))
+            .child(fmt_row)
+            .child(muted_header("Decimal Precision"))
+            .child(prec_row)
+            .child(
+                border()
+                    .background(Some(brush_bg_card()))
+                    .border_brush(Some(brush_border()))
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                    .padding(Thickness::uniform(8.0))
+                    .child(
+                        text_block()
+                            .text(format!("Sample Output (14.525):  {sample}"))
+                            .font_size(12.0)
+                            .foreground(Some(brush_text_accent())),
+                    ),
+            )
+            .child(
+                stack_panel()
+                    .orientation(Orientation::Horizontal)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .child(accent_btn("OK", move || {
+                        s_ok.update_cursor_hud();
+                        s_ok.modal.set(StudioModal::None);
+                        s_ok.refresh();
+                    })),
+            )
             .into()
     })
+}
+
+fn build_dimstyle_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_iso = Rc::clone(&state);
+    let s_arch = Rc::clone(&state);
+    let s_mech = Rc::clone(&state);
+    let s_ok = Rc::clone(&state);
+    let s_cancel = Rc::clone(&state);
+
+    stack_panel()
+        .spacing(10.0)
+        .child(muted_header("Dimension Style Presets"))
+        .child(
+            wrap_panel()
+                .item_spacing(6.0)
+                .child(chrome_btn("ISO-25 (Text 2.5 / Arrow 2.5)", move || {
+                    s_iso.dim_text_height.set("2.5".to_string());
+                    s_iso.dim_arrow_size.set("2.5".to_string());
+                    s_iso.controller.borrow_mut().aids.text_height = 2.5;
+                    s_iso.refresh();
+                }))
+                .child(chrome_btn("Architectural (Text 3.5 / Tick 2.0)", move || {
+                    s_arch.dim_text_height.set("3.5".to_string());
+                    s_arch.dim_arrow_size.set("2.0".to_string());
+                    s_arch.controller.borrow_mut().aids.text_height = 3.5;
+                    s_arch.refresh();
+                }))
+                .child(chrome_btn("Mechanical (Text 2.0 / Arrow 1.8)", move || {
+                    s_mech.dim_text_height.set("2.0".to_string());
+                    s_mech.dim_arrow_size.set("1.8".to_string());
+                    s_mech.controller.borrow_mut().aids.text_height = 2.0;
+                    s_mech.refresh();
+                })),
+        )
+        .child(muted_header("Dimension Text Height & Arrowhead Size"))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .child(
+                    text_block()
+                        .text("Text Height:")
+                        .font_size(11.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .foreground(Some(brush_text_primary())),
+                )
+                .child(text_box().width(90.0).height(25.0).text(state.dim_text_height.two_way()))
+                .child(
+                    text_block()
+                        .text("Arrow Size:")
+                        .font_size(11.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .foreground(Some(brush_text_primary())),
+                )
+                .child(text_box().width(90.0).height(25.0).text(state.dim_arrow_size.two_way())),
+        )
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .child(chrome_btn("Cancel", move || {
+                    s_cancel.modal.set(StudioModal::None);
+                }))
+                .child(accent_btn("Set Current", move || {
+                    if let Ok(h) = s_ok.dim_text_height.get_untracked().trim().parse::<f64>()
+                        && h.is_finite()
+                        && h > 0.0
+                    {
+                        s_ok.controller.borrow_mut().aids.text_height = h.clamp(0.2, 200.0);
+                    }
+                    s_ok.controller
+                        .borrow_mut()
+                        .log_info("Updated active Dimension Style parameters.");
+                    s_ok.modal.set(StudioModal::None);
+                    s_ok.refresh();
+                })),
+        )
+        .into()
+}
+
+fn build_page_setup_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_dyn = Rc::clone(&state);
+    dynamic(move || -> Element {
+        let cur_paper = s_dyn.plot_paper_size.get();
+        let cur_orient = s_dyn.plot_orientation.get();
+        let cur_scale = s_dyn.plot_scale.get();
+        let cur_style = s_dyn.plot_style.get();
+        let active_layout = s_dyn.controller.borrow().active_doc().active_layout.clone();
+
+        let mut paper_row = wrap_panel().item_spacing(4.0).line_spacing(4.0);
+        for p in [
+            "ISO A4 (297 × 210 mm)",
+            "ISO A3 (420 × 297 mm)",
+            "ISO A2 (594 × 420 mm)",
+            "ANSI B (17 × 11 in)",
+            "ARCH D (36 × 24 in)",
+        ] {
+            let s = Rc::clone(&s_dyn);
+            paper_row = paper_row.child(if cur_paper == p {
+                accent_btn(p, move || s.plot_paper_size.set(p.to_string()))
+            } else {
+                chrome_btn(p, move || s.plot_paper_size.set(p.to_string()))
+            });
+        }
+
+        let mut orient_row = wrap_panel().item_spacing(5.0);
+        for o in ["Landscape", "Portrait"] {
+            let s = Rc::clone(&s_dyn);
+            orient_row = orient_row.child(if cur_orient == o {
+                accent_btn(o, move || s.plot_orientation.set(o.to_string()))
+            } else {
+                chrome_btn(o, move || s.plot_orientation.set(o.to_string()))
+            });
+        }
+
+        let mut scale_row = wrap_panel().item_spacing(5.0);
+        for sc in ["Fit to Paper", "1:1", "1:10", "1:50", "1:100"] {
+            let s = Rc::clone(&s_dyn);
+            scale_row = scale_row.child(if cur_scale == sc {
+                accent_btn(sc, move || s.plot_scale.set(sc.to_string()))
+            } else {
+                chrome_btn(sc, move || s.plot_scale.set(sc.to_string()))
+            });
+        }
+
+        let mut style_row = wrap_panel().item_spacing(5.0);
+        for st in ["monochrome.ctb", "color.ctb", "grayscale.ctb"] {
+            let s = Rc::clone(&s_dyn);
+            style_row = style_row.child(if cur_style == st {
+                accent_btn(st, move || s.plot_style.set(st.to_string()))
+            } else {
+                chrome_btn(st, move || s.plot_style.set(st.to_string()))
+            });
+        }
+
+        let s_svg = Rc::clone(&s_dyn);
+        let s_png = Rc::clone(&s_dyn);
+        let s_ok = Rc::clone(&s_dyn);
+        stack_panel()
+            .spacing(9.0)
+            .child(muted_header(&format!("Page Setup — Active Layout: {active_layout}")))
+            .child(muted_header("Paper Size"))
+            .child(paper_row)
+            .child(muted_header("Drawing Orientation"))
+            .child(orient_row)
+            .child(muted_header("Plot Scale"))
+            .child(scale_row)
+            .child(muted_header("Plot Style Table (CTB)"))
+            .child(style_row)
+            .child(
+                wrap_panel()
+                    .item_spacing(6.0)
+                    .child(accent_btn("Plot to SVG Vector…", move || {
+                        s_svg.modal.set(StudioModal::None);
+                        s_svg.save_file_as_native(Some("svg"));
+                    }))
+                    .child(chrome_btn("Plot to PNG Raster…", move || {
+                        s_png.modal.set(StudioModal::None);
+                        s_png.save_file_as_native(Some("png"));
+                    }))
+                    .child(chrome_btn("Save Setup", move || {
+                        s_ok.controller.borrow_mut().log_info(format!(
+                            "Page Setup saved: {} · {} · {} · {}",
+                            s_ok.plot_paper_size.get_untracked(),
+                            s_ok.plot_orientation.get_untracked(),
+                            s_ok.plot_scale.get_untracked(),
+                            s_ok.plot_style.get_untracked(),
+                        ));
+                        s_ok.modal.set(StudioModal::None);
+                        s_ok.refresh();
+                    })),
+            )
+            .into()
+    })
+}
+
+fn build_rename_layout_dialog(state: Rc<StudioAppState>) -> Element {
+    let target = state.rename_layout_target.get_untracked();
+    let s_ok = Rc::clone(&state);
+    let s_enter = Rc::clone(&state);
+    let s_cancel = Rc::clone(&state);
+    let t_ok = target.clone();
+    let t_enter = target.clone();
+    stack_panel()
+        .spacing(10.0)
+        .child(muted_header(&format!("Rename Layout \"{target}\"")))
+        .child(
+            text_box()
+                .height(28.0)
+                .placeholder_text("New layout name…")
+                .text(state.rename_layout_input.two_way())
+                .with(move |tb| {
+                    let se = Rc::clone(&s_enter);
+                    let te = t_enter.clone();
+                    let _ = tb.add_handler_with(
+                        InputElement::key_down_event(),
+                        move |_, e| {
+                            if e.key == Key::Return {
+                                let next = se.rename_layout_input.get_untracked();
+                                if !next.trim().is_empty() {
+                                    se.controller.borrow_mut().rename_layout(&te, next.trim());
+                                    se.modal.set(StudioModal::None);
+                                    se.refresh();
+                                    e.set_handled(true);
+                                }
+                            }
+                        },
+                        RoutingStrategies::TUNNEL,
+                        false,
+                    );
+                }),
+        )
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .child(chrome_btn("Cancel", move || {
+                    s_cancel.modal.set(StudioModal::None);
+                }))
+                .child(accent_btn("Rename Layout", move || {
+                    let next = s_ok.rename_layout_input.get_untracked();
+                    if !next.trim().is_empty() {
+                        s_ok.controller.borrow_mut().rename_layout(&t_ok, next.trim());
+                        s_ok.modal.set(StudioModal::None);
+                        s_ok.refresh();
+                    }
+                })),
+        )
+        .into()
 }

@@ -27,7 +27,9 @@ use ferroui_cad_controls::schematic::{
     CadSchematicCanvas, SchematicEdge, SchematicModel, SchematicNode, SchematicSegment,
 };
 use ferroui_cad_controls::theme;
-use ferroui_controls::{Control, GridLength, GridUnitType, MenuFlyout, MenuItem, PlacementMode};
+use ferroui_controls::{
+    Control, Expander, GridLength, GridUnitType, MenuFlyout, MenuItem, PlacementMode,
+};
 use ferroui_view::prelude::*;
 use netdxf_shadow_studio_ui::{
     ActiveTool, PaletteId, PropertyRow, RenderBackendMode, StudioController,
@@ -77,7 +79,16 @@ pub fn build_palette_body_for_dock(state: Rc<StudioAppState>, pid: PaletteId) ->
 //    - Bottom Property Description Footer
 // =============================================================================
 
-fn prop_section_expander(title: &str, count_badge: Option<String>, rows_stack: Element) -> Element {
+fn prop_section_expander(
+    title: &str,
+    count_badge: Option<String>,
+    rows_stack: Element,
+    state: Rc<StudioAppState>,
+) -> Element {
+    let initially_expanded = !state
+        .collapsed_prop_categories
+        .get_untracked()
+        .contains(title);
     let header_el = grid()
         .column_definitions("*,Auto")
         .horizontal_alignment(HorizontalAlignment::Stretch)
@@ -99,8 +110,13 @@ fn prop_section_expander(title: &str, count_badge: Option<String>, rows_stack: E
                 .margin(Thickness::new(6.0, 0.0, 2.0, 0.0)),
         );
 
+    let key_exp = title.to_string();
+    let key_col = title.to_string();
+    let s_exp = Rc::clone(&state);
+    let s_col = state;
+
     expander()
-        .is_expanded(true)
+        .is_expanded(initially_expanded)
         .horizontal_alignment(HorizontalAlignment::Stretch)
         .horizontal_content_alignment(HorizontalAlignment::Stretch)
         .padding(Thickness::uniform(0.0))
@@ -113,6 +129,22 @@ fn prop_section_expander(title: &str, count_badge: Option<String>, rows_stack: E
                 .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
                 .child(rows_stack),
         )
+        .with(move |exp| {
+            let ke = key_exp.clone();
+            let se = Rc::clone(&s_exp);
+            let _ = exp.add_handler(Expander::expanded_event(), move |_, _| {
+                se.collapsed_prop_categories.update(|set| {
+                    set.remove(&ke);
+                });
+            });
+            let kc = key_col.clone();
+            let sc = Rc::clone(&s_col);
+            let _ = exp.add_handler(Expander::collapsed_event(), move |_, _| {
+                sc.collapsed_prop_categories.update(|set| {
+                    set.insert(kc.clone());
+                });
+            });
+        })
         .into()
 }
 
@@ -326,8 +358,7 @@ fn build_property_value_editor(
     match row.property.as_str() {
         "Color" => {
             let s_cp = Rc::clone(&state);
-            let s_bl = Rc::clone(&state);
-            let sw_argb = if row.value == "ByLayer" {
+            let sw_argb = if row.value == "ByLayer" || row.value == "ByBlock" {
                 primary_argb
             } else if let Some(hex) = row.value.strip_prefix('#') {
                 u32::from_str_radix(hex, 16)
@@ -336,48 +367,62 @@ fn build_property_value_editor(
             } else {
                 primary_argb
             };
+            let color_fly = MenuFlyout::new();
+            color_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
+            for (lbl, val_str) in [
+                ("ByLayer", "ByLayer"),
+                ("ByBlock", "ByBlock"),
+                ("Red (ACI 1)", "1"),
+                ("Yellow (ACI 2)", "2"),
+                ("Green (ACI 3)", "3"),
+                ("Cyan (ACI 4)", "4"),
+                ("Blue (ACI 5)", "5"),
+                ("Magenta (ACI 6)", "6"),
+                ("White (ACI 7)", "7"),
+                ("Dark Gray (ACI 8)", "8"),
+                ("Light Gray (ACI 9)", "9"),
+            ] {
+                let mi = MenuItem::new();
+                let is_cur = row.value.eq_ignore_ascii_case(lbl)
+                    || row.value.eq_ignore_ascii_case(val_str);
+                mi.set_header(Some(Rc::new(format!(
+                    "{} {lbl}",
+                    if is_cur { "●" } else { "○" }
+                ))));
+                let s_c = Rc::clone(&state);
+                let v_c = val_str.to_string();
+                mi.click(move |_, _| {
+                    let tf = s_c.prop_type_filter.get_untracked();
+                    if let Ok(mut ctrl) = s_c.controller.try_borrow_mut() {
+                        ctrl.apply_selected_property_filtered("Color", &v_c, Some(&tf));
+                    }
+                    s_c.refresh();
+                });
+                color_fly.items().add(Some(Control::boxed(mi)));
+            }
             grid()
                 .column_definitions("*,Auto")
                 .child(
-                    stack_panel()
+                    border()
                         .grid_column(0)
-                        .orientation(Orientation::Horizontal)
-                        .spacing(5.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .child(cad_color_picker(sw_argb, move |r, g, b| {
-                            if let Ok(mut ctrl) = s_cp.controller.try_borrow_mut() {
-                                ctrl.apply_selected_color_rgb(r, g, b);
-                            }
-                            s_cp.refresh();
-                        }))
-                        .child(
-                            text_block()
-                                .text(row.value.clone())
-                                .font_size(10.5)
-                                .foreground(Some(brush_text_bright()))
-                                .vertical_alignment(VerticalAlignment::Center),
-                        ),
+                        .child(prop_flyout_value_btn(
+                            row.value.clone(),
+                            Some(sw_argb),
+                            color_fly,
+                        )),
                 )
                 .child(
-                    button()
+                    border()
                         .grid_column(1)
-                        .height(20.0)
-                        .padding(Thickness::new(4.0, 1.0, 4.0, 1.0))
-                        .class("cad-icon-btn")
-                        .tool_tip_tip(Some(Rc::new("Reset Color to ByLayer".to_string()) as BoxedValue))
-                        .on_click(move |_| {
-                            let tf = s_bl.prop_type_filter.get_untracked();
-                            if let Ok(mut ctrl) = s_bl.controller.try_borrow_mut() {
-                                ctrl.apply_selected_property_filtered("Color", "ByLayer", Some(&tf));
+                        .margin(Thickness::new(3.0, 0.0, 0.0, 0.0))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .child(cad_color_picker(sw_argb, move |r, g, b| {
+                            let tf = s_cp.prop_type_filter.get_untracked();
+                            if let Ok(mut ctrl) = s_cp.controller.try_borrow_mut() {
+                                ctrl.apply_selected_color_rgb_filtered(r, g, b, Some(&tf));
                             }
-                            s_bl.refresh();
-                        })
-                        .child(
-                            text_block()
-                                .text("↺")
-                                .font_size(10.5)
-                                .foreground(Some(brush_text_muted())),
-                        ),
+                            s_cp.refresh();
+                        })),
                 )
                 .into()
         }
@@ -411,15 +456,25 @@ fn build_property_value_editor(
             for lt in linetypes {
                 let mi = MenuItem::new();
                 let is_cur = row.value.eq_ignore_ascii_case(lt);
+                let glyph = match lt.to_ascii_uppercase().as_str() {
+                    "DASHED" | "DASHED2" => "── ──",
+                    "CENTER" | "CENTER2" => "─── ─",
+                    "HIDDEN" | "HIDDEN2" => "- - -",
+                    "PHANTOM" => "── - -",
+                    "DOT" | "DOTTED" => "· · ·",
+                    "BYLAYER" | "BYBLOCK" => "     ",
+                    _ => "─────",
+                };
                 mi.set_header(Some(Rc::new(format!(
-                    "{} {lt}",
+                    "{} {glyph}  {lt}",
                     if is_cur { "●" } else { "○" }
                 ))));
                 let s_lt = Rc::clone(&state);
                 let target_lt = lt.clone();
                 mi.click(move |_, _| {
+                    let tf = s_lt.prop_type_filter.get_untracked();
                     if let Ok(mut ctrl) = s_lt.controller.try_borrow_mut() {
-                        ctrl.apply_selected_linetype(&target_lt);
+                        ctrl.apply_selected_linetype_filtered(&target_lt, Some(&tf));
                     }
                     s_lt.refresh();
                 });
@@ -433,14 +488,24 @@ fn build_property_value_editor(
             for &(lbl, raw_lw) in StudioController::all_lineweight_options() {
                 let mi = MenuItem::new();
                 let is_cur = row.value.eq_ignore_ascii_case(lbl);
+                let bar = if raw_lw <= 0 {
+                    "──"
+                } else if raw_lw <= 25 {
+                    "━━"
+                } else if raw_lw <= 50 {
+                    "▬▬"
+                } else {
+                    "██"
+                };
                 mi.set_header(Some(Rc::new(format!(
-                    "{} {lbl}",
+                    "{} {bar}  {lbl}",
                     if is_cur { "●" } else { "○" }
                 ))));
                 let s_lw = Rc::clone(&state);
                 mi.click(move |_, _| {
+                    let tf = s_lw.prop_type_filter.get_untracked();
                     if let Ok(mut ctrl) = s_lw.controller.try_borrow_mut() {
-                        ctrl.apply_selected_lineweight(raw_lw);
+                        ctrl.apply_selected_lineweight_filtered(raw_lw, Some(&tf));
                     }
                     s_lw.refresh();
                 });
@@ -493,6 +558,25 @@ fn build_property_value_editor(
             prop_flyout_value_btn(row.value.clone(), None, fly)
         }
         "IsClosed" | "IsVisible" => {
+            if row.value == "*VARIES*" {
+                let fly = MenuFlyout::new();
+                fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
+                for (lbl, raw) in [("Yes", "true"), ("No", "false")] {
+                    let mi = MenuItem::new();
+                    mi.set_header(Some(Rc::new(lbl.to_string())));
+                    let s_b = Rc::clone(&state);
+                    let prop_c = row.property.clone();
+                    mi.click(move |_, _| {
+                        let tf = s_b.prop_type_filter.get_untracked();
+                        if let Ok(mut ctrl) = s_b.controller.try_borrow_mut() {
+                            ctrl.apply_selected_property_filtered(&prop_c, raw, Some(&tf));
+                        }
+                        s_b.refresh();
+                    });
+                    fly.items().add(Some(Control::boxed(mi)));
+                }
+                return prop_flyout_value_btn("*VARIES*".to_string(), None, fly);
+            }
             let cur = row.value.eq_ignore_ascii_case("true") || row.value.eq_ignore_ascii_case("yes");
             let s_b = Rc::clone(&state);
             let prop_c = row.property.clone();
@@ -587,9 +671,11 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
 
             let s_all = Rc::clone(&s_hdr);
             let s_qsel = Rc::clone(&s_hdr);
+            let s_qp_btn = Rc::clone(&s_hdr);
             let s_clr = Rc::clone(&s_hdr);
+            let qp_active = s_hdr.quick_props_enabled.get();
             grid()
-                .column_definitions("*,Auto,Auto,Auto")
+                .column_definitions("*,Auto,Auto,Auto,Auto")
                 .child(
                     button()
                         .grid_column(0)
@@ -638,6 +724,36 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                         .padding(Thickness::uniform(0.0))
                         .horizontal_content_alignment(HorizontalAlignment::Center)
                         .vertical_content_alignment(VerticalAlignment::Center)
+                        .class(if qp_active { "cad-accent-btn" } else { "cad-chrome-btn" })
+                        .border_thickness(Thickness::uniform(1.0))
+                        .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                        .tool_tip_tip(Some(Rc::new("Toggle Quick Properties Card (Ctrl+Shift+P)".to_string()) as BoxedValue))
+                        .on_click(move |_| {
+                            s_qp_btn.quick_props_enabled.update(|v| *v = !*v);
+                            s_qp_btn.refresh();
+                        })
+                        .child(
+                            text_block()
+                                .text("QP")
+                                .font_size(9.5)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .foreground(Some(if qp_active {
+                                    brush_text_bright()
+                                } else {
+                                    brush_text_muted()
+                                })),
+                        ),
+                )
+                .child(
+                    button()
+                        .grid_column(2)
+                        .width(26.0)
+                        .height(26.0)
+                        .min_height(0.0)
+                        .margin(Thickness::new(3.0, 0.0, 0.0, 0.0))
+                        .padding(Thickness::uniform(0.0))
+                        .horizontal_content_alignment(HorizontalAlignment::Center)
+                        .vertical_content_alignment(VerticalAlignment::Center)
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
@@ -658,7 +774,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 )
                 .child(
                     button()
-                        .grid_column(2)
+                        .grid_column(3)
                         .width(26.0)
                         .height(26.0)
                         .min_height(0.0)
@@ -669,12 +785,9 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
-                        .tool_tip_tip(Some(Rc::new("Quick Select Similar (QSELECT)".to_string()) as BoxedValue))
+                        .tool_tip_tip(Some(Rc::new("Quick Select Filter (QSELECT)".to_string()) as BoxedValue))
                         .on_click(move |_| {
-                            if let Ok(mut ctrl) = s_qsel.controller.try_borrow_mut() {
-                                ctrl.dispatch_catalog_target("QSELECT", "");
-                            }
-                            s_qsel.refresh();
+                            s_qsel.modal.set(StudioModal::QuickSelect);
                         })
                         .child(
                             text_block()
@@ -686,7 +799,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 )
                 .child(
                     button()
-                        .grid_column(3)
+                        .grid_column(4)
                         .width(26.0)
                         .height(26.0)
                         .min_height(0.0)
@@ -787,7 +900,12 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                     Rc::clone(&s_body),
                 ));
             }
-            sections = sections.child(prop_section_expander("Drawing", None, gen_rows.into()));
+            sections = sections.child(prop_section_expander(
+                "Drawing",
+                None,
+                gen_rows.into(),
+                Rc::clone(&s_body),
+            ));
 
             // --- Section B: Live View & Renderer ---
             let proj_fly = MenuFlyout::new();
@@ -805,7 +923,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 ))));
                 let s_p = Rc::clone(&s_body);
                 mi.click(move |_, _| {
-                    s_p.controller.borrow_mut().viewport_projection = m;
+                    s_p.controller.borrow_mut().set_viewport_projection(m);
                     s_p.refresh();
                 });
                 proj_fly.items().add(Some(Control::boxed(mi)));
@@ -881,7 +999,12 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                     zoom_row.into(),
                     Rc::clone(&s_body),
                 ));
-            sections = sections.child(prop_section_expander("View", None, view_rows.into()));
+            sections = sections.child(prop_section_expander(
+                "View",
+                None,
+                view_rows.into(),
+                Rc::clone(&s_body),
+            ));
 
             // --- Section C: Live Drafting Aids Toggles ---
             let mut aid_rows = stack_panel().spacing(0.0);
@@ -958,6 +1081,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                 "Drafting Aids",
                 None,
                 aid_rows.into(),
+                Rc::clone(&s_body),
             ));
         } else {
             // Categorized Entity Properties (`General`, `Geometry`, `Text`, `Pattern`, `Block / Dim`, `Misc`)
@@ -990,6 +1114,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                         cat,
                         Some(format!("{cnt}")),
                         stack.into(),
+                        Rc::clone(&s_body),
                     ));
                 }
             }
@@ -1016,6 +1141,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                     &cat,
                     Some(format!("{cnt}")),
                     stack.into(),
+                    Rc::clone(&s_body),
                 ));
             }
         }
@@ -1087,6 +1213,7 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
 
     let s_new = Rc::clone(&state);
     let s_new_enter = Rc::clone(&state);
+    let s_ren = Rc::clone(&state);
     let s_iso = Rc::clone(&state);
     let s_uniso = Rc::clone(&state);
     let s_flt = Rc::clone(&state);
@@ -1096,21 +1223,23 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
     let s_style = Rc::clone(&state);
     let s_presets = Rc::clone(&state);
     let s_grid = Rc::clone(&state);
+    let s_foot = Rc::clone(&state);
 
     let sel_cur = selected_layer;
     let sel_del = selected_layer;
+    let sel_ren = selected_layer;
     let sel_style = selected_layer;
 
-    // Persistent toolbar + filter + new layer inputs (mounted outside dynamic so focus persists)
+    // Persistent compact single-row toolbar + new/rename/filter inputs (mounted outside dynamic!)
     let toolbar = stack_panel()
         .grid_row(0)
         .spacing(4.0)
         .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
         .child(
             wrap_panel()
-                .item_spacing(4.0)
-                .line_spacing(4.0)
-                .child(chrome_btn("Set Current", move || {
+                .item_spacing(3.0)
+                .line_spacing(3.0)
+                .child(chrome_btn("Current", move || {
                     let name = sel_cur.get_untracked();
                     if !name.is_empty() {
                         if let Ok(mut ctrl) = s_cur.controller.try_borrow_mut() {
@@ -1118,20 +1247,20 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         }
                         s_cur.refresh();
                     }
-                }))
-                .child(chrome_btn("Isolate", move || {
+                }).padding(Thickness::new(6.0, 2.0, 6.0, 2.0)))
+                .child(chrome_btn("Iso", move || {
                     if let Ok(mut ctrl) = s_iso.controller.try_borrow_mut() {
                         ctrl.isolate_selected_layers();
                     }
                     s_iso.refresh();
-                }))
-                .child(chrome_btn("Unisolate", move || {
+                }).padding(Thickness::new(6.0, 2.0, 6.0, 2.0)))
+                .child(chrome_btn("Uniso", move || {
                     if let Ok(mut ctrl) = s_uniso.controller.try_borrow_mut() {
                         ctrl.unisolate_layers();
                     }
                     s_uniso.refresh();
-                }))
-                .child(chrome_btn("Delete", move || {
+                }).padding(Thickness::new(6.0, 2.0, 6.0, 2.0)))
+                .child(chrome_btn("Del", move || {
                     let name = sel_del.get_untracked();
                     if !name.is_empty() {
                         if let Ok(mut ctrl) = s_del.controller.try_borrow_mut() {
@@ -1139,13 +1268,13 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         }
                         s_del.refresh();
                     }
-                }))
-                .child(chrome_btn("Filters…", move || {
+                }).padding(Thickness::new(6.0, 2.0, 6.0, 2.0)))
+                .child(chrome_btn("Filters", move || {
                     s_flt.modal.set(StudioModal::LayerFilters);
-                }))
-                .child(chrome_btn("States…", move || {
+                }).padding(Thickness::new(6.0, 2.0, 6.0, 2.0)))
+                .child(chrome_btn("States", move || {
                     s_st.modal.set(StudioModal::LayerStateTransfer);
-                })),
+                }).padding(Thickness::new(6.0, 2.0, 6.0, 2.0))),
         )
         .child(
             grid()
@@ -1195,14 +1324,40 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                 }))),
         )
         .child(
-            text_box()
-                .placeholder_text("Filter layers by name…")
-                .height(24.0)
-                .font_size(11.0)
-                .text(state.layer_filter.two_way()),
+            grid()
+                .column_definitions("*,Auto")
+                .child(
+                    border()
+                        .grid_column(0)
+                        .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
+                        .child(
+                            text_box()
+                                .placeholder_text("Filter layers (or new name to rename)…")
+                                .height(24.0)
+                                .font_size(11.0)
+                                .text(state.layer_filter.two_way()),
+                        ),
+                )
+                .child(border().grid_column(1).child(chrome_btn("Rename", move || {
+                    let old_name = sel_ren.get_untracked();
+                    let next_name = s_ren.layer_filter.get_untracked();
+                    if !old_name.is_empty() && !next_name.trim().is_empty() {
+                        let ok = s_ren
+                            .controller
+                            .try_borrow_mut()
+                            .map(|mut ctrl| ctrl.rename_layer(&old_name, next_name.trim()))
+                            .unwrap_or(false);
+                        if ok {
+                            sel_ren.set(next_name.trim().to_string());
+                            s_ren.layer_filter.set(String::new());
+                        }
+                        s_ren.refresh();
+                    }
+                }))),
         )
         .child(dynamic(move || -> Element {
             let cur_preset = s_presets.layer_filter_preset.get();
+            let inverted = s_presets.layer_invert_filter.get();
             let mut row = wrap_panel().item_spacing(3.0).line_spacing(3.0);
             for preset in ["All", "Used", "Unused", "Frozen", "Locked"] {
                 let s_p = Rc::clone(&s_presets);
@@ -1227,10 +1382,31 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         ),
                 );
             }
+            let s_inv = Rc::clone(&s_presets);
+            row = row.child(
+                button()
+                    .height(21.0)
+                    .padding(Thickness::new(6.0, 1.0, 6.0, 1.0))
+                    .class(if inverted { "cad-accent-btn" } else { "cad-chrome-btn" })
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                    .tool_tip_tip(Some(Rc::new("Invert Layer Filter".to_string()) as BoxedValue))
+                    .on_click(move |_| s_inv.layer_invert_filter.update(|v| *v = !*v))
+                    .child(
+                        text_block()
+                            .text("Invert")
+                            .font_size(10.0)
+                            .foreground(Some(if inverted {
+                                brush_text_bright()
+                            } else {
+                                brush_text_muted()
+                            })),
+                    ),
+            );
             row.into()
         }));
 
-    // Reactive selected-layer style bar: live ColorPicker + Linetype / Lineweight / Transparency flyouts
+    // Reactive selected-layer style bar showing actual live Color, Linetype, Lwt, Transparency
     let style_bar = border()
         .grid_row(1)
         .background(Some(brush_bg_card()))
@@ -1242,25 +1418,39 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
         .child(dynamic(move || -> Element {
             let _ = s_style.rev.get();
             let name = sel_style.get();
-            let (cur_argb, linetypes) = {
+            let (cur_argb, cur_lt, cur_lwt, cur_tr, linetypes) = {
                 let ctrl = s_style.controller.borrow();
-                let argb = ctrl
+                let found = ctrl
                     .layer_rows("")
                     .into_iter()
-                    .find(|r| r.name.eq_ignore_ascii_case(&name))
-                    .map(|r| r.color_argb)
-                    .unwrap_or(0xFFE4_E8EF);
-                (argb, ctrl.all_linetype_names())
+                    .find(|r| r.name.eq_ignore_ascii_case(&name));
+                match found {
+                    Some(r) => (
+                        r.color_argb,
+                        r.linetype,
+                        r.lineweight,
+                        format!("{}%", r.transparency),
+                        ctrl.all_linetype_names(),
+                    ),
+                    None => (
+                        0xFFE4_E8EF,
+                        "Continuous".to_string(),
+                        "Default".to_string(),
+                        "0%".to_string(),
+                        ctrl.all_linetype_names(),
+                    ),
+                }
             };
 
             let lt_fly = MenuFlyout::new();
             lt_fly.set_placement(PlacementMode::Bottom);
             for lt in linetypes {
-                if lt.eq_ignore_ascii_case("ByLayer") {
+                if lt.eq_ignore_ascii_case("ByLayer") || lt.eq_ignore_ascii_case("ByBlock") {
                     continue;
                 }
                 let mi = MenuItem::new();
-                mi.set_header(Some(Rc::new(lt.clone())));
+                let is_c = lt.eq_ignore_ascii_case(&cur_lt);
+                mi.set_header(Some(Rc::new(format!("{} {lt}", if is_c { "●" } else { "○" }))));
                 let s_l = Rc::clone(&s_style);
                 let n_c = name.clone();
                 mi.click(move |_, _| {
@@ -1279,7 +1469,8 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                     continue;
                 }
                 let mi = MenuItem::new();
-                mi.set_header(Some(Rc::new(lbl.to_string())));
+                let is_c = lbl.eq_ignore_ascii_case(&cur_lwt);
+                mi.set_header(Some(Rc::new(format!("{} {lbl}", if is_c { "●" } else { "○" }))));
                 let s_w = Rc::clone(&s_style);
                 let n_c = name.clone();
                 mi.click(move |_, _| {
@@ -1295,7 +1486,9 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
             tr_fly.set_placement(PlacementMode::Bottom);
             for pct in [0i16, 15, 30, 50, 70, 90] {
                 let mi = MenuItem::new();
-                mi.set_header(Some(Rc::new(format!("{pct}%"))));
+                let lbl = format!("{pct}%");
+                let is_c = lbl == cur_tr;
+                mi.set_header(Some(Rc::new(format!("{} {lbl}", if is_c { "●" } else { "○" }))));
                 let s_t = Rc::clone(&s_style);
                 let n_c = name.clone();
                 mi.click(move |_, _| {
@@ -1310,10 +1503,11 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
             let s_clr = Rc::clone(&s_style);
             let n_clr = name.clone();
             wrap_panel()
-                .item_spacing(5.0)
+                .item_spacing(4.0)
+                .line_spacing(3.0)
                 .child(
                     text_block()
-                        .text(format!("Layer: {name}"))
+                        .text(format!("{name}:"))
                         .font_size(10.5)
                         .vertical_alignment(VerticalAlignment::Center)
                         .foreground(Some(brush_text_accent())),
@@ -1328,42 +1522,42 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                 }))
                 .child(
                     button()
-                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
                         .flyout(Some(lt_fly.upcast()))
                         .child(
                             text_block()
-                                .text("Linetype ▾")
+                                .text(format!("{cur_lt} ▾"))
                                 .font_size(10.0)
                                 .foreground(Some(brush_text_primary())),
                         ),
                 )
                 .child(
                     button()
-                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
                         .flyout(Some(lw_fly.upcast()))
                         .child(
                             text_block()
-                                .text("Lwt ▾")
+                                .text(format!("{cur_lwt} ▾"))
                                 .font_size(10.0)
                                 .foreground(Some(brush_text_primary())),
                         ),
                 )
                 .child(
                     button()
-                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                        .padding(Thickness::new(5.0, 2.0, 5.0, 2.0))
                         .class("cad-chrome-btn")
                         .border_thickness(Thickness::uniform(1.0))
                         .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
                         .flyout(Some(tr_fly.upcast()))
                         .child(
                             text_block()
-                                .text("Transp ▾")
+                                .text(format!("Tr {cur_tr} ▾"))
                                 .font_size(10.0)
                                 .foreground(Some(brush_text_primary())),
                         ),
@@ -1375,16 +1569,24 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
         let _ = s_grid.rev.get();
         let q = s_grid.layer_filter.get();
         let preset = s_grid.layer_filter_preset.get();
+        let inverted = s_grid.layer_invert_filter.get();
         let rows: Vec<Rc<LayerGridRow>> = {
             let ctrl = s_grid.controller.borrow();
             ctrl.layer_rows(&q)
                 .into_iter()
-                .filter(|r| match preset.as_str() {
-                    "Used" => r.entity_count > 0,
-                    "Unused" => r.entity_count == 0,
-                    "Frozen" => r.frozen,
-                    "Locked" => r.locked,
-                    _ => true,
+                .filter(|r| {
+                    let matched = match preset.as_str() {
+                        "Used" => r.entity_count > 0,
+                        "Unused" => r.entity_count == 0,
+                        "Frozen" => r.frozen,
+                        "Locked" => r.locked,
+                        _ => true,
+                    };
+                    if inverted && preset != "All" {
+                        !matched
+                    } else {
+                        matched
+                    }
                 })
                 .map(|r| {
                     Rc::new(LayerGridRow {
@@ -1431,11 +1633,52 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
         )
     }));
 
+    let status_footer = border()
+        .grid_row(3)
+        .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
+        .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
+        .background(Some(brush_bg_card()))
+        .border_brush(Some(brush_border()))
+        .border_thickness(Thickness::uniform(1.0))
+        .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+        .child(dynamic(move || -> Element {
+            let _ = s_foot.rev.get();
+            let q = s_foot.layer_filter.get();
+            let preset = s_foot.layer_filter_preset.get();
+            let inverted = s_foot.layer_invert_filter.get();
+            let (shown, total, cur_layer) = {
+                let ctrl = s_foot.controller.borrow();
+                let all_layers = ctrl.layer_rows("");
+                let total = all_layers.len();
+                let shown = ctrl
+                    .layer_rows(&q)
+                    .into_iter()
+                    .filter(|r| {
+                        let matched = match preset.as_str() {
+                            "Used" => r.entity_count > 0,
+                            "Unused" => r.entity_count == 0,
+                            "Frozen" => r.frozen,
+                            "Locked" => r.locked,
+                            _ => true,
+                        };
+                        if inverted && preset != "All" { !matched } else { matched }
+                    })
+                    .count();
+                (shown, total, ctrl.active_doc().current_layer.clone())
+            };
+            text_block()
+                .text(format!("{shown} of {total} layers displayed · Current: {cur_layer}"))
+                .font_size(10.0)
+                .foreground(Some(brush_text_muted()))
+                .into()
+        }));
+
     grid()
-        .row_definitions("Auto,Auto,*")
+        .row_definitions("Auto,Auto,*,Auto")
         .child(toolbar)
         .child(style_bar)
         .child(grid_host)
+        .child(status_footer)
         .into()
 }
 
@@ -1451,6 +1694,10 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
     let s_sync = Rc::clone(&state);
     let s_mgr = Rc::clone(&state);
     let s_grid = Rc::clone(&state);
+    let s_banner = Rc::clone(&state);
+    let s_sc_btn = Rc::clone(&state);
+    let s_rot_btn = Rc::clone(&state);
+    let s_sr_lbl = Rc::clone(&state);
 
     let sb_ins = selected_block;
     let sb_bedit = selected_block;
@@ -1460,6 +1707,36 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
         .grid_row(0)
         .spacing(4.0)
         .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+        .child(dynamic(move || -> Element {
+            let _ = s_banner.rev.get();
+            let active_blk = s_banner.controller.borrow().active_doc().studio.active_block.clone();
+            let Some(blk) = active_blk else {
+                return border().height(0.0).into();
+            };
+            let s_bs = Rc::clone(&s_banner);
+            let s_bc = Rc::clone(&s_banner);
+            border()
+                .background(Some(theme::brush_rgb(0x1E3348)))
+                .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                .padding(Thickness::new(6.0, 4.0, 6.0, 4.0))
+                .child(
+                    wrap_panel()
+                        .item_spacing(4.0)
+                        .line_spacing(3.0)
+                        .child(
+                            text_block()
+                                .text(format!("Editing Block: {blk}"))
+                                .font_size(10.5)
+                                .foreground(Some(brush_text_accent()))
+                                .vertical_alignment(VerticalAlignment::Center),
+                        )
+                        .child(accent_btn("Save (BSAVE)", move || s_bs.execute_command("BSAVE")))
+                        .child(chrome_btn("Close", move || s_bc.execute_command("BCLOSE"))),
+                )
+                .into()
+        }))
         .child(
             grid()
                 .column_definitions("*,Auto")
@@ -1490,13 +1767,27 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
             wrap_panel()
                 .item_spacing(4.0)
                 .line_spacing(4.0)
-                .child(accent_btn("Insert", move || {
-                    let name = sb_ins.get_untracked();
+                .child(accent_btn("Place…", move || {
+                    let chosen = sb_ins.get_untracked();
+                    let name = if !chosen.is_empty() {
+                        chosen
+                    } else {
+                        s_ins
+                            .controller
+                            .borrow()
+                            .block_rows()
+                            .first()
+                            .map(|b| b.name.clone())
+                            .unwrap_or_default()
+                    };
                     if !name.is_empty() {
                         if let Ok(mut ctrl) = s_ins.controller.try_borrow_mut() {
-                            let sc = ctrl.aids.insert_scale;
-                            let rot = ctrl.aids.insert_rotation_deg;
-                            ctrl.insert_block_at(&name, netdxf_shadow::Vec3::ZERO, sc, rot);
+                            ctrl.pending_block_name = Some(name.clone());
+                            ctrl.active_tool = ActiveTool::InsertBlock;
+                            ctrl.tool_points.clear();
+                            ctrl.log_info(format!(
+                                "INSERT '{name}': click viewport to specify insertion point (Esc to cancel)."
+                            ));
                         }
                         s_ins.refresh();
                     }
@@ -1519,8 +1810,39 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
                     }
                     s_sync.refresh();
                 }))
-                .child(chrome_btn("Block Manager…", move || {
+                .child(chrome_btn("Manager…", move || {
                     s_mgr.modal.set(StudioModal::BlockManagerDialog);
+                })),
+        )
+        .child(
+            wrap_panel()
+                .item_spacing(4.0)
+                .line_spacing(3.0)
+                .child(chrome_btn("Scale ×1.5", move || {
+                    if let Ok(mut ctrl) = s_sc_btn.controller.try_borrow_mut() {
+                        ctrl.aids.insert_scale = (ctrl.aids.insert_scale * 1.5).min(20.0);
+                    }
+                    s_sc_btn.refresh();
+                }))
+                .child(chrome_btn("Rot +45°", move || {
+                    if let Ok(mut ctrl) = s_rot_btn.controller.try_borrow_mut() {
+                        ctrl.aids.insert_rotation_deg =
+                            (ctrl.aids.insert_rotation_deg + 45.0) % 360.0;
+                    }
+                    s_rot_btn.refresh();
+                }))
+                .child(dynamic(move || -> Element {
+                    let _ = s_sr_lbl.rev.get();
+                    let (sc, rot) = {
+                        let c = s_sr_lbl.controller.borrow();
+                        (c.aids.insert_scale, c.aids.insert_rotation_deg)
+                    };
+                    text_block()
+                        .text(format!(" {sc:.2}× · {rot:.0}°"))
+                        .font_size(10.0)
+                        .foreground(Some(brush_text_accent()))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .into()
                 })),
         );
 
@@ -1601,7 +1923,7 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
             (
                 GridLength::new(2.0, GridUnitType::Star),
                 GridLength::from_pixels(64.0),
-                GridLength::from_pixels(54.0),
+                GridLength::from_pixels(64.0),
             ),
             rows,
             Some(Rc::new(move |name| {
@@ -1705,14 +2027,29 @@ fn build_symbols_palette(state: Rc<StudioAppState>) -> Element {
                 })),
         );
 
+    // Visual Tool Palette Gallery with live 2D vector thumbnails on every symbol card
     let grid_host = border().grid_row(2).child(dynamic(move || -> Element {
         let _ = s_grid.rev.get();
         let disc = s_grid.symbol_discipline_filter.get();
         let q = s_grid.symbol_filter.get();
         let needle = q.trim().to_ascii_lowercase();
-        let rows: Vec<Rc<TableRow3>> = {
+        struct SymbolCardData {
+            id: String,
+            name: String,
+            disc: String,
+            cat: String,
+            port_count: usize,
+            segs: Vec<((f64, f64), (f64, f64))>,
+        }
+        let (armed_id, cards): (Option<String>, Vec<SymbolCardData>) = {
             let ctrl = s_grid.controller.borrow();
-            ctrl.symbol_catalog_rows(&disc)
+            let armed = if ctrl.active_tool == ActiveTool::InsertSymbol {
+                ctrl.pending_symbol_id.clone()
+            } else {
+                None
+            };
+            let list = ctrl
+                .symbol_catalog_rows(&disc)
                 .into_iter()
                 .filter(|sym| {
                     needle.is_empty()
@@ -1721,33 +2058,155 @@ fn build_symbols_palette(state: Rc<StudioAppState>) -> Element {
                         || sym.id.to_ascii_lowercase().contains(&needle)
                 })
                 .map(|sym| {
-                    Rc::new(TableRow3 {
-                        key: sym.id,
-                        col1: sym.name,
-                        col2: sym.discipline.to_uppercase(),
-                        col3: format!("{} · {}p", sym.category, sym.port_count),
-                    })
+                    let segs = ctrl.symbol_preview_segments(&sym.id);
+                    SymbolCardData {
+                        id: sym.id,
+                        name: sym.name,
+                        disc: sym.discipline,
+                        cat: sym.category,
+                        port_count: sym.port_count,
+                        segs,
+                    }
                 })
-                .collect()
+                .collect();
+            (armed, list)
         };
-        let s_arm = Rc::clone(&s_grid);
-        build_table3_treedatagrid(
-            ("Symbol (click to place)", "Disc", "Category"),
-            (
-                GridLength::new(1.8, GridUnitType::Star),
-                GridLength::from_pixels(56.0),
-                GridLength::new(1.1, GridUnitType::Star),
-            ),
-            rows,
-            Some(Rc::new(move |sym_id| {
-                if let Ok(mut ctrl) = s_arm.controller.try_borrow_mut() {
-                    ctrl.pending_symbol_id = Some(sym_id.clone());
-                    ctrl.active_tool = ActiveTool::InsertSymbol;
-                    ctrl.log_info(format!("Click viewport to place symbol '{sym_id}'."));
-                }
-                s_arm.refresh();
-            })),
-        )
+
+        let mut outer = stack_panel().spacing(5.0);
+        if let Some(ref aid) = armed_id {
+            let s_can = Rc::clone(&s_grid);
+            outer = outer.child(
+                border()
+                    .background(Some(theme::brush_rgb(0x1A3449)))
+                    .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                    .padding(Thickness::new(7.0, 4.0, 7.0, 4.0))
+                    .child(
+                        grid()
+                            .column_definitions("*,Auto")
+                            .child(
+                                text_block()
+                                    .grid_column(0)
+                                    .text(format!("Armed: {aid} — click canvas to place"))
+                                    .font_size(10.0)
+                                    .foreground(Some(brush_text_accent()))
+                                    .vertical_alignment(VerticalAlignment::Center),
+                            )
+                            .child(
+                                border()
+                                    .grid_column(1)
+                                    .child(chrome_btn("Cancel", move || {
+                                        s_can.controller.borrow_mut().cancel_tool();
+                                        s_can.refresh();
+                                    }).height(20.0).padding(Thickness::new(6.0, 0.0, 6.0, 0.0))),
+                            ),
+                    ),
+            );
+        }
+
+        if cards.is_empty() {
+            outer = outer.child(
+                text_block()
+                    .text("No matching symbols in catalog.")
+                    .font_size(11.0)
+                    .foreground(Some(brush_text_muted()))
+                    .margin(Thickness::new(4.0, 8.0, 4.0, 4.0)),
+            );
+            return outer.into();
+        }
+
+        let mut gallery = wrap_panel().item_spacing(6.0).line_spacing(6.0);
+        for SymbolCardData {
+            id: sym_id,
+            name: sym_name,
+            disc: sym_disc,
+            cat: sym_cat,
+            port_count,
+            segs: raw_segs,
+        } in cards
+        {
+            let is_armed = armed_id.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(&sym_id));
+            let stroke_rgb = match sym_disc.to_ascii_lowercase().as_str() {
+                "p&id" => 0x60CDFF,
+                "electrical" => 0xF5C26B,
+                _ => 0x7EE787,
+            };
+            let segments: Vec<SchematicSegment> = raw_segs
+                .into_iter()
+                .map(|((x0, y0), (x1, y1))| SchematicSegment {
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    color: stroke_rgb,
+                    width: 1.3,
+                })
+                .collect();
+            let model = SchematicModel {
+                background: 0x171C23,
+                title: String::new(),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+                segments,
+                empty_message: sym_disc.clone(),
+            };
+            let s_arm = Rc::clone(&s_grid);
+            let sid_click = sym_id.clone();
+            let tip = format!("{sym_name} ({sym_disc} · {sym_cat}, {port_count} ports)\nClick to arm placement tool.");
+            gallery = gallery.child(
+                button()
+                    .width(128.0)
+                    .padding(Thickness::uniform(4.0))
+                    .background(Some(theme::brush_rgb(if is_armed {
+                        0x1C3448
+                    } else {
+                        theme::COLOR_CARD
+                    })))
+                    .border_brush(Some(theme::brush_rgb(if is_armed {
+                        theme::COLOR_ACCENT
+                    } else {
+                        theme::COLOR_EDGE
+                    })))
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                    .horizontal_content_alignment(HorizontalAlignment::Stretch)
+                    .tool_tip_tip(Some(Rc::new(tip) as BoxedValue))
+                    .on_click(move |_| {
+                        if let Ok(mut ctrl) = s_arm.controller.try_borrow_mut() {
+                            ctrl.pending_symbol_id = Some(sid_click.clone());
+                            ctrl.active_tool = ActiveTool::InsertSymbol;
+                            ctrl.log_info(format!("Click viewport to place symbol '{sid_click}'."));
+                        }
+                        s_arm.refresh();
+                    })
+                    .child(
+                        stack_panel()
+                            .spacing(3.0)
+                            .child(
+                                border()
+                                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                                    .border_brush(Some(theme::brush_rgb(0x2B333F)))
+                                    .border_thickness(Thickness::uniform(1.0))
+                                    .child(CadSchematicCanvas::with_model(model, 58.0)),
+                            )
+                            .child(
+                                text_block()
+                                    .text(sym_name)
+                                    .font_size(10.5)
+                                    .foreground(Some(brush_text_bright())),
+                            )
+                            .child(
+                                text_block()
+                                    .text(format!("{sym_disc} · {port_count}p"))
+                                    .font_size(9.5)
+                                    .foreground(Some(brush_text_muted())),
+                            ),
+                    ),
+            );
+        }
+        outer = outer.child(gallery);
+        scroll_viewer().child(outer).into()
     }));
 
     grid()

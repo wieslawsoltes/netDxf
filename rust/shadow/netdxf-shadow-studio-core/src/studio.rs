@@ -1167,16 +1167,109 @@ impl Studio {
     }
 
     pub fn cad_grips(&self, entity: &ObjectId) -> Vec<Vec3> {
+        self.cad_typed_grips(entity)
+            .into_iter()
+            .map(|(_, pt)| pt)
+            .collect()
+    }
+
+    /// Returns typed CAD grips `(kind, world_pos)` for `entity` without dropping `(0,0,0)` origins.
+    /// Kinds: `"Endpoint"`, `"Midpoint"`, `"Center"`, `"Quadrant"`, `"Vertex"`, `"Axis"`, `"Insertion"`.
+    pub fn cad_typed_grips(&self, entity: &ObjectId) -> Vec<(&'static str, Vec3)> {
         let snap = self.current_snapshot();
-        if !snap.objects.contains_key(entity) {
+        let Some(obj) = snap.objects.get(entity) else {
             return Vec::new();
-        }
+        };
         let r = snap.read(entity.clone());
         let mut grips = Vec::new();
-        for key in ["StartPoint", "EndPoint", "Center", "Position"] {
-            let v = r.field(key).vector(Vec3::ZERO);
-            if v != Vec3::ZERO {
-                grips.push(v);
+        match obj.short_type() {
+            "Line" => {
+                if obj.properties.contains_key("StartPoint") && obj.properties.contains_key("EndPoint") {
+                    let s = r.field("StartPoint").vector(Vec3::ZERO);
+                    let e = r.field("EndPoint").vector(Vec3::ZERO);
+                    grips.push(("Endpoint", s));
+                    grips.push(("Midpoint", (s + e) * 0.5));
+                    grips.push(("Endpoint", e));
+                }
+            }
+            "Circle" => {
+                if obj.properties.contains_key("Center") {
+                    let c = r.field("Center").vector(Vec3::ZERO);
+                    let rad = r.field("Radius").number(0.0).max(0.0);
+                    grips.push(("Center", c));
+                    if rad > 1e-6 {
+                        grips.push(("Quadrant", Vec3::new(c.x + rad, c.y, c.z)));
+                        grips.push(("Quadrant", Vec3::new(c.x - rad, c.y, c.z)));
+                        grips.push(("Quadrant", Vec3::new(c.x, c.y + rad, c.z)));
+                        grips.push(("Quadrant", Vec3::new(c.x, c.y - rad, c.z)));
+                    }
+                }
+            }
+            "Arc" => {
+                if obj.properties.contains_key("Center") {
+                    let c = r.field("Center").vector(Vec3::ZERO);
+                    let rad = r.field("Radius").number(0.0).max(0.0);
+                    let sa = r.field("StartAngle").number(0.0).to_radians();
+                    let ea = r.field("EndAngle").number(90.0).to_radians();
+                    let mut sweep = (ea - sa).rem_euclid(std::f64::consts::TAU);
+                    if sweep < 1e-6 {
+                        sweep = std::f64::consts::TAU;
+                    }
+                    let ma = sa + sweep * 0.5;
+                    grips.push(("Center", c));
+                    if rad > 1e-6 {
+                        grips.push(("Endpoint", Vec3::new(c.x + rad * sa.cos(), c.y + rad * sa.sin(), c.z)));
+                        grips.push(("Midpoint", Vec3::new(c.x + rad * ma.cos(), c.y + rad * ma.sin(), c.z)));
+                        grips.push(("Endpoint", Vec3::new(c.x + rad * ea.cos(), c.y + rad * ea.sin(), c.z)));
+                    }
+                }
+            }
+            "Ellipse" => {
+                if obj.properties.contains_key("Center") {
+                    let c = r.field("Center").vector(Vec3::ZERO);
+                    let maj = (r.field("MajorAxis").number(0.0) * 0.5).max(0.0);
+                    let min = (r.field("MinorAxis").number(0.0) * 0.5).max(0.0);
+                    let rot = r.field("Rotation").number(0.0).to_radians();
+                    let (sr, cr) = rot.sin_cos();
+                    grips.push(("Center", c));
+                    if maj > 1e-6 {
+                        grips.push(("Axis", Vec3::new(c.x + maj * cr, c.y + maj * sr, c.z)));
+                        grips.push(("Axis", Vec3::new(c.x - maj * cr, c.y - maj * sr, c.z)));
+                    }
+                    if min > 1e-6 {
+                        grips.push(("Axis", Vec3::new(c.x - min * sr, c.y + min * cr, c.z)));
+                        grips.push(("Axis", Vec3::new(c.x + min * sr, c.y - min * cr, c.z)));
+                    }
+                }
+            }
+            "Polyline2D" | "LwPolyline" | "Polyline3D" => {
+                let elev = r.field("Elevation").number(0.0);
+                for v in r.field("Vertexes").items() {
+                    let pos = if v.field("Position").exists() {
+                        v.field("Position").vector(Vec3::ZERO)
+                    } else {
+                        v.vector(Vec3::ZERO)
+                    };
+                    let z = if obj.short_type() == "Polyline3D" { pos.z } else { elev };
+                    grips.push(("Vertex", Vec3::new(pos.x, pos.y, z)));
+                }
+            }
+            "Text" | "MText" | "Insert" | "Point" => {
+                if obj.properties.contains_key("Position") {
+                    grips.push(("Insertion", r.field("Position").vector(Vec3::ZERO)));
+                }
+            }
+            _ => {
+                for key in ["StartPoint", "EndPoint", "Center", "Position"] {
+                    if obj.properties.contains_key(key) {
+                        let kind = match key {
+                            "Center" => "Center",
+                            "Position" => "Insertion",
+                            _ => "Endpoint",
+                        };
+                        grips.push((kind, r.field(key).vector(Vec3::ZERO)));
+                    }
+                }
             }
         }
         grips

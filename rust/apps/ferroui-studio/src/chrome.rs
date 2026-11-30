@@ -79,8 +79,12 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
             .child(fn_menu_item("Advanced Format / Export Options…", move || {
                 s_adv.modal.set(StudioModal::SaveFile);
             }))
+            .child(fn_menu_item("Page Setup / Plot…", {
+                let s_ps = Rc::clone(&s);
+                move || s_ps.modal.set(StudioModal::PageSetup)
+            }))
             .child(separator())
-            .child(fn_menu_item("Close Active Drawing", move || {
+            .child(fn_menu_item("Close Active Drawing\tCtrl+W", move || {
                 let idx = s_close.controller.borrow().active_doc_index;
                 s_close.controller.borrow_mut().close_document(idx);
                 s_close.refresh();
@@ -176,6 +180,14 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
             }))
             .child(fn_menu_item("Annotation Scale…", move || {
                 s_an.modal.set(StudioModal::AnnotationScale);
+            }))
+            .child(fn_menu_item("Dimension Style… (DIMSTYLE)", {
+                let s_ds = Rc::clone(&s);
+                move || s_ds.modal.set(StudioModal::DimensionStyleManager)
+            }))
+            .child(fn_menu_item("Drawing Units… (UNITS)", {
+                let s_un = Rc::clone(&s);
+                move || s_un.modal.set(StudioModal::DrawingUnits)
             }));
 
         let s_set = Rc::clone(&s);
@@ -350,11 +362,18 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
         let agent_open = s.agent_dock_open.get();
         let (tabs, active, pal_vis, dock_side, clean, agent_count) = {
             let ctrl = s.controller.borrow();
-            let list: Vec<(usize, String, bool)> = ctrl
+            let list: Vec<(usize, String, bool, String)> = ctrl
                 .documents
                 .iter()
                 .enumerate()
-                .map(|(i, d)| (i, d.title.clone(), d.dirty))
+                .map(|(i, d)| {
+                    let path_tip = d
+                        .file_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| format!("{} (unsaved drawing)", d.title));
+                    (i, d.title.clone(), d.dirty, path_tip)
+                })
                 .collect();
             (
                 list,
@@ -374,7 +393,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
         // Native Drawing List MenuFlyout (open drawings + New/Open/Samples)
         let list_fly = MenuFlyout::new();
         list_fly.set_placement(PlacementMode::Bottom);
-        for (idx, title, dirty) in &tabs {
+        for (idx, title, dirty, _) in &tabs {
             let mi = MenuItem::new();
             let prefix = if *idx == active { "● " } else { "  " };
             let mark = if *dirty { " *" } else { "" };
@@ -427,7 +446,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
         );
 
         let total_tabs = tabs.len();
-        for (idx, title, dirty) in tabs {
+        for (idx, title, dirty, path_tip) in tabs {
             let is_active = idx == active;
             let s_sel = Rc::clone(&s);
             let s_close = Rc::clone(&s);
@@ -443,8 +462,17 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                 brush_border()
             };
 
-            // Pro CAD right-click ContextMenu on every drawing tab
+            // Pro CAD right-click ContextMenu on every drawing tab (attached to outer tab border!)
             let tab_ctx = ContextMenu::new();
+            let cm_new = MenuItem::new();
+            cm_new.set_header(Some(Rc::new("New Drawing (Ctrl+N)".to_string())));
+            let s_cn = Rc::clone(&s);
+            cm_new.click(move |_, _| {
+                s_cn.controller.borrow_mut().new_blank_document();
+                s_cn.refresh();
+            });
+            tab_ctx.items().add(Some(Control::boxed(cm_new)));
+
             let cm_save = MenuItem::new();
             cm_save.set_header(Some(Rc::new("Save Drawing".to_string())));
             let s_cs = Rc::clone(&s);
@@ -470,7 +498,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             tab_ctx.items().add(Some(Control::boxed(cm_saveall)));
 
             let cm_close = MenuItem::new();
-            cm_close.set_header(Some(Rc::new("Close".to_string())));
+            cm_close.set_header(Some(Rc::new("Close (Ctrl+W)".to_string())));
             let s_cc = Rc::clone(&s);
             cm_close.click(move |_, _| {
                 s_cc.controller.borrow_mut().close_document(idx);
@@ -494,6 +522,20 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                     s_co.refresh();
                 });
                 tab_ctx.items().add(Some(Control::boxed(cm_others)));
+
+                let cm_all = MenuItem::new();
+                cm_all.set_header(Some(Rc::new("Close All Drawings".to_string())));
+                let s_ca = Rc::clone(&s);
+                cm_all.click(move |_, _| {
+                    let mut ctrl = s_ca.controller.borrow_mut();
+                    let count = ctrl.documents.len();
+                    for i in (0..count).rev() {
+                        ctrl.close_document(i);
+                    }
+                    drop(ctrl);
+                    s_ca.refresh();
+                });
+                tab_ctx.items().add(Some(Control::boxed(cm_all)));
             }
 
             tab_strip = tab_strip.child(
@@ -509,6 +551,10 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                     ))
                     .corner_radius(CornerRadius::new(3.0, 3.0, 0.0, 0.0))
                     .padding(Thickness::new(8.0, 0.0, 4.0, 0.0))
+                    .tool_tip_tip(Some(Rc::new(path_tip) as BoxedValue))
+                    .with(move |b| {
+                        b.set_context_menu(Some(tab_ctx.clone()));
+                    })
                     .child(
                         stack_panel()
                             .orientation(Orientation::Horizontal)
@@ -527,9 +573,6 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                                     } else {
                                         brush_text_muted()
                                     }))
-                                    .with(move |b| {
-                                        b.set_context_menu(Some(tab_ctx.clone()));
-                                    })
                                     .on_click(move |_| {
                                         s_sel.controller.borrow_mut().switch_document(idx);
                                         s_sel.refresh();
@@ -639,38 +682,40 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                 ),
         );
 
-        let s_ws = Rc::clone(&s);
         let s_pal = Rc::clone(&s);
         let s_dock = Rc::clone(&s);
         let s_clean = Rc::clone(&s);
 
-        // Quick-jump MenuFlyout for all 13 CAD Tool Palettes
+        // Quick-jump MenuFlyout for ALL 14 CAD Tool Palettes (including Shadow Agents)
         let pal_fly = MenuFlyout::new();
         pal_fly.set_placement(PlacementMode::Bottom);
-        let active_pal = s.controller.borrow().active_palette;
-        for pid in [
-            PaletteId::Properties,
-            PaletteId::Layers,
-            PaletteId::Blocks,
-            PaletteId::Symbols,
-            PaletteId::Explorer,
-            PaletteId::Graph,
-            PaletteId::References,
-            PaletteId::Health,
-            PaletteId::Modules,
-            PaletteId::Workspaces,
-            PaletteId::EditPreviews,
-            PaletteId::Workflows,
-            PaletteId::Diagnostics,
-        ] {
+        let (active_pal, active_ws, all_ws) = {
+            let ctrl = s.controller.borrow();
+            (
+                ctrl.active_palette,
+                ctrl.active_workspace_name.clone(),
+                ctrl.workspace_profiles.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            )
+        };
+        for pid in PaletteId::ALL {
             let mi = MenuItem::new();
-            let mark = if pid == active_pal { "● " } else { "  " };
+            let mark = if pid == PaletteId::Agents {
+                if agent_open { "✓ " } else { "○ " }
+            } else if pid == active_pal && pal_vis {
+                "● "
+            } else {
+                "  "
+            };
             mi.set_header(Some(Rc::new(format!("{mark}{}", pid.title()))));
             let s_p = Rc::clone(&s);
             mi.click(move |_, _| {
-                s_p.controller.borrow_mut().open_palette(pid);
-                s_p.sync_dock_active_palette();
-                s_p.refresh();
+                if pid == PaletteId::Agents {
+                    s_p.toggle_agent_dock();
+                } else {
+                    s_p.controller.borrow_mut().open_palette(pid);
+                    s_p.sync_dock_active_palette();
+                    s_p.refresh();
+                }
             });
             pal_fly.items().add(Some(Control::boxed(mi)));
         }
@@ -681,12 +726,11 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
             .horizontal_content_alignment(HorizontalAlignment::Center)
             .vertical_content_alignment(VerticalAlignment::Center)
-            .background(Some(theme::brush_rgb(theme::COLOR_STATUS_BTN_OFF)))
-            .border_brush(Some(brush_border_subtle()))
+            .class("cad-chrome-btn")
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
             .tool_tip_tip(Some(
-                Rc::new("Jump to CAD Tool Palette".to_string()) as BoxedValue,
+                Rc::new("Jump to Any CAD Tool Palette (14 palettes)".to_string()) as BoxedValue,
             ))
             .flyout(Some(pal_fly.upcast()))
             .child(
@@ -697,6 +741,65 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                     .foreground(Some(brush_text_primary())),
             );
 
+        // Live Workspace Switcher MenuFlyout (all preset + custom profiles + Reset + Transfer JSON)
+        let ws_fly = MenuFlyout::new();
+        ws_fly.set_placement(PlacementMode::Bottom);
+        for ws_name in all_ws {
+            let mi = MenuItem::new();
+            let is_cur = active_ws.eq_ignore_ascii_case(&ws_name);
+            mi.set_header(Some(Rc::new(format!(
+                "{} {ws_name}",
+                if is_cur { "●" } else { "○" }
+            ))));
+            let s_w = Rc::clone(&s);
+            let target = ws_name.clone();
+            mi.click(move |_, _| {
+                s_w.controller.borrow_mut().apply_workspace_profile(&target);
+                s_w.sync_dock_layout();
+                s_w.refresh();
+            });
+            ws_fly.items().add(Some(Control::boxed(mi)));
+        }
+        let mi_ws_rst = MenuItem::new();
+        mi_ws_rst.set_header(Some(Rc::new("Reset FerroDock Layout".to_string())));
+        let s_wr = Rc::clone(&s);
+        mi_ws_rst.click(move |_, _| s_wr.reset_dock_layout());
+        ws_fly.items().add(Some(Control::boxed(mi_ws_rst)));
+
+        let mi_ws_mgr = MenuItem::new();
+        mi_ws_mgr.set_header(Some(Rc::new("Customize & Transfer Workspaces…".to_string())));
+        let s_wm = Rc::clone(&s);
+        mi_ws_mgr.click(move |_, _| s_wm.modal.set(StudioModal::WorkspaceTransfer));
+        ws_fly.items().add(Some(Control::boxed(mi_ws_mgr)));
+
+        let ws_btn = button()
+            .height(24.0)
+            .min_height(0.0)
+            .padding(Thickness::new(7.0, 0.0, 7.0, 0.0))
+            .horizontal_content_alignment(HorizontalAlignment::Center)
+            .vertical_content_alignment(VerticalAlignment::Center)
+            .class("cad-chrome-btn")
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+            .tool_tip_tip(Some(
+                Rc::new(format!("Switch Workspace (Current: {active_ws})")) as BoxedValue,
+            ))
+            .flyout(Some(ws_fly.upcast()))
+            .child(
+                stack_panel()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(4.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .child(shell_icon("workspace", 13.0, theme::COLOR_TEXT_PRIMARY))
+                    .child(
+                        text_block()
+                            .text("Workspaces ▾")
+                            .font_size(11.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .foreground(Some(brush_text_primary())),
+                    ),
+            );
+
         let s_float = Rc::clone(&s);
         let right_tools = stack_panel()
             .orientation(Orientation::Horizontal)
@@ -704,15 +807,9 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             .vertical_alignment(VerticalAlignment::Center)
             .horizontal_alignment(HorizontalAlignment::Right)
             .child(pal_jump_btn)
+            .child(ws_btn)
             .child(icon_text_btn(
-                "workspace",
-                "Workspaces",
-                false,
-                "UI Workspaces Manager",
-                move || s_ws.modal.set(StudioModal::WorkspaceTransfer),
-            ))
-            .child(icon_text_btn(
-                "window",
+                "layout",
                 match dock_side {
                     PaletteDockSide::Right => "Dock: Right",
                     PaletteDockSide::Left => "Dock: Left",
