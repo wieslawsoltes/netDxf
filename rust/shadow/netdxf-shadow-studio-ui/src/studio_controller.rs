@@ -814,10 +814,10 @@ impl StudioController {
             ribbon_tab: RibbonTab::Home,
             ribbon_mode: RibbonDisplayMode::Full,
             palette_open: true,
-            palette_dock: PaletteDockSide::Right,
+            palette_dock: PaletteDockSide::Left,
             active_palette: PaletteId::Properties,
             secondary_palette: PaletteId::Explorer,
-            palette_width: 348.0,
+            palette_width: 300.0,
             command_line_visible: true,
             command_history_open: true,
             clean_screen: false,
@@ -1683,6 +1683,40 @@ impl StudioController {
     // -------------------------------------------------------------------------
     // Pointer & Keyboard Interaction
     // -------------------------------------------------------------------------
+
+    pub fn is_panning(&self) -> bool {
+        self.pan_anchor.is_some()
+    }
+
+    pub fn is_awaiting_pick_object(&self) -> bool {
+        match self.active_tool {
+            ActiveTool::Trim
+            | ActiveTool::Extend
+            | ActiveTool::Fillet
+            | ActiveTool::Chamfer
+            | ActiveTool::Break
+            | ActiveTool::BreakAtPoint
+            | ActiveTool::Offset => true,
+            ActiveTool::Move
+            | ActiveTool::Copy
+            | ActiveTool::Stretch
+            | ActiveTool::Rotate
+            | ActiveTool::Scale
+            | ActiveTool::Mirror
+            | ActiveTool::ArrayRect
+            | ActiveTool::ArrayPolar => {
+                self.active_doc().studio.selection.is_empty() && self.tool_points.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    pub fn pointer_leave(&mut self) {
+        self.cursor_screen = None;
+        self.active_snap = None;
+        self.hover_highlight_entity = None;
+        self.hover_overlap_count = 0;
+    }
 
     pub fn pointer_move(&mut self, screen_x: f64, screen_y: f64) {
         self.cursor_screen = Some((screen_x, screen_y));
@@ -3820,7 +3854,7 @@ fn default_workspace_profiles() -> Vec<UiWorkspaceProfile> {
             ribbon_tab: RibbonTab::Home,
             ribbon_mode: RibbonDisplayMode::Full,
             palette_open: true,
-            palette_dock: PaletteDockSide::Right,
+            palette_dock: PaletteDockSide::Left,
             active_palette: PaletteId::Properties,
             command_line_visible: true,
             command_history_open: true,

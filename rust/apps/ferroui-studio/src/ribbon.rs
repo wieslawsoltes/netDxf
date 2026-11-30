@@ -114,21 +114,32 @@ pub fn install_ribbon_theme(app: &Application) {
             Some("Dark"),
         );
     };
-    set_rb("RibbonWindowBackgroundBrush", ferroui_cad_controls::theme::COLOR_BG_ROOT);
-    set_rb("RibbonTitleBarBackgroundBrush", ferroui_cad_controls::theme::COLOR_TITLEBAR);
-    set_rb("RibbonChromeBackgroundBrush", ferroui_cad_controls::theme::COLOR_RIBBON_TAB_BAR);
-    set_rb("RibbonCommandBarBackgroundBrush", ferroui_cad_controls::theme::COLOR_RIBBON_BOT);
-    set_rb("RibbonTabSelectedBackgroundBrush", ferroui_cad_controls::theme::COLOR_RIBBON_TAB_ACTIVE);
-    set_rb("RibbonTabIndicatorBrush", ferroui_cad_controls::theme::COLOR_ACCENT);
-    set_rb("RibbonAccentBrush", ferroui_cad_controls::theme::COLOR_ACCENT_STRONG);
-    set_rb("RibbonPopupBackgroundBrush", ferroui_cad_controls::theme::COLOR_POPUP_BG);
-    set_rb("RibbonPopupBorderBrush", ferroui_cad_controls::theme::COLOR_POPUP_BORDER);
-    set_rb("RibbonStatusBarBackgroundBrush", ferroui_cad_controls::theme::COLOR_STATUS_BAR);
+    // Exact Shadow Studio web ribbon palette (`cad/ribbon.css`, `cad/cad.css`, `cad/workspace-shell.css`)
+    set_rb("RibbonWindowBackgroundBrush", 0x1C2026);
+    set_rb("RibbonTitleBarBackgroundBrush", 0x202328);
+    set_rb("RibbonChromeBackgroundBrush", 0x272B31);
+    set_rb("RibbonCommandBarBackgroundBrush", 0x333941);
+    set_rb("RibbonCommandBarBorderBrush", 0x15181D);
+    set_rb("RibbonTabSelectedBackgroundBrush", 0x3A4049);
+    set_rb("RibbonTabHoverBrush", 0x313740);
+    set_rb("RibbonTabIndicatorBrush", 0x58BAFF);
+    set_rb("RibbonAccentBrush", 0x58BAFF);
+    set_rb("RibbonSeparatorBrush", 0x4B515A);
+    set_rb("RibbonItemHoverBrush", 0x4A5360);
+    set_rb("RibbonItemBorderHoverBrush", 0x8795A5);
+    set_rb("RibbonItemPressedBrush", 0x235B83);
+    set_rb("RibbonGroupCaptionForegroundBrush", 0xD3D7DD);
+    set_rb("RibbonPopupBackgroundBrush", 0x333B46);
+    set_rb("RibbonPopupBorderBrush", 0x8391A2);
+    set_rb("RibbonStatusBarBackgroundBrush", 0x252B34);
+    // Layer exact web `#363C44 -> #30363E` linear vertical gradient onto the ribbon command bar
+    app.resources().set(
+        "RibbonCommandBarBackgroundBrush",
+        Some(Rc::new(ferroui_cad_controls::theme::brush_linear_v(0x363C44, 0x30363E)) as BoxedValue),
+    );
     app.resources().set(
         "RibbonControlCornerRadius",
-        Some(Rc::new(ferroui_base::CornerRadius::uniform(
-            ferroui_cad_controls::theme::RADIUS_MD,
-        )) as BoxedValue),
+        Some(Rc::new(ferroui_base::CornerRadius::uniform(3.0)) as BoxedValue),
     );
     app.resources().set(
         "RibbonPopupCornerRadius",
@@ -249,7 +260,7 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     let ribbon = Ribbon::new();
     ribbon.set_name(Some("ShadowCadRibbon".into()));
     AutomationProperties::set_name(&ribbon, Some("Shadow CAD Studio Ribbon"));
-    ribbon.set_density(RibbonDensity::Compact);
+    ribbon.set_density(RibbonDensity::Comfortable);
     ribbon.set_is_adaptive_layout_enabled(true);
     ribbon.set_reduction_strategy(RibbonReductionStrategy::GroupByGroup);
     ribbon.set_is_application_button_visible(false);
@@ -2684,6 +2695,7 @@ fn command_btn(
         }));
     }
     b.set_icon(cad_icons::icon_boxed(icon_spec));
+    b.set_large_icon(cad_icons::icon_large_boxed(icon_spec));
     b.set_screen_tip(Some(make_screen_tip(label, desc, shortcut)));
     b.set_size(size);
     b.set_simplified_label(RibbonSimplifiedLabel::Show);
@@ -2774,6 +2786,7 @@ fn tool_toggle(
         b.set_key_tip(Some(key_tip.into()));
     }
     b.set_icon(cad_icons::icon_boxed(icon_spec));
+    b.set_large_icon(cad_icons::icon_large_boxed(icon_spec));
     b.set_screen_tip(Some(make_screen_tip(label, desc, None)));
     b.set_size(size);
     b.set_simplified_label(RibbonSimplifiedLabel::Show);
@@ -2807,6 +2820,7 @@ fn split_btn(
         b.set_key_tip(Some(key_tip.into()));
     }
     b.set_icon(cad_icons::icon_boxed(icon_spec));
+    b.set_large_icon(cad_icons::icon_large_boxed(icon_spec));
     b.set_screen_tip(Some(make_screen_tip(label, desc, None)));
     b.set_size(size);
     b.set_follow_last_choice(true);

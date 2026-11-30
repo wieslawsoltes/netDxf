@@ -687,6 +687,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                     .foreground(Some(brush_text_primary())),
             );
 
+        let s_float = Rc::clone(&s);
         let right_tools = stack_panel()
             .orientation(Orientation::Horizontal)
             .spacing(3.0)
@@ -708,11 +709,23 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                     PaletteDockSide::Dual => "Dock: Dual",
                 },
                 pal_vis,
-                "Cycle Palette Dock Side (Right / Left / Dual)",
+                "Cycle Palette Dock Side (Left / Dual / Right)",
                 move || {
                     s_dock.controller.borrow_mut().toggle_palette_dock();
                     s_dock.sync_dock_layout();
                     s_dock.refresh();
+                },
+            ))
+            .child(icon_toggle_btn(
+                "float",
+                false,
+                "Float Active Palette into Movable Window",
+                move || {
+                    if let Some(host) = s_float.dock_host.borrow().clone() {
+                        let pid = s_float.controller.borrow().active_palette;
+                        host.float_palette(pid);
+                    }
+                    s_float.refresh();
                 },
             ))
             .child(icon_toggle_btn(

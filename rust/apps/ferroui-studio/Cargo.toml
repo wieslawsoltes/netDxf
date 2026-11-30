@@ -38,6 +38,7 @@ ferrodock-model-reactiveui-ferro = { path = "../../../external/FerroUI/src/Dock/
 ferrodock-ferro = { path = "../../../external/FerroUI/src/Dock/FerroDock.Ferro" }
 ferrodock-settings = { path = "../../../external/FerroUI/src/Dock/FerroDock.Settings" }
 ferrodock-controls-deferred-content-control = { path = "../../../external/FerroUI/src/Dock/FerroDock.Controls.DeferredContentControl" }
+ferrodock-controls-proportional-stack-panel = { path = "../../../external/FerroUI/src/Dock/FerroDock.Controls.ProportionalStackPanel" }
 ferrodock-controls-recycling = { path = "../../../external/FerroUI/src/Dock/FerroDock.Controls.Recycling" }
 ferrodock-ferro-themes-fluent = { path = "../../../external/FerroUI/src/Dock/FerroDock.Ferro.Themes.Fluent" }
 ferrodock-serializer-system-text-json = { path = "../../../external/FerroUI/src/Dock/FerroDock.Serializer.SystemTextJson" }

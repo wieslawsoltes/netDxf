@@ -81,7 +81,7 @@ pub fn cad_icon_path(name: &str) -> &'static str {
         "command-search" => "fit",
         "annotation" => "DIMALIGNED",
         "export-svg" => "output",
-        "export-png" | "snapshots" => "snapshot",
+        "snapshots" => "snapshot",
         "health" => "diagnostics",
         "workflows" => "graph",
         other => other,
@@ -321,17 +321,18 @@ fn stroke_svg_viewbox(
 
 /// Crisp Shadow Studio CAD command icon (`viewBox="0 0 24 24"`, colored by semantic tone).
 pub fn cad_icon(name: &str, size: f64) -> Element {
-    stroke_svg_viewbox(cad_icon_path(name), 24.0, size, icon_tone_color(name), 1.45)
+    let sw = if size >= 28.0 { 1.35 } else { 1.4 };
+    stroke_svg_viewbox(cad_icon_path(name), 24.0, size, icon_tone_color(name), sw)
 }
 
 /// Crisp Shadow Studio Shell / NavBar / Status Bar icon (`viewBox="0 0 24 24"`).
 pub fn shell_icon(name: &str, size: f64, color_hex: u32) -> Element {
-    stroke_svg_viewbox(shell_icon_path(name), 24.0, size, color_hex, 1.55)
+    stroke_svg_viewbox(shell_icon_path(name), 24.0, size, color_hex, 1.5)
 }
 
 /// Crisp Shadow Studio Palette Docking Chrome icon (`viewBox="0 0 16 16"`).
 pub fn dock_icon(name: &str, size: f64, color_hex: u32) -> Element {
-    let sw = if name == "move" { 1.9 } else { 1.3 };
+    let sw = if name == "move" { 2.0 } else { 1.2 };
     stroke_svg_viewbox(dock_icon_path(name), 16.0, size, color_hex, sw)
 }
 

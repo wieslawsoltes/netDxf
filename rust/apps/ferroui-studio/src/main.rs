@@ -803,6 +803,112 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             st.execute_command("UNDO");
             st.execute_command("REDO");
             c8("CAD commands executed cleanly", true, "ZOOMEXTENTS/UNDO/REDO".to_string());
+
+            // Stage 9 prep: Float Layers palette into a live managed floating window
+            if let Some(host) = st.dock_host.borrow().clone() {
+                host.activate_palette(PaletteId::Properties);
+                host.float_palette(PaletteId::Layers);
+            }
+            st.refresh();
+        }));
+
+        // Stage 9: Verify floating Layers palette renders as a properly sized MdiDocumentWindow
+        let c9 = check.clone();
+        let s9 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            let mut all = Vec::new();
+            let root_vis: Ref<Visual> = win.clone().upcast();
+            collect_visuals(&root_vis, &mut all);
+            let float_wins: Vec<_> = all
+                .iter()
+                .filter_map(|v| v.clone().cast::<ferrodock_ferro::controls::MdiDocumentWindow>())
+                .collect();
+            let size_ok = float_wins.first().is_some_and(|w| {
+                let b = w.bounds();
+                (260.0..=420.0).contains(&b.width) && (360.0..=540.0).contains(&b.height)
+            });
+            let bounds_desc = float_wins
+                .first()
+                .map(|w| {
+                    let b = w.bounds();
+                    format!("{:.0}x{:.0}@{:.0},{:.0}", b.width, b.height, b.x, b.y)
+                })
+                .unwrap_or_else(|| "none".to_string());
+            c9(
+                "floating Layers panel (MdiDocumentWindow)",
+                !float_wins.is_empty() && size_ok,
+                format!("mdi_windows={} bounds={bounds_desc}", float_wins.len()),
+            );
+            s9(win, "10_floating_layers_panel.png");
+
+            // Prep Stage 10: position cursor inside viewport in LINE draw mode
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.set_tool(netdxf_shadow_studio_ui::ActiveTool::Line);
+                ctrl.pointer_move(460.0, 260.0);
+            }
+            st.refresh();
+        }));
+
+        // Stage 10: Capture LINE draw crosshair + aperture, then prep MOVE pickbox + action badge
+        let s10 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            s10(win, "11_cad_cursor_draw_line.png");
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.active_doc_mut().studio.selection.clear();
+                ctrl.set_tool(netdxf_shadow_studio_ui::ActiveTool::Move);
+                ctrl.pointer_move(460.0, 260.0);
+            }
+            st.refresh();
+        }));
+
+        // Stage 11: Capture MOVE pickbox + action badge, verify pointer_leave, and preview vector DockTarget + DragPreviewControl
+        let c11 = check.clone();
+        let s11 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            s11(win, "12_cad_cursor_modify_move.png");
+            if let Ok(mut ctrl) = st.controller.try_borrow_mut() {
+                ctrl.pointer_leave();
+                let cleared = ctrl.cursor_screen.is_none();
+                c11(
+                    "pointer_leave clears crosshair",
+                    cleared,
+                    format!("cursor_screen_none={cleared}"),
+                );
+            }
+
+            // Preview custom vector DockTarget compass + DragPreviewControl on the ManagedWindowLayer
+            let mut all = Vec::new();
+            let root_vis: Ref<Visual> = win.clone().upcast();
+            collect_visuals(&root_vis, &mut all);
+            if let Some(layer) = all
+                .iter()
+                .find_map(|v| v.clone().cast::<ferrodock_ferro::controls::ManagedWindowLayer>())
+            {
+                let dt = ferrodock_ferro::controls::DockTarget::new();
+                layer.show_overlay(
+                    "self_test_dock_target",
+                    dt.upcast(),
+                    ferroui_base::Rect::new(310.0, 12.0, 740.0, 520.0),
+                    false,
+                );
+                let dp = ferrodock_ferro::controls::DragPreviewControl::new();
+                dp.set_status(Some("Dock: Right".to_string()));
+                dp.set_show_content(false);
+                layer.show_overlay_at(
+                    "self_test_drag_preview",
+                    dp.upcast(),
+                    ferroui_base::Point::new(560.0, 160.0),
+                    Some(ferroui_base::Size::new(220.0, 48.0)),
+                    false,
+                );
+            }
+            st.refresh();
+        }));
+
+        // Stage 12: Capture vector DockTarget compass & DragPreviewControl
+        let s12 = save_shot.clone();
+        q.push_back(Box::new(move |win, _st| {
+            s12(win, "13_vector_dock_target_and_preview.png");
         }));
     }
 
@@ -906,7 +1012,8 @@ fn main() {
     builder
         .use_platform_detect()
         .show_dockable_preview_on_drag(true)
-        .set_drag_preview_opacity(0.6)
+        .set_drag_preview_opacity(0.76)
+        .use_floating_dock_adorner(true)
         .enable_window_magnetism(true)
         .close_floating_windows_on_main_window_close(true)
         .use_managed_windows(true)
@@ -1011,21 +1118,37 @@ fn main() {
                         run_ui_self_test(window.clone(), st, self_test_shots.clone());
                     }
                 } else if let Some(ref out_path) = screenshot_path {
-                    let w_shot = window.clone();
-                    let path_owned = out_path.clone();
-                    let _ = DispatcherTimer::run_once(
-                        move || {
-                            if let Err(e) = capture_window_png(&w_shot, &path_owned) {
-                                eprintln!("screenshot capture failed: {e}");
-                            } else {
-                                eprintln!("SCREENSHOT_SAVED:{path_owned}");
-                            }
-                            w_shot.close();
-                        },
-                        Duration::from_millis(1200),
-                        DispatcherPriority::NORMAL,
-                    )
-                    .detach();
+                    fn wait_and_capture(win: Ref<Window>, path: String, attempts_left: u32) {
+                        let _ = DispatcherTimer::run_once(
+                            move || {
+                                let ready = find_primary_tool_tab_strip(&win).is_some()
+                                    && find_palette_presenter_content_id(&win).is_some();
+                                if ready || attempts_left == 0 {
+                                    let w2 = win.clone();
+                                    let p2 = path.clone();
+                                    let _ = DispatcherTimer::run_once(
+                                        move || {
+                                            if let Err(e) = capture_window_png(&w2, &p2) {
+                                                eprintln!("screenshot capture failed: {e}");
+                                            } else {
+                                                eprintln!("SCREENSHOT_SAVED:{p2}");
+                                            }
+                                            w2.close();
+                                        },
+                                        Duration::from_millis(320),
+                                        DispatcherPriority::NORMAL,
+                                    )
+                                    .detach();
+                                } else {
+                                    wait_and_capture(win.clone(), path.clone(), attempts_left - 1);
+                                }
+                            },
+                            Duration::from_millis(200),
+                            DispatcherPriority::NORMAL,
+                        )
+                        .detach();
+                    }
+                    wait_and_capture(window.clone(), out_path.clone(), 30);
                 } else if let Ok(ms_str) = std::env::var("FERROUI_SMOKE_EXIT_MS")
                     && let Ok(ms) = ms_str.parse::<u64>()
                 {

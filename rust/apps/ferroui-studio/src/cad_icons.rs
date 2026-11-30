@@ -10,11 +10,19 @@ use ferroui_cad_controls::icons::{cad_icon_path, icon_tone_color};
 use std::rc::Rc;
 
 pub fn icon_boxed(name: &str) -> Option<BoxedValue> {
+    icon_boxed_with_stroke(name, 1.4)
+}
+
+pub fn icon_large_boxed(name: &str) -> Option<BoxedValue> {
+    icon_boxed_with_stroke(name, 1.35)
+}
+
+fn icon_boxed_with_stroke(name: &str, stroke: f64) -> Option<BoxedValue> {
     let path = cad_icon_path(name);
     let color = format!("#{:06X}", icon_tone_color(name));
     let icon = RibbonIcon::stroke_with_options(
         Some(path.into()),
-        1.55,
+        stroke,
         24.0,
         Some(color.into()),
     );

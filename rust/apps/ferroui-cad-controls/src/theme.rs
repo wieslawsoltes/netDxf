@@ -80,20 +80,20 @@ pub const COLOR_RAIL_BG: u32 = 0x21262E;
 pub const COLOR_RAIL_BTN: u32 = 0x2E3540;
 pub const COLOR_RAIL_ACTIVE: u32 = 0x344E68;
 
-// Command Line, Layout Bar & Status Bar
-pub const COLOR_CMD_BG: u32 = 0x21262E;
-pub const COLOR_CMD_INPUT_BG: u32 = 0x2B323D;
-pub const COLOR_CMD_INPUT_BORDER: u32 = 0x414B5A;
+// Command Line, Layout Bar & Status Bar (harmonized with Shadow Studio dark graphite)
+pub const COLOR_CMD_BG: u32 = 0x262C34;
+pub const COLOR_CMD_INPUT_BG: u32 = 0x323A46;
+pub const COLOR_CMD_INPUT_BORDER: u32 = 0x444C59;
 pub const COLOR_CMD_PROMPT: u32 = 0x7CC3F4;
 pub const COLOR_CMD_ERR: u32 = 0xFF99A4;
 pub const COLOR_CMD_OK: u32 = 0x6CCB5F;
 pub const COLOR_CMD_ECHO: u32 = 0x9BD1F7;
 
-pub const COLOR_LAYOUT_BAR: u32 = 0x20252D;
-pub const COLOR_LAYOUT_ACTIVE: u32 = 0x333F4F;
+pub const COLOR_LAYOUT_BAR: u32 = 0x232932;
+pub const COLOR_LAYOUT_ACTIVE: u32 = 0x3A4656;
 pub const COLOR_LAYOUT_ACCENT: u32 = 0x60CDFF;
 
-pub const COLOR_STATUS_BAR: u32 = 0x20262E;
+pub const COLOR_STATUS_BAR: u32 = 0x242A33;
 pub const COLOR_STATUS_BTN_OFF: u32 = 0x29303B;
 pub const COLOR_STATUS_BTN_ON: u32 = 0x1B6698;
 pub const COLOR_STATUS_BTN_ON_BORDER: u32 = 0x45A3DF;
@@ -129,12 +129,12 @@ pub const COLOR_AGENT_TEXT: u32 = 0xE6EDF5;
 pub const COLOR_AGENT_MUTED: u32 = 0x9AA9BC;
 pub const COLOR_AGENT_ACCENT: u32 = 0x60CDFF;
 
-// Semantic Ribbon Icon Tones
-pub const TONE_GEOMETRY: u32 = 0x8ECBF0;
-pub const TONE_MODIFY: u32 = 0xF0CE8B;
-pub const TONE_ANNOTATION: u32 = 0xC4B9F2;
-pub const TONE_RESOURCE: u32 = 0x9BD8B8;
-pub const TONE_UTILITY: u32 = 0xC2D0E0;
+// Semantic Ribbon Icon Tones (verbatim web Shadow Studio `cad/ribbon.css:81-85`)
+pub const TONE_GEOMETRY: u32 = 0x94CCEB;
+pub const TONE_MODIFY: u32 = 0xEDCF94;
+pub const TONE_ANNOTATION: u32 = 0xC4B9EF;
+pub const TONE_RESOURCE: u32 = 0xA3D5BC;
+pub const TONE_UTILITY: u32 = 0xC4D0DE;
 
 // Status / severity badges (WinUI 3 semantic tones)
 pub const COLOR_OK_BG: u32 = 0x1E4634;

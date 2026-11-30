@@ -6,8 +6,9 @@ use crate::state::{
     StudioModal,
 };
 use ferroui_base::input::{
-    InputElement, InputElementImpl, Key, KeyEventArgs, KeyModifiers, MouseButton,
+    Cursor, InputElement, InputElementImpl, Key, KeyEventArgs, KeyModifiers, MouseButton,
     PointerEventArgs, PointerPressedEventArgs, PointerReleasedEventArgs, PointerWheelEventArgs,
+    StandardCursorType,
 };
 use ferroui_base::interactivity::InteractiveImpl;
 use ferroui_base::layout::{HorizontalAlignment, LayoutableImpl, Orientation, VerticalAlignment};
@@ -47,6 +48,7 @@ pub struct CadViewportControl {
     base: Control,
     state: RefCell<Option<Rc<StudioAppState>>>,
     raster_bitmap: RefCell<Option<(u32, u32, WriteableBitmap)>>,
+    active_cursor: std::cell::Cell<Option<StandardCursorType>>,
 }
 
 ferro_class!(CadViewportControl: Control);
@@ -65,6 +67,7 @@ impl CadViewportControl {
             base: Control::construct(),
             state: RefCell::new(None),
             raster_bitmap: RefCell::new(None),
+            active_cursor: std::cell::Cell::new(None),
         }
     }
 
@@ -79,9 +82,53 @@ impl CadViewportControl {
         *this.state.borrow_mut() = Some(state);
         this
     }
+
+    fn sync_os_cursor(&self) {
+        let Some(state) = self.state.borrow().clone() else {
+            return;
+        };
+        let Ok(ctrl) = state.controller.try_borrow() else {
+            return;
+        };
+        let cursor_type = if ctrl.is_panning() {
+            StandardCursorType::DragMove
+        } else if ctrl.active_tool == ActiveTool::Pan {
+            StandardCursorType::Hand
+        } else if ctrl.cursor_screen.is_some() {
+            StandardCursorType::None
+        } else {
+            StandardCursorType::Arrow
+        };
+        if self.active_cursor.get() != Some(cursor_type) {
+            self.active_cursor.set(Some(cursor_type));
+            self.set_cursor(Some(Cursor::new(cursor_type)));
+        }
+    }
 }
 
 impl InputElementImpl for CadViewportControl {
+    fn on_pointer_entered(this: &Self, e: &PointerEventArgs) {
+        if let Some(state) = this.state.borrow().clone() {
+            let pos = e.get_position(Some(this));
+            if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+                ctrl.pointer_move(pos.x, pos.y);
+            }
+            this.sync_os_cursor();
+            this.invalidate_visual();
+        }
+    }
+
+    fn on_pointer_exited(this: &Self, _e: &PointerEventArgs) {
+        if let Some(state) = this.state.borrow().clone()
+            && let Ok(mut ctrl) = state.controller.try_borrow_mut()
+        {
+            ctrl.pointer_leave();
+        }
+        this.active_cursor.set(Some(StandardCursorType::Arrow));
+        this.set_cursor(Some(Cursor::default_cursor()));
+        this.invalidate_visual();
+    }
+
     fn on_pointer_pressed(this: &Self, e: &PointerPressedEventArgs) {
         let Some(state) = this.state.borrow().clone() else {
             return;
@@ -108,6 +155,7 @@ impl InputElementImpl for CadViewportControl {
             }
         }
         e.set_handled(true);
+        this.sync_os_cursor();
         state.update_cursor_hud();
         state.refresh();
     }
@@ -120,6 +168,7 @@ impl InputElementImpl for CadViewportControl {
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
             ctrl.pointer_move(pos.x, pos.y);
         }
+        this.sync_os_cursor();
         state.update_cursor_hud();
         this.invalidate_visual();
     }
@@ -139,6 +188,7 @@ impl InputElementImpl for CadViewportControl {
             ctrl.pointer_up(pos.x, pos.y, btn);
         }
         e.set_handled(true);
+        this.sync_os_cursor();
         state.refresh();
     }
 
@@ -322,18 +372,24 @@ impl VisualImpl for CadViewportControl {
             return;
         };
 
-        let Ok((backend_mode, frame, rollover)) = state.controller.try_borrow_mut().map(|mut ctrl| {
-            let mode = ctrl.render_backend;
-            let f = ctrl.viewport_frame_data(w, h);
-            let roll = f
-                .hover_highlight_id
-                .as_ref()
-                .and_then(|eid| ctrl.rollover_entity_summary(eid));
-            (mode, f, roll)
-        }) else {
+        let Ok((backend_mode, active_tool, is_panning, awaiting_pick, frame, rollover)) =
+            state.controller.try_borrow_mut().map(|mut ctrl| {
+                let mode = ctrl.render_backend;
+                let tool = ctrl.active_tool;
+                let pan = ctrl.is_panning();
+                let pick = ctrl.is_awaiting_pick_object();
+                let f = ctrl.viewport_frame_data(w, h);
+                let roll = f
+                    .hover_highlight_id
+                    .as_ref()
+                    .and_then(|eid| ctrl.rollover_entity_summary(eid));
+                (mode, tool, pan, pick, f, roll)
+            })
+        else {
             context.pop(clip);
             return;
         };
+        this.sync_os_cursor();
 
         // 1. Exact Shadow Studio viewport background (`#20272F` / `#212830`)
         let bg_argb = if frame.background_argb == 0xFF16_1920 || frame.background_argb == 0 {
@@ -439,18 +495,31 @@ impl VisualImpl for CadViewportControl {
             context.draw_line(&drag_pen, Point::new(gx0, gy0), Point::new(gx1, gy1));
         }
 
-        // 6. Selected entity grips (6x6px `#429CED` fill, `#BDDEFC` stroke — `cad/viewport.mjs:325`)
+        // 6. Selected entity grips (6x6px `#429CED`, or Hot Grip 8x8px warm coral `#FB7185` on hover)
+        let mut hovering_grip = false;
         if !frame.grips.is_empty() {
             let grip_fill = make_brush(0xFF42_9CED);
             let grip_pen = make_pen(0xFFBD_DEFC, 1.0, None);
+            let hot_fill = make_brush(0xFFFB_7185);
+            let hot_pen = make_pen(0xFFFF_FFFF, 1.25, None);
             for &(_, _, gx, gy) in &frame.grips {
-                let r = Rect::new(gx - 3.0, gy - 3.0, 6.0, 6.0);
-                context.fill_rectangle(&grip_fill, r, 0.0);
-                context.draw_rectangle_outline(&grip_pen, r, 0.0);
+                let is_hot = frame
+                    .cursor_screen
+                    .is_some_and(|(cx, cy)| (cx - gx).hypot(cy - gy) <= 8.0);
+                if is_hot {
+                    hovering_grip = true;
+                    let r = Rect::new(gx - 4.0, gy - 4.0, 8.0, 8.0);
+                    context.fill_rectangle(&hot_fill, r, 0.0);
+                    context.draw_rectangle_outline(&hot_pen, r, 0.0);
+                } else {
+                    let r = Rect::new(gx - 3.0, gy - 3.0, 6.0, 6.0);
+                    context.fill_rectangle(&grip_fill, r, 0.0);
+                    context.draw_rectangle_outline(&grip_pen, r, 0.0);
+                }
             }
         }
 
-        // 7. Drag Marquee Selection Rectangle (L->R `#4B95DC40`/`#8CBBF4`, R->L `#5CBD7840`/`#90E6A5` dashed `[5,3]`)
+        // 7. Drag Marquee Selection Rectangle (L->R Blue solid Window, R->L Green dashed Crossing)
         if let Some(m) = frame.marquee {
             let rx = m.start_x.min(m.end_x);
             let ry = m.start_y.min(m.end_y);
@@ -458,10 +527,12 @@ impl VisualImpl for CadViewportControl {
             let rh = (m.end_y - m.start_y).abs();
             if rw > 1.0 && rh > 1.0 {
                 let rect = Rect::new(rx, ry, rw, rh);
-                let (fill_argb, stroke_argb, dashed) = if m.crossing {
-                    (0x405C_BD78, 0xFF90_E6A5, true)
+                let (fill_argb, stroke_argb, dashed, tag) = if active_tool == ActiveTool::ZoomWindow {
+                    (0x3638_BDF8, 0xFF60_CDFF, false, "Zoom Window")
+                } else if m.crossing {
+                    (0x405C_BD78, 0xFF90_E6A5, true, "Crossing")
                 } else {
-                    (0x404B_95DC, 0xFF8C_BBF4, false)
+                    (0x404B_95DC, 0xFF8C_BBF4, false, "Window")
                 };
                 let fill = make_brush(fill_argb);
                 let dash = if dashed {
@@ -472,116 +543,183 @@ impl VisualImpl for CadViewportControl {
                 let pen = make_pen(stroke_argb, 1.2, dash);
                 context.fill_rectangle(&fill, rect, 0.0);
                 context.draw_rectangle_outline(&pen, rect, 0.0);
+                if rw > 48.0 && rh > 22.0 {
+                    let badge_w = tag.len() as f64 * 6.0 + 10.0;
+                    let bx = (rx + 4.0).clamp(4.0, (w - badge_w - 4.0).max(4.0));
+                    let by = (ry + 4.0).clamp(4.0, (h - 20.0).max(4.0));
+                    let pill = Rect::new(bx, by, badge_w, 17.0);
+                    context.fill_rectangle(&make_brush(0xD815_1C24), pill, 3.0);
+                    context.draw_rectangle_outline(&make_pen(stroke_argb, 0.9, None), pill, 3.0);
+                    draw_label(context, tag, bx + 5.0, by + 2.0, 9.5, stroke_argb);
+                }
             }
         }
 
-        // 8. Active OSNAP Geometric Marker (all 9 CAD modes, `#A8EF68` — `cad/viewport.mjs:336`)
+        // 8. Active OSNAP Geometric AutoSnap Marker (dark contrast halo + crisp `#A8EF68` vector + pill)
         if let Some(snap) = frame.active_snap {
+            let halo_pen = make_pen(0xCC10_161D, 4.0, None);
             let snap_pen = make_pen(0xFFA8_EF68, 2.0, None);
-            let sx = snap.screen_x;
-            let sy = snap.screen_y;
-            match snap.kind {
+            let sx = snap.screen_x.floor() + 0.5;
+            let sy = snap.screen_y.floor() + 0.5;
+            let draw_snap_shape = |ctx: &mut DrawingContext, pen: &Rc<dyn IPen>| match snap.kind {
                 "Center" | "Tangent" => {
-                    context.draw_ellipse(
-                        None,
-                        Some(&snap_pen),
-                        Rect::new(sx - 6.0, sy - 6.0, 12.0, 12.0),
-                    );
+                    ctx.draw_ellipse(None, Some(pen), Rect::new(sx - 6.0, sy - 6.0, 12.0, 12.0));
                     if snap.kind == "Tangent" {
-                        context.draw_line(&snap_pen, Point::new(sx - 7.0, sy - 7.0), Point::new(sx + 7.0, sy - 7.0));
+                        ctx.draw_line(pen, Point::new(sx - 7.0, sy - 7.0), Point::new(sx + 7.0, sy - 7.0));
                     }
                 }
                 "Midpoint" => {
-                    context.draw_line(&snap_pen, Point::new(sx, sy - 6.0), Point::new(sx + 6.0, sy + 5.0));
-                    context.draw_line(&snap_pen, Point::new(sx + 6.0, sy + 5.0), Point::new(sx - 6.0, sy + 5.0));
-                    context.draw_line(&snap_pen, Point::new(sx - 6.0, sy + 5.0), Point::new(sx, sy - 6.0));
+                    ctx.draw_line(pen, Point::new(sx, sy - 6.0), Point::new(sx + 6.0, sy + 5.0));
+                    ctx.draw_line(pen, Point::new(sx + 6.0, sy + 5.0), Point::new(sx - 6.0, sy + 5.0));
+                    ctx.draw_line(pen, Point::new(sx - 6.0, sy + 5.0), Point::new(sx, sy - 6.0));
                 }
                 "Quadrant" => {
-                    context.draw_line(&snap_pen, Point::new(sx, sy - 6.0), Point::new(sx + 6.0, sy));
-                    context.draw_line(&snap_pen, Point::new(sx + 6.0, sy), Point::new(sx, sy + 6.0));
-                    context.draw_line(&snap_pen, Point::new(sx, sy + 6.0), Point::new(sx - 6.0, sy));
-                    context.draw_line(&snap_pen, Point::new(sx - 6.0, sy), Point::new(sx, sy - 6.0));
+                    ctx.draw_line(pen, Point::new(sx, sy - 6.0), Point::new(sx + 6.0, sy));
+                    ctx.draw_line(pen, Point::new(sx + 6.0, sy), Point::new(sx, sy + 6.0));
+                    ctx.draw_line(pen, Point::new(sx, sy + 6.0), Point::new(sx - 6.0, sy));
+                    ctx.draw_line(pen, Point::new(sx - 6.0, sy), Point::new(sx, sy - 6.0));
                 }
                 "Intersection" => {
-                    context.draw_line(&snap_pen, Point::new(sx - 5.5, sy - 5.5), Point::new(sx + 5.5, sy + 5.5));
-                    context.draw_line(&snap_pen, Point::new(sx + 5.5, sy - 5.5), Point::new(sx - 5.5, sy + 5.5));
+                    ctx.draw_line(pen, Point::new(sx - 5.5, sy - 5.5), Point::new(sx + 5.5, sy + 5.5));
+                    ctx.draw_line(pen, Point::new(sx + 5.5, sy - 5.5), Point::new(sx - 5.5, sy + 5.5));
                 }
                 "Perpendicular" => {
-                    context.draw_line(&snap_pen, Point::new(sx - 6.0, sy + 5.0), Point::new(sx + 6.0, sy + 5.0));
-                    context.draw_line(&snap_pen, Point::new(sx, sy + 5.0), Point::new(sx, sy - 6.0));
-                    context.draw_line(&snap_pen, Point::new(sx, sy), Point::new(sx + 4.0, sy));
-                    context.draw_line(&snap_pen, Point::new(sx + 4.0, sy), Point::new(sx + 4.0, sy + 5.0));
+                    ctx.draw_line(pen, Point::new(sx - 6.0, sy + 5.0), Point::new(sx + 6.0, sy + 5.0));
+                    ctx.draw_line(pen, Point::new(sx, sy + 5.0), Point::new(sx, sy - 6.0));
+                    ctx.draw_line(pen, Point::new(sx, sy), Point::new(sx + 4.0, sy));
+                    ctx.draw_line(pen, Point::new(sx + 4.0, sy), Point::new(sx + 4.0, sy + 5.0));
                 }
                 "Nearest" => {
-                    context.draw_line(&snap_pen, Point::new(sx - 5.0, sy - 5.0), Point::new(sx + 5.0, sy - 5.0));
-                    context.draw_line(&snap_pen, Point::new(sx + 5.0, sy - 5.0), Point::new(sx - 5.0, sy + 5.0));
-                    context.draw_line(&snap_pen, Point::new(sx - 5.0, sy + 5.0), Point::new(sx + 5.0, sy + 5.0));
-                    context.draw_line(&snap_pen, Point::new(sx + 5.0, sy + 5.0), Point::new(sx - 5.0, sy - 5.0));
+                    ctx.draw_line(pen, Point::new(sx - 5.0, sy - 5.0), Point::new(sx + 5.0, sy - 5.0));
+                    ctx.draw_line(pen, Point::new(sx + 5.0, sy - 5.0), Point::new(sx - 5.0, sy + 5.0));
+                    ctx.draw_line(pen, Point::new(sx - 5.0, sy + 5.0), Point::new(sx + 5.0, sy + 5.0));
+                    ctx.draw_line(pen, Point::new(sx + 5.0, sy + 5.0), Point::new(sx - 5.0, sy - 5.0));
                 }
                 _ => {
+                    ctx.draw_rectangle_outline(pen, Rect::new(sx - 5.0, sy - 5.0, 10.0, 10.0), 0.0);
+                }
+            };
+            draw_snap_shape(context, &halo_pen);
+            draw_snap_shape(context, &snap_pen);
+
+            let pill_w = snap.kind.len() as f64 * 6.2 + 12.0;
+            let px = (sx + 10.0).clamp(4.0, (w - pill_w - 4.0).max(4.0));
+            let py = (sy - 24.0).clamp(4.0, (h - 22.0).max(4.0));
+            let pill = Rect::new(px, py, pill_w, 18.0);
+            context.fill_rectangle(&make_brush(0xE814_1D24), pill, 3.0);
+            context.draw_rectangle_outline(&make_pen(0xCCA8_EF68, 1.0, None), pill, 3.0);
+            draw_label(context, snap.kind, px + 6.0, py + 2.5, 10.0, 0xFFA8_EF68);
+        }
+
+        // 9. Context-Aware Pro CAD Cursor System (Crosshair / Pickbox / Aperture / Action Badges / HUD)
+        if !is_panning
+            && active_tool != ActiveTool::Pan
+            && let Some((cx, cy)) = frame.cursor_screen
+            && cx.is_finite()
+            && cy.is_finite()
+        {
+            let px = cx.floor() + 0.5;
+            let py = cy.floor() + 0.5;
+            let is_iso_3d = frame.projection_mode != ViewportProjectionMode::Top2D;
+            let is_idle_select = active_tool == ActiveTool::Select
+                && frame.marquee.is_none()
+                && frame.grip_drag_preview.is_none();
+            let is_pick_only = awaiting_pick && frame.marquee.is_none();
+
+            if is_pick_only {
+                // Object-Pick mode: crisp 11x11 centered Pickbox (no distracting full-screen crosshair)
+                let pb_argb = if frame.hover_highlight_id.is_some() {
+                    0xFF60_CDFF
+                } else {
+                    0xFFDC_E5EF
+                };
+                let pb_w = if frame.hover_highlight_id.is_some() { 1.4 } else { 1.1 };
+                let pb_pen = make_pen(pb_argb, pb_w, None);
+                context.draw_rectangle_outline(&pb_pen, Rect::new(px - 5.5, py - 5.5, 11.0, 11.0), 0.0);
+            } else {
+                // Full-screen pixel-aligned split CAD crosshair (RGB X/Y in 3D/Iso, `#DCE5EF` in 2D)
+                let gap = if is_idle_select { 5.0 } else { 3.0 };
+                let (hx_argb, vy_argb) = if is_iso_3d {
+                    (0xD8EF_6B73, 0xD86E_E7B7)
+                } else {
+                    (0xE8DC_E5EF, 0xE8DC_E5EF)
+                };
+                let h_pen = make_pen(hx_argb, 1.0, None);
+                let v_pen = make_pen(vy_argb, 1.0, None);
+                if px > gap {
+                    context.draw_line(&h_pen, Point::new(0.0, py), Point::new(px - gap, py));
+                }
+                if px + gap < w {
+                    context.draw_line(&h_pen, Point::new(px + gap, py), Point::new(w, py));
+                }
+                if py > gap {
+                    context.draw_line(&v_pen, Point::new(px, 0.0), Point::new(px, py - gap));
+                }
+                if py + gap < h {
+                    context.draw_line(&v_pen, Point::new(px, py + gap), Point::new(px, h));
+                }
+
+                if is_idle_select {
+                    // Centered 9x9 Pickbox (glows cyan on entity hover, warm gold on hot grip)
+                    let (pb_argb, pb_w) = if hovering_grip {
+                        (0xFFFD_E047, 1.35)
+                    } else if frame.hover_highlight_id.is_some() {
+                        (0xFF60_CDFF, 1.35)
+                    } else {
+                        (0xFFDC_E5EF, 1.0)
+                    };
+                    let pb_pen = make_pen(pb_argb, pb_w, None);
                     context.draw_rectangle_outline(
-                        &snap_pen,
-                        Rect::new(sx - 5.0, sy - 5.0, 10.0, 10.0),
+                        &pb_pen,
+                        Rect::new(px - 4.5, py - 4.5, 9.0, 9.0),
+                        0.0,
+                    );
+                } else if frame.aids.osnap && frame.marquee.is_none() {
+                    // Subtle dashed OSNAP aperture box around open-center draw crosshair
+                    let ap_dash = Rc::new(ImmutableDashStyle::new(Some(&[2.0, 2.0]), 0.0));
+                    let ap_pen = make_pen(0x5594_A3B8, 1.0, Some(ap_dash));
+                    context.draw_rectangle_outline(
+                        &ap_pen,
+                        Rect::new(px - 9.0, py - 9.0, 18.0, 18.0),
                         0.0,
                     );
                 }
             }
-            draw_label(context, snap.kind, sx + 9.0, sy - 16.0, 11.0, 0xFFA8_EF68);
-        }
 
-        // 9. Split CAD Crosshair Cursor (`#DCE5EF`), 9x9 Pickbox, Selection Cycling Badge,
-        //    Rollover Entity Tooltip & Clamped Dynamic Input HUD
-        if let Some((cx, cy)) = frame.cursor_screen
-            && cx.is_finite()
-            && cy.is_finite()
-        {
-            let cross_pen = make_pen(0x78DC_E5EF, 1.0, None);
-            // Split crosshair cleanly around the 9x9 pickbox
-            if cx > 4.5 {
-                context.draw_line(&cross_pen, Point::new(0.0, cy), Point::new(cx - 4.5, cy));
-            }
-            if cx + 4.5 < w {
-                context.draw_line(&cross_pen, Point::new(cx + 4.5, cy), Point::new(w, cy));
-            }
-            if cy > 4.5 {
-                context.draw_line(&cross_pen, Point::new(cx, 0.0), Point::new(cx, cy - 4.5));
-            }
-            if cy + 4.5 < h {
-                context.draw_line(&cross_pen, Point::new(cx, cy + 4.5), Point::new(cx, h));
-            }
-            let pickbox_pen = make_pen(0xCCDC_E5EF, 1.0, None);
-            context.draw_rectangle_outline(&pickbox_pen, Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 0.0);
+            // Context-sensitive vector CAD command badge near cursor (Zoom / Modify / Measure)
+            draw_cursor_tool_badge(context, active_tool, px, py, w, h);
 
-            // Selection Cycling overlapping-objects double-square indicator near cursor
-            if frame.hover_overlap_count > 1 && frame.aids.selection_cycling {
-                let bx = (cx + 10.0).clamp(4.0, (w - 20.0).max(4.0));
-                let by = (cy - 18.0).clamp(4.0, (h - 18.0).max(4.0));
-                let sq_bg = make_brush(0xDD1E_293B);
-                let sq_pen = make_pen(0xFF60_CDFF, 1.1, None);
-                context.fill_rectangle(&sq_bg, Rect::new(bx, by, 9.0, 9.0), 1.0);
-                context.draw_rectangle_outline(&sq_pen, Rect::new(bx, by, 9.0, 9.0), 1.0);
-                context.fill_rectangle(&sq_bg, Rect::new(bx + 4.0, by + 4.0, 9.0, 9.0), 1.0);
-                context.draw_rectangle_outline(&sq_pen, Rect::new(bx + 4.0, by + 4.0, 9.0, 9.0), 1.0);
+            // Selection Cycling overlapping-objects yellow-gold double-square indicator (`cad/viewport.mjs:348`)
+            if frame.hover_overlap_count > 1 && frame.aids.selection_cycling && is_idle_select {
+                let bx = (px + 12.0).clamp(4.0, (w - 22.0).max(4.0));
+                let by = (py + 12.0).clamp(4.0, (h - 22.0).max(4.0));
+                let sq_pen = make_pen(0xFFFF_E58C, 1.15, None);
+                context.draw_rectangle_outline(&sq_pen, Rect::new(bx, by, 9.0, 9.0), 0.0);
+                context.draw_rectangle_outline(&sq_pen, Rect::new(bx + 4.0, by + 4.0, 9.0, 9.0), 0.0);
             }
 
             if let Some(ref hud) = frame.dynamic_hud {
                 let hud_bg = make_brush(0xF5F0_F3F7);
                 let hud_border = make_pen(0xFF7A_9BBB, 1.0, None);
                 let box_w = (hud.len() as f64 * 6.8 + 14.0).clamp(110.0, 360.0);
-                let hx = (cx + 18.0).clamp(4.0, (w - box_w - 4.0).max(4.0));
-                let hy = (cy + 20.0).clamp(4.0, (h - 26.0).max(4.0));
+                let hx = (px + 18.0).clamp(4.0, (w - box_w - 4.0).max(4.0));
+                let hy = (py + 22.0).clamp(4.0, (h - 26.0).max(4.0));
                 let rect = Rect::new(hx, hy, box_w, 22.0);
                 context.fill_rectangle(&hud_bg, rect, 3.0);
                 context.draw_rectangle_outline(&hud_border, rect, 3.0);
                 draw_label(context, hud, hx + 6.0, hy + 4.0, 11.0, 0xFF1B_2531);
             } else if let Some((ref ty, ref layer, argb, ref detail)) = rollover {
-                // Dark translucent Fluent Rollover Entity Tooltip
+                // Dark translucent Fluent Rollover Entity Tooltip (auto-clears AutoSnap pill above cursor)
                 let line1 = format!("{ty}  ·  Layer: {layer}");
                 let max_chars = line1.chars().count().max(detail.chars().count());
                 let box_w = (max_chars as f64 * 6.4 + 26.0).clamp(150.0, 320.0);
                 let box_h = 38.0;
-                let tx = (cx + 16.0).clamp(6.0, (w - box_w - 6.0).max(6.0));
-                let ty_pos = (cy - box_h - 12.0).clamp(6.0, (h - box_h - 6.0).max(6.0));
+                let tx = (px + 16.0).clamp(6.0, (w - box_w - 6.0).max(6.0));
+                let ty_pos = if frame.active_snap.is_some() {
+                    (py + 20.0).clamp(6.0, (h - box_h - 6.0).max(6.0))
+                } else {
+                    (py - box_h - 14.0).clamp(6.0, (h - box_h - 6.0).max(6.0))
+                };
                 let tip_bg = make_brush(0xEE1E_252E);
                 let tip_border = make_pen(0xFF47_5569, 1.0, None);
                 let rect = Rect::new(tx, ty_pos, box_w, box_h);
@@ -595,6 +733,88 @@ impl VisualImpl for CadViewportControl {
         }
 
         context.pop(clip);
+    }
+}
+
+/// Draws a miniature vector CAD command badge near the cursor for active Modify/Zoom/Measure tools.
+fn draw_cursor_tool_badge(
+    context: &mut DrawingContext,
+    tool: ActiveTool,
+    px: f64,
+    py: f64,
+    w: f64,
+    h: f64,
+) {
+    let bx = (px + 10.0).clamp(4.0, (w - 22.0).max(4.0));
+    let by = (py + 10.0).clamp(4.0, (h - 22.0).max(4.0));
+    let badge_rect = Rect::new(bx, by, 16.0, 16.0);
+    let draw_bg = |ctx: &mut DrawingContext, accent: u32| {
+        ctx.fill_rectangle(&make_brush(0xD818_202A), badge_rect, 3.0);
+        ctx.draw_rectangle_outline(&make_pen(accent, 1.0, None), badge_rect, 3.0);
+    };
+
+    match tool {
+        ActiveTool::ZoomWindow => {
+            draw_bg(context, 0xFF60_CDFF);
+            let p = make_pen(0xFF94_CCEB, 1.25, None);
+            context.draw_ellipse(None, Some(&p), Rect::new(bx + 3.0, by + 3.0, 7.0, 7.0));
+            context.draw_line(&p, Point::new(bx + 9.0, by + 9.0), Point::new(bx + 13.0, by + 13.0));
+        }
+        ActiveTool::Move | ActiveTool::Stretch => {
+            draw_bg(context, 0xFFED_CF94);
+            let p = make_pen(0xFFED_CF94, 1.2, None);
+            context.draw_line(&p, Point::new(bx + 3.0, by + 8.0), Point::new(bx + 13.0, by + 8.0));
+            context.draw_line(&p, Point::new(bx + 8.0, by + 3.0), Point::new(bx + 8.0, by + 13.0));
+        }
+        ActiveTool::Copy | ActiveTool::ArrayRect | ActiveTool::ArrayPolar => {
+            draw_bg(context, 0xFFED_CF94);
+            let p = make_pen(0xFFED_CF94, 1.15, None);
+            context.draw_rectangle_outline(&p, Rect::new(bx + 3.0, by + 3.0, 6.5, 6.5), 0.0);
+            context.draw_rectangle_outline(&p, Rect::new(bx + 6.5, by + 6.5, 6.5, 6.5), 0.0);
+        }
+        ActiveTool::Rotate => {
+            draw_bg(context, 0xFFED_CF94);
+            let p = make_pen(0xFFED_CF94, 1.2, None);
+            context.draw_ellipse(None, Some(&p), Rect::new(bx + 3.5, by + 3.5, 9.0, 9.0));
+            context.draw_line(&p, Point::new(bx + 11.0, by + 3.0), Point::new(bx + 13.0, by + 6.0));
+        }
+        ActiveTool::Scale => {
+            draw_bg(context, 0xFFED_CF94);
+            let p = make_pen(0xFFED_CF94, 1.15, None);
+            context.draw_rectangle_outline(&p, Rect::new(bx + 3.0, by + 7.0, 5.5, 5.5), 0.0);
+            context.draw_line(&p, Point::new(bx + 8.0, by + 8.0), Point::new(bx + 13.0, by + 3.0));
+            context.draw_line(&p, Point::new(bx + 10.0, by + 3.0), Point::new(bx + 13.0, by + 3.0));
+            context.draw_line(&p, Point::new(bx + 13.0, by + 3.0), Point::new(bx + 13.0, by + 6.0));
+        }
+        ActiveTool::Mirror => {
+            draw_bg(context, 0xFFED_CF94);
+            let p = make_pen(0xFFED_CF94, 1.2, None);
+            context.draw_line(&p, Point::new(bx + 8.0, by + 2.5), Point::new(bx + 8.0, by + 13.5));
+            context.draw_line(&p, Point::new(bx + 3.5, by + 8.0), Point::new(bx + 6.0, by + 5.0));
+            context.draw_line(&p, Point::new(bx + 12.5, by + 8.0), Point::new(bx + 10.0, by + 5.0));
+        }
+        ActiveTool::Trim | ActiveTool::Extend | ActiveTool::Break | ActiveTool::BreakAtPoint => {
+            draw_bg(context, 0xFFF8_7171);
+            let p = make_pen(0xFFF8_7171, 1.25, None);
+            context.draw_line(&p, Point::new(bx + 4.0, by + 4.0), Point::new(bx + 12.0, by + 12.0));
+            context.draw_line(&p, Point::new(bx + 12.0, by + 4.0), Point::new(bx + 4.0, by + 12.0));
+        }
+        ActiveTool::Offset | ActiveTool::Fillet | ActiveTool::Chamfer => {
+            draw_bg(context, 0xFFED_CF94);
+            let p = make_pen(0xFFED_CF94, 1.2, None);
+            context.draw_line(&p, Point::new(bx + 3.5, by + 12.5), Point::new(bx + 3.5, by + 3.5));
+            context.draw_line(&p, Point::new(bx + 3.5, by + 3.5), Point::new(bx + 12.5, by + 3.5));
+            context.draw_line(&p, Point::new(bx + 7.5, by + 12.5), Point::new(bx + 7.5, by + 7.5));
+            context.draw_line(&p, Point::new(bx + 7.5, by + 7.5), Point::new(bx + 12.5, by + 7.5));
+        }
+        ActiveTool::MeasureDistance | ActiveTool::MeasureArea => {
+            draw_bg(context, 0xFFC4_B9EF);
+            let p = make_pen(0xFFC4_B9EF, 1.2, None);
+            context.draw_line(&p, Point::new(bx + 3.0, by + 11.5), Point::new(bx + 13.0, by + 4.5));
+            context.draw_line(&p, Point::new(bx + 6.0, by + 9.0), Point::new(bx + 7.5, by + 11.0));
+            context.draw_line(&p, Point::new(bx + 9.5, by + 6.5), Point::new(bx + 11.0, by + 8.5));
+        }
+        _ => {}
     }
 }
 

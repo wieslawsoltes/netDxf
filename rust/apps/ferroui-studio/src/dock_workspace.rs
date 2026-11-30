@@ -12,27 +12,37 @@ use crate::palettes::build_palette_body_for_dock;
 use crate::palettes_extra::build_independent_agent_dock;
 use crate::state::StudioAppState;
 use ferrodock_controls_deferred_content_control::DeferredContentPresentationSettings;
+use ferrodock_controls_proportional_stack_panel::ProportionalStackPanel;
 use ferrodock_controls_recycling::{ControlRecycling, ControlRecyclingDataTemplate};
-use ferrodock_ferro::controls::{DockControl, DocumentTabStrip};
+use ferrodock_ferro::controls::{
+    DockControl, DockTarget, DockTargetBase, DocumentTabStrip, DragPreviewControl,
+    GlobalDockTarget, MdiDocumentWindow,
+};
 use ferrodock_ferro::themes::{DockDensityStyle, IDockThemeManager};
 use ferrodock_ferro_themes_fluent::{DockFluentTheme, DockFluentThemeManager};
 use ferrodock_model::controls::IRootDock;
 use ferrodock_model::core::{
     Alignment, DockCapabilityPolicy, DockCapabilityPolicyImpl, DockFloatingWindowHostMode,
-    GripMode, IDock, IDockSerializer, IDockable, IFactory, IFactoryEvents,
+    DockOperation, GripMode, IDock, IDockSerializer, IDockable, IFactory, IFactoryEvents,
     Orientation as DockOrientation,
 };
 use ferrodock_model_reactiveui::controls::{
     Document, DocumentDock, ProportionalDock, ProportionalDockSplitter, RootDock, Tool, ToolDock,
 };
 use ferrodock_model_reactiveui::Factory;
+use ferrodock_settings::{DockProperties, DockSettings};
+use ferroui_base::controls::ResourceKey;
 use ferroui_base::data::core::{ValueType, ValueTypes};
-use ferroui_base::media::Color;
-use ferroui_base::styling::{Selectors, Setter, Style, ThemeVariant};
-use ferroui_base::{BoxedValue, Ref, Visual};
+use ferroui_base::data::TemplateBinding;
+use ferroui_base::layout::{HorizontalAlignment, Orientation, VerticalAlignment};
+use ferroui_base::media::{Color, Geometry, PenLineCap, PenLineJoin, Stretch};
+use ferroui_base::styling::{ControlTheme, Selectors, Setter, Style, ThemeVariant};
+use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness, Visual};
 use ferroui_cad_controls::theme;
-use ferroui_controls::templates::FuncDataTemplate;
-use ferroui_controls::Application;
+use ferroui_controls::primitives::TemplatedControl;
+use ferroui_controls::shapes::Path as ShapePath;
+use ferroui_controls::templates::{FuncControlTemplate, FuncDataTemplate, IControlTemplate};
+use ferroui_controls::{Application, Border, Canvas, Control, Grid, Panel, Viewbox};
 use ferroui_view::{ComponentHost, Element};
 use netdxf_shadow_studio_ui::{PaletteDockSide, PaletteId};
 use std::cell::RefCell;
@@ -150,12 +160,108 @@ pub fn install_dock_theme(app: &Ref<Application>) {
     set_brush("DockTabActiveForegroundBrush", theme::COLOR_TEXT_BRIGHT);
     set_brush("DockDocumentTabStripBackgroundBrush", theme::COLOR_DOCK_TAB_STRIP);
 
+    // Drag Preview & Floating Panel Fluent dark graphite tokens
+    set_brush("DockTabActiveBackgroundBrush", 0x2B3442);
+    res.set(
+        "DockTargetIndicatorBrush".to_string(),
+        Some(Rc::new(theme::brush_argb(0x7A, 0x38BDF8)) as BoxedValue),
+    );
+    res.set(
+        "DockTargetSelectorSize".to_string(),
+        Some(Rc::new(38.0_f64) as BoxedValue),
+    );
+    res.set(
+        "DockTargetSelectorGridMaxSize".to_string(),
+        Some(Rc::new(128.0_f64) as BoxedValue),
+    );
+    res.set(
+        "DockDragPreviewCornerRadius".to_string(),
+        Some(Rc::new(CornerRadius::uniform(6.0)) as BoxedValue),
+    );
+    res.set(
+        "DockDragPreviewHeaderPadding".to_string(),
+        Some(Rc::new(Thickness::new(8.0, 5.0, 8.0, 5.0)) as BoxedValue),
+    );
+    res.set(
+        "DockDragPreviewFontSize".to_string(),
+        Some(Rc::new(11.0_f64) as BoxedValue),
+    );
+    res.set(
+        "DockDragPreviewStatusIconSize".to_string(),
+        Some(Rc::new(12.0_f64) as BoxedValue),
+    );
+
+    // Ensure managed floating & drag preview settings are active before DockControl layout init
+    DockSettings::set_use_managed_windows(true);
+    DockSettings::set_floating_window_host_mode(DockFloatingWindowHostMode::Managed);
+    DockSettings::set_use_floating_dock_adorner(true);
+    DockSettings::set_show_dockable_preview_on_drag(true);
+    DockSettings::set_drag_preview_opacity(0.76);
+
+    // Install crisp vector CAD DockTarget & GlobalDockTarget ControlThemes (shadows raster PNG defaults)
+    res.set(
+        ResourceKey::Type(DockTarget::TYPE),
+        Some(Rc::new(build_vector_dock_target_theme()) as BoxedValue),
+    );
+    res.set(
+        ResourceKey::Type(GlobalDockTarget::TYPE),
+        Some(Rc::new(build_vector_global_dock_target_theme()) as BoxedValue),
+    );
+
+    // Hover highlight for our vector dock selector tiles
+    let sel_hover = Style::with_selector(
+        Selectors::of_type::<Border>()
+            .class("cad-dock-selector")
+            .class(":pointerover"),
+    );
+    sel_hover.setters().add(Setter::new(
+        Border::background_property(),
+        Some(theme::brush_argb(0xF5, 0x244766)),
+    ));
+    sel_hover.setters().add(Setter::new(
+        Border::border_brush_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    app.styles().add(sel_hover);
+
+    // Crisp luminous cyan outline on floating DragPreviewControl cards
+    let drag_preview_style = Style::with_selector(Selectors::of_type::<DragPreviewControl>());
+    drag_preview_style.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    drag_preview_style.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::uniform(1.5),
+    ));
+    app.styles().add(drag_preview_style);
+
+    // Crisp border highlight for floating CAD tool windows (MdiDocumentWindow)
+    let mdi_style = Style::with_selector(Selectors::of_type::<MdiDocumentWindow>());
+    mdi_style.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(0x4F6278)),
+    ));
+    mdi_style.setters().add(Setter::new(
+        TemplatedControl::border_thickness_property(),
+        Thickness::uniform(1.5),
+    ));
+    app.styles().add(mdi_style);
+
+    let mdi_active_style =
+        Style::with_selector(Selectors::of_type::<MdiDocumentWindow>().class(":active"));
+    mdi_active_style.setters().add(Setter::new(
+        TemplatedControl::border_brush_property(),
+        Some(theme::brush_rgb(theme::COLOR_ACCENT)),
+    ));
+    app.styles().add(mdi_active_style);
+
     // Add Fluent WinUI hover/pressed highlight on GridSplitter dividers
     let gs_hover = Style::with_selector(
         Selectors::of_type::<ferroui_controls::GridSplitter>().class(":pointerover"),
     );
     gs_hover.setters().add(Setter::new(
-        ferroui_controls::primitives::TemplatedControl::background_property(),
+        TemplatedControl::background_property(),
         Some(theme::brush_rgb(theme::COLOR_ACCENT)),
     ));
     app.styles().add(gs_hover);
@@ -163,10 +269,375 @@ pub fn install_dock_theme(app: &Ref<Application>) {
         Selectors::of_type::<ferroui_controls::GridSplitter>().class(":pressed"),
     );
     gs_press.setters().add(Setter::new(
-        ferroui_controls::primitives::TemplatedControl::background_property(),
+        TemplatedControl::background_property(),
         Some(theme::brush_rgb(theme::COLOR_ACCENT_STRONG)),
     ));
     app.styles().add(gs_press);
+}
+
+/// Builds a crisp 24×24 two-layer vector SVG diagram illustrating a dock split or tab operation.
+fn make_vector_dock_glyph(op: DockOperation) -> Ref<Control> {
+    let canvas = Canvas::new();
+    canvas.set_width(24.0);
+    canvas.set_height(24.0);
+
+    // Outer window chrome outline (`#C8D6E5`)
+    let frame = ShapePath::new();
+    frame.set_data(Geometry::parse("M2.5 4.5h19v15h-19zM2.5 7.5h19").ok());
+    frame.set_stroke(Some(theme::brush_rgb(0xC8D6E5)));
+    frame.set_stroke_thickness(1.25);
+    frame.set_stroke_line_cap(PenLineCap::Round);
+    frame.set_stroke_join(PenLineJoin::Round);
+    frame.set_stretch(Stretch::None);
+    canvas.children().add(&frame);
+
+    // Highlighted docked target zone fill + bright `#60CDFF` accent border & directional chevron
+    let (zone_fill_path, accent_stroke_path) = match op {
+        DockOperation::Left => (
+            "M3.5 8.5h6.5v10H3.5z",
+            "M3.5 8.5h6.5v10H3.5zM16.5 11.2L13.5 13.5L16.5 15.8",
+        ),
+        DockOperation::Right => (
+            "M14 8.5h6.5v10H14z",
+            "M14 8.5h6.5v10H14zM7.5 11.2L10.5 13.5L7.5 15.8",
+        ),
+        DockOperation::Top => (
+            "M3.5 8.5h17v4.8H3.5z",
+            "M3.5 8.5h17v4.8H3.5zM9.7 17.5L12 15L14.3 17.5",
+        ),
+        DockOperation::Bottom => (
+            "M3.5 13.7h17v4.8H3.5z",
+            "M3.5 13.7h17v4.8H3.5zM9.7 9.8L12 12.2L14.3 9.8",
+        ),
+        _ => (
+            "M4 9.5h16v8.5H4z",
+            "M4 9.5h16v8.5H4zM4 6.5h6v3H4zM12 11.5v4.5M9.75 13.75h4.5",
+        ),
+    };
+
+    let fill_layer = ShapePath::new();
+    fill_layer.set_data(Geometry::parse(zone_fill_path).ok());
+    fill_layer.set_fill(Some(theme::brush_argb(0x66, theme::COLOR_ACCENT)));
+    fill_layer.set_stretch(Stretch::None);
+    canvas.children().add(&fill_layer);
+
+    let accent_layer = ShapePath::new();
+    accent_layer.set_data(Geometry::parse(accent_stroke_path).ok());
+    accent_layer.set_stroke(Some(theme::brush_rgb(theme::COLOR_ACCENT)));
+    accent_layer.set_stroke_thickness(1.4);
+    accent_layer.set_stroke_line_cap(PenLineCap::Round);
+    accent_layer.set_stroke_join(PenLineJoin::Round);
+    accent_layer.set_stretch(Stretch::None);
+    canvas.children().add(&accent_layer);
+
+    let vb = Viewbox::new();
+    vb.set_width(22.0);
+    vb.set_height(22.0);
+    vb.set_stretch(Stretch::Uniform);
+    vb.set_horizontal_alignment(HorizontalAlignment::Center);
+    vb.set_vertical_alignment(VerticalAlignment::Center);
+    vb.set_child(Some(canvas.upcast()));
+    vb.upcast()
+}
+
+/// Builds a translucent glowing cyan snap-zone indicator border registered with `DockOperation`.
+fn make_vector_indicator(name: &str, op: DockOperation) -> Ref<Border> {
+    let b = Border::new();
+    b.set_name(Some(name.to_string()));
+    b.set_background(Some(theme::brush_argb(0x70, 0x38BDF8)));
+    b.set_border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)));
+    b.set_border_thickness(Thickness::uniform(2.0));
+    b.set_corner_radius(CornerRadius::uniform(4.0));
+    b.set_margin(Thickness::uniform(4.0));
+    b.set_opacity(0.0);
+    b.set_is_hit_test_visible(false);
+    DockProperties::set_indicator_dock_operation(&b, op);
+    b
+}
+
+/// Builds a crisp dark-glass rounded vector compass tile registered with `DockOperation`.
+fn make_vector_selector(name: &str, op: DockOperation) -> Ref<Border> {
+    let tile = Border::new();
+    tile.set_name(Some(name.to_string()));
+    tile.classes().add("cad-dock-selector");
+    tile.set_width(38.0);
+    tile.set_height(38.0);
+    tile.set_background(Some(theme::brush_argb(0xEA, 0x222933)));
+    tile.set_border_brush(Some(theme::brush_rgb(0x586A80)));
+    tile.set_border_thickness(Thickness::uniform(1.25));
+    tile.set_corner_radius(CornerRadius::uniform(6.0));
+    tile.set_horizontal_alignment(HorizontalAlignment::Center);
+    tile.set_vertical_alignment(VerticalAlignment::Center);
+    tile.set_child(Some(make_vector_dock_glyph(op)));
+    DockProperties::set_indicator_dock_operation(&tile, op);
+    tile
+}
+
+/// Custom vector `ControlTheme` for `FerroDock`'s local `DockTarget` compass.
+fn build_vector_dock_target_theme() -> Ref<ControlTheme> {
+    let ct = ControlTheme::for_type::<DockTarget>();
+    let template = FuncControlTemplate::new(|_, scope| {
+        let root = Grid::new();
+        root.set_name(Some("PART_IndicatorGrid".to_string()));
+        root.set_row_definitions("*,*".parse().unwrap_or_default());
+        root.set_column_definitions("*,*".parse().unwrap_or_default());
+        scope.register("PART_IndicatorGrid", root.clone().upcast());
+
+        let top_ind = make_vector_indicator("PART_TopIndicator", DockOperation::Top);
+        Grid::set_row(&top_ind, 0);
+        Grid::set_column(&top_ind, 0);
+        Grid::set_column_span(&top_ind, 2);
+        top_ind.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_vertical_targets_property().as_property()),
+        );
+        scope.register("PART_TopIndicator", top_ind.clone().upcast());
+        root.children().add(&top_ind);
+
+        let bot_ind = make_vector_indicator("PART_BottomIndicator", DockOperation::Bottom);
+        Grid::set_row(&bot_ind, 1);
+        Grid::set_column(&bot_ind, 0);
+        Grid::set_column_span(&bot_ind, 2);
+        bot_ind.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_vertical_targets_property().as_property()),
+        );
+        scope.register("PART_BottomIndicator", bot_ind.clone().upcast());
+        root.children().add(&bot_ind);
+
+        let left_ind = make_vector_indicator("PART_LeftIndicator", DockOperation::Left);
+        Grid::set_row(&left_ind, 0);
+        Grid::set_row_span(&left_ind, 2);
+        Grid::set_column(&left_ind, 0);
+        left_ind.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_horizontal_targets_property().as_property()),
+        );
+        scope.register("PART_LeftIndicator", left_ind.clone().upcast());
+        root.children().add(&left_ind);
+
+        let right_ind = make_vector_indicator("PART_RightIndicator", DockOperation::Right);
+        Grid::set_row(&right_ind, 0);
+        Grid::set_row_span(&right_ind, 2);
+        Grid::set_column(&right_ind, 1);
+        right_ind.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_horizontal_targets_property().as_property()),
+        );
+        scope.register("PART_RightIndicator", right_ind.clone().upcast());
+        root.children().add(&right_ind);
+
+        let center_ind = make_vector_indicator("PART_CenterIndicator", DockOperation::Fill);
+        Grid::set_row(&center_ind, 0);
+        Grid::set_row_span(&center_ind, 2);
+        Grid::set_column(&center_ind, 0);
+        Grid::set_column_span(&center_ind, 2);
+        scope.register("PART_CenterIndicator", center_ind.clone().upcast());
+        root.children().add(&center_ind);
+
+        // Selector compass overlay (hidden when ShowIndicatorsOnly == true via style below)
+        let sel_panel = Panel::new();
+        sel_panel.set_name(Some("PART_SelectorPanel".to_string()));
+        Grid::set_row(&sel_panel, 0);
+        Grid::set_row_span(&sel_panel, 2);
+        Grid::set_column(&sel_panel, 0);
+        Grid::set_column_span(&sel_panel, 2);
+        scope.register("PART_SelectorPanel", sel_panel.clone().upcast());
+
+        // Sleek dark-glass rounded compass housing
+        let compass_plate = Border::new();
+        compass_plate.set_width(132.0);
+        compass_plate.set_height(132.0);
+        compass_plate.set_horizontal_alignment(HorizontalAlignment::Center);
+        compass_plate.set_vertical_alignment(VerticalAlignment::Center);
+        compass_plate.set_background(Some(theme::brush_argb(0xB8, 0x151A22)));
+        compass_plate.set_border_brush(Some(theme::brush_argb(0xCC, 0x45566B)));
+        compass_plate.set_border_thickness(Thickness::uniform(1.0));
+        compass_plate.set_corner_radius(CornerRadius::uniform(12.0));
+        compass_plate.set_padding(Thickness::uniform(4.0));
+
+        let sel_grid = Grid::new();
+        sel_grid.set_name(Some("PART_SelectorGrid".to_string()));
+        sel_grid.set_row_definitions("*,*,*".parse().unwrap_or_default());
+        sel_grid.set_column_definitions("*,*,*".parse().unwrap_or_default());
+        scope.register("PART_SelectorGrid", sel_grid.clone().upcast());
+
+        let top_sel = make_vector_selector("PART_TopSelector", DockOperation::Top);
+        Grid::set_row(&top_sel, 0);
+        Grid::set_column(&top_sel, 1);
+        top_sel.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_vertical_targets_property().as_property()),
+        );
+        scope.register("PART_TopSelector", top_sel.clone().upcast());
+        sel_grid.children().add(&top_sel);
+
+        let bot_sel = make_vector_selector("PART_BottomSelector", DockOperation::Bottom);
+        Grid::set_row(&bot_sel, 2);
+        Grid::set_column(&bot_sel, 1);
+        bot_sel.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_vertical_targets_property().as_property()),
+        );
+        scope.register("PART_BottomSelector", bot_sel.clone().upcast());
+        sel_grid.children().add(&bot_sel);
+
+        let left_sel = make_vector_selector("PART_LeftSelector", DockOperation::Left);
+        Grid::set_row(&left_sel, 1);
+        Grid::set_column(&left_sel, 0);
+        left_sel.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_horizontal_targets_property().as_property()),
+        );
+        scope.register("PART_LeftSelector", left_sel.clone().upcast());
+        sel_grid.children().add(&left_sel);
+
+        let right_sel = make_vector_selector("PART_RightSelector", DockOperation::Right);
+        Grid::set_row(&right_sel, 1);
+        Grid::set_column(&right_sel, 2);
+        right_sel.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_horizontal_targets_property().as_property()),
+        );
+        scope.register("PART_RightSelector", right_sel.clone().upcast());
+        sel_grid.children().add(&right_sel);
+
+        let center_sel = make_vector_selector("PART_CenterSelector", DockOperation::Fill);
+        Grid::set_row(&center_sel, 1);
+        Grid::set_column(&center_sel, 1);
+        scope.register("PART_CenterSelector", center_sel.clone().upcast());
+        sel_grid.children().add(&center_sel);
+
+        compass_plate.set_child(Some(sel_grid.upcast()));
+        sel_panel.children().add(&compass_plate);
+        root.children().add(&sel_panel);
+        root.upcast()
+    });
+    ct.setters().add(Setter::new(
+        TemplatedControl::template_property(),
+        Some(template as Rc<dyn IControlTemplate>),
+    ));
+
+    // Hide selector compass when ShowIndicatorsOnly is true
+    let hide_sel = Style::with_selector(
+        Selectors::nesting(None)
+            .property_equals(DockTargetBase::show_indicators_only_property(), true)
+            .template()
+            .of_type::<Panel>()
+            .name("PART_SelectorPanel"),
+    );
+    hide_sel
+        .setters()
+        .add(Setter::new(Visual::is_visible_property(), false));
+    ct.children().add(hide_sel);
+    ct
+}
+
+/// Custom vector `ControlTheme` for `FerroDock`'s outer-edge `GlobalDockTarget`.
+fn build_vector_global_dock_target_theme() -> Ref<ControlTheme> {
+    let ct = ControlTheme::for_type::<GlobalDockTarget>();
+    let template = FuncControlTemplate::new(|_, scope| {
+        let root = Panel::new();
+        let prop = DockSettings::global_docking_proportion();
+
+        let h_stack = ProportionalStackPanel::new();
+        h_stack.set_orientation(Orientation::Horizontal);
+        let left_ind = make_vector_indicator("PART_LeftIndicator", DockOperation::Left);
+        ProportionalStackPanel::set_proportion(&left_ind, prop);
+        scope.register("PART_LeftIndicator", left_ind.clone().upcast());
+        let h_mid = Border::new();
+        h_mid.set_is_hit_test_visible(false);
+        let right_ind = make_vector_indicator("PART_RightIndicator", DockOperation::Right);
+        ProportionalStackPanel::set_proportion(&right_ind, prop);
+        scope.register("PART_RightIndicator", right_ind.clone().upcast());
+        h_stack.children().add(&left_ind);
+        h_stack.children().add(&h_mid);
+        h_stack.children().add(&right_ind);
+        root.children().add(&h_stack);
+
+        let v_stack = ProportionalStackPanel::new();
+        v_stack.set_orientation(Orientation::Vertical);
+        let top_ind = make_vector_indicator("PART_TopIndicator", DockOperation::Top);
+        ProportionalStackPanel::set_proportion(&top_ind, prop);
+        scope.register("PART_TopIndicator", top_ind.clone().upcast());
+        let v_mid = Border::new();
+        v_mid.set_is_hit_test_visible(false);
+        let bot_ind = make_vector_indicator("PART_BottomIndicator", DockOperation::Bottom);
+        ProportionalStackPanel::set_proportion(&bot_ind, prop);
+        scope.register("PART_BottomIndicator", bot_ind.clone().upcast());
+        v_stack.children().add(&top_ind);
+        v_stack.children().add(&v_mid);
+        v_stack.children().add(&bot_ind);
+        root.children().add(&v_stack);
+
+        let sel_panel = Panel::new();
+        sel_panel.set_name(Some("PART_SelectorPanel".to_string()));
+        scope.register("PART_SelectorPanel", sel_panel.clone().upcast());
+
+        let top_sel = make_vector_selector("PART_TopSelector", DockOperation::Top);
+        top_sel.set_horizontal_alignment(HorizontalAlignment::Center);
+        top_sel.set_vertical_alignment(VerticalAlignment::Top);
+        top_sel.set_margin(Thickness::new(0.0, 10.0, 0.0, 0.0));
+        top_sel.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_vertical_targets_property().as_property()),
+        );
+        scope.register("PART_TopSelector", top_sel.clone().upcast());
+        sel_panel.children().add(&top_sel);
+
+        let bot_sel = make_vector_selector("PART_BottomSelector", DockOperation::Bottom);
+        bot_sel.set_horizontal_alignment(HorizontalAlignment::Center);
+        bot_sel.set_vertical_alignment(VerticalAlignment::Bottom);
+        bot_sel.set_margin(Thickness::new(0.0, 0.0, 0.0, 10.0));
+        bot_sel.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_vertical_targets_property().as_property()),
+        );
+        scope.register("PART_BottomSelector", bot_sel.clone().upcast());
+        sel_panel.children().add(&bot_sel);
+
+        let left_sel = make_vector_selector("PART_LeftSelector", DockOperation::Left);
+        left_sel.set_horizontal_alignment(HorizontalAlignment::Left);
+        left_sel.set_vertical_alignment(VerticalAlignment::Center);
+        left_sel.set_margin(Thickness::new(10.0, 0.0, 0.0, 0.0));
+        left_sel.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_horizontal_targets_property().as_property()),
+        );
+        scope.register("PART_LeftSelector", left_sel.clone().upcast());
+        sel_panel.children().add(&left_sel);
+
+        let right_sel = make_vector_selector("PART_RightSelector", DockOperation::Right);
+        right_sel.set_horizontal_alignment(HorizontalAlignment::Right);
+        right_sel.set_vertical_alignment(VerticalAlignment::Center);
+        right_sel.set_margin(Thickness::new(0.0, 0.0, 10.0, 0.0));
+        right_sel.bind_binding(
+            Visual::is_visible_property().as_property(),
+            &*TemplateBinding::new(DockTargetBase::show_horizontal_targets_property().as_property()),
+        );
+        scope.register("PART_RightSelector", right_sel.clone().upcast());
+        sel_panel.children().add(&right_sel);
+
+        root.children().add(&sel_panel);
+        root.upcast()
+    });
+    ct.setters().add(Setter::new(
+        TemplatedControl::template_property(),
+        Some(template as Rc<dyn IControlTemplate>),
+    ));
+
+    let hide_sel = Style::with_selector(
+        Selectors::nesting(None)
+            .property_equals(DockTargetBase::show_indicators_only_property(), true)
+            .template()
+            .of_type::<Panel>()
+            .name("PART_SelectorPanel"),
+    );
+    hide_sel
+        .setters()
+        .add(Setter::new(Visual::is_visible_property(), false));
+    ct.children().add(hide_sel);
+    ct
 }
 
 /// Registers the application-wide `FuncDataTemplate` resolving FerroDock `Document` and `Tool`
@@ -225,6 +696,7 @@ pub struct StudioDockHost {
     pub root: RefCell<Rc<dyn IRootDock>>,
     recycling: Ref<ControlRecycling>,
     _active_sub: Rc<dyn ferroui_system::IDisposable>,
+    _window_opened_sub: Rc<dyn ferroui_system::IDisposable>,
 }
 
 impl StudioDockHost {
@@ -248,10 +720,11 @@ impl StudioDockHost {
             Some(ControlRecycling::as_recycling(recycling.clone())),
         );
 
+        let initial_dock_side = state.controller.borrow().palette_dock;
         let root: Rc<dyn IRootDock> = Self::build_default_root(
             &factory,
             initial_palette,
-            PaletteDockSide::Right,
+            initial_dock_side,
             initial_agent_open,
         );
         dock_control.set_layout(Some(root.clone()));
@@ -269,12 +742,51 @@ impl StudioDockHost {
             }
         }));
 
+        // Ensure any newly floated tool window gets clean CAD palette proportions instead of
+        // inheriting full-height docked sidebar dimensions.
+        let window_opened_sub = factory.window_opened(Rc::new(move |args| {
+            if let Some(win) = args.window() {
+                let mut w = win.width();
+                let mut h = win.height();
+                let mut x = win.x();
+                let mut y = win.y();
+                let mut adjusted = false;
+                if w.is_nan() || !(240.0..=520.0).contains(&w) {
+                    w = 320.0;
+                    adjusted = true;
+                }
+                if h.is_nan() || !(260.0..=540.0).contains(&h) {
+                    h = 460.0;
+                    adjusted = true;
+                }
+                if x.is_nan() || x < 24.0 {
+                    x = 340.0;
+                    adjusted = true;
+                }
+                if y.is_nan() || y < 12.0 {
+                    y = 44.0;
+                    adjusted = true;
+                }
+                if adjusted {
+                    win.set_x(x);
+                    win.set_y(y);
+                    win.set_width(w);
+                    win.set_height(h);
+                    if let Some(host) = win.host() {
+                        host.set_position(x, y);
+                        host.set_size(w, h);
+                    }
+                }
+            }
+        }));
+
         Rc::new(Self {
             dock_control,
             factory,
             root: RefCell::new(root),
             recycling,
             _active_sub: active_sub,
+            _window_opened_sub: window_opened_sub,
         })
     }
 
@@ -352,7 +864,8 @@ impl StudioDockHost {
 
         let palette_dock = ToolDock::new();
         palette_dock.set_id("CadPalettesDock".to_string());
-        palette_dock.set_proportion(if agent_open { 0.22 } else { 0.25 });
+        palette_dock.set_proportion(if agent_open { 0.20 } else { 0.205 });
+        palette_dock.set_min_width(230.0);
         palette_dock.set_alignment(match dock_side {
             PaletteDockSide::Left => Alignment::Left,
             _ => Alignment::Right,
@@ -463,6 +976,35 @@ impl StudioDockHost {
             self.factory.set_active_dockable(Some(dockable));
         } else {
             let _ = self.factory.restore_dockable_by_id(target_id);
+        }
+    }
+
+    /// Floats the FerroDock `Tool` for `pid` into a movable, resizable managed floating window
+    /// positioned cleanly over the drafting canvas with crisp CAD palette proportions.
+    pub fn float_palette(&self, pid: PaletteId) {
+        let target_id = palette_tool_id(pid).to_string();
+        let root_ref = self.root.borrow().clone();
+        let existing_windows = root_ref
+            .windows()
+            .map(|list| list.count())
+            .unwrap_or(0) as f64;
+        let root_dyn: Rc<dyn IDock> = root_ref;
+        if let Some(dockable) = self.factory.find_dockable(
+            Some(root_dyn),
+            Some(Rc::new({
+                let tid = target_id.clone();
+                move |d: Option<Rc<dyn IDockable>>| d.is_some_and(|x| x.id() == tid)
+            })),
+        ) {
+            let x = 350.0 + existing_windows * 28.0;
+            let y = 44.0 + existing_windows * 28.0;
+            if let Some(owner_dock) = dockable.owner().and_then(|o| o.as_dock()) {
+                self.factory
+                    .split_to_window(Some(owner_dock), Some(dockable.clone()), x, y, 320.0, 460.0);
+            } else {
+                self.factory.float_dockable(Some(dockable.clone()));
+            }
+            self.factory.activate_window(Some(dockable));
         }
     }
 

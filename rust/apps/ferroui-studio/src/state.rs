@@ -313,7 +313,7 @@ impl StudioAppState {
             let mut c = self.controller.borrow_mut();
             c.palette_open = true;
             c.clean_screen = false;
-            c.palette_dock = netdxf_shadow_studio_ui::PaletteDockSide::Right;
+            c.palette_dock = netdxf_shadow_studio_ui::PaletteDockSide::Left;
             c.log_info("Reset FerroDock workspace layout to defaults.");
         }
         self.sync_dock_layout();
