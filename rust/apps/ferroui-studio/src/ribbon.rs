@@ -534,11 +534,20 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     workspace_combo.set_margin(Thickness::new(4.0, 0.0, 2.0, 0.0));
     workspace_combo.set_can_add_to_quick_access(false);
     {
-        let ctrl = state.controller.borrow();
-        for p in &ctrl.workspace_profiles {
-            workspace_combo.items().add_native(Some(Rc::new(p.name.clone())));
+        let (ws_names, active_ws) = {
+            let ctrl = state.controller.borrow();
+            (
+                ctrl.workspace_profiles
+                    .iter()
+                    .map(|p| p.name.clone())
+                    .collect::<Vec<_>>(),
+                ctrl.active_workspace_name.clone(),
+            )
+        };
+        for name in ws_names {
+            workspace_combo.items().add_native(Some(Rc::new(name)));
         }
-        workspace_combo.set_text(Some(ctrl.active_workspace_name.clone()));
+        workspace_combo.set_text(Some(active_ws));
     }
     let s_ws_combo = Rc::clone(&state);
     let ws_combo_cmd = StudioCommand::with_param(move |param| {
@@ -600,11 +609,17 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     configure_readonly_ribbon_combo(&layer_combo);
     layer_combo.set_input_width(92.0);
     {
-        let ctrl = state.controller.borrow();
-        for l in ctrl.active_doc().studio.layers() {
+        let (init_layers, cur_layer) = {
+            let ctrl = state.controller.borrow();
+            (
+                ctrl.active_doc().studio.layers(),
+                ctrl.active_doc().current_layer.clone(),
+            )
+        };
+        for l in init_layers {
             layer_combo.items().add_native(Some(Rc::new(l)));
         }
-        layer_combo.set_text(Some(ctrl.active_doc().current_layer.clone()));
+        layer_combo.set_text(Some(cur_layer));
     }
     let s_lay_cmd = Rc::clone(&state);
     layer_combo.set_command(Some(StudioCommand::with_param(move |param| {
@@ -641,8 +656,13 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     // -------------------------------------------------------------------------
     // 5. Contextual Ribbon Tabs
     // -------------------------------------------------------------------------
-    let (h_scale_spin, h_angle_spin, tx_height_spin, tx_rot_spin) =
-        build_contextual_tabs(&ribbon, Rc::clone(&state), &mut tool_toggles);
+    let spinner_syncing = Rc::new(std::cell::Cell::new(false));
+    let (h_scale_spin, h_angle_spin, tx_height_spin, tx_rot_spin) = build_contextual_tabs(
+        &ribbon,
+        Rc::clone(&state),
+        &mut tool_toggles,
+        Rc::clone(&spinner_syncing),
+    );
 
     // -------------------------------------------------------------------------
     // 6. Register all CAD Catalog Commands in Ribbon Search
@@ -806,27 +826,36 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         let ha_eff = h_angle_spin.clone();
         let th_eff = tx_height_spin.clone();
         let tr_eff = tx_rot_spin.clone();
+        let spin_sync_eff = Rc::clone(&spinner_syncing);
         let last_ctx = RefCell::new(Vec::<&'static str>::new());
         let last_layers = RefCell::new(Vec::<String>::new());
         let last_linetypes = RefCell::new(Vec::<String>::new());
         let last_ws_names = RefCell::new(Vec::<String>::new());
         effect(move || {
             let _ = s_eff.rev.get();
-            {
+            let (want_hs, want_ha, want_th, want_tr) = {
                 let c = s_eff.controller.borrow();
-                if (hs_eff.value() - c.aids.hatch_scale).abs() > 1e-3 {
-                    hs_eff.set_numeric_value(c.aids.hatch_scale);
-                }
-                if (ha_eff.value() - c.aids.hatch_angle_deg).abs() > 1e-3 {
-                    ha_eff.set_numeric_value(c.aids.hatch_angle_deg);
-                }
-                if (th_eff.value() - c.aids.text_height).abs() > 1e-3 {
-                    th_eff.set_numeric_value(c.aids.text_height);
-                }
-                if (tr_eff.value() - c.aids.text_rotation_deg).abs() > 1e-3 {
-                    tr_eff.set_numeric_value(c.aids.text_rotation_deg);
-                }
+                (
+                    c.aids.hatch_scale,
+                    c.aids.hatch_angle_deg,
+                    c.aids.text_height,
+                    c.aids.text_rotation_deg,
+                )
+            };
+            spin_sync_eff.set(true);
+            if (hs_eff.value() - want_hs).abs() > 1e-3 {
+                hs_eff.set_numeric_value(want_hs);
             }
+            if (ha_eff.value() - want_ha).abs() > 1e-3 {
+                ha_eff.set_numeric_value(want_ha);
+            }
+            if (th_eff.value() - want_th).abs() > 1e-3 {
+                th_eff.set_numeric_value(want_th);
+            }
+            if (tr_eff.value() - want_tr).abs() > 1e-3 {
+                tr_eff.set_numeric_value(want_tr);
+            }
+            spin_sync_eff.set(false);
             let (
                 title_text,
                 active_tool,
@@ -2785,6 +2814,7 @@ fn build_contextual_tabs(
     ribbon: &Ref<Ribbon>,
     state: Rc<StudioAppState>,
     tool_toggles: &mut Vec<(ActiveTool, Ref<RibbonToggleButton>)>,
+    spinner_syncing: Rc<std::cell::Cell<bool>>,
 ) -> (
     Ref<RibbonSpinner>,
     Ref<RibbonSpinner>,
@@ -2901,7 +2931,11 @@ fn build_contextual_tabs(
     h_scale.set_is_scrub_enabled(true);
     {
         let s_hs = Rc::clone(&state);
+        let sync_hs = Rc::clone(&spinner_syncing);
         h_scale.set_command(Some(StudioCommand::with_param(move |param| {
+            if sync_hs.get() {
+                return;
+            }
             if let Some(v) = param.and_then(|p| p.downcast_ref::<f64>().copied())
                 && v.is_finite()
                 && v > 0.0
@@ -2925,7 +2959,11 @@ fn build_contextual_tabs(
     h_angle.set_is_scrub_enabled(true);
     {
         let s_ha = Rc::clone(&state);
+        let sync_ha = Rc::clone(&spinner_syncing);
         h_angle.set_command(Some(StudioCommand::with_param(move |param| {
+            if sync_ha.get() {
+                return;
+            }
             if let Some(v) = param.and_then(|p| p.downcast_ref::<f64>().copied())
                 && v.is_finite()
             {
@@ -2973,7 +3011,11 @@ fn build_contextual_tabs(
     tx_height.set_unit(Some("mm".into()));
     {
         let s_th = Rc::clone(&state);
+        let sync_th = Rc::clone(&spinner_syncing);
         tx_height.set_command(Some(StudioCommand::with_param(move |param| {
+            if sync_th.get() {
+                return;
+            }
             if let Some(v) = param.and_then(|p| p.downcast_ref::<f64>().copied())
                 && v.is_finite()
                 && v > 0.0
@@ -2995,7 +3037,11 @@ fn build_contextual_tabs(
     tx_rot.set_unit(Some("°".into()));
     {
         let s_tr = Rc::clone(&state);
+        let sync_tr = Rc::clone(&spinner_syncing);
         tx_rot.set_command(Some(StudioCommand::with_param(move |param| {
+            if sync_tr.get() {
+                return;
+            }
             if let Some(v) = param.and_then(|p| p.downcast_ref::<f64>().copied())
                 && v.is_finite()
             {

@@ -92,6 +92,10 @@ impl CadViewportControl {
         this
     }
 
+    pub fn bound_doc_id(&self) -> Option<String> {
+        self.doc_id.borrow().clone()
+    }
+
     fn is_dock_dragging(state: &StudioAppState) -> bool {
         state
             .dock_host
@@ -194,6 +198,7 @@ impl InputElementImpl for CadViewportControl {
         let left_double_click = e.click_count() >= 2 && mb == MouseButton::Left;
         let mut open_modal: Option<StudioModal> = None;
         let mut focus_props = false;
+        let mut next_osnap_menu: Option<Option<(f64, f64)>> = None;
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
             if mid_double_click {
                 ctrl.zoom_extents();
@@ -231,11 +236,16 @@ impl InputElementImpl for CadViewportControl {
             } else if btn == CadMouseButton::Right && shift {
                 ctrl.context_menu_pos = None;
                 ctrl.selection_cycling_popup = None;
-                state.osnap_override_menu_pos.set(Some((pos.x, pos.y)));
+                next_osnap_menu = Some(Some((pos.x, pos.y)));
             } else {
-                state.osnap_override_menu_pos.set(None);
+                next_osnap_menu = Some(None);
                 ctrl.pointer_down(pos.x, pos.y, btn, shift);
             }
+        }
+        if let Some(osnap_pos) = next_osnap_menu
+            && state.osnap_override_menu_pos.get_untracked() != osnap_pos
+        {
+            state.osnap_override_menu_pos.set(osnap_pos);
         }
         if let Some(m) = open_modal {
             state.modal.set(m);

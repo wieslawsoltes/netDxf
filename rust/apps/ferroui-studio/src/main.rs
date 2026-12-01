@@ -1722,6 +1722,195 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
             s24(win, "27_dwgprops_modal.png");
             st.modal.set(StudioModal::None);
         }));
+
+        // Stage 25: Real viewport pointer clicks (Text selection + Shift+Right-Click OSNAP override + spinner sysvar sync)
+        let c25 = check.clone();
+        q.push_back(Box::new(move |win, st| {
+            use ferroui_base::input::{
+                MouseButton, Pointer, PointerPointProperties, PointerPressedEventArgs,
+                PointerReleasedEventArgs, PointerType, PointerUpdateKind,
+            };
+            use ferroui_base::Point;
+
+            let active_doc_id = st.controller.borrow().active_doc().id.clone();
+            let mut all_v = Vec::new();
+            collect_visuals(&win.clone().upcast(), &mut all_v);
+            let vp_opt = all_v
+                .iter()
+                .filter_map(|v| v.clone().cast::<crate::viewport_control::CadViewportControl>())
+                .find(|v| v.bound_doc_id().as_deref() == Some(active_doc_id.as_str()))
+                .or_else(|| {
+                    all_v
+                        .iter()
+                        .filter_map(|v| {
+                            v.clone()
+                                .cast::<crate::viewport_control::CadViewportControl>()
+                        })
+                        .find(|v| v.bounds().width > 100.0 && v.bounds().height > 100.0)
+                })
+                .or_else(|| st.viewport_control.borrow().clone());
+            if let Some(vp) = vp_opt {
+                let vp_vis: Ref<Visual> = vp.clone().upcast();
+                let vp_in: Ref<InputElement> = vp.clone().upcast();
+                let root_vis: Ref<Visual> = win.clone().upcast();
+                let click_local = {
+                    let mut ctrl = st.controller.borrow_mut();
+                    let b = vp.bounds();
+                    let frame = ctrl.viewport_frame_data(b.width, b.height);
+                    // Find a rendered Text item ("OFFICE A") and aim at its exact bounds center
+                    let text_world = frame
+                        .scene
+                        .items
+                        .iter()
+                        .find(|it| it.text.is_some() || it.cad_text.is_some())
+                        .filter(|it| !it.bounds.is_empty())
+                        .map(|it| {
+                            netdxf_shadow::Vec3::xy(
+                                (it.bounds.min_x + it.bounds.max_x) * 0.5,
+                                (it.bounds.min_y + it.bounds.max_y) * 0.5,
+                            )
+                        })
+                        .unwrap_or_else(|| netdxf_shadow::Vec3::xy(18.0, 42.0));
+                    let p = frame.viewport.world_to_screen(text_world);
+                    Point::new(p.x, p.y)
+                };
+                let click_win = vp_vis
+                    .translate_point(click_local, &root_vis)
+                    .unwrap_or(click_local);
+
+                // 1. Real left-click on CadViewportControl (regression for RefCell borrow panic at viewport_control.rs:1988)
+                let ptr_l = Pointer::new(951, PointerType::Mouse, true);
+                let press_l = PointerPressedEventArgs::new(
+                    Some(vp_in.clone().upcast()),
+                    ptr_l.clone(),
+                    &root_vis,
+                    click_win,
+                    95100,
+                    PointerPointProperties {
+                        is_left_button_pressed: true,
+                        pointer_update_kind: PointerUpdateKind::LeftButtonPressed,
+                        ..Default::default()
+                    },
+                    KeyModifiers::NONE,
+                    1,
+                );
+                vp_in.raise_event(&press_l);
+                let rel_l = PointerReleasedEventArgs::new(
+                    Some(vp_in.clone().upcast()),
+                    ptr_l.clone(),
+                    &root_vis,
+                    click_win,
+                    95116,
+                    PointerPointProperties {
+                        pointer_update_kind: PointerUpdateKind::LeftButtonReleased,
+                        ..Default::default()
+                    },
+                    KeyModifiers::NONE,
+                    MouseButton::Left,
+                );
+                vp_in.raise_event(&rel_l);
+                let sel_after_click = st.controller.borrow().active_doc().studio.selection.len();
+                c25(
+                    "real viewport left-click selects Text entity without RefCell panic",
+                    sel_after_click >= 1,
+                    format!("selected={sel_after_click}"),
+                );
+
+                // 2. Real Shift+Right-Click opens OSNAP Override menu without RefCell panic
+                let ptr_r = Pointer::new(952, PointerType::Mouse, true);
+                let press_sr = PointerPressedEventArgs::new(
+                    Some(vp_in.clone().upcast()),
+                    ptr_r.clone(),
+                    &root_vis,
+                    click_win,
+                    95200,
+                    PointerPointProperties {
+                        is_right_button_pressed: true,
+                        pointer_update_kind: PointerUpdateKind::RightButtonPressed,
+                        ..Default::default()
+                    },
+                    KeyModifiers::SHIFT,
+                    1,
+                );
+                vp_in.raise_event(&press_sr);
+                let rel_sr = PointerReleasedEventArgs::new(
+                    Some(vp_in.clone().upcast()),
+                    ptr_r,
+                    &root_vis,
+                    click_win,
+                    95216,
+                    PointerPointProperties {
+                        pointer_update_kind: PointerUpdateKind::RightButtonReleased,
+                        ..Default::default()
+                    },
+                    KeyModifiers::SHIFT,
+                    MouseButton::Right,
+                );
+                vp_in.raise_event(&rel_sr);
+                let osnap_opened = st.osnap_override_menu_pos.get_untracked().is_some();
+                c25(
+                    "real Shift+Right-Click opens OSNAP Override menu without panic",
+                    osnap_opened,
+                    format!("opened={osnap_opened}"),
+                );
+
+                // 3. Second real left-click dismisses OSNAP Override menu cleanly
+                let ptr_l2 = Pointer::new(953, PointerType::Mouse, true);
+                let press_l2 = PointerPressedEventArgs::new(
+                    Some(vp_in.clone().upcast()),
+                    ptr_l2.clone(),
+                    &root_vis,
+                    click_win,
+                    95300,
+                    PointerPointProperties {
+                        is_left_button_pressed: true,
+                        pointer_update_kind: PointerUpdateKind::LeftButtonPressed,
+                        ..Default::default()
+                    },
+                    KeyModifiers::NONE,
+                    1,
+                );
+                vp_in.raise_event(&press_l2);
+                let rel_l2 = PointerReleasedEventArgs::new(
+                    Some(vp_in.clone().upcast()),
+                    ptr_l2,
+                    &root_vis,
+                    click_win,
+                    95316,
+                    PointerPointProperties {
+                        pointer_update_kind: PointerUpdateKind::LeftButtonReleased,
+                        ..Default::default()
+                    },
+                    KeyModifiers::NONE,
+                    MouseButton::Left,
+                );
+                vp_in.raise_event(&rel_l2);
+                let osnap_closed = st.osnap_override_menu_pos.get_untracked().is_none();
+                c25(
+                    "subsequent real viewport left-click dismisses OSNAP Override menu cleanly",
+                    osnap_closed,
+                    format!("closed={osnap_closed}"),
+                );
+            } else {
+                c25("viewport control present for real click test", false, "none".to_string());
+            }
+
+            // 4. Contextual spinner sysvar sync regression (TEXTSIZE/HPSCALE/HPANG)
+            st.execute_command("TEXTSIZE 6.0");
+            st.execute_command("HPSCALE 2.5");
+            st.execute_command("HPANG 45");
+            let spin_ok = {
+                let c = st.controller.borrow();
+                (c.aids.text_height - 6.0).abs() < 1e-6
+                    && (c.aids.hatch_scale - 2.5).abs() < 1e-6
+                    && (c.aids.hatch_angle_deg - 45.0).abs() < 1e-6
+            };
+            c25(
+                "sysvars TEXTSIZE/HPSCALE/HPANG sync ribbon spinners without re-entrant borrow",
+                spin_ok,
+                format!("ok={spin_ok}"),
+            );
+        }));
     }
 
     fn schedule_next(
