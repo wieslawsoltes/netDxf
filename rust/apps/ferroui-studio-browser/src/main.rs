@@ -10,7 +10,14 @@
 
 use ferrodock_settings::AppBuilderExtensions as DockAppBuilderExtensions;
 use ferroui_base::logging::LogEventLevel;
-use ferroui_base::{ferro_class, ferro_impl_classes, instantiate, FerroObjectImpl, Ref};
+use ferroui_base::media::fonts::{EmbeddedFontCollection, IFontCollection};
+use ferroui_base::media::FontManager;
+use ferroui_base::platform::{register_assets, IAssetLoader};
+use ferroui_base::utilities::UriRef;
+use ferroui_base::{
+    ferro_class, ferro_impl_classes, instantiate, FerroLocator, FerroObjectImpl, LocatorExtensions,
+    Ref,
+};
 use ferroui_browser::interop::canvas_helper::{
     RENDER_TARGET_KIND_SOFTWARE, RENDER_TARGET_KIND_WEB_GL,
 };
@@ -19,7 +26,6 @@ use ferroui_browser::{BrowserAppBuilder, BrowserPlatformOptions, BrowserRenderin
 use ferroui_controls::{
     AppBuilder, Application, ApplicationImpl, ApplicationImplExt, NewApplication, TopLevel,
 };
-use ferroui_fonts_inter::AppBuilderExtension;
 use ferroui_view::Owner;
 use netdxf_ferroui_studio::state::StudioAppState;
 use netdxf_ferroui_studio::{
@@ -127,7 +133,21 @@ fn active_top_level() -> Option<Ref<TopLevel>> {
         .top_level()
 }
 
-/// Entry point invoked by `wwwroot/main.js` after the WebAssembly module is loaded.
+const INTER_ASSEMBLY: &str = "FerroUI.Fonts.Inter";
+
+/// Registers an externally fetched Inter font file under `ferres://FerroUI.Fonts.Inter/Assets/...`
+/// before `runMain` starts the FerroUI application, keeping font binaries out of the `.wasm` module.
+#[wasm_bindgen(js_name = registerFontAsset)]
+pub fn register_font_asset(asset_path: &str, bytes: Vec<u8>) {
+    let leaked_path: &'static str = Box::leak(asset_path.to_owned().into_boxed_str());
+    let leaked_bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    register_assets(INTER_ASSEMBLY, &[(leaked_path, leaked_bytes)]);
+    if let Some(loader) = FerroLocator::current().get_service::<dyn IAssetLoader>() {
+        loader.invalidate_assembly_cache(INTER_ASSEMBLY);
+    }
+}
+
+/// Entry point invoked by `wwwroot/main.js` after the WebAssembly module and font assets are loaded.
 #[wasm_bindgen(js_name = runMain)]
 pub fn run_main(href: &str) {
     if STUDIO_STATE.with(|slot| slot.borrow().is_some()) {
@@ -143,7 +163,14 @@ pub fn run_main(href: &str) {
 
     let options = parse_browser_options(href);
     AppBuilder::configure::<BrowserStudioApp>()
-        .with_inter_font()
+        .configure_fonts(|fm: &Rc<FontManager>| {
+            let collection: Rc<dyn IFontCollection> = Rc::new(EmbeddedFontCollection::new(
+                UriRef::parse_absolute("fonts:Inter").expect("valid font collection key"),
+                UriRef::parse_absolute("ferres://FerroUI.Fonts.Inter/Assets")
+                    .expect("valid font source URI"),
+            ));
+            fm.add_font_collection(collection);
+        })
         .with(Rc::new(browser_font_options()))
         .show_dockable_preview_on_drag(true)
         .set_drag_preview_opacity(0.76)

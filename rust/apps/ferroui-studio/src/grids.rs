@@ -11,11 +11,10 @@
 //!   Workflows, Render Diagnostics, and Agent MCP/Efficiency tables.
 
 use ferroui_base::collections::FerroList;
+use ferroui_base::data::core::ValueTypes;
 use ferroui_base::layout::{HorizontalAlignment, VerticalAlignment};
 use ferroui_base::media::Color;
-use ferroui_base::metadata::from_markup_value;
 use ferroui_base::styling::{IStyle, Selectors, Setter, Style};
-use ferroui_base::utilities::UriRef;
 use ferroui_base::{BoxedValue, CornerRadius, Ref, Thickness};
 use ferroui_cad_controls::theme;
 use ferroui_controls::primitives::TemplatedControl;
@@ -29,7 +28,6 @@ use ferroui_controls_treedatagrid::{
     HierarchicalTreeDataGridSourceExtensions, TreeDataGridSelectionMode,
     TreeDataGridSourceExtensions, TreeDataGridSourceRef,
 };
-use ferroui_markup_xaml::FerroXamlLoader;
 use ferroui_treedatagrid_core::{
     Accessor, FlatTreeDataGridSource, HierarchicalTreeDataGridSource, Models,
 };
@@ -37,32 +35,22 @@ use ferroui_view::prelude::*;
 use std::cell::Cell;
 use std::rc::Rc;
 
-fn load_compiled_style_safe(uri: &str) -> Option<Rc<dyn IStyle>> {
-    let parsed = UriRef::parse(uri).ok()?;
-    let loaded = FerroXamlLoader::load(&parsed, None).ok()?;
-    from_markup_value::<Rc<dyn IStyle>>(&Some(loaded))
-}
-
-/// Registers `TreeDataGrid` & `ColorPicker` XAML types, loads their `Fluent.xaml` dark themes,
-/// and applies Fluent WinUI 3 dark graphite surface & hover overrides.
+/// Installs `TreeDataGrid` & `ColorPicker` compiled `Fluent.xaml` dark themes directly (without
+/// rooting their unused `Simple.xaml` / `Generic.xaml` themes via `register_types()`) and applies
+/// Fluent WinUI 3 dark graphite surface & hover overrides.
 pub fn install_treedatagrid_and_colorpicker_themes(app: &Ref<Application>) {
-    ferroui_controls_treedatagrid::register_types();
-    ferroui_controls_color_picker::register_types();
+    ValueTypes::register_nullable::<TreeDataGridSourceRef>();
 
-    if let Some(style) =
-        load_compiled_style_safe("ferres://FerroUI.Controls.TreeDataGrid/Themes/Fluent.xaml")
-            .or_else(|| {
-                load_compiled_style_safe(
-                    "ferres://FerroUI.Controls.TreeDataGrid/Themes/Generic.xaml",
-                )
-            })
+    if let Ok(styles) = ferroui_controls_treedatagrid::compiled_xaml::build_themes_fluent_xaml(None)
     {
+        let style: Rc<dyn IStyle> = styles.into();
         app.styles().add(style);
     }
 
-    if let Some(style) = load_compiled_style_safe(
-        "ferres://FerroUI.Controls.ColorPicker/Themes/Fluent/Fluent.xaml",
-    ) {
+    if let Ok(styles) =
+        ferroui_controls_color_picker::compiled_xaml::build_themes_fluent_fluent_xaml(None)
+    {
+        let style: Rc<dyn IStyle> = styles.into();
         app.styles().add(style);
     }
 

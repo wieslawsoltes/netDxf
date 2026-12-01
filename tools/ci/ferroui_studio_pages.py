@@ -27,6 +27,10 @@ REQUIRED_ASSETS = (
     "storage.js",
     "netdxf-ferroui-studio-browser.js",
     "netdxf_ferroui_studio_browser.wasm",
+    "assets/fonts/Inter-Regular.ttf",
+    "assets/fonts/Inter-Medium.ttf",
+    "assets/fonts/Inter-SemiBold.ttf",
+    "assets/fonts/Inter-Bold.ttf",
 )
 
 

@@ -7,6 +7,7 @@ on:
       - 'rust/**'
       - 'external/FerroUI'
       - 'tools/ci/ferroui_studio_pages.py'
+      - 'tools/ci/prepare_browser_icu_data.py'
       - '.github/workflows/shadow-studio-pages.yml'
   pull_request:
     branches: [netstandard]
@@ -14,6 +15,7 @@ on:
       - 'rust/**'
       - 'external/FerroUI'
       - 'tools/ci/ferroui_studio_pages.py'
+      - 'tools/ci/prepare_browser_icu_data.py'
       - '.github/workflows/shadow-studio-pages.yml'
   workflow_dispatch:
 
@@ -80,6 +82,10 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
+      - name: Stage minimal ICU 68 data for FerroRibbon browser build
+        run: |
+          ICU_PORTS="$(python3 tools/ci/prepare_browser_icu_data.py --out "$HOME/browser-tools/icu-ports")"
+          echo "EM_PORTS=$ICU_PORTS" >> "$GITHUB_ENV"
       - name: Build FerroUI Studio WebAssembly site
         run: |
           FERROUI_BROWSER_WORKSPACE="$PWD/rust/apps" \
@@ -93,11 +99,14 @@ jobs:
         run: |
           WASM="artifacts/ferroui-studio-browser/netdxf_ferroui_studio_browser.wasm"
           RAW=$(wc -c < "$WASM")
-          GZ=$(gzip -c -6 "$WASM" | wc -c)
+          GZ=$(gzip -c -9 "$WASM" | wc -c)
+          FONTS_RAW=$(cat artifacts/ferroui-studio-browser/assets/fonts/*.ttf | wc -c)
+          FONTS_GZ=$(cat artifacts/ferroui-studio-browser/assets/fonts/*.ttf | gzip -c -9 | wc -c)
           {
-            echo "| Artifact | Raw | gzip |"
+            echo "| Artifact | Raw | gzip -9 |"
             echo "|---|---:|---:|"
             awk -v r="$RAW" -v g="$GZ" 'BEGIN { printf "| `netdxf_ferroui_studio_browser.wasm` | %.2f MB | %.2f MB |\n", r/1000000, g/1000000 }'
+            awk -v r="$FONTS_RAW" -v g="$FONTS_GZ" 'BEGIN { printf "| External Inter fonts (`assets/fonts/*.ttf`) | %.2f MB | %.2f MB |\n", r/1000000, g/1000000 }'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Install headless Chromium verification dependencies
         run: |

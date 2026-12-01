@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.93"
 license = "MIT"
 publish = false
+build = "build.rs"
 description = "Full native FerroUI + FerroRibbon CAD studio library and desktop application for netDxf.Shadow"
 
 [lib]
@@ -20,13 +21,63 @@ required-features = ["desktop"]
 default = ["desktop"]
 desktop = ["dep:ferroui-desktop", "ferroui-view/desktop"]
 
+[package.metadata.ferroui]
+theme-trimming = true
+# Controls referenced dynamically by FerroRibbon, FerroDock, TreeDataGrid, ColorPicker, and
+# ferroui-cad-controls that are not named directly inside ferroui-studio's own Rust sources.
+theme-roots = [
+    "Border",
+    "Button",
+    "CheckBox",
+    "ComboBox",
+    "ComboBoxItem",
+    "ContentControl",
+    "ContentPresenter",
+    "ContextMenu",
+    "Expander",
+    "FlyoutPresenter",
+    "GridSplitter",
+    "ItemsControl",
+    "ListBox",
+    "ListBoxItem",
+    "Menu",
+    "MenuFlyoutPresenter",
+    "MenuItem",
+    "NumericUpDown",
+    "OverlayPopupHost",
+    "PathIcon",
+    "Popup",
+    "PopupRoot",
+    "ProgressBar",
+    "RadioButton",
+    "RepeatButton",
+    "ScrollBar",
+    "ScrollViewer",
+    "SelectableTextBlock",
+    "Separator",
+    "Slider",
+    "SplitButton",
+    "TabControl",
+    "TabItem",
+    "TabStrip",
+    "TabStripItem",
+    "TextBlock",
+    "TextBox",
+    "Thumb",
+    "ToggleButton",
+    "ToggleSwitch",
+    "ToolTip",
+    "TreeView",
+    "TreeViewItem",
+    "Window",
+]
+
 [dependencies]
 netdxf = { path = "../../netdxf" }
 netdxf-shadow = { path = "../../shadow/netdxf-shadow" }
 netdxf-shadow-agents = { path = "../../shadow/netdxf-shadow-agents" }
 netdxf-shadow-exchange-dwg = { path = "../../shadow/netdxf-shadow-exchange-dwg" }
 netdxf-shadow-geometry = { path = "../../shadow/netdxf-shadow-geometry" }
-netdxf-shadow-mcp = { path = "../../shadow/netdxf-shadow-mcp" }
 netdxf-shadow-rendering = { path = "../../shadow/netdxf-shadow-rendering" }
 netdxf-shadow-studio-core = { path = "../../shadow/netdxf-shadow-studio-core" }
 netdxf-shadow-studio-ui = { path = "../../shadow/netdxf-shadow-studio-ui" }
@@ -40,7 +91,6 @@ ferroui-controls-color-picker = { path = "../../../external/FerroUI/src/FerroUI.
 ferroui-treedatagrid-core = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.TreeDataGrid.Core" }
 ferroui-controls-treedatagrid = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.Controls.TreeDataGrid" }
 ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop", optional = true }
-ferroui-dialogs = { path = "../../../external/FerroUI/src/FerroUI.Dialogs" }
 ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", default-features = false, features = ["color-picker", "treedatagrid"] }
 ferroui-themes-winui = { path = "../../../external/FerroUI/src/FerroUI.Themes.WinUI" }
 ferroribbon = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon" }
@@ -54,8 +104,9 @@ ferrodock-controls-deferred-content-control = { path = "../../../external/FerroU
 ferrodock-controls-proportional-stack-panel = { path = "../../../external/FerroUI/src/Dock/FerroDock.Controls.ProportionalStackPanel" }
 ferrodock-controls-recycling = { path = "../../../external/FerroUI/src/Dock/FerroDock.Controls.Recycling" }
 ferrodock-ferro-themes-fluent = { path = "../../../external/FerroUI/src/Dock/FerroDock.Ferro.Themes.Fluent" }
-ferrodock-serializer-system-text-json = { path = "../../../external/FerroUI/src/Dock/FerroDock.Serializer.SystemTextJson" }
-ferrodock-serializer-system-text-json-reactiveui = { path = "../../../external/FerroUI/src/Dock/FerroDock.Serializer.SystemTextJson.ReactiveUI" }
+
+[build-dependencies]
+ferroui-build = { path = "../../../external/FerroUI/src/FerroUI.Build.Tasks" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ferroui-x11 = { path = "../../../external/FerroUI/src/FerroUI.X11" }
