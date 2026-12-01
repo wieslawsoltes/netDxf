@@ -208,7 +208,15 @@ pub fn build_classic_menubar(state: Rc<StudioAppState>) -> Element {
             .child(separator())
             .child(cmd_menu_item("Measure Distance (DIST)", "DIST", Rc::clone(&s)))
             .child(cmd_menu_item("Measure Area (AREA)", "AREA", Rc::clone(&s)))
-            .child(cmd_menu_item("Drawing Health Check", "HEALTH", Rc::clone(&s)))
+            .child(cmd_menu_item("Identify Point (ID)", "ID", Rc::clone(&s)))
+            .child(cmd_menu_item("List Object Properties (LIST)", "LIST", Rc::clone(&s)))
+            .child(separator())
+            .child(cmd_menu_item("Run Script (.scr)… (SCRIPT)", "SCRIPT", Rc::clone(&s)))
+            .child(cmd_menu_item("System Variables… (SYSVDLG)", "SYSVDLG", Rc::clone(&s)))
+            .child(cmd_menu_item("Drawing Properties… (DWGPROPS)", "DWGPROPS", Rc::clone(&s)))
+            .child(separator())
+            .child(cmd_menu_item("Drawing Health Check (AUDIT)", "AUDIT", Rc::clone(&s)))
+            .child(cmd_menu_item("Purge Unused Objects (PURGE)", "PURGE", Rc::clone(&s)))
             .child(fn_menu_item("UI Workspaces Manager…", move || {
                 s_ws.modal.set(StudioModal::WorkspaceTransfer);
             }));

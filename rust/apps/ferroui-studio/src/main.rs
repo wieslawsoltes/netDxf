@@ -29,7 +29,9 @@ mod state;
 mod viewport_control;
 
 use crate::chrome::{build_classic_menubar, build_document_tabs};
-use crate::command_bar::{build_command_bar, build_layout_bar, build_status_bar};
+use crate::command_bar::{
+    build_command_autocomplete_overlay, build_command_bar, build_layout_bar, build_status_bar,
+};
 use crate::dialogs::build_modal_overlay;
 use crate::dock_workspace::{
     install_dock_theme, register_dock_templates, StudioDockHost,
@@ -56,6 +58,7 @@ use std::time::Duration;
 
 fn build_center_area(state: Rc<StudioAppState>, vp_ctrl: Ref<CadViewportControl>) -> Element {
     let viewport_host = build_viewport_overlay_host(Rc::clone(&state), vp_ctrl);
+    let ac_overlay = build_command_autocomplete_overlay(Rc::clone(&state));
     let cmd_bar = build_command_bar(Rc::clone(&state));
     let layout_bar = build_layout_bar(Rc::clone(&state));
     let splitter = grid_splitter()
@@ -66,7 +69,12 @@ fn build_center_area(state: Rc<StudioAppState>, vp_ctrl: Ref<CadViewportControl>
         .grid_row(1);
     grid()
         .row_definitions("*,Auto,Auto,Auto")
-        .child(border().grid_row(0).child(viewport_host))
+        .child(
+            grid()
+                .grid_row(0)
+                .child(viewport_host)
+                .child(ac_overlay),
+        )
         .child(splitter)
         .child(border().grid_row(2).max_height(150.0).child(cmd_bar))
         .child(border().grid_row(3).child(layout_bar))
@@ -338,97 +346,40 @@ fn wire_global_shortcuts(window: &Ref<Window>, state: Rc<StudioAppState>) {
                 s.refresh();
                 e.set_handled(true);
             }
+            (true, false, Key::C) if !typing_in_text_box => {
+                s.execute_command("COPYCLIP");
+                e.set_handled(true);
+            }
+            (true, true, Key::C) if !typing_in_text_box => {
+                s.execute_command("COPYBASE");
+                e.set_handled(true);
+            }
+            (true, false, Key::X) if !typing_in_text_box => {
+                s.execute_command("CUTCLIP");
+                e.set_handled(true);
+            }
+            (true, false, Key::V) if !typing_in_text_box => {
+                s.execute_command("PASTECLIP");
+                e.set_handled(true);
+            }
             (false, false, Key::Escape) if !typing_in_text_box => {
                 s.cmd_input.set(String::new());
                 s.cmd_ac_index.set(0);
-                s.controller.borrow_mut().cancel_tool();
+                s.cmd_ac_navigated.set(false);
+                {
+                    let mut c = s.controller.borrow_mut();
+                    c.cancel_tool();
+                    c.log_info("*Cancel*");
+                }
                 s.refresh();
                 e.set_handled(true);
             }
             _ => {
                 // Window-level Type-Anywhere CAD Command & Coordinate Capture when no TextBox has focus
-                // (so typing `L`, `C`, `50<45`, etc. works immediately even right after clicking a Ribbon button!)
-                if !typing_in_text_box && !ctrl && !alt {
-                    let buffered = s.cmd_input.get_untracked();
-                    if !buffered.is_empty() {
-                        match e.key {
-                            Key::Back => {
-                                let mut cur = buffered;
-                                cur.pop();
-                                s.cmd_input.set(cur);
-                                s.cmd_ac_index.set(0);
-                                e.set_handled(true);
-                                return;
-                            }
-                            Key::Return | Key::Space if !shift => {
-                                s.cmd_input.set(String::new());
-                                s.cmd_ac_index.set(0);
-                                s.execute_command(&buffered);
-                                e.set_handled(true);
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                    let ch = match e.key {
-                        Key::A => Some('A'),
-                        Key::B => Some('B'),
-                        Key::C => Some('C'),
-                        Key::D => Some('D'),
-                        Key::E => Some('E'),
-                        Key::F => Some('F'),
-                        Key::G => Some('G'),
-                        Key::H => Some('H'),
-                        Key::I => Some('I'),
-                        Key::J => Some('J'),
-                        Key::K => Some('K'),
-                        Key::L => Some('L'),
-                        Key::M => Some('M'),
-                        Key::N => Some('N'),
-                        Key::O => Some('O'),
-                        Key::P => Some('P'),
-                        Key::Q => Some('Q'),
-                        Key::R => Some('R'),
-                        Key::S => Some('S'),
-                        Key::T => Some('T'),
-                        Key::U => Some('U'),
-                        Key::V => Some('V'),
-                        Key::W => Some('W'),
-                        Key::X => Some('X'),
-                        Key::Y => Some('Y'),
-                        Key::Z => Some('Z'),
-                        Key::D0 if shift => Some(')'),
-                        Key::D0 | Key::NumPad0 => Some('0'),
-                        Key::D1 | Key::NumPad1 => Some('1'),
-                        Key::D2 if shift => Some('@'),
-                        Key::D2 | Key::NumPad2 => Some('2'),
-                        Key::D3 if shift => Some('#'),
-                        Key::D3 | Key::NumPad3 => Some('3'),
-                        Key::D4 | Key::NumPad4 => Some('4'),
-                        Key::D5 | Key::NumPad5 => Some('5'),
-                        Key::D6 | Key::NumPad6 => Some('6'),
-                        Key::D7 | Key::NumPad7 => Some('7'),
-                        Key::D8 if shift => Some('*'),
-                        Key::D8 | Key::NumPad8 => Some('8'),
-                        Key::D9 if shift => Some('('),
-                        Key::D9 | Key::NumPad9 => Some('9'),
-                        Key::OemComma if shift => Some('<'),
-                        Key::OemComma => Some(','),
-                        Key::OemPeriod | Key::Decimal => Some('.'),
-                        Key::OemMinus | Key::Subtract => Some('-'),
-                        Key::OemPlus | Key::Add => Some('+'),
-                        Key::Oem2 | Key::Divide => Some('/'),
-                        Key::Multiply => Some('*'),
-                        _ => None,
-                    };
-                    if let Some(c) = ch {
-                        let mut cur = buffered;
-                        cur.push(c);
-                        s.cmd_input.set(cur);
-                        s.cmd_ac_index.set(0);
-                        s.invalidate_viewport();
-                        e.set_handled(true);
-                    }
+                if !typing_in_text_box && !ctrl && !alt
+                    && crate::state::handle_type_anywhere_key(&s, e.key, shift)
+                {
+                    e.set_handled(true);
                 }
             }
         }
@@ -1671,6 +1622,105 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
                 format!("dx={dx:.1} (start_cx={:.1} -> new_cx={new_cx:.1})", fc20b.get()),
             );
             s20b(win, "23_real_doc_float_moved.png");
+        }));
+
+        // Stage 21a: Unified Command Bar, SysVars, Transparent 'GRID, Line U/C & trigger Floating Autocomplete
+        let c21 = check.clone();
+        q.push_back(Box::new(move |_win, st| {
+            st.reset_dock_layout();
+            st.execute_command("NEW");
+            let grid_before = st.controller.borrow().aids.grid;
+            st.execute_command("FILLETRAD 3.5");
+            let fr_ok = (st.controller.borrow().aids.fillet_radius - 3.5).abs() < 1e-6;
+            c21("direct sysvar FILLETRAD 3.5 updates controller", fr_ok, format!("r={:.2}", st.controller.borrow().aids.fillet_radius));
+
+            st.execute_command("L");
+            st.execute_command("0,0");
+            st.execute_command("20,0");
+            st.execute_command("'GRID");
+            let trans_ok = st.controller.borrow().aids.grid != grid_before
+                && st.controller.borrow().active_tool == netdxf_shadow_studio_ui::ActiveTool::Line;
+            c21("transparent 'GRID preserves active LINE command", trans_ok, format!("grid={}", st.controller.borrow().aids.grid));
+            st.execute_command("20,20");
+            st.execute_command("U");
+            let u_cnt = st.controller.borrow().active_doc().studio.current_snapshot().entity_ids.len();
+            c21("LINE U removes committed segment", u_cnt == 1, format!("entities={u_cnt}"));
+            st.execute_command("20,20");
+            st.execute_command("C");
+            let c_cnt = st.controller.borrow().active_doc().studio.current_snapshot().entity_ids.len();
+            c21("LINE C closes loop with 3rd segment", c_cnt == 3, format!("entities={c_cnt}"));
+
+            // Show floating autocomplete overlay with commands + [VAR] sysvars (captured on next frame)
+            st.cmd_input.set("FIL".to_string());
+            st.cmd_ac_index.set(0);
+            st.refresh();
+        }));
+
+        // Stage 21b: Capture rendered floating autocomplete overlay & open Script Runner modal
+        let s21 = save_shot.clone();
+        let c22 = check.clone();
+        q.push_back(Box::new(move |win, st| {
+            s21(win, "24_cmd_autocomplete_overlay.png");
+
+            st.cmd_input.set(String::new());
+            st.execute_command("NEW");
+            st.execute_command("SCRIPT");
+            let modal_ok = st.modal.get_untracked() == StudioModal::ScriptRunner;
+            c22("SCRIPT command opens ScriptRunner modal", modal_ok, format!("modal={modal_ok}"));
+            let sample_src = netdxf_shadow_studio_ui::built_in_sample_scripts()[0].source;
+            st.script_text.set(sample_src.to_string());
+            let res = st
+                .controller
+                .borrow_mut()
+                .run_script_source("floor-plan.scr", sample_src);
+            st.drain_pending_ui_actions();
+            st.script_status_summary.set(format!(
+                "Completed — {} line(s), {} command(s), {} error(s).",
+                res.lines_executed,
+                res.commands_executed,
+                res.errors.len()
+            ));
+            st.refresh();
+            let ent_count = st.controller.borrow().active_doc().studio.current_snapshot().entity_ids.len();
+            c22(
+                ".scr floor-plan script executes cleanly with 0 errors",
+                res.completed && res.errors.is_empty() && ent_count >= 5,
+                format!("completed={}, errs={}, entities={ent_count}", res.completed, res.errors.len()),
+            );
+        }));
+
+        // Stage 22b: Capture rendered Script Runner modal & open System Variables modal (SYSVDLG)
+        let s22 = save_shot.clone();
+        let c23 = check.clone();
+        q.push_back(Box::new(move |win, st| {
+            s22(win, "25_script_runner_modal.png");
+
+            st.modal.set(StudioModal::None);
+            st.execute_command("SYSVDLG");
+            let modal_ok = st.modal.get_untracked() == StudioModal::SystemVariables;
+            c23("SYSVDLG command opens SystemVariables modal", modal_ok, format!("modal={modal_ok}"));
+            st.sysvar_filter.set("OS*".to_string());
+            st.refresh();
+        }));
+
+        // Stage 23b: Capture rendered System Variables modal & open Drawing Properties modal (DWGPROPS)
+        let s23 = save_shot.clone();
+        let c24 = check.clone();
+        q.push_back(Box::new(move |win, st| {
+            s23(win, "26_sysvars_modal.png");
+
+            st.modal.set(StudioModal::None);
+            st.execute_command("DWGPROPS");
+            let modal_ok = st.modal.get_untracked() == StudioModal::DrawingProperties;
+            c24("DWGPROPS command opens DrawingProperties modal", modal_ok, format!("modal={modal_ok}"));
+            st.refresh();
+        }));
+
+        // Stage 24b: Capture rendered Drawing Properties modal & close
+        let s24 = save_shot.clone();
+        q.push_back(Box::new(move |win, st| {
+            s24(win, "27_dwgprops_modal.png");
+            st.modal.set(StudioModal::None);
         }));
     }
 

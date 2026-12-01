@@ -1,8 +1,8 @@
 use crate::studio_controller::{
-    affine_transform_object_properties, line_intersection_infinite_2d, point_to_segment_dist_2d,
-    read_vec3, segment_intersection_2d, translate_object_properties, ActiveEditPreview,
-    DraftingAids, PaletteDockSide, StudioController, UiWorkspaceProfile,
-    ViewportProjectionMode,
+    aci_to_argb, affine_transform_object_properties, line_intersection_infinite_2d,
+    point_to_segment_dist_2d, read_vec3, segment_intersection_2d, translate_object_properties,
+    ActiveEditPreview, DraftingAids, PaletteDockSide, StudioClipboard, StudioController,
+    UiWorkspaceProfile, ViewportProjectionMode,
 };
 use netdxf_shadow::{
     ObjectId, ShadowGraphPatch, ShadowObject, ShadowObjectChange, ShadowObjectKind, ShadowValue,
@@ -101,22 +101,25 @@ impl StudioController {
         if pts.len() < 3 {
             return None;
         }
-        let _boundary = self.commit_polyline(pts, true);
-        let layer = self.active_doc().current_layer.clone();
+        let boundary = self.commit_polyline(pts, true);
         let pat = self.aids.hatch_pattern.clone();
         let sc = self.aids.hatch_scale;
         let ang = self.aids.hatch_angle_deg;
-        let id = self
-            .active_doc_mut()
-            .studio
-            .cad_create_hatch(&layer, &pat, sc, ang);
-        self.active_doc_mut().invalidate_scene();
-        self.active_doc_mut().dirty = true;
+        let mut props = self.base_entity_props();
+        props.insert("PatternName".into(), ShadowValue::from_string(&pat));
+        props.insert("PatternScale".into(), ShadowValue::from_f64(sc));
+        props.insert("PatternAngle".into(), ShadowValue::from_f64(ang));
+        props.insert(
+            "BoundaryId".into(),
+            ShadowValue::from_string(boundary.as_str()),
+        );
+        let id = self.commit_entity("Hatch Polygon", "netDxf.Entities.Hatch", props);
         self.log_info(format!(
-            "Created polygon boundary + {pat} hatch ({} vertices).",
-            pts.len()
+            "Created polygon boundary + {pat} hatch ({} vertices, {}).",
+            pts.len(),
+            id.as_str()
         ));
-        id
+        Some(id)
     }
 
     pub fn apply_hatch_edit_to_selection(&mut self) -> usize {
@@ -537,11 +540,19 @@ impl StudioController {
         }
         let cos_theta = Vec3::dot(d1, d2).clamp(-0.999, 0.999);
         let half = (cos_theta.acos() * 0.5).max(0.05);
-        let tan_dist = (radius / half.tan()).min((far1 - corner).length() * 0.8).min((far2 - corner).length() * 0.8);
+        let max_tan = (far1 - corner)
+            .length()
+            .min((far2 - corner).length())
+            * 0.85;
+        let tan_dist = (radius / half.tan()).min(max_tan).max(1e-4);
+        let actual_r = tan_dist * half.tan();
         let t1 = corner + d1 * tan_dist;
         let t2 = corner + d2 * tan_dist;
         let bisector = (d1 + d2).normalized();
-        let arc_mid = corner + bisector * (tan_dist * half.cos());
+        // Exact tangent fillet arc center lies along bisector at distance actual_r / sin(half),
+        // and the true arc midpoint lies at arc_center - bisector * actual_r (never collinear with t1, t2!).
+        let arc_center = corner + bisector * (actual_r / half.sin().max(1e-4));
+        let arc_mid = arc_center - bisector * actual_r;
         u1.properties
             .insert(k1.into(), ShadowValue::from_vec3(t1, false));
         u2.properties
@@ -549,7 +560,7 @@ impl StudioController {
         let ok = self.active_doc_mut().commit_patch_ops(vec![u1, u2], Vec::new());
         if ok {
             self.commit_arc_three_point(t1, arc_mid, t2);
-            self.log_info(format!("Created fillet arc (R={radius:.2})."));
+            self.log_info(format!("Created tangent fillet arc (R={actual_r:.2})."));
         }
         ok
     }
@@ -938,6 +949,450 @@ impl StudioController {
             self.log_info(format!("Assigned {count} entity(ies) to layer '{layer}'."));
         }
         count
+    }
+
+    /// Unified MATCHPROP: if 2+ entities are selected, copies Layer, ColorArgb, Linetype, and Lineweight
+    /// from the first selected source entity onto the remaining targets. If 1 entity is selected, matches
+    /// it to the active drawing layer, color, and linetype.
+    pub fn apply_match_properties_to_selection(&mut self) -> usize {
+        let ids = self.active_doc().studio.selection.clone();
+        if ids.is_empty() {
+            self.log_error("MATCHPROP: select entities first.");
+            return 0;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let (src_layer, src_color, src_ltype, src_lw, target_ids): (
+            String,
+            Option<ShadowValue>,
+            Option<ShadowValue>,
+            Option<ShadowValue>,
+            Vec<ObjectId>,
+        ) = if ids.len() >= 2 {
+            let Some(src) = snap.objects.get(&ids[0]) else {
+                return 0;
+            };
+            let layer = snap.read(ids[0].clone()).field("Layer").text().to_string();
+            (
+                layer,
+                src.properties.get("ColorArgb").cloned(),
+                src.properties.get("Linetype").cloned(),
+                src.properties.get("Lineweight").cloned(),
+                ids[1..].to_vec(),
+            )
+        } else {
+            let argb = aci_to_argb(self.active_doc().current_color_index);
+            (
+                self.active_doc().current_layer.clone(),
+                Some(ShadowValue::from_f64(argb as f64)),
+                Some(ShadowValue::from_string(&self.current_linetype)),
+                None,
+                ids.clone(),
+            )
+        };
+        let mut upserts = Vec::new();
+        for tid in &target_ids {
+            if let Some(orig) = snap.objects.get(tid) {
+                let mut upd = (**orig).clone();
+                upd.properties
+                    .insert("Layer".into(), ShadowValue::from_string(&src_layer));
+                if let Some(ref c) = src_color {
+                    upd.properties.insert("ColorArgb".into(), c.clone());
+                }
+                if let Some(ref lt) = src_ltype {
+                    upd.properties.insert("Linetype".into(), lt.clone());
+                }
+                if let Some(ref lw) = src_lw {
+                    upd.properties.insert("Lineweight".into(), lw.clone());
+                }
+                upserts.push(upd);
+            }
+        }
+        let n = upserts.len();
+        if n > 0 && self.active_doc_mut().commit_patch_ops(upserts, Vec::new()) {
+            self.log_info(format!(
+                "MATCHPROP: matched Layer='{src_layer}' & style properties onto {n} object(s)."
+            ));
+        }
+        n
+    }
+
+    /// Computes total length and total area across the current selection (for Properties & LIST).
+    pub fn selection_aggregate_metrics(&self) -> (f64, f64) {
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut total_len = 0.0_f64;
+        let mut total_area = 0.0_f64;
+        for id in &self.active_doc().studio.selection {
+            let Some(obj) = snap.objects.get(id) else {
+                continue;
+            };
+            let (l, a) = entity_length_and_area(obj);
+            total_len += l;
+            total_area += a;
+        }
+        (total_len, total_area)
+    }
+
+    /// Formats a detailed CAD `LIST` inquiry report for all selected objects.
+    pub fn list_selection_report(&self) -> Vec<String> {
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut lines = Vec::new();
+        for id in &self.active_doc().studio.selection {
+            let Some(obj) = snap.objects.get(id) else {
+                continue;
+            };
+            let ty = obj.short_type();
+            let layer = snap.read(id.clone()).field("Layer").text().to_string();
+            let (len, area) = entity_length_and_area(obj);
+            lines.push(format!("LIST: {ty}  Handle={}  Layer={layer}", id.as_str()));
+            match ty {
+                "Line" => {
+                    let s = read_vec3(&obj.properties, "StartPoint").unwrap_or(Vec3::ZERO);
+                    let e = read_vec3(&obj.properties, "EndPoint").unwrap_or(Vec3::ZERO);
+                    let d = e - s;
+                    let ang = d.y.atan2(d.x).to_degrees();
+                    lines.push(format!(
+                        "  From ({:.3}, {:.3}) to ({:.3}, {:.3}) | Length={len:.4}, Angle={ang:.2}°, dX={:.3}, dY={:.3}",
+                        s.x, s.y, e.x, e.y, d.x, d.y
+                    ));
+                }
+                "Circle" => {
+                    let c = read_vec3(&obj.properties, "Center").unwrap_or(Vec3::ZERO);
+                    let r = snap.read(id.clone()).field("Radius").number(0.0);
+                    lines.push(format!(
+                        "  Center=({:.3}, {:.3}) | Radius={r:.4}, Diameter={:.4}, Circumference={len:.4}, Area={area:.4}",
+                        c.x, c.y, r * 2.0
+                    ));
+                }
+                "Arc" => {
+                    let c = read_vec3(&obj.properties, "Center").unwrap_or(Vec3::ZERO);
+                    let r = snap.read(id.clone()).field("Radius").number(0.0);
+                    let sa = snap.read(id.clone()).field("StartAngle").number(0.0);
+                    let ea = snap.read(id.clone()).field("EndAngle").number(0.0);
+                    lines.push(format!(
+                        "  Center=({:.3}, {:.3}) | Radius={r:.4}, Angles={sa:.1}°..{ea:.1}°, ArcLength={len:.4}",
+                        c.x, c.y
+                    ));
+                }
+                "Polyline2D" | "LwPolyline" | "Polyline3D" => {
+                    let closed = snap.read(id.clone()).field("IsClosed").boolean(false);
+                    let vcount = match obj.properties.get("Vertexes") {
+                        Some(ShadowValue::Sequence(seq)) => seq.items.len(),
+                        _ => 0,
+                    };
+                    lines.push(format!(
+                        "  Vertices={vcount}, Closed={closed} | Length={len:.4}, Area={area:.4}"
+                    ));
+                }
+                "Ellipse" => {
+                    let c = read_vec3(&obj.properties, "Center").unwrap_or(Vec3::ZERO);
+                    let maj = snap.read(id.clone()).field("MajorAxis").number(0.0);
+                    let min = snap.read(id.clone()).field("MinorAxis").number(0.0);
+                    lines.push(format!(
+                        "  Center=({:.3}, {:.3}) | Major={maj:.3}, Minor={min:.3}, Area={area:.4}",
+                        c.x, c.y
+                    ));
+                }
+                "Text" | "MText" => {
+                    let p = read_vec3(&obj.properties, "Position").unwrap_or(Vec3::ZERO);
+                    let val = snap.read(id.clone()).field("Value").text().to_string();
+                    let h = snap.read(id.clone()).field("Height").number(0.0);
+                    lines.push(format!(
+                        "  Position=({:.3}, {:.3}) | Height={h:.3}, Text='{val}'",
+                        p.x, p.y
+                    ));
+                }
+                _ => {
+                    if let Some(p) = read_vec3(&obj.properties, "Position")
+                        .or_else(|| read_vec3(&obj.properties, "Center"))
+                    {
+                        lines.push(format!("  Position=({:.3}, {:.3})", p.x, p.y));
+                    }
+                }
+            }
+        }
+        lines
+    }
+
+    /// Copies selected entities to the CAD clipboard (`COPYCLIP` / `COPYBASE`).
+    pub fn copy_selection_to_clipboard(&mut self, explicit_base: Option<Vec3>) -> usize {
+        let ids = self.active_doc().studio.selection.clone();
+        if ids.is_empty() {
+            self.log_error("COPYCLIP: select entities first.");
+            return 0;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let objects: Vec<ShadowObject> = ids
+            .iter()
+            .filter_map(|id| snap.objects.get(id).map(|o| (**o).clone()))
+            .collect();
+        if objects.is_empty() {
+            return 0;
+        }
+        let base_point = explicit_base.unwrap_or_else(|| {
+            let mut sum = Vec3::ZERO;
+            let mut cnt = 0usize;
+            for obj in &objects {
+                if let Some(p) = entity_anchor_point(obj) {
+                    sum = sum + p;
+                    cnt += 1;
+                }
+            }
+            if cnt > 0 {
+                sum * (1.0 / cnt as f64)
+            } else {
+                Vec3::ZERO
+            }
+        });
+        let n = objects.len();
+        self.clipboard = Some(StudioClipboard {
+            base_point,
+            objects,
+        });
+        self.log_info(format!(
+            "Copied {n} object(s) to clipboard (base=({:.2}, {:.2})).",
+            base_point.x, base_point.y
+        ));
+        n
+    }
+
+    /// Cuts selected entities to the CAD clipboard (`CUTCLIP`).
+    pub fn cut_selection_to_clipboard(&mut self) -> usize {
+        let n = self.copy_selection_to_clipboard(None);
+        if n > 0 {
+            self.delete_selection();
+        }
+        n
+    }
+
+    /// Pastes CAD clipboard entities translated to `target` (`PASTECLIP`).
+    pub fn paste_clipboard_at(&mut self, target: Vec3) -> usize {
+        let Some(clip) = self.clipboard.clone() else {
+            self.log_error("PASTECLIP: clipboard is empty.");
+            return 0;
+        };
+        let delta = target - clip.base_point;
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut upserts = Vec::new();
+        let mut new_ids = Vec::new();
+        let base_seq = snap.objects.len() + 1;
+        for (i, mut obj) in clip.objects.into_iter().enumerate() {
+            let mut seq = base_seq + i;
+            let new_id = loop {
+                let cand = ObjectId::new(format!("E:Paste:{seq}"));
+                if !snap.objects.contains_key(&cand) && !new_ids.contains(&cand) {
+                    break cand;
+                }
+                seq += 1;
+            };
+            obj.id = new_id.clone();
+            translate_object_properties(&mut obj.properties, delta);
+            new_ids.push(new_id);
+            upserts.push(obj);
+        }
+        let n = upserts.len();
+        if n > 0 && self.active_doc_mut().commit_patch_ops(upserts, Vec::new()) {
+            self.active_doc_mut().studio.selection = new_ids;
+            self.log_info(format!(
+                "Pasted {n} object(s) at ({:.2}, {:.2}).",
+                target.x, target.y
+            ));
+        }
+        n
+    }
+
+    /// Restores entities deleted by the most recent `ERASE` command (`OOPS`).
+    pub fn oops_restore_last_erased(&mut self) -> usize {
+        if self.last_erased_objects.is_empty() {
+            self.log_info("OOPS: nothing erased to restore.");
+            return 0;
+        }
+        let restored = std::mem::take(&mut self.last_erased_objects);
+        let ids: Vec<ObjectId> = restored.iter().map(|o| o.id.clone()).collect();
+        let n = restored.len();
+        if self.active_doc_mut().commit_patch_ops(restored, Vec::new()) {
+            self.active_doc_mut().studio.selection = ids;
+            self.log_info(format!("OOPS: restored {n} erased object(s)."));
+            n
+        } else {
+            0
+        }
+    }
+
+    /// Selects all entities matching both the type and layer of the current selection (`SELECTSIMILAR`).
+    pub fn select_similar_to_selection(&mut self) -> usize {
+        let sel = self.active_doc().studio.selection.clone();
+        if sel.is_empty() {
+            self.log_error("SELECTSIMILAR: select a seed entity first.");
+            return 0;
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut criteria: BTreeSet<(String, String)> = BTreeSet::new();
+        for id in &sel {
+            if let Some(o) = snap.objects.get(id) {
+                let layer = snap.read(id.clone()).field("Layer").text().to_ascii_lowercase();
+                criteria.insert((o.short_type().to_string(), layer));
+            }
+        }
+        let mut matched = Vec::new();
+        for eid in &snap.entity_ids {
+            if let Some(o) = snap.objects.get(eid) {
+                let layer = snap.read(eid.clone()).field("Layer").text().to_ascii_lowercase();
+                if criteria.contains(&(o.short_type().to_string(), layer)) {
+                    matched.push(eid.clone());
+                }
+            }
+        }
+        let count = matched.len();
+        self.active_doc_mut().studio.selection = matched;
+        self.log_info(format!("SELECTSIMILAR: selected {count} matching object(s)."));
+        count
+    }
+
+    /// Helper setting a layer flag explicitly (`IsVisible`, `IsFrozen`, or `IsLocked`) to `target_val`.
+    pub fn set_layer_flag_explicit(&mut self, layer_name: &str, prop: &str, target_val: bool) -> bool {
+        let snap = self.active_doc().studio.current_snapshot();
+        let found = snap.objects.values().find(|o| {
+            o.short_type() == "Layer"
+                && snap
+                    .read(o.id.clone())
+                    .field("Name")
+                    .text()
+                    .eq_ignore_ascii_case(layer_name)
+        });
+        let mut updated = if let Some(obj) = found {
+            (**obj).clone()
+        } else {
+            let mut obj = ShadowObject::new(
+                ObjectId::new(format!("O:Layer:{layer_name}")),
+                "netDxf.Tables.Layer",
+            );
+            obj.properties
+                .insert("Name".into(), ShadowValue::from_string(layer_name));
+            obj.properties
+                .insert("IsVisible".into(), ShadowValue::from_bool(true));
+            obj.properties
+                .insert("IsFrozen".into(), ShadowValue::from_bool(false));
+            obj.properties
+                .insert("IsLocked".into(), ShadowValue::from_bool(false));
+            obj
+        };
+        updated
+            .properties
+            .insert(prop.to_string(), ShadowValue::from_bool(target_val));
+        let mut upserts = vec![updated];
+        if prop == "IsVisible" || prop == "IsFrozen" {
+            let ent_visible = if prop == "IsVisible" {
+                target_val
+            } else {
+                !target_val
+            };
+            for eid in &snap.entity_ids {
+                if let Some(ent) = snap.objects.get(eid) {
+                    let elayer = snap.read(eid.clone()).field("Layer").text().to_string();
+                    if elayer.eq_ignore_ascii_case(layer_name) {
+                        let mut e_upd = (**ent).clone();
+                        e_upd
+                            .properties
+                            .insert("IsVisible".into(), ShadowValue::from_bool(ent_visible));
+                        upserts.push(e_upd);
+                    }
+                }
+            }
+        }
+        self.active_doc_mut().commit_patch_ops(upserts, Vec::new())
+    }
+
+    fn target_layers_from_arg_or_selection(&self, arg: &str) -> Vec<String> {
+        let t = arg.trim();
+        if !t.is_empty() {
+            return vec![t.to_string()];
+        }
+        let snap = self.active_doc().studio.current_snapshot();
+        let mut set = BTreeSet::new();
+        for id in &self.active_doc().studio.selection {
+            let l = snap.read(id.clone()).field("Layer").text().to_string();
+            if !l.is_empty() {
+                set.insert(l);
+            }
+        }
+        set.into_iter().collect()
+    }
+
+    pub fn layer_off_command(&mut self, arg: &str) {
+        let layers = self.target_layers_from_arg_or_selection(arg);
+        if layers.is_empty() {
+            self.log_error("LAYOFF: select an object or specify a layer name.");
+            return;
+        }
+        for l in &layers {
+            self.set_layer_flag_explicit(l, "IsVisible", false);
+        }
+        self.log_info(format!("Turned OFF layer(s): {}.", layers.join(", ")));
+    }
+
+    pub fn layer_on_all(&mut self) {
+        let layers = self.active_doc().studio.layers();
+        for l in &layers {
+            self.set_layer_flag_explicit(l, "IsVisible", true);
+        }
+        self.log_info(format!("Turned ON all {} layer(s).", layers.len()));
+    }
+
+    pub fn layer_freeze_command(&mut self, arg: &str) {
+        let layers = self.target_layers_from_arg_or_selection(arg);
+        if layers.is_empty() {
+            self.log_error("LAYFRZ: select an object or specify a layer name.");
+            return;
+        }
+        for l in &layers {
+            self.set_layer_flag_explicit(l, "IsFrozen", true);
+        }
+        self.log_info(format!("Froze layer(s): {}.", layers.join(", ")));
+    }
+
+    pub fn layer_thaw_all(&mut self) {
+        let layers = self.active_doc().studio.layers();
+        for l in &layers {
+            self.set_layer_flag_explicit(l, "IsFrozen", false);
+        }
+        self.log_info(format!("Thawed all {} layer(s).", layers.len()));
+    }
+
+    pub fn layer_lock_command(&mut self, arg: &str) {
+        let layers = self.target_layers_from_arg_or_selection(arg);
+        if layers.is_empty() {
+            self.log_error("LAYLCK: select an object or specify a layer name.");
+            return;
+        }
+        for l in &layers {
+            self.set_layer_flag_explicit(l, "IsLocked", true);
+        }
+        self.log_info(format!("Locked layer(s): {}.", layers.join(", ")));
+    }
+
+    pub fn layer_unlock_command(&mut self, arg: &str) {
+        let layers = self.target_layers_from_arg_or_selection(arg);
+        let targets = if layers.is_empty() {
+            self.active_doc().studio.layers()
+        } else {
+            layers
+        };
+        for l in &targets {
+            self.set_layer_flag_explicit(l, "IsLocked", false);
+        }
+        self.log_info(format!("Unlocked {} layer(s).", targets.len()));
+    }
+
+    pub fn layer_make_current_from_selection(&mut self) {
+        let Some(first) = self.active_doc().studio.selection.first().cloned() else {
+            self.log_error("LAYMCUR: select an entity first.");
+            return;
+        };
+        let snap = self.active_doc().studio.current_snapshot();
+        let layer = snap.read(first).field("Layer").text().to_string();
+        if !layer.is_empty() {
+            self.set_current_layer(&layer);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1954,4 +2409,100 @@ fn crc32(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+fn entity_anchor_point(obj: &ShadowObject) -> Option<Vec3> {
+    for key in ["Position", "Center", "StartPoint"] {
+        if let Some(v) = read_vec3(&obj.properties, key) {
+            return Some(v);
+        }
+    }
+    if let Some(ShadowValue::Sequence(seq)) = obj.properties.get("Vertexes") {
+        if let Some(ShadowValue::Structure(st)) = seq.items.first() {
+            if let Some(v) = read_vec3(&st.fields, "Position") {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn entity_length_and_area(obj: &ShadowObject) -> (f64, f64) {
+    let num = |k: &str| match obj.properties.get(k) {
+        Some(ShadowValue::Atom(a)) => a.text.parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let flag = |k: &str| match obj.properties.get(k) {
+        Some(ShadowValue::Atom(a)) => a.text.eq_ignore_ascii_case("true") || a.text == "1",
+        _ => false,
+    };
+    match obj.short_type() {
+        "Line" => {
+            if let (Some(a), Some(b)) = (
+                read_vec3(&obj.properties, "StartPoint"),
+                read_vec3(&obj.properties, "EndPoint"),
+            ) {
+                ((b - a).length(), 0.0)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        "Circle" => {
+            let r = num("Radius").max(0.0);
+            (std::f64::consts::TAU * r, std::f64::consts::PI * r * r)
+        }
+        "Arc" => {
+            let r = num("Radius").max(0.0);
+            let sa = num("StartAngle");
+            let ea = num("EndAngle");
+            let mut sweep = (ea - sa).rem_euclid(360.0);
+            if sweep < 1e-4 {
+                sweep = 360.0;
+            }
+            (r * sweep.to_radians(), 0.0)
+        }
+        "Ellipse" => {
+            let a = (num("MajorAxis") * 0.5).max(0.0);
+            let b = (num("MinorAxis") * 0.5).max(0.0);
+            let h = if a + b > 1e-9 {
+                ((a - b) / (a + b)).powi(2)
+            } else {
+                0.0
+            };
+            let perim = std::f64::consts::PI * (a + b) * (1.0 + 3.0 * h / (10.0 + (4.0 - 3.0 * h).sqrt()));
+            (perim, std::f64::consts::PI * a * b)
+        }
+        "Polyline2D" | "LwPolyline" | "Polyline3D" => {
+            let mut pts = Vec::new();
+            if let Some(ShadowValue::Sequence(seq)) = obj.properties.get("Vertexes") {
+                for item in &seq.items {
+                    if let ShadowValue::Structure(st) = item {
+                        if let Some(v) = read_vec3(&st.fields, "Position") {
+                            pts.push(v);
+                        }
+                    }
+                }
+            }
+            if pts.len() < 2 {
+                return (0.0, 0.0);
+            }
+            let closed = flag("IsClosed");
+            let mut len = 0.0;
+            for w in pts.windows(2) {
+                len += (w[1] - w[0]).length();
+            }
+            let mut area = 0.0;
+            if closed && pts.len() >= 3 {
+                len += (*pts.first().unwrap() - *pts.last().unwrap()).length();
+                for i in 0..pts.len() {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % pts.len()];
+                    area += a.x * b.y - b.x * a.y;
+                }
+                area = 0.5 * area.abs();
+            }
+            (len, area)
+        }
+        _ => (0.0, 0.0),
+    }
 }

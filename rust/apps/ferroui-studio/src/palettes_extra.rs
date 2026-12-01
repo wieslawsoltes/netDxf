@@ -494,15 +494,38 @@ pub fn build_edit_previews_tab(state: Rc<StudioAppState>) -> Element {
 pub fn build_workflows_tab(state: Rc<StudioAppState>) -> Element {
     let s_start = Rc::clone(&state);
     let s_stop = Rc::clone(&state);
+    let s_replay = Rc::clone(&state);
+    let s_scr = Rc::clone(&state);
     let s_exp = Rc::clone(&state);
     let s_rt = Rc::clone(&state);
+    let s_rec_badge = Rc::clone(&state);
     let s_grid = Rc::clone(&state);
 
     let top = stack_panel()
         .grid_row(0)
         .spacing(4.0)
         .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
-        .child(muted_header("Workflow Recorder & Regression Replay"))
+        .child(dynamic(move || -> Element {
+            let _ = s_rec_badge.rev.get();
+            let (rec, n) = {
+                let c = s_rec_badge.controller.borrow();
+                (c.workflow_recording, c.recorded_workflow_steps.len())
+            };
+            let label = if rec {
+                format!("● RECORDING WORKFLOW ({n} step(s))")
+            } else {
+                format!("Workflow Recorder & Replay ({n} recorded step(s))")
+            };
+            text_block()
+                .text(label)
+                .font_size(10.5)
+                .foreground(Some(if rec {
+                    theme::brush_rgb(theme::COLOR_CMD_ERR)
+                } else {
+                    brush_text_muted()
+                }))
+                .into()
+        }))
         .child(
             text_box()
                 .placeholder_text("Workflow name…")
@@ -513,6 +536,7 @@ pub fn build_workflows_tab(state: Rc<StudioAppState>) -> Element {
         .child(
             wrap_panel()
                 .item_spacing(4.0)
+                .line_spacing(4.0)
                 .child(accent_btn("Start", move || {
                     let name = s_start.workflow_name_input.get_untracked();
                     if let Ok(mut ctrl) = s_start.controller.try_borrow_mut() {
@@ -526,6 +550,50 @@ pub fn build_workflows_tab(state: Rc<StudioAppState>) -> Element {
                     }
                     s_stop.refresh();
                 }))
+                .child(accent_btn("Replay", move || {
+                    let (wf_name, scr) = {
+                        let c = s_replay.controller.borrow();
+                        (
+                            c.workflow_name.clone(),
+                            netdxf_shadow_studio_ui::export_workflow_as_script(
+                                &c.workflow_name,
+                                &c.recorded_workflow_steps,
+                            ),
+                        )
+                    };
+                    let was_rec = s_replay.controller.borrow().workflow_recording;
+                    if was_rec {
+                        s_replay.controller.borrow_mut().workflow_recording = false;
+                    }
+                    let res = s_replay
+                        .controller
+                        .borrow_mut()
+                        .run_script_source(&format!("workflow:{wf_name}"), &scr);
+                    s_replay.drain_pending_ui_actions();
+                    if was_rec {
+                        s_replay.controller.borrow_mut().workflow_recording = true;
+                    }
+                    s_replay.controller.borrow_mut().toast_message = Some(format!(
+                        "Replayed workflow '{wf_name}': {} command(s), {} error(s).",
+                        res.commands_executed,
+                        res.errors.len()
+                    ));
+                    s_replay.refresh();
+                }))
+                .child(chrome_btn("Export .scr", move || {
+                    let scr = {
+                        let c = s_scr.controller.borrow();
+                        netdxf_shadow_studio_ui::export_workflow_as_script(
+                            &c.workflow_name,
+                            &c.recorded_workflow_steps,
+                        )
+                    };
+                    s_scr.script_text.set(scr);
+                    s_scr
+                        .script_status_summary
+                        .set("Loaded recorded workflow into Script Runner (.scr).".to_string());
+                    s_scr.modal.set(StudioModal::ScriptRunner);
+                }))
                 .child(chrome_btn("Export JSON…", move || {
                     if let Ok(mut ctrl) = s_exp.controller.try_borrow_mut() {
                         let json = ctrl.workflow_export_json();
@@ -535,7 +603,7 @@ pub fn build_workflows_tab(state: Rc<StudioAppState>) -> Element {
                                 .to_string(),
                         );
                     }
-                    s_exp.save_file_as_native(Some("json"));
+                    s_exp.save_file_as_native(Some("workflow-json"));
                     s_exp.refresh();
                 }))
                 .child(chrome_btn("Round-Trip", move || {
@@ -1414,10 +1482,10 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
             AgentPermissionMode::FullAccess => "Auto",
         };
 
-        // Slash MCP Tools picker flyout
+        // Slash MCP Tools picker flyout (all registered MCP tools)
         let slash_fly = MenuFlyout::new();
         slash_fly.set_placement(PlacementMode::TopEdgeAlignedLeft);
-        for (tname, _desc) in mcp_tools.into_iter().take(16) {
+        for (tname, _desc) in mcp_tools.into_iter() {
             let mi = MenuItem::new();
             mi.set_header(Some(Rc::new(format!("/{tname}"))));
             let s_t = Rc::clone(&s_comp_bar);

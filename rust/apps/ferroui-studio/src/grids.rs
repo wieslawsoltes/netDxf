@@ -34,7 +34,7 @@ use ferroui_treedatagrid_core::{
     Accessor, FlatTreeDataGridSource, HierarchicalTreeDataGridSource, Models,
 };
 use ferroui_view::prelude::*;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 fn load_compiled_style_safe(uri: &str) -> Option<Rc<dyn IStyle>> {
@@ -343,86 +343,7 @@ pub fn build_layers_treedatagrid(
 }
 
 // =============================================================================
-// 2. Inline-Editable Grouped Hierarchical Properties Inspector TreeDataGrid
-// =============================================================================
-
-#[allow(dead_code)]
-#[derive(PartialEq)]
-pub struct PropTreeNode {
-    pub label: String,
-    pub value: RefCell<String>,
-    pub writable: bool,
-    pub is_category: bool,
-    pub children: Vec<Rc<PropTreeNode>>,
-}
-
-#[allow(dead_code)]
-pub fn build_properties_treedatagrid(
-    roots: Vec<Rc<PropTreeNode>>,
-    on_select: Rc<dyn Fn(String, String, bool)>,
-    on_commit_edit: Rc<dyn Fn(String, String)>,
-) -> Element {
-    let source = HierarchicalTreeDataGridSource::new(Rc::new(roots) as Models<PropTreeNode>)
-        .with_hierarchical_expander_text_column(
-            hdr("Property"),
-            Accessor::member("Label", |n: &Rc<PropTreeNode>| n.label.clone()),
-            |n: &Rc<PropTreeNode>| {
-                if n.children.is_empty() {
-                    None
-                } else {
-                    Some(Rc::new(n.children.clone()) as Models<PropTreeNode>)
-                }
-            },
-            |o| {
-                o.width = GridLength::new(1.3, GridUnitType::Star);
-                o.has_children = Some(Accessor::member("HasChildren", |n: &Rc<PropTreeNode>| {
-                    !n.children.is_empty()
-                }));
-            },
-        )
-        .with_text_column(
-            hdr("Value (F2 / Dbl-Click)"),
-            Accessor::member("Value", |n: &Rc<PropTreeNode>| n.value.borrow().clone())
-                .with_setter(move |n: &Rc<PropTreeNode>, next: String| {
-                    if !n.is_category && n.writable && *n.value.borrow() != next {
-                        *n.value.borrow_mut() = next.clone();
-                        on_commit_edit(n.label.clone(), next);
-                    }
-                }),
-            |o| {
-                o.width = GridLength::new(1.5, GridUnitType::Star);
-                o.is_read_only = false;
-            },
-        );
-    source.expand_all();
-
-    if let Some(sel) = source.row_selection() {
-        sel.base().set_single_select(true);
-        sel.add_selection_changed(Rc::new(move |e| {
-            if let Some(Some(node)) = e.selected_items().to_vec().first()
-                && !node.is_category
-            {
-                on_select(
-                    node.label.clone(),
-                    node.value.borrow().clone(),
-                    node.writable,
-                );
-            }
-        }));
-    }
-
-    tree_data_grid()
-        .source(Some(TreeDataGridSourceRef::of(source)))
-        .can_user_resize_columns(true)
-        .can_user_sort_columns(false)
-        .show_column_headers(true)
-        .selection_mode(TreeDataGridSelectionMode::ROW)
-        .font_size(11.0)
-        .into()
-}
-
-// =============================================================================
-// 3. Virtualized Hierarchical Drawing Explorer TreeDataGrid
+// 2. Virtualized Hierarchical Drawing Explorer TreeDataGrid
 // =============================================================================
 
 #[derive(PartialEq)]

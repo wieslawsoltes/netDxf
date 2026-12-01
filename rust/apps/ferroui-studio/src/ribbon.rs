@@ -641,48 +641,21 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
     // -------------------------------------------------------------------------
     // 5. Contextual Ribbon Tabs
     // -------------------------------------------------------------------------
-    build_contextual_tabs(&ribbon, Rc::clone(&state));
+    let (h_scale_spin, h_angle_spin, tx_height_spin, tx_rot_spin) =
+        build_contextual_tabs(&ribbon, Rc::clone(&state), &mut tool_toggles);
 
     // -------------------------------------------------------------------------
-    // 6. Register all 110 CAD Catalog Commands in Ribbon Search
+    // 6. Register all CAD Catalog Commands in Ribbon Search
     // -------------------------------------------------------------------------
     for entry in StudioCommandCatalog::entries() {
         let s_cmd = Rc::clone(&state);
         let target = entry.target;
         let action = MarkupDelegate::action(move || {
-            match target {
-                "SAVEBIN" => s_cmd.save_file_as_native(Some("dxf-bin")),
-                "SAVER12" => s_cmd.save_file_as_native(Some("dxf-r12")),
-                "EXPORTDWG" => s_cmd.save_file_as_native(Some("dwg")),
-                "DEMO" => s_cmd.modal.set(StudioModal::SamplePicker),
-                "CMDSEARCH" => s_cmd.modal.set(StudioModal::CommandSearch),
-                "OPTIONS" => s_cmd.modal.set(StudioModal::DraftingSettings),
-                "BATTMAN" | "ATTDEF" | "EATTEDIT" => {
-                    s_cmd.modal.set(StudioModal::BlockManagerDialog)
-                }
-                "LAYERSTATE" => s_cmd.modal.set(StudioModal::LayerStateTransfer),
-                "WORKSPACE" => s_cmd.modal.set(StudioModal::WorkspaceTransfer),
-                _ => {
-                    if s_cmd.dispatch_catalog_target_ui(target) {
-                        return;
-                    }
-                    let (prev_pal, prev_open, prev_clean, prev_side) = {
-                        let c = s_cmd.controller.borrow();
-                        (c.active_palette, c.palette_open, c.clean_screen, c.palette_dock)
-                    };
-                    s_cmd.controller.borrow_mut().dispatch_catalog_target(target, "");
-                    let (next_pal, next_open, next_clean, next_side) = {
-                        let c = s_cmd.controller.borrow();
-                        (c.active_palette, c.palette_open, c.clean_screen, c.palette_dock)
-                    };
-                    if next_open != prev_open || next_clean != prev_clean || next_side != prev_side {
-                        s_cmd.sync_dock_layout();
-                    } else if next_pal != prev_pal {
-                        s_cmd.sync_dock_active_palette();
-                    }
-                    s_cmd.refresh();
-                }
+            if target.eq_ignore_ascii_case("DEMO") {
+                s_cmd.modal.set(StudioModal::SamplePicker);
+                return;
             }
+            s_cmd.execute_command(target);
         });
         let mut kw: Vec<Option<ferroribbon_core::RibbonString>> = entry
             .aliases
@@ -829,12 +802,31 @@ pub fn build_native_ribbon_chrome(state: Rc<StudioAppState>) -> StudioRibbonChro
         let lt_eff = prop_lt_combo.clone();
         let undo_eff = undo_cmd.clone();
         let redo_eff = redo_cmd.clone();
+        let hs_eff = h_scale_spin.clone();
+        let ha_eff = h_angle_spin.clone();
+        let th_eff = tx_height_spin.clone();
+        let tr_eff = tx_rot_spin.clone();
         let last_ctx = RefCell::new(Vec::<&'static str>::new());
         let last_layers = RefCell::new(Vec::<String>::new());
         let last_linetypes = RefCell::new(Vec::<String>::new());
         let last_ws_names = RefCell::new(Vec::<String>::new());
         effect(move || {
             let _ = s_eff.rev.get();
+            {
+                let c = s_eff.controller.borrow();
+                if (hs_eff.value() - c.aids.hatch_scale).abs() > 1e-3 {
+                    hs_eff.set_numeric_value(c.aids.hatch_scale);
+                }
+                if (ha_eff.value() - c.aids.hatch_angle_deg).abs() > 1e-3 {
+                    ha_eff.set_numeric_value(c.aids.hatch_angle_deg);
+                }
+                if (th_eff.value() - c.aids.text_height).abs() > 1e-3 {
+                    th_eff.set_numeric_value(c.aids.text_height);
+                }
+                if (tr_eff.value() - c.aids.text_rotation_deg).abs() > 1e-3 {
+                    tr_eff.set_numeric_value(c.aids.text_rotation_deg);
+                }
+            }
             let (
                 title_text,
                 active_tool,
@@ -1534,7 +1526,7 @@ fn build_home_tab(
         cad_icons::CIRCLE,
         RibbonItemSize::Large,
         ActiveTool::Circle,
-        &[ActiveTool::Circle, ActiveTool::Polygon],
+        &[ActiveTool::Circle],
         &[
             ("Center, Radius (CIRCLE)", cad_icons::CIRCLE, "CIRCLE"),
             ("Polygon (POLYGON)", cad_icons::POLYGON, "POLYGON"),
@@ -1551,7 +1543,7 @@ fn build_home_tab(
         cad_icons::ARC,
         RibbonItemSize::Large,
         ActiveTool::Arc,
-        &[ActiveTool::Arc, ActiveTool::Ellipse, ActiveTool::Spline],
+        &[ActiveTool::Arc],
         &[
             ("3-Point Arc (ARC)", cad_icons::ARC, "ARC"),
             ("Ellipse (ELLIPSE)", cad_icons::ELLIPSE, "ELLIPSE"),
@@ -2246,6 +2238,54 @@ fn build_home_tab(
     )));
     tab.groups().add(Some(util));
 
+    // 7. Clipboard Group
+    let clip = make_group("home.clip", "Clipboard", 70, cad_icons::COPY);
+    clip.items().add(Some(dispatch_btn(
+        Rc::clone(&state),
+        "clip.paste",
+        "Paste",
+        Some("Ctrl+V"),
+        "Paste entities from the CAD clipboard (PASTECLIP).",
+        cad_icons::INSERT,
+        RibbonItemSize::Large,
+        "PA",
+        "PASTECLIP",
+    )));
+    clip.items().add(Some(dispatch_btn(
+        Rc::clone(&state),
+        "clip.cut",
+        "Cut",
+        Some("Ctrl+X"),
+        "Cut selected entities to the CAD clipboard (CUTCLIP).",
+        cad_icons::ERASE,
+        RibbonItemSize::Medium,
+        "CU",
+        "CUTCLIP",
+    )));
+    clip.items().add(Some(dispatch_btn(
+        Rc::clone(&state),
+        "clip.copy",
+        "Copy",
+        Some("Ctrl+C"),
+        "Copy selected entities to the CAD clipboard (COPYCLIP).",
+        cad_icons::COPY,
+        RibbonItemSize::Medium,
+        "CP",
+        "COPYCLIP",
+    )));
+    clip.items().add(Some(dispatch_btn(
+        Rc::clone(&state),
+        "clip.copybase",
+        "Copy Base",
+        Some("Ctrl+Shift+C"),
+        "Copy selected entities with an explicit base point (COPYBASE).",
+        cad_icons::COPY,
+        RibbonItemSize::Medium,
+        "CB",
+        "COPYBASE",
+    )));
+    tab.groups().add(Some(clip));
+
     ribbon.tabs().add(Some(tab));
     (color_picker, lwt_combo, lt_combo)
 }
@@ -2512,6 +2552,9 @@ fn build_view_tab(
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::CommandTextWindow)
     })));
+    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.vcube", "ViewCube", None, "Toggle viewport orientation cube (VIEWCUBE).", cad_icons::UI_PROJECTION, RibbonItemSize::Medium, "VC", "VIEWCUBE")));
+    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.navbar", "Nav Bar", None, "Toggle floating viewport navigation bar (NAVBAR).", cad_icons::PAN, RibbonItemSize::Medium, "NB", "NAVBAR")));
+    g_ui.items().add(Some(dispatch_btn(Rc::clone(&state), "vw.ucs", "UCS Icon", None, "Toggle coordinate UCS axes triad (UCSICON).", cad_icons::SETTINGS, RibbonItemSize::Medium, "UC", "UCSICON")));
     tab.groups().add(Some(g_ui));
 
     ribbon.tabs().add(Some(tab));
@@ -2519,6 +2562,12 @@ fn build_view_tab(
 
 fn build_manage_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     let tab = make_tab("manage", "Manage", "M");
+    let g_auto = make_group("mg.auto", "Scripting & Variables", 5, cad_icons::WORKSPACES);
+    g_auto.items().add(Some(dispatch_btn(Rc::clone(&state), "mg.script", "Run Script", None, "Open CAD .scr Script Runner and sample scripts (SCRIPT).", cad_icons::WORKSPACES, RibbonItemSize::Large, "SC", "SCRIPT")));
+    g_auto.items().add(Some(dispatch_btn(Rc::clone(&state), "mg.sysvars", "System Variables", None, "Browse and edit all 50+ CAD system variables (SYSVDLG).", cad_icons::SETTINGS, RibbonItemSize::Medium, "SV", "SYSVDLG")));
+    g_auto.items().add(Some(dispatch_btn(Rc::clone(&state), "mg.dwgprops", "Drawing Props", None, "Inspect drawing statistics and metadata (DWGPROPS).", cad_icons::PROPERTIES, RibbonItemSize::Medium, "DP", "DWGPROPS")));
+    tab.groups().add(Some(g_auto));
+
     let g_ws = make_group("mg.ws", "Workspaces & Branches", 10, cad_icons::WORKSPACES);
     g_ws.items().add(Some(dispatch_btn(Rc::clone(&state), "mg.workspaces", "Workspaces", None, "Open Workspaces, Branches & Snapshots palette.", cad_icons::WORKSPACES, RibbonItemSize::Large, "WS", "WORKSPACE")));
     g_ws.items().add(Some(action_btn("mg.transfer", "UI Profiles JSON", None, "Save, export, or import UI workspace profiles.", cad_icons::EXPORT, RibbonItemSize::Medium, "TR", {
@@ -2563,6 +2612,12 @@ fn build_manage_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
 
 fn build_output_tab(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     let tab = make_tab("output", "Output", "O");
+    let g_plot = make_group("out.plot", "Plot & Page Setup", 5, cad_icons::EXPORT);
+    g_plot.items().add(Some(dispatch_btn(Rc::clone(&state), "out.plot.now", "Plot…", Some("Ctrl+P"), "Plot or export active layout using Page Setup settings (PLOT).", cad_icons::EXPORT, RibbonItemSize::Large, "PL", "PLOT")));
+    g_plot.items().add(Some(dispatch_btn(Rc::clone(&state), "out.pagesetup", "Page Setup", None, "Configure paper size, orientation, scale, and plot style (PAGESETUP).", cad_icons::SETTINGS, RibbonItemSize::Medium, "PS", "PAGESETUP")));
+    g_plot.items().add(Some(dispatch_btn(Rc::clone(&state), "out.dwgprops", "Drawing Props", None, "Inspect drawing metadata and summary statistics (DWGPROPS).", cad_icons::PROPERTIES, RibbonItemSize::Medium, "DP", "DWGPROPS")));
+    tab.groups().add(Some(g_plot));
+
     let g_save = make_group("out.save", "Save Drawings", 10, cad_icons::SAVE_DOC);
     g_save.items().add(Some(action_btn("out.save.now", "Save", Some("Ctrl+S"), "Save active drawing in place (or Save As if unsaved).", cad_icons::SAVE_DOC, RibbonItemSize::Large, "SV", {
         let s = Rc::clone(&state);
@@ -2726,7 +2781,16 @@ fn build_agents_tab(
     ribbon.tabs().add(Some(tab));
 }
 
-fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
+fn build_contextual_tabs(
+    ribbon: &Ref<Ribbon>,
+    state: Rc<StudioAppState>,
+    tool_toggles: &mut Vec<(ActiveTool, Ref<RibbonToggleButton>)>,
+) -> (
+    Ref<RibbonSpinner>,
+    Ref<RibbonSpinner>,
+    Ref<RibbonSpinner>,
+    Ref<RibbonSpinner>,
+) {
     // 1. Selection Contextual Tab
     let sel_tab = make_tab("ctx.selection.tab", "Selection", "JS");
     sel_tab.set_contextual_group_id(Some("ctx.selection".into()));
@@ -2751,18 +2815,18 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     bedit_tab.groups().add(Some(g_be));
 
     let g_be_draw = make_group("ctx.be.draw", "Draw in Block", 20, cad_icons::LINE);
-    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.line", "Line", None, "Draw a line inside block.", cad_icons::LINE, RibbonItemSize::Medium, "L", "LINE")));
-    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.pline", "Polyline", None, "Draw a polyline inside block.", cad_icons::POLYLINE, RibbonItemSize::Medium, "PL", "PLINE")));
-    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.circle", "Circle", None, "Draw a circle inside block.", cad_icons::CIRCLE, RibbonItemSize::Medium, "C", "CIRCLE")));
-    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.arc", "Arc", None, "Draw an arc inside block.", cad_icons::ARC, RibbonItemSize::Medium, "A", "ARC")));
-    g_be_draw.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.rect", "Rectangle", None, "Draw a rectangle inside block.", cad_icons::RECTANGLE, RibbonItemSize::Medium, "RC", "RECTANG")));
+    g_be_draw.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.line", "Line", "L", "Draw a line inside block.", cad_icons::LINE, RibbonItemSize::Medium, ActiveTool::Line, tool_toggles)));
+    g_be_draw.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.pline", "Polyline", "PL", "Draw a polyline inside block.", cad_icons::POLYLINE, RibbonItemSize::Medium, ActiveTool::Polyline, tool_toggles)));
+    g_be_draw.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.circle", "Circle", "C", "Draw a circle inside block.", cad_icons::CIRCLE, RibbonItemSize::Medium, ActiveTool::Circle, tool_toggles)));
+    g_be_draw.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.arc", "Arc", "A", "Draw an arc inside block.", cad_icons::ARC, RibbonItemSize::Medium, ActiveTool::Arc, tool_toggles)));
+    g_be_draw.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.rect", "Rectangle", "RC", "Draw a rectangle inside block.", cad_icons::RECTANGLE, RibbonItemSize::Medium, ActiveTool::Rectangle, tool_toggles)));
     bedit_tab.groups().add(Some(g_be_draw));
 
     let g_be_mod = make_group("ctx.be.mod", "Modify in Block", 30, cad_icons::MOVE);
-    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.move", "Move", None, "Move entities inside block.", cad_icons::MOVE, RibbonItemSize::Medium, "M", "MOVE")));
-    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.copy", "Copy", None, "Copy entities inside block.", cad_icons::COPY, RibbonItemSize::Medium, "CO", "COPY")));
-    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.rot", "Rotate", None, "Rotate entities inside block.", cad_icons::ROTATE, RibbonItemSize::Medium, "RO", "ROTATE")));
-    g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.trim", "Trim", None, "Trim geometry inside block.", cad_icons::TRIM, RibbonItemSize::Medium, "TR", "TRIM")));
+    g_be_mod.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.move", "Move", "M", "Move entities inside block.", cad_icons::MOVE, RibbonItemSize::Medium, ActiveTool::Move, tool_toggles)));
+    g_be_mod.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.copy", "Copy", "CO", "Copy entities inside block.", cad_icons::COPY, RibbonItemSize::Medium, ActiveTool::Copy, tool_toggles)));
+    g_be_mod.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.rot", "Rotate", "RO", "Rotate entities inside block.", cad_icons::ROTATE, RibbonItemSize::Medium, ActiveTool::Rotate, tool_toggles)));
+    g_be_mod.items().add(Some(tool_toggle(Rc::clone(&state), "ctx.be.trim", "Trim", "TR", "Trim geometry inside block.", cad_icons::TRIM, RibbonItemSize::Medium, ActiveTool::Trim, tool_toggles)));
     g_be_mod.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.be.erase", "Erase", None, "Erase selected entities inside block.", cad_icons::ERASE, RibbonItemSize::Medium, "E", "ERASE")));
     bedit_tab.groups().add(Some(g_be_mod));
 
@@ -2875,8 +2939,8 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
 
     let h_spin_stack = RibbonStackPanel::new();
     h_spin_stack.set_orientation(Orientation::Vertical);
-    h_spin_stack.items().add(Some(h_scale.upcast()));
-    h_spin_stack.items().add(Some(h_angle.upcast()));
+    h_spin_stack.items().add(Some(h_scale.clone().upcast()));
+    h_spin_stack.items().add(Some(h_angle.clone().upcast()));
     h_spin_stack.items().add(Some(action_btn("ctx.hp.cfg", "More Options…", None, "Open Hatch Settings dialog.", cad_icons::SETTINGS, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::HatchSettings)
@@ -2944,8 +3008,8 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     }
     let tx_stack = RibbonStackPanel::new();
     tx_stack.set_orientation(Orientation::Vertical);
-    tx_stack.items().add(Some(tx_height.upcast()));
-    tx_stack.items().add(Some(tx_rot.upcast()));
+    tx_stack.items().add(Some(tx_height.clone().upcast()));
+    tx_stack.items().add(Some(tx_rot.clone().upcast()));
     tx_stack.items().add(Some(action_btn("ctx.tx.mgr", "Text Styles…", None, "Open Text Style Manager.", cad_icons::TEXT, RibbonItemSize::Medium, "", {
         let s = Rc::clone(&state);
         move || s.modal.set(StudioModal::TextStyleManager)
@@ -2954,6 +3018,7 @@ fn build_contextual_tabs(ribbon: &Ref<Ribbon>, state: Rc<StudioAppState>) {
     g_tx.items().add(Some(dispatch_btn(Rc::clone(&state), "ctx.tx.close", "Close Text", None, "Exit Text placement tool.", cad_icons::CLOSE_EDITOR, RibbonItemSize::Large, "CL", "SELECT")));
     text_tab.groups().add(Some(g_tx));
     ribbon.tabs().add(Some(text_tab));
+    (h_scale, h_angle, tx_height, tx_rot)
 }
 
 // =============================================================================
@@ -3081,37 +3146,7 @@ fn dispatch_btn(
     target: &'static str,
 ) -> Ref<Control> {
     action_btn(id, label, shortcut, desc, icon_spec, size, key_tip, move || {
-        if target.eq_ignore_ascii_case("OPTIONS") {
-            state.modal.set(StudioModal::DraftingSettings);
-            return;
-        }
-        if matches!(
-            target.to_ascii_uppercase().as_str(),
-            "BATTMAN" | "ATTDEF" | "EATTEDIT"
-        ) {
-            state.modal.set(StudioModal::BlockManagerDialog);
-            return;
-        }
-        if state.dispatch_catalog_target_ui(target) {
-            return;
-        }
-        let (prev_pal, prev_open, prev_clean, prev_side) = {
-            let ctrl = state.controller.borrow();
-            (ctrl.active_palette, ctrl.palette_open, ctrl.clean_screen, ctrl.palette_dock)
-        };
-        if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
-            ctrl.dispatch_catalog_target(target, "");
-        }
-        let (next_pal, next_open, next_clean, next_side) = {
-            let ctrl = state.controller.borrow();
-            (ctrl.active_palette, ctrl.palette_open, ctrl.clean_screen, ctrl.palette_dock)
-        };
-        if next_open != prev_open || next_clean != prev_clean || next_side != prev_side {
-            state.sync_dock_layout();
-        } else if next_pal != prev_pal {
-            state.sync_dock_active_palette();
-        }
-        state.refresh();
+        state.execute_command(target);
     })
 }
 

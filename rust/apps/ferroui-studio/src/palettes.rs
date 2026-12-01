@@ -1160,11 +1160,21 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
         .padding(Thickness::new(8.0, 5.0, 8.0, 6.0))
         .child(dynamic(move || -> Element {
             let _ = s_foot.rev.get();
-            let sel_count = s_foot.controller.borrow().active_doc().studio.selection.len();
+            let (sel_count, agg_len, agg_area) = {
+                let c = s_foot.controller.borrow();
+                let (l, a) = c.selection_aggregate_metrics();
+                (c.active_doc().studio.selection.len(), l, a)
+            };
             let raw_name = s_foot.selected_prop_name.get();
             let (title, desc) = if sel_count > 0 && raw_name == "Drawing" {
                 (
-                    "Selection".to_string(),
+                    if agg_area > 1e-4 {
+                        format!("Selection ({sel_count}) · ΣLen={agg_len:.2} · ΣArea={agg_area:.2}")
+                    } else if agg_len > 1e-4 {
+                        format!("Selection ({sel_count}) · ΣLen={agg_len:.2}")
+                    } else {
+                        format!("Selection ({sel_count})")
+                    },
                     "Edit any property above to update the selected CAD object(s). Numeric fields support math expressions (e.g. 25*2).",
                 )
             } else {
@@ -1324,6 +1334,13 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                 }))),
         )
         .child(
+            text_box()
+                .placeholder_text("Filter layers by name…")
+                .height(24.0)
+                .font_size(11.0)
+                .text(state.layer_filter.two_way()),
+        )
+        .child(
             grid()
                 .column_definitions("*,Auto")
                 .child(
@@ -1332,15 +1349,15 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         .margin(Thickness::new(0.0, 0.0, 4.0, 0.0))
                         .child(
                             text_box()
-                                .placeholder_text("Filter layers (or new name to rename)…")
+                                .placeholder_text("Rename selected layer to…")
                                 .height(24.0)
                                 .font_size(11.0)
-                                .text(state.layer_filter.two_way()),
+                                .text(state.layer_rename_input.two_way()),
                         ),
                 )
                 .child(border().grid_column(1).child(chrome_btn("Rename", move || {
                     let old_name = sel_ren.get_untracked();
-                    let next_name = s_ren.layer_filter.get_untracked();
+                    let next_name = s_ren.layer_rename_input.get_untracked();
                     if !old_name.is_empty() && !next_name.trim().is_empty() {
                         let ok = s_ren
                             .controller
@@ -1349,11 +1366,28 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                             .unwrap_or(false);
                         if ok {
                             sel_ren.set(next_name.trim().to_string());
-                            s_ren.layer_filter.set(String::new());
+                            s_ren.layer_rename_input.set(String::new());
                         }
                         s_ren.refresh();
                     }
                 }))),
+        )
+        .child(
+            wrap_panel()
+                .item_spacing(3.0)
+                .line_spacing(3.0)
+                .child({
+                    let s_on = Rc::clone(&state);
+                    chrome_btn("All On", move || s_on.execute_command("LAYON"))
+                })
+                .child({
+                    let s_thw = Rc::clone(&state);
+                    chrome_btn("Thaw All", move || s_thw.execute_command("LAYTHW"))
+                })
+                .child({
+                    let s_ulk = Rc::clone(&state);
+                    chrome_btn("Unlock All", move || s_ulk.execute_command("LAYULK"))
+                }),
         )
         .child(dynamic(move || -> Element {
             let cur_preset = s_presets.layer_filter_preset.get();
@@ -1572,20 +1606,24 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
         let inverted = s_grid.layer_invert_filter.get();
         let rows: Vec<Rc<LayerGridRow>> = {
             let ctrl = s_grid.controller.borrow();
-            ctrl.layer_rows(&q)
+            let q_low = q.trim().to_ascii_lowercase();
+            ctrl.layer_rows("")
                 .into_iter()
                 .filter(|r| {
-                    let matched = match preset.as_str() {
+                    let text_ok = q_low.is_empty()
+                        || r.name.to_ascii_lowercase().contains(&q_low);
+                    let preset_ok = match preset.as_str() {
                         "Used" => r.entity_count > 0,
                         "Unused" => r.entity_count == 0,
                         "Frozen" => r.frozen,
                         "Locked" => r.locked,
                         _ => true,
                     };
-                    if inverted && preset != "All" {
-                        !matched
+                    let combined = text_ok && preset_ok;
+                    if inverted && (!q_low.is_empty() || preset != "All") {
+                        !combined
                     } else {
-                        matched
+                        combined
                     }
                 })
                 .map(|r| {
@@ -1815,9 +1853,25 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
                 })),
         )
         .child(
+            text_box()
+                .placeholder_text("Filter blocks by name…")
+                .height(24.0)
+                .font_size(11.0)
+                .text(state.block_filter.two_way()),
+        )
+        .child(
             wrap_panel()
                 .item_spacing(4.0)
                 .line_spacing(3.0)
+                .child({
+                    let s_sd = Rc::clone(&state);
+                    chrome_btn("Scale ÷1.5", move || {
+                        if let Ok(mut ctrl) = s_sd.controller.try_borrow_mut() {
+                            ctrl.aids.insert_scale = (ctrl.aids.insert_scale / 1.5).max(0.05);
+                        }
+                        s_sd.refresh();
+                    })
+                })
                 .child(chrome_btn("Scale ×1.5", move || {
                     if let Ok(mut ctrl) = s_sc_btn.controller.try_borrow_mut() {
                         ctrl.aids.insert_scale = (ctrl.aids.insert_scale * 1.5).min(20.0);
@@ -1831,6 +1885,16 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
                     }
                     s_rot_btn.refresh();
                 }))
+                .child({
+                    let s_rst = Rc::clone(&state);
+                    chrome_btn("1×/0°", move || {
+                        if let Ok(mut ctrl) = s_rst.controller.try_borrow_mut() {
+                            ctrl.aids.insert_scale = 1.0;
+                            ctrl.aids.insert_rotation_deg = 0.0;
+                        }
+                        s_rst.refresh();
+                    })
+                })
                 .child(dynamic(move || -> Element {
                     let _ = s_sr_lbl.rev.get();
                     let (sc, rot) = {
@@ -1903,10 +1967,12 @@ fn build_blocks_palette(state: Rc<StudioAppState>) -> Element {
 
     let grid_host = border().grid_row(2).child(dynamic(move || -> Element {
         let _ = s_grid.rev.get();
+        let bfilt = s_grid.block_filter.get().trim().to_ascii_lowercase();
         let rows: Vec<Rc<TableRow3>> = {
             let ctrl = s_grid.controller.borrow();
             ctrl.block_rows()
                 .into_iter()
+                .filter(|b| bfilt.is_empty() || b.name.to_ascii_lowercase().contains(&bfilt))
                 .map(|b| {
                     Rc::new(TableRow3 {
                         key: b.name.clone(),

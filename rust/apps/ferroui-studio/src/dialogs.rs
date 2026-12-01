@@ -46,6 +46,9 @@ pub fn build_modal_overlay(state: Rc<StudioAppState>) -> Element {
             StudioModal::DimensionStyleManager => ("Dimension Style Manager (DIMSTYLE)", build_dimstyle_dialog(Rc::clone(&s_dyn))),
             StudioModal::PageSetup => ("Plot & Page Setup Manager (PAGESETUP)", build_page_setup_dialog(Rc::clone(&s_dyn))),
             StudioModal::RenameLayout => ("Rename Paper Space Layout", build_rename_layout_dialog(Rc::clone(&s_dyn))),
+            StudioModal::ScriptRunner => ("CAD Script Runner (.scr)", build_script_runner_dialog(Rc::clone(&s_dyn))),
+            StudioModal::SystemVariables => ("System Variables Inspector (SETVAR / SYSVDLG)", build_sysvars_dialog(Rc::clone(&s_dyn))),
+            StudioModal::DrawingProperties => ("Drawing Properties & Statistics (DWGPROPS)", build_dwgprops_dialog(Rc::clone(&s_dyn))),
             StudioModal::Help => ("Shadow CAD Studio — Shortcuts & Help", build_help_dialog()),
             StudioModal::None => unreachable!(),
         };
@@ -254,68 +257,13 @@ fn build_save_dialog(state: Rc<StudioAppState>) -> Element {
 }
 
 fn dispatch_command_search_target(state: &Rc<StudioAppState>, target: &str) {
-    match target {
-        "SAVEBIN" => {
-            state.modal.set(StudioModal::None);
-            state.save_file_as_native(Some("dxf-bin"));
-            return;
-        }
-        "SAVER12" => {
-            state.modal.set(StudioModal::None);
-            state.save_file_as_native(Some("dxf-r12"));
-            return;
-        }
-        "DEMO" => {
-            state.modal.set(StudioModal::SamplePicker);
-            return;
-        }
-        "OPTIONS" => {
-            state.modal.set(StudioModal::DraftingSettings);
-            return;
-        }
-        "HATCH" => {
-            state.modal.set(StudioModal::HatchSettings);
-            return;
-        }
-        "LAYERSTATE" => {
-            state.modal.set(StudioModal::LayerStateTransfer);
-            return;
-        }
-        "BATTMAN" | "EATTEDIT" => {
-            state.modal.set(StudioModal::BlockManagerDialog);
-            return;
-        }
-        _ => {}
-    }
-    state.modal.set(StudioModal::None);
-    if state.dispatch_catalog_target_ui(target) {
+    if target.eq_ignore_ascii_case("DEMO") {
+        state.modal.set(StudioModal::SamplePicker);
         return;
     }
-    state
-        .controller
-        .borrow_mut()
-        .dispatch_catalog_target(target, "");
-    if matches!(
-        target,
-        "PROPERTIES"
-            | "LAYER"
-            | "BLOCKS"
-            | "SYMBOLS"
-            | "EXPLORER"
-            | "GRAPH"
-            | "REFERENCES"
-            | "AUDIT"
-            | "MODULES"
-            | "WORKSPACES"
-            | "EDITPREVIEWS"
-            | "WORKFLOWS"
-            | "DIAGNOSTICS"
-    ) {
-        state.sync_dock_active_palette();
-    } else if matches!(target, "CLEANSCREEN" | "TOGGLEPALETTES" | "PALETTES" | "DOCK") {
-        state.sync_dock_layout();
-    }
-    state.refresh();
+    state.modal.set(StudioModal::None);
+    state.cmd_search_index.set(0);
+    state.execute_command(target);
 }
 
 fn build_command_search(state: Rc<StudioAppState>) -> Element {
@@ -325,17 +273,46 @@ fn build_command_search(state: Rc<StudioAppState>) -> Element {
         .spacing(8.0)
         .child(
             text_box()
+                .placeholder_text("Search commands, aliases, or system variables (Up/Down, Enter)…")
                 .text(state.cmd_search_query.two_way())
                 .with(move |tb| {
                     let s = Rc::clone(&s_enter);
                     let _ = tb.add_handler_with(
                         InputElement::key_down_event(),
                         move |_, e| {
-                            if e.key == Key::Return {
-                                let q = s.cmd_search_query.get_untracked();
-                                if let Some(top) = StudioCommandCatalog::search(&q, 1).first() {
-                                    dispatch_command_search_target(&s, top.target);
+                            let q = s.cmd_search_query.get_untracked();
+                            let items = if q.trim().is_empty() {
+                                StudioCommandCatalog::search("", 18)
+                                    .into_iter()
+                                    .map(|c| c.target.to_string())
+                                    .collect::<Vec<_>>()
+                            } else {
+                                StudioCommandCatalog::autocomplete(&q, 18)
+                                    .into_iter()
+                                    .map(|a| a.token)
+                                    .collect::<Vec<_>>()
+                            };
+                            match e.key {
+                                Key::Up if !items.is_empty() => {
+                                    let cur = s.cmd_search_index.get_untracked();
+                                    let next = if cur == 0 { items.len() - 1 } else { cur - 1 };
+                                    s.cmd_search_index.set(next);
                                     e.set_handled(true);
+                                }
+                                Key::Down if !items.is_empty() => {
+                                    let cur = s.cmd_search_index.get_untracked();
+                                    s.cmd_search_index.set((cur + 1) % items.len());
+                                    e.set_handled(true);
+                                }
+                                Key::Return => {
+                                    let idx = s.cmd_search_index.get_untracked();
+                                    if let Some(target) = items.get(idx % items.len().max(1)) {
+                                        dispatch_command_search_target(&s, target);
+                                        e.set_handled(true);
+                                    }
+                                }
+                                _ => {
+                                    s.cmd_search_index.set(0);
                                 }
                             }
                         },
@@ -346,18 +323,40 @@ fn build_command_search(state: Rc<StudioAppState>) -> Element {
         )
         .child(dynamic(move || -> Element {
             let q = s_list.cmd_search_query.get();
-            let hits = StudioCommandCatalog::search(&q, 18);
+            let sel_idx = s_list.cmd_search_index.get();
             let mut col = stack_panel().spacing(3.0);
-            for entry in hits {
-                let s_run = Rc::clone(&s_list);
-                let target = entry.target;
-                let label = format!(
-                    "[{}] {} ({}) — {}",
-                    entry.category, entry.label, entry.target, entry.description
-                );
-                col = col.child(chrome_btn(&label, move || {
-                    dispatch_command_search_target(&s_run, target);
-                }));
+            if q.trim().is_empty() {
+                let hits = StudioCommandCatalog::search("", 18);
+                let active = sel_idx % hits.len().max(1);
+                for (i, entry) in hits.into_iter().enumerate() {
+                    let s_run = Rc::clone(&s_list);
+                    let target = entry.target;
+                    let label = format!(
+                        "[{}] {} ({}) — {}",
+                        entry.category, entry.label, entry.target, entry.description
+                    );
+                    col = col.child(if i == active {
+                        accent_btn(&label, move || dispatch_command_search_target(&s_run, target))
+                    } else {
+                        chrome_btn(&label, move || dispatch_command_search_target(&s_run, target))
+                    });
+                }
+            } else {
+                let items = StudioCommandCatalog::autocomplete(&q, 18);
+                let active = sel_idx % items.len().max(1);
+                for (i, item) in items.into_iter().enumerate() {
+                    let s_run = Rc::clone(&s_list);
+                    let tok = item.token.clone();
+                    let label = format!(
+                        "[{}] {} — {} ({})",
+                        item.badge, item.token, item.label, item.description
+                    );
+                    col = col.child(if i == active {
+                        accent_btn(&label, move || dispatch_command_search_target(&s_run, &tok))
+                    } else {
+                        chrome_btn(&label, move || dispatch_command_search_target(&s_run, &tok))
+                    });
+                }
             }
             col.into()
         }))
@@ -589,6 +588,33 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
                         s_f2.controller.borrow_mut().aids.fillet_radius += 1.0;
                         s_f2.refresh();
                     }))
+                    .child(text_block().text(format!("  Chamfer D1={:.1} D2={:.1} ", aids.chamfer_dist1, aids.chamfer_dist2)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
+                    .child({
+                        let s_ch1 = Rc::clone(&s_dyn);
+                        chrome_btn("D-1", move || {
+                            let mut c = s_ch1.controller.borrow_mut();
+                            c.aids.chamfer_dist1 = (c.aids.chamfer_dist1 - 1.0).max(0.0);
+                            c.aids.chamfer_dist2 = (c.aids.chamfer_dist2 - 1.0).max(0.0);
+                            drop(c);
+                            s_ch1.refresh();
+                        })
+                    })
+                    .child({
+                        let s_ch2 = Rc::clone(&s_dyn);
+                        chrome_btn("D+1", move || {
+                            let mut c = s_ch2.controller.borrow_mut();
+                            c.aids.chamfer_dist1 += 1.0;
+                            c.aids.chamfer_dist2 += 1.0;
+                            drop(c);
+                            s_ch2.refresh();
+                        })
+                    })
+                    .child({
+                        let s_sv = Rc::clone(&s_dyn);
+                        chrome_btn("System Variables (SYSVDLG)…", move || {
+                            s_sv.modal.set(StudioModal::SystemVariables);
+                        })
+                    })
                     .child(text_block().text(format!("  Polygon: {} sides ", aids.polygon_sides)).font_size(11.0).foreground(Some(brush_text_primary())).vertical_alignment(VerticalAlignment::Center))
                     .child(chrome_btn("-", move || {
                         let mut c = s_pg1.controller.borrow_mut();
@@ -876,13 +902,23 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
 
     stack_panel()
         .spacing(8.0)
-        .child(muted_header("Rename Block Definition"))
+        .child(muted_header("Rename Block Definition (Current Name -> New Name)"))
         .child(
             stack_panel()
                 .orientation(Orientation::Horizontal)
                 .spacing(4.0)
-                .child(text_box().width(160.0).text(state.new_block_name.two_way()))
-                .child(text_box().width(160.0).text(state.rename_block_new.two_way()))
+                .child(
+                    text_box()
+                        .width(160.0)
+                        .placeholder_text("Existing block name…")
+                        .text(state.new_block_name.two_way()),
+                )
+                .child(
+                    text_box()
+                        .width(160.0)
+                        .placeholder_text("New block name…")
+                        .text(state.rename_block_new.two_way()),
+                )
                 .child(accent_btn("Rename", move || {
                     let old_n = s_ren.new_block_name.get_untracked();
                     let new_n = s_ren.rename_block_new.get_untracked();
@@ -890,13 +926,23 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
                     s_ren.refresh();
                 })),
         )
-        .child(muted_header("Edit Insert Attribute (EATTEDIT) / ATTSYNC"))
+        .child(muted_header("Edit Insert Attribute (Attribute Tag/ID -> New Value)"))
         .child(
             stack_panel()
                 .orientation(Orientation::Horizontal)
                 .spacing(4.0)
-                .child(text_box().width(150.0).text(state.attr_edit_id.two_way()))
-                .child(text_box().width(150.0).text(state.attr_edit_value.two_way()))
+                .child(
+                    text_box()
+                        .width(150.0)
+                        .placeholder_text("Attribute ID / Tag…")
+                        .text(state.attr_edit_id.two_way()),
+                )
+                .child(
+                    text_box()
+                        .width(150.0)
+                        .placeholder_text("Attribute value…")
+                        .text(state.attr_edit_value.two_way()),
+                )
                 .child(chrome_btn("Apply Attr", move || {
                     let id = s_edit_attr.attr_edit_id.get_untracked();
                     let val = s_edit_attr.attr_edit_value.get_untracked();
@@ -971,53 +1017,144 @@ fn build_block_manager_dialog(state: Rc<StudioAppState>) -> Element {
 
 fn build_command_text_window(state: Rc<StudioAppState>) -> Element {
     let s_dyn = Rc::clone(&state);
-    dynamic(move || -> Element {
-        let _ = s_dyn.rev.get();
-        let entries: Vec<(String, String)> = s_dyn
-            .controller
-            .borrow()
-            .command_log
-            .iter()
-            .map(|e| (e.kind.clone(), e.text.clone()))
-            .collect();
-        let s_clr = Rc::clone(&s_dyn);
-        let mut col = stack_panel().spacing(3.0).child(
-            grid()
-                .column_definitions("*,Auto")
-                .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
-                .child(
-                    muted_header(&format!("Command Log ({} lines)", entries.len())).grid_column(0),
-                )
-                .child(
-                    chrome_btn("Clear History", move || {
+    let s_enter = Rc::clone(&state);
+    let s_run = Rc::clone(&state);
+    stack_panel()
+        .spacing(8.0)
+        .child(
+            text_box()
+                .height(26.0)
+                .placeholder_text("Filter command log lines…")
+                .text(state.cmd_log_filter.two_way()),
+        )
+        .child(dynamic(move || -> Element {
+            let _ = s_dyn.rev.get();
+            let filt = s_dyn.cmd_log_filter.get().trim().to_ascii_lowercase();
+            let entries: Vec<(String, String)> = s_dyn
+                .controller
+                .borrow()
+                .command_log
+                .iter()
+                .filter(|e| {
+                    filt.is_empty()
+                        || e.text.to_ascii_lowercase().contains(&filt)
+                        || e.kind.to_ascii_lowercase().contains(&filt)
+                })
+                .map(|e| (e.kind.clone(), e.text.clone()))
+                .collect();
+            let s_clr = Rc::clone(&s_dyn);
+            let s_scr = Rc::clone(&s_dyn);
+            let mut col = stack_panel().spacing(2.0).child(
+                wrap_panel()
+                    .item_spacing(6.0)
+                    .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+                    .child(muted_header(&format!("Command Log ({} lines)", entries.len())))
+                    .child(chrome_btn("Export to Script Runner (.scr)", move || {
+                        let hist = s_scr.controller.borrow().command_input_history.clone();
+                        let scr = netdxf_shadow_studio_ui::export_history_as_script(&hist);
+                        s_scr.script_text.set(scr);
+                        s_scr.script_status_summary.set(format!(
+                            "Exported {} history line(s) as .scr script.",
+                            hist.len()
+                        ));
+                        s_scr.modal.set(StudioModal::ScriptRunner);
+                    }))
+                    .child(chrome_btn("Clear History", move || {
                         s_clr.controller.borrow_mut().command_log.clear();
                         s_clr.refresh();
-                    })
-                    .grid_column(1),
-                ),
-        );
-        for (kind, text) in entries {
-            let fg = match kind.as_str() {
-                "cmd" => theme::brush_rgb(theme::COLOR_CMD_ECHO),
-                "error" => theme::brush_rgb(theme::COLOR_CMD_ERR),
-                _ if text.contains("Saved")
-                    || text.contains("created")
-                    || text.contains("Applied")
-                    || text.contains("Exported") =>
-                {
-                    theme::brush_rgb(theme::COLOR_CMD_OK)
-                }
-                _ => brush_text_primary(),
-            };
-            col = col.child(
-                text_block()
-                    .text(format!("[{kind}] {text}"))
-                    .font_size(10.5)
-                    .foreground(Some(fg)),
+                    })),
             );
-        }
-        col.into()
-    })
+            for (kind, text) in entries {
+                let fg = match kind.as_str() {
+                    "cmd" => theme::brush_rgb(theme::COLOR_CMD_ECHO),
+                    "error" => theme::brush_rgb(theme::COLOR_CMD_ERR),
+                    _ if text.contains("Saved")
+                        || text.contains("Created")
+                        || text.contains("created")
+                        || text.contains("Applied")
+                        || text.contains("Exported") =>
+                    {
+                        theme::brush_rgb(theme::COLOR_CMD_OK)
+                    }
+                    _ => brush_text_primary(),
+                };
+                if let Some(cmd_body) = text.strip_prefix("> ") {
+                    let s_click = Rc::clone(&s_dyn);
+                    let cmd_str = cmd_body.to_string();
+                    col = col.child(
+                        button()
+                            .horizontal_alignment(HorizontalAlignment::Stretch)
+                            .horizontal_content_alignment(HorizontalAlignment::Left)
+                            .padding(Thickness::new(4.0, 1.0, 4.0, 1.0))
+                            .min_height(0.0)
+                            .background(Some(theme::brush_argb(0, 0)))
+                            .border_thickness(Thickness::uniform(0.0))
+                            .on_click(move |_| {
+                                s_click.execute_command(&cmd_str);
+                            })
+                            .child(
+                                text_block()
+                                    .text(format!("[{kind}] {text}"))
+                                    .font_size(10.5)
+                                    .foreground(Some(fg)),
+                            ),
+                    );
+                } else {
+                    col = col.child(
+                        text_block()
+                            .text(format!("[{kind}] {text}"))
+                            .font_size(10.5)
+                            .foreground(Some(fg)),
+                    );
+                }
+            }
+            border()
+                .height(320.0)
+                .background(Some(brush_bg_card()))
+                .border_brush(Some(brush_border()))
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                .padding(Thickness::uniform(6.0))
+                .child(scroll_viewer().child(col))
+                .into()
+        }))
+        .child(
+            grid()
+                .column_definitions("*,Auto")
+                .child(
+                    text_box()
+                        .grid_column(0)
+                        .height(26.0)
+                        .placeholder_text("Execute CAD command or system variable…")
+                        .text(state.cmd_input.two_way())
+                        .with(move |tb| {
+                            let s = Rc::clone(&s_enter);
+                            let _ = tb.add_handler_with(
+                                InputElement::key_down_event(),
+                                move |_, e| {
+                                    if e.key == Key::Return {
+                                        let raw = s.cmd_input.get_untracked();
+                                        s.cmd_input.set(String::new());
+                                        s.execute_command(&raw);
+                                        e.set_handled(true);
+                                    }
+                                },
+                                RoutingStrategies::TUNNEL,
+                                false,
+                            );
+                        }),
+                )
+                .child(
+                    accent_btn("Run", move || {
+                        let raw = s_run.cmd_input.get_untracked();
+                        s_run.cmd_input.set(String::new());
+                        s_run.execute_command(&raw);
+                    })
+                    .grid_column(1)
+                    .margin(Thickness::new(6.0, 0.0, 0.0, 0.0)),
+                ),
+        )
+        .into()
 }
 
 fn build_help_dialog() -> Element {
@@ -1529,11 +1666,13 @@ fn build_drawing_units_dialog(state: Rc<StudioAppState>) -> Element {
             fmt_row = fmt_row.child(if cur_fmt == fmt {
                 accent_btn(fmt, move || {
                     s.units_format.set(fmt.to_string());
+                    s.controller.borrow_mut().units_format = fmt.to_string();
                     s.update_cursor_hud();
                 })
             } else {
                 chrome_btn(fmt, move || {
                     s.units_format.set(fmt.to_string());
+                    s.controller.borrow_mut().units_format = fmt.to_string();
                     s.update_cursor_hud();
                 })
             });
@@ -1545,11 +1684,13 @@ fn build_drawing_units_dialog(state: Rc<StudioAppState>) -> Element {
             prec_row = prec_row.child(if cur_prec == p {
                 accent_btn(lbl, move || {
                     s.units_precision.set(p);
+                    s.controller.borrow_mut().units_precision = p as u8;
                     s.update_cursor_hud();
                 })
             } else {
                 chrome_btn(lbl, move || {
                     s.units_precision.set(p);
+                    s.controller.borrow_mut().units_precision = p as u8;
                     s.update_cursor_hud();
                 })
             });
@@ -1606,19 +1747,34 @@ fn build_dimstyle_dialog(state: Rc<StudioAppState>) -> Element {
                 .child(chrome_btn("ISO-25 (Text 2.5 / Arrow 2.5)", move || {
                     s_iso.dim_text_height.set("2.5".to_string());
                     s_iso.dim_arrow_size.set("2.5".to_string());
-                    s_iso.controller.borrow_mut().aids.text_height = 2.5;
+                    {
+                        let mut c = s_iso.controller.borrow_mut();
+                        c.aids.text_height = 2.5;
+                        c.dim_text_height = 2.5;
+                        c.dim_arrow_size = 2.5;
+                    }
                     s_iso.refresh();
                 }))
                 .child(chrome_btn("Architectural (Text 3.5 / Tick 2.0)", move || {
                     s_arch.dim_text_height.set("3.5".to_string());
                     s_arch.dim_arrow_size.set("2.0".to_string());
-                    s_arch.controller.borrow_mut().aids.text_height = 3.5;
+                    {
+                        let mut c = s_arch.controller.borrow_mut();
+                        c.aids.text_height = 3.5;
+                        c.dim_text_height = 3.5;
+                        c.dim_arrow_size = 2.0;
+                    }
                     s_arch.refresh();
                 }))
                 .child(chrome_btn("Mechanical (Text 2.0 / Arrow 1.8)", move || {
                     s_mech.dim_text_height.set("2.0".to_string());
                     s_mech.dim_arrow_size.set("1.8".to_string());
-                    s_mech.controller.borrow_mut().aids.text_height = 2.0;
+                    {
+                        let mut c = s_mech.controller.borrow_mut();
+                        c.aids.text_height = 2.0;
+                        c.dim_text_height = 2.0;
+                        c.dim_arrow_size = 1.8;
+                    }
                     s_mech.refresh();
                 })),
         )
@@ -1653,15 +1809,26 @@ fn build_dimstyle_dialog(state: Rc<StudioAppState>) -> Element {
                     s_cancel.modal.set(StudioModal::None);
                 }))
                 .child(accent_btn("Set Current", move || {
+                    let mut c = s_ok.controller.borrow_mut();
                     if let Ok(h) = s_ok.dim_text_height.get_untracked().trim().parse::<f64>()
                         && h.is_finite()
                         && h > 0.0
                     {
-                        s_ok.controller.borrow_mut().aids.text_height = h.clamp(0.2, 200.0);
+                        let clamped = h.clamp(0.2, 200.0);
+                        c.aids.text_height = clamped;
+                        c.dim_text_height = clamped;
                     }
-                    s_ok.controller
-                        .borrow_mut()
-                        .log_info("Updated active Dimension Style parameters.");
+                    if let Ok(a) = s_ok.dim_arrow_size.get_untracked().trim().parse::<f64>()
+                        && a.is_finite()
+                        && a >= 0.0
+                    {
+                        c.dim_arrow_size = a.clamp(0.0, 200.0);
+                    }
+                    let (dt, da) = (c.dim_text_height, c.dim_arrow_size);
+                    c.log_info(format!(
+                        "Updated Dimension Style (DIMTXT={dt:.2}, DIMASZ={da:.2})."
+                    ));
+                    drop(c);
                     s_ok.modal.set(StudioModal::None);
                     s_ok.refresh();
                 })),
@@ -1745,10 +1912,17 @@ fn build_page_setup_dialog(state: Rc<StudioAppState>) -> Element {
                         s_svg.modal.set(StudioModal::None);
                         s_svg.save_file_as_native(Some("svg"));
                     }))
-                    .child(chrome_btn("Plot to PNG Raster…", move || {
-                        s_png.modal.set(StudioModal::None);
-                        s_png.save_file_as_native(Some("png"));
-                    }))
+                    .child(chrome_btn(
+                        &format!(
+                            "Plot to PNG Raster ({}×{})…",
+                            s_dyn.plot_png_dimensions().0,
+                            s_dyn.plot_png_dimensions().1
+                        ),
+                        move || {
+                            s_png.modal.set(StudioModal::None);
+                            s_png.save_file_as_native(Some("png"));
+                        },
+                    ))
                     .child(chrome_btn("Save Setup", move || {
                         s_ok.controller.borrow_mut().log_info(format!(
                             "Page Setup saved: {} · {} · {} · {}",
@@ -1816,6 +1990,393 @@ fn build_rename_layout_dialog(state: Rc<StudioAppState>) -> Element {
                         s_ok.modal.set(StudioModal::None);
                         s_ok.refresh();
                     }
+                })),
+        )
+        .into()
+}
+
+fn build_script_runner_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_load = Rc::clone(&state);
+    let s_save = Rc::clone(&state);
+    let s_hist = Rc::clone(&state);
+    let s_run = Rc::clone(&state);
+    let s_step = Rc::clone(&state);
+    let s_resume = Rc::clone(&state);
+    let s_clr = Rc::clone(&state);
+    let s_diag = Rc::clone(&state);
+
+    let mut samples_row = wrap_panel().item_spacing(4.0).line_spacing(4.0);
+    for sample in netdxf_shadow_studio_ui::built_in_sample_scripts() {
+        let s_p = Rc::clone(&state);
+        samples_row = samples_row.child(chrome_btn(sample.name, move || {
+            s_p.script_text.set(sample.source.to_string());
+            s_p.script_status_summary
+                .set(format!("Loaded sample '{}': {}", sample.name, sample.description));
+        }));
+    }
+
+    stack_panel()
+        .spacing(8.0)
+        .child(muted_header("Built-in Sample Scripts (.scr)"))
+        .child(samples_row)
+        .child(
+            wrap_panel()
+                .item_spacing(6.0)
+                .child(chrome_btn("Load .scr File…", move || {
+                    s_load.open_script_file_native();
+                }))
+                .child(chrome_btn("Save .scr File…", move || {
+                    s_save.save_file_as_native(Some("scr"));
+                }))
+                .child(chrome_btn("Import Command History", move || {
+                    let hist = s_hist.controller.borrow().command_input_history.clone();
+                    let scr = netdxf_shadow_studio_ui::export_history_as_script(&hist);
+                    s_hist.script_text.set(scr);
+                    s_hist.script_status_summary.set(format!(
+                        "Imported {} command history line(s).",
+                        hist.len()
+                    ));
+                }))
+                .child(chrome_btn("Clear", move || {
+                    s_clr.script_text.set(String::new());
+                    s_clr.controller.borrow_mut().script_session = None;
+                    s_clr.script_status_summary.set("Cleared script editor.".to_string());
+                })),
+        )
+        .child(muted_header("Script Source (; comments, blank line = Enter, DELAY, PAUSE, RSCRIPT)"))
+        .child(
+            text_box()
+                .height(210.0)
+                .accepts_return(true)
+                .placeholder_text("; Enter CAD .scr commands (one per line or space-separated)…")
+                .text(state.script_text.two_way()),
+        )
+        .child(
+            wrap_panel()
+                .item_spacing(6.0)
+                .child(accent_btn("Run Script", move || {
+                    let src = s_run.script_text.get_untracked();
+                    let res = s_run
+                        .controller
+                        .borrow_mut()
+                        .run_script_source("editor.scr", &src);
+                    s_run.drain_pending_ui_actions();
+                    s_run.script_status_summary.set(format!(
+                        "{} — {} line(s), {} command(s), {} error(s).",
+                        if res.completed { "Completed" } else { "Paused" },
+                        res.lines_executed,
+                        res.commands_executed,
+                        res.errors.len()
+                    ));
+                    s_run.refresh();
+                }))
+                .child(chrome_btn("Step 1 Line", move || {
+                    let has_session = s_step
+                        .controller
+                        .borrow()
+                        .script_session
+                        .as_ref()
+                        .is_some_and(|sess| !sess.is_finished());
+                    if !has_session {
+                        let src = s_step.script_text.get_untracked();
+                        s_step.controller.borrow_mut().script_session = Some(
+                            netdxf_shadow_studio_ui::ScriptSession::new("editor.scr", &src),
+                        );
+                    }
+                    let res = s_step.controller.borrow_mut().step_script_session();
+                    s_step.drain_pending_ui_actions();
+                    let cur = s_step
+                        .controller
+                        .borrow()
+                        .script_session
+                        .as_ref()
+                        .map(|sess| (sess.cursor, sess.lines.len()))
+                        .unwrap_or((0, 0));
+                    s_step.script_status_summary.set(format!(
+                        "Stepped line {}/{} ({} cmd(s), {} err(s)).",
+                        cur.0,
+                        cur.1,
+                        res.commands_executed,
+                        res.errors.len()
+                    ));
+                    s_step.refresh();
+                }))
+                .child(chrome_btn("Resume", move || {
+                    let res = s_resume.controller.borrow_mut().resume_script_session(false);
+                    s_resume.drain_pending_ui_actions();
+                    s_resume.script_status_summary.set(format!(
+                        "{} — {} line(s), {} command(s), {} error(s).",
+                        if res.completed { "Completed" } else { "Paused" },
+                        res.lines_executed,
+                        res.commands_executed,
+                        res.errors.len()
+                    ));
+                    s_resume.refresh();
+                })),
+        )
+        .child(dynamic(move || -> Element {
+            let _ = s_diag.rev.get();
+            let summary = s_diag.script_status_summary.get();
+            let errors = s_diag
+                .controller
+                .borrow()
+                .script_session
+                .as_ref()
+                .map(|sess| sess.errors.clone())
+                .unwrap_or_default();
+            let mut box_col = stack_panel().spacing(3.0).child(
+                text_block()
+                    .text(summary)
+                    .font_size(11.0)
+                    .foreground(Some(if errors.is_empty() {
+                        theme::brush_rgb(theme::COLOR_CMD_OK)
+                    } else {
+                        theme::brush_rgb(theme::COLOR_CMD_ERR)
+                    })),
+            );
+            for err in errors.iter().take(6) {
+                box_col = box_col.child(
+                    text_block()
+                        .text(format!(
+                            "Line {}: '{}' -> {}",
+                            err.line_number, err.line_text, err.message
+                        ))
+                        .font_size(10.0)
+                        .foreground(Some(theme::brush_rgb(theme::COLOR_CMD_ERR))),
+                );
+            }
+            border()
+                .background(Some(brush_bg_card()))
+                .border_brush(Some(brush_border()))
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                .padding(Thickness::uniform(8.0))
+                .child(box_col)
+                .into()
+        }))
+        .into()
+}
+
+fn build_sysvars_dialog(state: Rc<StudioAppState>) -> Element {
+    let s_dyn = Rc::clone(&state);
+    let s_apply = Rc::clone(&state);
+    let s_reset = Rc::clone(&state);
+    let s_enter = Rc::clone(&state);
+
+    stack_panel()
+        .spacing(8.0)
+        .child(
+            text_box()
+                .height(26.0)
+                .placeholder_text("Filter system variables (supports wildcards e.g. FIL*, OS*, DIM*)…")
+                .text(state.sysvar_filter.two_way()),
+        )
+        .child(dynamic(move || -> Element {
+            let _ = s_dyn.rev.get();
+            let filt = s_dyn.sysvar_filter.get();
+            let sel_name = s_dyn.sysvar_selected.get();
+            let pat = if filt.trim().is_empty() {
+                "*".to_string()
+            } else if filt.contains('*') || filt.contains('?') {
+                filt.trim().to_string()
+            } else {
+                format!("*{}*", filt.trim())
+            };
+            let list = s_dyn.controller.borrow().list_sysvars(&pat);
+            let rows: Vec<Rc<TableRow3>> = list
+                .iter()
+                .map(|(entry, val)| {
+                    let ro = if entry.read_only { " [RO]" } else { "" };
+                    Rc::new(TableRow3 {
+                        key: entry.name.to_string(),
+                        col1: format!("{}{ro}", entry.name),
+                        col2: val.clone(),
+                        col3: entry.description.to_string(),
+                    })
+                })
+                .collect();
+            let selected_desc = netdxf_shadow_studio_ui::SysVarRegistry::lookup(&sel_name)
+                .map(|e| {
+                    format!(
+                        "{} ({}, default={}{}) — {}",
+                        e.name,
+                        e.category,
+                        e.default_str,
+                        if e.read_only { ", READ-ONLY" } else { "" },
+                        e.description
+                    )
+                })
+                .unwrap_or_else(|| "Select a system variable row above to inspect or edit.".to_string());
+            let s_pick = Rc::clone(&s_dyn);
+            stack_panel()
+                .spacing(6.0)
+                .child(muted_header(&format!("System Variables ({} matching)", rows.len())))
+                .child(
+                    border()
+                        .height(270.0)
+                        .child(build_table3_treedatagrid(
+                            ("Variable", "Value", "Description"),
+                            (
+                                GridLength::from_pixels(145.0),
+                                GridLength::from_pixels(90.0),
+                                GridLength::new(1.0, GridUnitType::Star),
+                            ),
+                            rows,
+                            Some(Rc::new(move |var_name| {
+                                let cur = s_pick
+                                    .controller
+                                    .borrow()
+                                    .get_sysvar(&var_name)
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default();
+                                s_pick.sysvar_selected.set(var_name);
+                                s_pick.sysvar_edit_value.set(cur);
+                            })),
+                        )),
+                )
+                .child(
+                    text_block()
+                        .text(selected_desc)
+                        .font_size(10.5)
+                        .foreground(Some(brush_text_accent())),
+                )
+                .into()
+        }))
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .child(
+                    text_box()
+                        .width(200.0)
+                        .height(26.0)
+                        .placeholder_text("New value…")
+                        .text(state.sysvar_edit_value.two_way())
+                        .with(move |tb| {
+                            let s = Rc::clone(&s_enter);
+                            let _ = tb.add_handler_with(
+                                InputElement::key_down_event(),
+                                move |_, e| {
+                                    if e.key == Key::Return {
+                                        let name = s.sysvar_selected.get_untracked();
+                                        let val = s.sysvar_edit_value.get_untracked();
+                                        let res = s.controller.borrow_mut().set_sysvar(&name, &val);
+                                        match res {
+                                            Ok(m) => s.controller.borrow_mut().log_info(m),
+                                            Err(err) => s.controller.borrow_mut().log_error(err),
+                                        }
+                                        s.refresh();
+                                        e.set_handled(true);
+                                    }
+                                },
+                                RoutingStrategies::TUNNEL,
+                                false,
+                            );
+                        }),
+                )
+                .child(accent_btn("Apply Value", move || {
+                    let name = s_apply.sysvar_selected.get_untracked();
+                    let val = s_apply.sysvar_edit_value.get_untracked();
+                    let res = s_apply.controller.borrow_mut().set_sysvar(&name, &val);
+                    match res {
+                        Ok(m) => s_apply.controller.borrow_mut().log_info(m),
+                        Err(err) => s_apply.controller.borrow_mut().log_error(err),
+                    }
+                    s_apply.refresh();
+                }))
+                .child(chrome_btn("Reset to Default", move || {
+                    let name = s_reset.sysvar_selected.get_untracked();
+                    if let Some(entry) = netdxf_shadow_studio_ui::SysVarRegistry::lookup(&name) {
+                        let res = s_reset
+                            .controller
+                            .borrow_mut()
+                            .set_sysvar(&name, entry.default_str);
+                        match res {
+                            Ok(m) => {
+                                s_reset.sysvar_edit_value.set(entry.default_str.to_string());
+                                s_reset.controller.borrow_mut().log_info(m);
+                            }
+                            Err(err) => s_reset.controller.borrow_mut().log_error(err),
+                        }
+                        s_reset.refresh();
+                    }
+                })),
+        )
+        .into()
+}
+
+fn build_dwgprops_dialog(state: Rc<StudioAppState>) -> Element {
+    let (title, path_str, dirty, entities, layers, blocks, layouts, rev) = {
+        let c = state.controller.borrow();
+        let doc = c.active_doc();
+        let snap = doc.studio.current_snapshot();
+        (
+            doc.title.clone(),
+            doc.file_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(Unsaved drawing)".to_string()),
+            doc.dirty,
+            snap.entity_ids.len(),
+            doc.studio.layers().len(),
+            doc.studio.blocks().len(),
+            doc.studio.layouts().len(),
+            snap.revision,
+        )
+    };
+    let s_save = Rc::clone(&state);
+    let s_cancel = Rc::clone(&state);
+    stack_panel()
+        .spacing(8.0)
+        .child(muted_header("Drawing Statistics"))
+        .child(
+            border()
+                .background(Some(brush_bg_card()))
+                .border_brush(Some(brush_border()))
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+                .padding(Thickness::uniform(8.0))
+                .child(
+                    stack_panel()
+                        .spacing(3.0)
+                        .child(text_block().text(format!("Document: {title}{}", if dirty { " (modified)" } else { "" })).font_size(11.5).foreground(Some(brush_text_bright())))
+                        .child(text_block().text(format!("Location: {path_str}")).font_size(10.5).foreground(Some(brush_text_muted())))
+                        .child(text_block().text(format!("Entities: {entities}  ·  Layers: {layers}  ·  Blocks: {blocks}  ·  Layouts: {layouts}  ·  Rev: r{rev}")).font_size(11.0).foreground(Some(brush_text_accent()))),
+                ),
+        )
+        .child(muted_header("Summary Metadata"))
+        .child(text_box().height(26.0).placeholder_text("Title…").text(state.dwg_props_title.two_way()))
+        .child(text_box().height(26.0).placeholder_text("Subject…").text(state.dwg_props_subject.two_way()))
+        .child(text_box().height(26.0).placeholder_text("Author…").text(state.dwg_props_author.two_way()))
+        .child(text_box().height(26.0).placeholder_text("Keywords…").text(state.dwg_props_keywords.two_way()))
+        .child(
+            text_box()
+                .height(70.0)
+                .accepts_return(true)
+                .placeholder_text("Comments / project notes…")
+                .text(state.dwg_props_comments.two_way()),
+        )
+        .child(
+            stack_panel()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .horizontal_alignment(HorizontalAlignment::Right)
+                .child(chrome_btn("Cancel", move || {
+                    s_cancel.modal.set(StudioModal::None);
+                }))
+                .child(accent_btn("Save Properties", move || {
+                    {
+                        let mut c = s_save.controller.borrow_mut();
+                        c.drawing_props.title = s_save.dwg_props_title.get_untracked();
+                        c.drawing_props.subject = s_save.dwg_props_subject.get_untracked();
+                        c.drawing_props.author = s_save.dwg_props_author.get_untracked();
+                        c.drawing_props.keywords = s_save.dwg_props_keywords.get_untracked();
+                        c.drawing_props.comments = s_save.dwg_props_comments.get_untracked();
+                        c.active_doc_mut().dirty = true;
+                        c.log_info("Saved Drawing Properties metadata (DWGPROPS).");
+                    }
+                    s_save.modal.set(StudioModal::None);
+                    s_save.refresh();
                 })),
         )
         .into()

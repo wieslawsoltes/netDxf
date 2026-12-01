@@ -1,6 +1,7 @@
 use crate::viewport_control::CadViewportControl;
 use ferrodock_model::core::IFactory;
 use ferroribbon::controls::{Ribbon, RibbonTitleBar, RibbonZoomControl};
+use ferroui_base::input::Key;
 use ferroui_base::media::immutable::ImmutableSolidColorBrush;
 use ferroui_base::media::{Color, IBrush};
 use ferroui_base::platform::storage::{
@@ -59,6 +60,9 @@ pub enum StudioModal {
     DimensionStyleManager,
     PageSetup,
     RenameLayout,
+    ScriptRunner,
+    SystemVariables,
+    DrawingProperties,
     Help,
 }
 
@@ -97,7 +101,23 @@ pub struct StudioAppState {
     pub cmd_history_open: Signal<bool>,
     pub cmd_line_visible: Signal<bool>,
     pub cmd_ac_index: Signal<usize>,
+    pub cmd_ac_navigated: Signal<bool>,
     pub cmd_history_browsing: Signal<bool>,
+    pub cmd_search_index: Signal<usize>,
+    pub cmd_log_filter: Signal<String>,
+    pub script_text: Signal<String>,
+    pub script_status_summary: Signal<String>,
+    pub sysvar_filter: Signal<String>,
+    pub sysvar_selected: Signal<String>,
+    pub sysvar_edit_value: Signal<String>,
+    pub dwg_props_title: Signal<String>,
+    pub dwg_props_subject: Signal<String>,
+    pub dwg_props_author: Signal<String>,
+    pub dwg_props_keywords: Signal<String>,
+    pub dwg_props_comments: Signal<String>,
+    pub layer_rename_input: Signal<String>,
+    pub block_filter: Signal<String>,
+    pub osnap_override_menu_pos: Signal<Option<(f64, f64)>>,
     pub show_menu_bar: Signal<bool>,
     pub status_show_labels: Signal<bool>,
     pub status_show_coords: Signal<bool>,
@@ -200,7 +220,28 @@ impl StudioAppState {
             cmd_history_open: signal(true),
             cmd_line_visible: signal(initial_cmd_vis),
             cmd_ac_index: signal(0usize),
+            cmd_ac_navigated: signal(false),
             cmd_history_browsing: signal(false),
+            cmd_search_index: signal(0usize),
+            cmd_log_filter: signal(String::new()),
+            script_text: signal(
+                netdxf_shadow_studio_ui::built_in_sample_scripts()
+                    .first()
+                    .map(|s| s.source.to_string())
+                    .unwrap_or_default(),
+            ),
+            script_status_summary: signal("Ready — load a sample or enter .scr commands below.".to_string()),
+            sysvar_filter: signal(String::new()),
+            sysvar_selected: signal("FILLETRAD".to_string()),
+            sysvar_edit_value: signal("2.0".to_string()),
+            dwg_props_title: signal(String::new()),
+            dwg_props_subject: signal(String::new()),
+            dwg_props_author: signal(String::new()),
+            dwg_props_keywords: signal(String::new()),
+            dwg_props_comments: signal(String::new()),
+            layer_rename_input: signal(String::new()),
+            block_filter: signal(String::new()),
+            osnap_override_menu_pos: signal(None),
             show_menu_bar: signal(initial_menu_bar),
             status_show_labels: signal(false),
             status_show_coords: signal(true),
@@ -258,20 +299,79 @@ impl StudioAppState {
         state
     }
 
-    /// Triggers a reactive UI refresh AND invalidates the custom CAD viewport canvas.
+    /// Triggers a reactive UI refresh AND invalidates the custom CAD viewport canvas,
+    /// syncing controller system variables back into reactive UI signals.
     pub fn refresh(&self) {
         if self.shutting_down.get() {
             return;
         }
-        let (menu_bar_vis, cmd_vis) = {
+        let (
+            menu_bar_vis,
+            cmd_vis,
+            lt_scale,
+            anno_scale,
+            units_fmt,
+            units_prec,
+            coords_m,
+            lock_mask,
+            qp_on,
+            dim_txt,
+            dim_asz,
+        ) = {
             let c = self.controller.borrow();
-            (c.aids.show_menu_bar, c.command_line_visible)
+            (
+                c.aids.show_menu_bar,
+                c.command_line_visible,
+                c.linetype_scale,
+                c.annotation_scale,
+                c.units_format.clone(),
+                c.units_precision as usize,
+                c.coords_mode,
+                c.lock_ui_mask,
+                c.quick_props_enabled,
+                c.dim_text_height,
+                c.dim_arrow_size,
+            )
         };
         if self.show_menu_bar.get_untracked() != menu_bar_vis {
             self.show_menu_bar.set(menu_bar_vis);
         }
         if self.cmd_line_visible.get_untracked() != cmd_vis {
             self.cmd_line_visible.set(cmd_vis);
+        }
+        if (self.linetype_scale.get_untracked() - lt_scale).abs() > 1e-6 {
+            self.linetype_scale.set(lt_scale);
+            self.ltscale_input.set(format!("{lt_scale:.2}"));
+        }
+        if (self.annotation_scale.get_untracked() - anno_scale).abs() > 1e-6 {
+            self.annotation_scale.set(anno_scale);
+        }
+        if self.units_format.get_untracked() != units_fmt {
+            self.units_format.set(units_fmt);
+        }
+        if self.units_precision.get_untracked() != units_prec {
+            self.units_precision.set(units_prec);
+        }
+        if self.coords_mode.get_untracked() != coords_m {
+            self.coords_mode.set(coords_m);
+        }
+        if self.lock_ui_mask.get_untracked() != lock_mask {
+            self.lock_ui_mask.set(lock_mask);
+            let host = self.dock_host.borrow().clone();
+            if let Some(host) = host {
+                host.set_lock_policy(lock_mask);
+            }
+        }
+        if self.quick_props_enabled.get_untracked() != qp_on {
+            self.quick_props_enabled.set(qp_on);
+        }
+        let dim_txt_s = format!("{dim_txt:.2}");
+        if self.dim_text_height.get_untracked() != dim_txt_s {
+            self.dim_text_height.set(dim_txt_s);
+        }
+        let dim_asz_s = format!("{dim_asz:.2}");
+        if self.dim_arrow_size.get_untracked() != dim_asz_s {
+            self.dim_arrow_size.set(dim_asz_s);
         }
         self.rev.update(|r| *r += 1);
         self.sync_dock_documents();
@@ -469,137 +569,180 @@ impl StudioAppState {
         }
     }
 
-    /// Unified UI-aware catalog/command dispatcher used by Command Bar, Ribbon,
-    /// Title Bar Search, and Application Menu so every shell command syncs modals,
-    /// FerroDock layout, Ribbon minimization, and native file pickers consistently.
-    pub fn dispatch_catalog_target_ui(&self, target: &str) -> bool {
-        let upper = target.trim().to_ascii_uppercase();
-        match upper.as_str() {
-            "AGENTS" => {
-                self.toggle_agent_dock();
-                return true;
-            }
-            "DOCKRESET" | "RESETDOCK" | "RESETUI" => {
-                self.reset_dock_layout();
-                return true;
-            }
-            "OPEN" => {
-                with_ui_thread_state(|s| s.open_file_native());
-                return true;
-            }
-            "LOADFONT" => {
-                with_ui_thread_state(|s| s.open_shx_font_native());
-                return true;
-            }
-            "SAVE" | "QSAVE" => {
-                with_ui_thread_state(|s| s.save_active_direct());
-                return true;
-            }
-            "SAVEAS" => {
-                with_ui_thread_state(|s| s.save_file_as_native(None));
-                return true;
-            }
-            "EXPORTSVG" => {
-                with_ui_thread_state(|s| s.save_file_as_native(Some("svg")));
-                return true;
-            }
-            "EXPORTPNG" => {
-                with_ui_thread_state(|s| s.save_file_as_native(Some("png")));
-                return true;
-            }
-            "EXPORTJSON" => {
-                with_ui_thread_state(|s| s.save_file_as_native(Some("json")));
-                return true;
-            }
-            "RIBBON" | "RIBBONCLOSE" => {
-                if let Some(rib) = self.ribbon_control.borrow().clone() {
-                    let next_min = if upper == "RIBBONCLOSE" {
-                        true
-                    } else {
-                        !rib.is_minimized()
-                    };
-                    rib.set_is_minimized(next_min);
-                    self.controller.borrow_mut().log_info(if next_min {
-                        "Ribbon collapsed to tab strip."
-                    } else {
-                        "Ribbon expanded."
-                    });
-                    self.refresh();
-                }
-                return true;
-            }
-            "TEXTSCR" => {
-                self.modal.set(StudioModal::CommandTextWindow);
-                return true;
-            }
-            "LOCKUI" => {
-                let next = if self.lock_ui_mask.get_untracked() != 0 {
-                    0
-                } else {
-                    15
-                };
-                self.apply_lock_ui_mask(next);
-                self.controller
-                    .borrow_mut()
-                    .log_info(format!("LOCKUI set to {next}."));
-                self.refresh();
-                return true;
-            }
-            "QSELECT" => {
-                self.modal.set(StudioModal::QuickSelect);
-                return true;
-            }
-            "UNITS" | "UN" => {
-                self.modal.set(StudioModal::DrawingUnits);
-                return true;
-            }
-            "PLOT" | "PAGESETUP" | "PRINT" => {
-                self.modal.set(StudioModal::PageSetup);
-                return true;
-            }
-            "DIMSTYLE" | "D" => {
-                self.modal.set(StudioModal::DimensionStyleManager);
-                return true;
-            }
-            "DSETTINGS" | "OSNAP" | "DS" => {
-                self.modal.set(StudioModal::DraftingSettings);
-                return true;
-            }
-            "HATCHEDIT" | "BHATCH" => {
-                self.modal.set(StudioModal::HatchSettings);
-                return true;
-            }
-            "LINETYPE" | "LT" => {
-                self.modal.set(StudioModal::LinetypeManager);
-                return true;
-            }
-            "STYLE" | "ST" => {
-                self.modal.set(StudioModal::TextStyleManager);
-                return true;
-            }
-            "CANNOSCALE" => {
-                self.modal.set(StudioModal::AnnotationScale);
-                return true;
-            }
-            "MATCHPROP" | "MA" => {
-                self.controller.borrow_mut().apply_match_properties();
-                self.refresh();
-                return true;
-            }
-            "HELP" | "?" => {
-                self.modal.set(StudioModal::Help);
-                return true;
-            }
-            _ => {}
+    /// Computes export PNG pixel dimensions from the active Page Setup paper size & orientation.
+    pub fn plot_png_dimensions(&self) -> (u32, u32) {
+        let paper = self.plot_paper_size.get_untracked();
+        let orient = self.plot_orientation.get_untracked();
+        let (w, h) = if paper.contains("A4") {
+            (1754u32, 1240u32)
+        } else if paper.contains("A3") {
+            (2480, 1754)
+        } else if paper.contains("A2") {
+            (2800, 1980)
+        } else if paper.contains("ANSI B") {
+            (2200, 1424)
+        } else if paper.contains("ARCH D") {
+            (2700, 1800)
+        } else {
+            (1600, 1000)
+        };
+        if orient.eq_ignore_ascii_case("Portrait") {
+            (h, w)
+        } else {
+            (w, h)
         }
-        false
+    }
+
+    /// Drains `PendingUiAction` items queued by headless `StudioController::execute_command_line`
+    /// so every command typed in the Command Bar, Ribbon, Search, or Script shares one unified pipeline.
+    pub fn drain_pending_ui_actions(&self) {
+        let actions = self.controller.borrow_mut().take_pending_ui_actions();
+        for action in actions {
+            use netdxf_shadow_studio_ui::PendingUiAction;
+            match action {
+                PendingUiAction::OpenDialog(name) => match name {
+                    "CommandSearch" => self.modal.set(StudioModal::CommandSearch),
+                    "Units" => self.modal.set(StudioModal::DrawingUnits),
+                    "DimStyle" => self.modal.set(StudioModal::DimensionStyleManager),
+                    "Linetype" => self.modal.set(StudioModal::LinetypeManager),
+                    "TextStyle" => self.modal.set(StudioModal::TextStyleManager),
+                    "PageSetup" | "Plot" => self.modal.set(StudioModal::PageSetup),
+                    "DraftingSettings" => self.modal.set(StudioModal::DraftingSettings),
+                    "ScriptRunner" => self.modal.set(StudioModal::ScriptRunner),
+                    "SystemVariables" => self.modal.set(StudioModal::SystemVariables),
+                    "DrawingProperties" => {
+                        let dp = self.controller.borrow().drawing_props.clone();
+                        self.dwg_props_title.set(dp.title);
+                        self.dwg_props_subject.set(dp.subject);
+                        self.dwg_props_author.set(dp.author);
+                        self.dwg_props_keywords.set(dp.keywords);
+                        self.dwg_props_comments.set(dp.comments);
+                        self.modal.set(StudioModal::DrawingProperties);
+                    }
+                    "CommandTextWindow" => self.modal.set(StudioModal::CommandTextWindow),
+                    "LayerStates" => self.modal.set(StudioModal::LayerStateTransfer),
+                    "BlockManager" | "Attributes" => {
+                        self.modal.set(StudioModal::BlockManagerDialog)
+                    }
+                    "Help" => self.modal.set(StudioModal::Help),
+                    "LayerManager" => {
+                        self.sync_dock_active_palette();
+                    }
+                    _ => {}
+                },
+                PendingUiAction::FileOpen(_) => {
+                    with_ui_thread_state(|s| s.open_file_native());
+                }
+                PendingUiAction::FileSave {
+                    encoding,
+                    version,
+                    save_as,
+                    ..
+                } => {
+                    if !save_as && matches!(encoding, DrawingEncoding::DxfAscii) && version.is_none() {
+                        with_ui_thread_state(|s| s.save_active_direct());
+                    } else if matches!(encoding, DrawingEncoding::DxfBinary) {
+                        with_ui_thread_state(|s| s.save_file_as_native(Some("dxf-bin")));
+                    } else if matches!(version, Some(DxfVersion::AutoCad12)) {
+                        with_ui_thread_state(|s| s.save_file_as_native(Some("dxf-r12")));
+                    } else {
+                        with_ui_thread_state(|s| s.save_file_as_native(None));
+                    }
+                }
+                PendingUiAction::ExportDwg(_) => {
+                    with_ui_thread_state(|s| s.save_file_as_native(Some("dwg")));
+                }
+                PendingUiAction::ExportSvg(_) => {
+                    with_ui_thread_state(|s| s.save_file_as_native(Some("svg")));
+                }
+                PendingUiAction::ExportPng(_) => {
+                    with_ui_thread_state(|s| s.save_file_as_native(Some("png")));
+                }
+                PendingUiAction::ExportJson(_) => {
+                    with_ui_thread_state(|s| s.save_file_as_native(Some("json")));
+                }
+                PendingUiAction::LoadFont(_) => {
+                    with_ui_thread_state(|s| s.open_shx_font_native());
+                }
+                PendingUiAction::ResetDockLayout => {
+                    self.reset_dock_layout();
+                }
+                PendingUiAction::ToggleViewCube => {
+                    self.viewport_show_viewcube.update(|v| *v = !*v);
+                }
+                PendingUiAction::ToggleNavBar => {
+                    self.viewport_show_navbar.update(|v| *v = !*v);
+                }
+                PendingUiAction::ToggleUcsIcon => {
+                    self.viewport_show_ucs.update(|v| *v = !*v);
+                }
+                PendingUiAction::ToggleQuickProperties => {
+                    let qp = self.controller.borrow().quick_props_enabled;
+                    self.quick_props_enabled.set(qp);
+                }
+            }
+        }
     }
 
     pub fn execute_command(&self, raw: &str) {
         let trimmed = raw.trim();
-        if self.dispatch_catalog_target_ui(trimmed) {
-            return;
+        let upper = trimmed.to_ascii_uppercase();
+        let tool_idle = matches!(
+            self.controller.borrow().active_tool,
+            netdxf_shadow_studio_ui::ActiveTool::Select
+        ) && self.controller.borrow().pending_sysvar_prompt.is_none()
+            && self.controller.borrow().pending_tool_option_prompt.is_none();
+
+        // Shell-only UI toggles that still log into controller history
+        if tool_idle {
+            match upper.as_str() {
+                "AGENTS" => {
+                    self.controller.borrow_mut().log_command("> AGENTS");
+                    self.toggle_agent_dock();
+                    return;
+                }
+                "RIBBON" | "RIBBONCLOSE" => {
+                    if let Some(rib) = self.ribbon_control.borrow().clone() {
+                        let next_min = if upper == "RIBBONCLOSE" {
+                            true
+                        } else {
+                            !rib.is_minimized()
+                        };
+                        rib.set_is_minimized(next_min);
+                        let mut c = self.controller.borrow_mut();
+                        c.log_command(format!("> {upper}"));
+                        c.log_info(if next_min {
+                            "Ribbon collapsed to tab strip."
+                        } else {
+                            "Ribbon expanded."
+                        });
+                        drop(c);
+                        self.refresh();
+                        return;
+                    }
+                }
+                "QSELECT" | "QUICKSELECT" => {
+                    self.controller.borrow_mut().log_command(format!("> {upper}"));
+                    self.modal.set(StudioModal::QuickSelect);
+                    self.refresh();
+                    return;
+                }
+                "BHATCH" => {
+                    self.controller.borrow_mut().log_command("> BHATCH");
+                    self.modal.set(StudioModal::HatchSettings);
+                    self.refresh();
+                    return;
+                }
+                "CANNOSCALE" => {
+                    self.controller.borrow_mut().log_command("> CANNOSCALE");
+                    self.modal.set(StudioModal::AnnotationScale);
+                    self.refresh();
+                    return;
+                }
+                _ => {}
+            }
         }
+
         let (prev_pal, prev_open, prev_clean, prev_side) = {
             let c = self.controller.borrow();
             (c.active_palette, c.palette_open, c.clean_screen, c.palette_dock)
@@ -614,6 +757,7 @@ impl StudioAppState {
         } else if next_pal != prev_pal {
             self.sync_dock_active_palette();
         }
+        self.drain_pending_ui_actions();
         self.refresh();
     }
 
@@ -845,13 +989,38 @@ impl StudioAppState {
                         .with_apple_uniform_type_identifiers(&["public.svg-image"]),
                 ],
             ),
-            Some("png") => (
-                "Export PNG Image (1600×1000)",
-                "png",
+            Some("png") => {
+                let (pw, ph) = self.plot_png_dimensions();
+                (
+                    if pw == 1600 && ph == 1000 {
+                        "Export PNG Image (1600×1000)"
+                    } else {
+                        "Export Plot PNG Image"
+                    },
+                    "png",
+                    vec![
+                        FilePickerFileType::new(Some("PNG Image (*.png)"))
+                            .with_patterns(&["*.png"])
+                            .with_apple_uniform_type_identifiers(&["public.png"]),
+                    ],
+                )
+            }
+            Some("scr") => (
+                "Export CAD Script (.scr)",
+                "scr",
                 vec![
-                    FilePickerFileType::new(Some("PNG Image (*.png)"))
-                        .with_patterns(&["*.png"])
-                        .with_apple_uniform_type_identifiers(&["public.png"]),
+                    FilePickerFileType::new(Some("CAD Script (*.scr)"))
+                        .with_patterns(&["*.scr"])
+                        .with_apple_uniform_type_identifiers(&["public.plain-text"]),
+                ],
+            ),
+            Some("workflow-json") => (
+                "Export Workflow JSON",
+                "json",
+                vec![
+                    FilePickerFileType::new(Some("Workflow JSON (*.json)"))
+                        .with_patterns(&["*.json"])
+                        .with_apple_uniform_type_identifiers(&["public.json"]),
                 ],
             ),
             Some("json") => (
@@ -940,11 +1109,30 @@ impl StudioAppState {
                             .to_ascii_lowercase();
                         let res: Result<(), String> = match preset {
                             Some("svg") => s.controller.borrow_mut().export_active_svg(path).map(|_| ()),
-                            Some("png") => s
-                                .controller
-                                .borrow_mut()
-                                .export_active_png(path, 1600, 1000)
-                                .map(|_| ()),
+                            Some("png") => {
+                                let (pw, ph) = s.plot_png_dimensions();
+                                s.controller
+                                    .borrow_mut()
+                                    .export_active_png(path, pw, ph)
+                                    .map(|_| ())
+                            }
+                            Some("scr") => {
+                                let content = s.script_text.get_untracked();
+                                std::fs::write(path, content.as_bytes())
+                                    .map_err(|e| format!("Failed to save script: {e}"))
+                            }
+                            Some("workflow-json") => {
+                                let payload = {
+                                    let c = s.controller.borrow();
+                                    serde_json::to_string_pretty(&serde_json::json!({
+                                        "name": c.workflow_name,
+                                        "steps": c.recorded_workflow_steps,
+                                    }))
+                                    .unwrap_or_else(|_| "{}".to_string())
+                                };
+                                std::fs::write(path, payload.as_bytes())
+                                    .map_err(|e| format!("Failed to save workflow JSON: {e}"))
+                            }
                             Some("json") => s
                                 .controller
                                 .borrow()
@@ -1056,12 +1244,58 @@ impl StudioAppState {
 
     pub fn apply_lock_ui_mask(&self, mask: u8) {
         self.lock_ui_mask.set(mask);
-        self.controller.borrow_mut().aids.lock_ui = mask != 0;
+        {
+            let mut c = self.controller.borrow_mut();
+            c.lock_ui_mask = mask;
+            c.aids.lock_ui = mask != 0;
+        }
         let host = self.dock_host.borrow().clone();
         if let Some(host) = host {
             host.set_lock_policy(mask);
         }
         self.refresh();
+    }
+
+    /// Opens a `.scr` CAD script file via the native OS file picker and loads it into the Script Runner.
+    pub fn open_script_file_native(self: &Rc<Self>) {
+        let Some(win) = self.window.borrow().clone() else {
+            return;
+        };
+        let sp = win.storage_provider();
+        if !sp.can_open() {
+            return;
+        }
+        let s = Rc::clone(self);
+        drop(Dispatcher::ui_thread().start_local(async move {
+            let scr_type = FilePickerFileType::new(Some("CAD Script (*.scr)"))
+                .with_patterns(&["*.scr", "*.SCR"])
+                .with_apple_uniform_type_identifiers(&["public.plain-text", "public.data"]);
+            let mut opts = FilePickerOpenOptions::new()
+                .with_allow_multiple(false)
+                .with_file_type_filter(vec![scr_type]);
+            opts.set_title(Some("Load CAD Script (.scr)".to_string()));
+            if let Ok(files) = sp.open_file_picker_async(opts).await
+                && let Some(file) = files.into_iter().next()
+            {
+                let item: &dyn IStorageItem = file.as_ref();
+                if let Some(local_path) = item.try_get_local_path() {
+                    match std::fs::read_to_string(&local_path) {
+                        Ok(text) => {
+                            s.script_text.set(text);
+                            s.script_status_summary.set(format!("Loaded script: {local_path}"));
+                            s.modal.set(StudioModal::ScriptRunner);
+                            s.refresh();
+                        }
+                        Err(e) => {
+                            s.controller
+                                .borrow_mut()
+                                .log_error(format!("Failed to read script: {e}"));
+                            s.refresh();
+                        }
+                    }
+                }
+            }
+        }));
     }
 
     /// Breaks Rc/Ref reference cycles cleanly on window shutdown.
@@ -1095,6 +1329,193 @@ impl StudioAppState {
             let _ = ctrl.save_preferences_to_disk();
         }
     }
+}
+
+/// Shared Type-Anywhere CAD Command & Coordinate capture used by both `main.rs` and `viewport_control.rs`.
+/// Handles natural casing, full CAD punctuation (`=`, `'`, `;`, `:`, `_`, `?`, `^`, `@`, `#`, `<`, `,`, `.`, `+`, `-`, `*`, `/`, `(`, `)`),
+/// `Up`/`Down` autocomplete & history navigation, `Tab` completion, `Space`/`Return` confirm or repeat-last,
+/// and repaints the viewport HUD immediately.
+pub fn handle_type_anywhere_key(state: &Rc<StudioAppState>, key: Key, shift: bool) -> bool {
+    let buffered = state.cmd_input.get_untracked();
+    match key {
+        Key::Back if !buffered.is_empty() => {
+            let mut cur = buffered;
+            cur.pop();
+            state.cmd_input.set(cur);
+            state.cmd_ac_index.set(0);
+            state.cmd_ac_navigated.set(false);
+            state.invalidate_viewport();
+            return true;
+        }
+        Key::Return | Key::Space if !shift => {
+            let trimmed = buffered.trim();
+            if trimmed.is_empty() {
+                // Space/Enter when buffer is empty finishes active tool or repeats last command!
+                let dragging_grip = state.controller.borrow().dragging_grip_active();
+                if key == Key::Space && dragging_grip {
+                    state.controller.borrow_mut().cycle_grip_edit_mode();
+                    state.refresh();
+                    return true;
+                }
+                state.execute_command("");
+                return true;
+            }
+            // If user explicitly navigated autocomplete with Up/Down, execute highlighted item
+            let navigated = state.cmd_ac_navigated.get_untracked();
+            let chosen = if navigated {
+                let items = netdxf_shadow_studio_ui::StudioCommandCatalog::autocomplete(trimmed, 8);
+                if !items.is_empty() {
+                    let idx = state.cmd_ac_index.get_untracked() % items.len();
+                    items[idx].token.clone()
+                } else {
+                    buffered.clone()
+                }
+            } else {
+                buffered.clone()
+            };
+            state.cmd_input.set(String::new());
+            state.cmd_ac_index.set(0);
+            state.cmd_ac_navigated.set(false);
+            state.cmd_history_browsing.set(false);
+            state.execute_command(&chosen);
+            return true;
+        }
+        Key::Tab if !buffered.trim().is_empty() => {
+            let items =
+                netdxf_shadow_studio_ui::StudioCommandCatalog::autocomplete(buffered.trim(), 8);
+            if !items.is_empty() {
+                let idx = state.cmd_ac_index.get_untracked() % items.len();
+                state.cmd_input.set(items[idx].token.clone());
+                state.cmd_ac_index.set(0);
+                state.cmd_ac_navigated.set(false);
+                state.cmd_history_browsing.set(false);
+                state.invalidate_viewport();
+                return true;
+            }
+        }
+        Key::Up => {
+            let trimmed = buffered.trim();
+            let browsing = state.cmd_history_browsing.get_untracked();
+            if !trimmed.is_empty() && !browsing {
+                let items = netdxf_shadow_studio_ui::StudioCommandCatalog::autocomplete(trimmed, 8);
+                if !items.is_empty() {
+                    let cur = state.cmd_ac_index.get_untracked();
+                    let next = if cur == 0 { items.len() - 1 } else { cur - 1 };
+                    state.cmd_ac_index.set(next);
+                    state.cmd_ac_navigated.set(true);
+                    return true;
+                }
+            }
+            if let Some(prev) = state.controller.borrow_mut().recall_command_history(true) {
+                state.cmd_history_browsing.set(true);
+                state.cmd_input.set(prev);
+                state.cmd_ac_index.set(0);
+                state.cmd_ac_navigated.set(false);
+                state.invalidate_viewport();
+                return true;
+            }
+        }
+        Key::Down => {
+            let trimmed = buffered.trim();
+            let browsing = state.cmd_history_browsing.get_untracked();
+            if !trimmed.is_empty() && !browsing {
+                let items = netdxf_shadow_studio_ui::StudioCommandCatalog::autocomplete(trimmed, 8);
+                if !items.is_empty() {
+                    let cur = state.cmd_ac_index.get_untracked();
+                    state.cmd_ac_index.set((cur + 1) % items.len());
+                    state.cmd_ac_navigated.set(true);
+                    return true;
+                }
+            }
+            if let Some(next) = state.controller.borrow_mut().recall_command_history(false) {
+                state.cmd_history_browsing.set(!next.is_empty());
+                state.cmd_input.set(next);
+                state.cmd_ac_index.set(0);
+                state.cmd_ac_navigated.set(false);
+                state.invalidate_viewport();
+                return true;
+            }
+        }
+        _ => {}
+    }
+
+    let letter = |lo: char, hi: char| if shift { hi } else { lo };
+    let ch = match key {
+        Key::A => Some(letter('a', 'A')),
+        Key::B => Some(letter('b', 'B')),
+        Key::C => Some(letter('c', 'C')),
+        Key::D => Some(letter('d', 'D')),
+        Key::E => Some(letter('e', 'E')),
+        Key::F => Some(letter('f', 'F')),
+        Key::G => Some(letter('g', 'G')),
+        Key::H => Some(letter('h', 'H')),
+        Key::I => Some(letter('i', 'I')),
+        Key::J => Some(letter('j', 'J')),
+        Key::K => Some(letter('k', 'K')),
+        Key::L => Some(letter('l', 'L')),
+        Key::M => Some(letter('m', 'M')),
+        Key::N => Some(letter('n', 'N')),
+        Key::O => Some(letter('o', 'O')),
+        Key::P => Some(letter('p', 'P')),
+        Key::Q => Some(letter('q', 'Q')),
+        Key::R => Some(letter('r', 'R')),
+        Key::S => Some(letter('s', 'S')),
+        Key::T => Some(letter('t', 'T')),
+        Key::U => Some(letter('u', 'U')),
+        Key::V => Some(letter('v', 'V')),
+        Key::W => Some(letter('w', 'W')),
+        Key::X => Some(letter('x', 'X')),
+        Key::Y => Some(letter('y', 'Y')),
+        Key::Z => Some(letter('z', 'Z')),
+        Key::D0 if shift => Some(')'),
+        Key::D0 | Key::NumPad0 => Some('0'),
+        Key::D1 if shift => Some('!'),
+        Key::D1 | Key::NumPad1 => Some('1'),
+        Key::D2 if shift => Some('@'),
+        Key::D2 | Key::NumPad2 => Some('2'),
+        Key::D3 if shift => Some('#'),
+        Key::D3 | Key::NumPad3 => Some('3'),
+        Key::D4 if shift => Some('$'),
+        Key::D4 | Key::NumPad4 => Some('4'),
+        Key::D5 if shift => Some('%'),
+        Key::D5 | Key::NumPad5 => Some('5'),
+        Key::D6 if shift => Some('^'),
+        Key::D6 | Key::NumPad6 => Some('6'),
+        Key::D7 if shift => Some('&'),
+        Key::D7 | Key::NumPad7 => Some('7'),
+        Key::D8 if shift => Some('*'),
+        Key::D8 | Key::NumPad8 => Some('8'),
+        Key::D9 if shift => Some('('),
+        Key::D9 | Key::NumPad9 => Some('9'),
+        Key::OemComma if shift => Some('<'),
+        Key::OemComma => Some(','),
+        Key::OemPeriod if shift => Some('>'),
+        Key::OemPeriod | Key::Decimal => Some('.'),
+        Key::OemMinus if shift => Some('_'),
+        Key::OemMinus | Key::Subtract => Some('-'),
+        Key::OemPlus if shift => Some('+'),
+        Key::OemPlus => Some('='),
+        Key::Add => Some('+'),
+        Key::Oem2 if shift => Some('?'),
+        Key::Oem2 | Key::Divide => Some('/'),
+        Key::OemQuotes if shift => Some('"'),
+        Key::OemQuotes => Some('\''),
+        Key::Oem1 if shift => Some(':'),
+        Key::Oem1 => Some(';'),
+        Key::Multiply => Some('*'),
+        _ => None,
+    };
+    if let Some(c) = ch {
+        let mut cur = buffered;
+        cur.push(c);
+        state.cmd_input.set(cur);
+        state.cmd_ac_index.set(0);
+        state.cmd_ac_navigated.set(false);
+        state.cmd_history_browsing.set(false);
+        state.invalidate_viewport();
+        return true;
+    }
+    false
 }
 
 /// Formats a linear drawing value according to the active CAD display units format

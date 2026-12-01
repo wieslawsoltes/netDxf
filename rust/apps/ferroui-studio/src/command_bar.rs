@@ -46,12 +46,178 @@ pub(crate) fn parse_prompt_options(prompt: &str) -> (String, Vec<(String, String
     (prompt.to_string(), Vec::new())
 }
 
+fn command_expects_space_args(upper: &str) -> bool {
+    matches!(
+        upper,
+        "TEXT"
+            | "T"
+            | "DT"
+            | "DTEXT"
+            | "MTEXT"
+            | "MT"
+            | "SETVAR"
+            | "SET"
+            | "CAL"
+            | "CALC"
+            | "OPEN"
+            | "SAVE"
+            | "SAVEAS"
+            | "SAVEBIN"
+            | "SAVER12"
+            | "EXPORTSVG"
+            | "EXPORTPNG"
+            | "EXPORTJSON"
+            | "EXPORTDWG"
+            | "LOADFONT"
+            | "SCRIPT"
+            | "SCR"
+            | "BLOCK"
+            | "B"
+            | "INSERT"
+            | "I"
+            | "LAYERSTATE"
+            | "LAYOUT"
+            | "DEMO"
+            | "Z"
+            | "ZOOM"
+            | "LAYOFF"
+            | "LAYFRZ"
+            | "LAYLCK"
+            | "LAYULK"
+            | "FILLET"
+            | "F"
+            | "CHAMFER"
+            | "CHA"
+            | "POLYGON"
+            | "POL"
+            | "OFFSET"
+            | "O"
+            | "DELAY"
+    ) || netdxf_shadow_studio_ui::SysVarRegistry::lookup(upper).is_some()
+}
+
+/// Floating CAD autocomplete popup overlaid at the bottom of the viewport above the Command Bar
+/// (never clipped by Command Bar height) showing both commands and `[VAR]` system variables.
+pub fn build_command_autocomplete_overlay(state: Rc<StudioAppState>) -> Element {
+    let s_ac = Rc::clone(&state);
+    dynamic(move || -> Element {
+        if !s_ac.cmd_line_visible.get() || s_ac.cmd_history_browsing.get() {
+            return border().height(0.0).is_hit_test_visible(false).into();
+        }
+        let q = s_ac.cmd_input.get();
+        let trimmed = q.trim();
+        if trimmed.is_empty()
+            || trimmed.contains(' ')
+            || trimmed.contains(',')
+            || trimmed.contains('<')
+            || trimmed.starts_with('@')
+            || trimmed.starts_with('#')
+            || trimmed.starts_with('=')
+            || trimmed.parse::<f64>().is_ok()
+        {
+            return border().height(0.0).is_hit_test_visible(false).into();
+        }
+        let items = StudioCommandCatalog::autocomplete(trimmed, 8);
+        if items.is_empty() {
+            return border().height(0.0).is_hit_test_visible(false).into();
+        }
+        let active_idx = s_ac.cmd_ac_index.get() % items.len();
+        let mut list = stack_panel()
+            .orientation(Orientation::Vertical)
+            .spacing(1.0)
+            .margin(Thickness::new(6.0, 4.0, 6.0, 4.0));
+        for (idx, item) in items.into_iter().enumerate() {
+            let is_sel = idx == active_idx;
+            let token_run = item.token.clone();
+            let badge_color = if item.is_sysvar {
+                theme::brush_rgb(0xE8_B8_4B)
+            } else {
+                brush_text_accent()
+            };
+            let s_run = Rc::clone(&s_ac);
+            list = list.child(
+                button()
+                    .horizontal_alignment(HorizontalAlignment::Stretch)
+                    .horizontal_content_alignment(HorizontalAlignment::Left)
+                    .padding(Thickness::new(6.0, 2.5, 6.0, 2.5))
+                    .background(Some(if is_sel {
+                        theme::brush_rgb(theme::COLOR_SELECTED_ROW)
+                    } else {
+                        theme::brush_rgb(theme::COLOR_POPUP_BG)
+                    }))
+                    .border_brush(Some(if is_sel {
+                        theme::brush_rgb(theme::COLOR_ACCENT)
+                    } else {
+                        theme::brush_argb(0, 0)
+                    }))
+                    .border_thickness(Thickness::new(
+                        if is_sel { 2.0 } else { 0.0 },
+                        0.0,
+                        0.0,
+                        0.0,
+                    ))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                    .on_click(move |_| {
+                        s_run.cmd_input.set(String::new());
+                        s_run.cmd_ac_index.set(0);
+                        s_run.cmd_ac_navigated.set(false);
+                        s_run.cmd_history_browsing.set(false);
+                        s_run.execute_command(&token_run);
+                    })
+                    .child(
+                        stack_panel()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .child(
+                                text_block()
+                                    .text(item.token)
+                                    .width(136.0)
+                                    .font_size(10.5)
+                                    .foreground(Some(badge_color)),
+                            )
+                            .child(
+                                text_block()
+                                    .text(format!("[{}]", item.badge))
+                                    .width(74.0)
+                                    .font_size(9.5)
+                                    .foreground(Some(brush_text_muted())),
+                            )
+                            .child(
+                                text_block()
+                                    .text(item.label)
+                                    .width(150.0)
+                                    .font_size(10.5)
+                                    .foreground(Some(brush_text_bright())),
+                            )
+                            .child(
+                                text_block()
+                                    .text(item.description)
+                                    .font_size(10.0)
+                                    .foreground(Some(brush_text_muted())),
+                            ),
+                    ),
+            );
+        }
+        border()
+            .horizontal_alignment(HorizontalAlignment::Left)
+            .vertical_alignment(VerticalAlignment::Bottom)
+            .margin(Thickness::new(12.0, 0.0, 12.0, 4.0))
+            .max_width(680.0)
+            .background(Some(theme::brush_rgb(theme::COLOR_POPUP_BG)))
+            .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
+            .border_thickness(Thickness::uniform(1.0))
+            .corner_radius(CornerRadius::uniform(theme::RADIUS_MD))
+            .child(list)
+            .into()
+    })
+}
+
 /// Pro CAD Command Line (`#252B33` history + `#313944` input bar, Fluent WinUI 3 radii):
 /// - Persistent `TextBox` mounted OUTSIDE `dynamic(...)` so focus is NEVER dropped between commands
-/// - Tunnel-routed `Return`, `Escape`, `Up`/`Down` (autocomplete list navigation or history recall), and `Tab`
+/// - Tunnel-routed `Return`, `Space` (CAD confirm), `Escape` (`*Cancel*`), `Up`/`Down`, and `Tab`
 /// - Recent Commands flyout (`◷`) before the `›` prompt
-/// - Clickable `[Option]` keyword pills parsed directly from the active command prompt
-/// - Floating compact autocomplete popup list with keyboard highlight + command description
+/// - Active-command pill with inline `×` Cancel + clickable `[Option(K)]` keyword pills
+/// - 100-line scrollable clickable history + right-click context menu
 /// - F2 history collapse/expand + Ctrl+F2 Text Window
 pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
     // Persistent command input box mounted once so focus persists across rev updates
@@ -75,23 +241,12 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                     Key::Return => {
                         let raw = s_k.cmd_input.get_untracked();
                         let trimmed = raw.trim();
-                        let browsing = s_k.cmd_history_browsing.get_untracked();
+                        let navigated = s_k.cmd_ac_navigated.get_untracked();
                         let ac_idx = s_k.cmd_ac_index.get_untracked();
-                        let looks_like_arg_or_coord = trimmed.is_empty()
-                            || trimmed.contains(' ')
-                            || trimmed.contains(',')
-                            || trimmed.contains('<')
-                            || trimmed.starts_with('@')
-                            || trimmed.starts_with('#')
-                            || trimmed.parse::<f64>().is_ok();
-                        let tool_active = !matches!(
-                            s_k.controller.borrow().active_tool,
-                            netdxf_shadow_studio_ui::ActiveTool::Select
-                        );
-                        let chosen = if !looks_like_arg_or_coord && !browsing && !tool_active {
-                            let matches = StudioCommandCatalog::search(trimmed, 6);
-                            if !matches.is_empty() {
-                                matches[ac_idx.min(matches.len() - 1)].target.to_string()
+                        let chosen = if navigated && !trimmed.is_empty() && !trimmed.contains(' ') {
+                            let items = StudioCommandCatalog::autocomplete(trimmed, 8);
+                            if !items.is_empty() {
+                                items[ac_idx % items.len()].token.clone()
                             } else {
                                 raw
                             }
@@ -100,15 +255,57 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                         };
                         s_k.cmd_input.set(String::new());
                         s_k.cmd_ac_index.set(0);
+                        s_k.cmd_ac_navigated.set(false);
                         s_k.cmd_history_browsing.set(false);
                         s_k.execute_command(&chosen);
                         e.set_handled(true);
                     }
+                    Key::Space => {
+                        let raw = s_k.cmd_input.get_untracked();
+                        let trimmed = raw.trim();
+                        // Empty Space = Enter (finish active tool or repeat last command).
+                        // Single-token Space confirms unless command expects space-separated arguments.
+                        if trimmed.is_empty() {
+                            s_k.cmd_input.set(String::new());
+                            s_k.cmd_ac_index.set(0);
+                            s_k.cmd_ac_navigated.set(false);
+                            s_k.execute_command("");
+                            e.set_handled(true);
+                        } else if !raw.contains(' ') {
+                            let upper = trimmed.to_ascii_uppercase();
+                            let clean_upper = upper.strip_prefix('\'').unwrap_or(&upper);
+                            if !command_expects_space_args(clean_upper) {
+                                let navigated = s_k.cmd_ac_navigated.get_untracked();
+                                let ac_idx = s_k.cmd_ac_index.get_untracked();
+                                let chosen = if navigated {
+                                    let items = StudioCommandCatalog::autocomplete(trimmed, 8);
+                                    if !items.is_empty() {
+                                        items[ac_idx % items.len()].token.clone()
+                                    } else {
+                                        raw
+                                    }
+                                } else {
+                                    raw
+                                };
+                                s_k.cmd_input.set(String::new());
+                                s_k.cmd_ac_index.set(0);
+                                s_k.cmd_ac_navigated.set(false);
+                                s_k.cmd_history_browsing.set(false);
+                                s_k.execute_command(&chosen);
+                                e.set_handled(true);
+                            }
+                        }
+                    }
                     Key::Escape => {
                         s_k.cmd_input.set(String::new());
                         s_k.cmd_ac_index.set(0);
+                        s_k.cmd_ac_navigated.set(false);
                         s_k.cmd_history_browsing.set(false);
-                        s_k.controller.borrow_mut().cancel_tool();
+                        {
+                            let mut c = s_k.controller.borrow_mut();
+                            c.cancel_tool();
+                            c.log_info("*Cancel*");
+                        }
                         s_k.refresh();
                         e.set_handled(true);
                     }
@@ -116,16 +313,13 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                         let q = s_k.cmd_input.get_untracked();
                         let trimmed = q.trim();
                         let browsing = s_k.cmd_history_browsing.get_untracked();
-                        if !trimmed.is_empty() && !browsing {
-                            let matches = StudioCommandCatalog::search(trimmed, 6);
-                            if !matches.is_empty() {
+                        if !trimmed.is_empty() && !browsing && !trimmed.contains(' ') {
+                            let items = StudioCommandCatalog::autocomplete(trimmed, 8);
+                            if !items.is_empty() {
                                 let cur = s_k.cmd_ac_index.get_untracked();
-                                let next = if cur == 0 {
-                                    matches.len() - 1
-                                } else {
-                                    cur - 1
-                                };
+                                let next = if cur == 0 { items.len() - 1 } else { cur - 1 };
                                 s_k.cmd_ac_index.set(next);
+                                s_k.cmd_ac_navigated.set(true);
                                 e.set_handled(true);
                                 return;
                             }
@@ -135,6 +329,7 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                             s_k.cmd_history_browsing.set(true);
                             s_k.cmd_input.set(prev);
                             s_k.cmd_ac_index.set(0);
+                            s_k.cmd_ac_navigated.set(false);
                         }
                         e.set_handled(true);
                     }
@@ -142,12 +337,13 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                         let q = s_k.cmd_input.get_untracked();
                         let trimmed = q.trim();
                         let browsing = s_k.cmd_history_browsing.get_untracked();
-                        if !trimmed.is_empty() && !browsing {
-                            let matches = StudioCommandCatalog::search(trimmed, 6);
-                            if !matches.is_empty() {
+                        if !trimmed.is_empty() && !browsing && !trimmed.contains(' ') {
+                            let items = StudioCommandCatalog::autocomplete(trimmed, 8);
+                            if !items.is_empty() {
                                 let cur = s_k.cmd_ac_index.get_untracked();
-                                let next = (cur + 1) % matches.len();
+                                let next = (cur + 1) % items.len();
                                 s_k.cmd_ac_index.set(next);
+                                s_k.cmd_ac_navigated.set(true);
                                 e.set_handled(true);
                                 return;
                             }
@@ -157,23 +353,28 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                             s_k.cmd_history_browsing.set(!next.is_empty());
                             s_k.cmd_input.set(next);
                             s_k.cmd_ac_index.set(0);
+                            s_k.cmd_ac_navigated.set(false);
                         }
                         e.set_handled(true);
                     }
                     Key::Tab => {
                         let q = s_k.cmd_input.get_untracked();
-                        let matches = StudioCommandCatalog::search(q.trim(), 6);
-                        if !matches.is_empty() {
-                            let idx = s_k.cmd_ac_index.get_untracked() % matches.len();
+                        let items = StudioCommandCatalog::autocomplete(q.trim(), 8);
+                        if !items.is_empty() {
+                            let idx = s_k.cmd_ac_index.get_untracked() % items.len();
                             s_k.cmd_history_browsing.set(false);
-                            s_k.cmd_input.set(matches[idx].target.to_string());
+                            s_k.cmd_input.set(items[idx].token.clone());
                             s_k.cmd_ac_index.set(0);
+                            s_k.cmd_ac_navigated.set(false);
                             e.set_handled(true);
                         }
                     }
                     _ => {
                         if s_k.cmd_history_browsing.get_untracked() {
                             s_k.cmd_history_browsing.set(false);
+                        }
+                        if s_k.cmd_ac_navigated.get_untracked() {
+                            s_k.cmd_ac_navigated.set(false);
                         }
                     }
                 },
@@ -194,160 +395,193 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
             .command_log
             .iter()
             .rev()
-            .take(5)
+            .take(100)
             .rev()
             .map(|e| (e.kind.clone(), e.text.clone()))
             .collect();
 
+        let ctx = ContextMenu::new();
+        {
+            let mi_win = MenuItem::new();
+            mi_win.set_header(Some(Rc::new("Open Command Text Window (F2)".to_string())));
+            let s_w = Rc::clone(&s_hist);
+            mi_win.click(move |_, _| s_w.modal.set(StudioModal::CommandTextWindow));
+            ctx.items().add(Some(Control::boxed(mi_win)));
+
+            let mi_scr = MenuItem::new();
+            mi_scr.set_header(Some(Rc::new("Open History in Script Runner (.scr)…".to_string())));
+            let s_sc = Rc::clone(&s_hist);
+            mi_scr.click(move |_, _| {
+                let hist = s_sc.controller.borrow().command_input_history.clone();
+                let scr = netdxf_shadow_studio_ui::export_history_as_script(&hist);
+                s_sc.script_text.set(scr);
+                s_sc.script_status_summary
+                    .set(format!("Loaded {} history line(s) into Script Runner.", hist.len()));
+                s_sc.modal.set(StudioModal::ScriptRunner);
+            });
+            ctx.items().add(Some(Control::boxed(mi_scr)));
+
+            let mi_clr = MenuItem::new();
+            mi_clr.set_header(Some(Rc::new("Clear Command History".to_string())));
+            let s_c = Rc::clone(&s_hist);
+            mi_clr.click(move |_, _| {
+                s_c.controller.borrow_mut().command_log.clear();
+                s_c.refresh();
+            });
+            ctx.items().add(Some(Control::boxed(mi_clr)));
+        }
+
         let mut hist_panel = stack_panel()
             .orientation(Orientation::Vertical)
-            .spacing(1.5)
-            .margin(Thickness::new(10.0, 4.0, 10.0, 4.0));
+            .spacing(1.0)
+            .margin(Thickness::new(10.0, 3.0, 10.0, 3.0));
         for (kind, line) in &log_lines {
             let color = match kind.as_str() {
                 "cmd" => theme::brush_rgb(theme::COLOR_CMD_ECHO),
                 "error" => theme::brush_rgb(theme::COLOR_CMD_ERR),
                 _ if line.starts_with('>') => theme::brush_rgb(theme::COLOR_CMD_ECHO),
-                _ if line.contains("created")
+                _ if line.contains("Created")
+                    || line.contains("created")
                     || line.contains("Saved")
                     || line.contains("Exported")
                     || line.contains("Applied")
                     || line.contains("Moved")
                     || line.contains("Copied")
+                    || line.contains("Pasted")
                     || line.contains("Renamed")
-                    || line.contains("Matched") =>
+                    || line.contains("Matched")
+                    || line.contains("finished") =>
                 {
                     theme::brush_rgb(theme::COLOR_CMD_OK)
                 }
                 _ => brush_text_primary(),
             };
-            hist_panel = hist_panel.child(
-                text_block()
-                    .text(line.clone())
-                    .font_size(11.0)
-                    .foreground(Some(color)),
-            );
-        }
-        scroll_viewer().min_height(36.0).child(hist_panel).into()
-    });
-
-    // Vertical CAD-style autocomplete suggestions panel with Up/Down keyboard selection
-    let s_ac = Rc::clone(&state);
-    let suggestions = dynamic(move || -> Element {
-        if s_ac.cmd_history_browsing.get() {
-            return border().height(0.0).into();
-        }
-        let q = s_ac.cmd_input.get();
-        let trimmed = q.trim();
-        if trimmed.is_empty()
-            || trimmed.contains(',')
-            || trimmed.contains('<')
-            || trimmed.starts_with('@')
-            || trimmed.starts_with('#')
-            || trimmed.parse::<f64>().is_ok()
-        {
-            return border().height(0.0).into();
-        }
-        let matches = StudioCommandCatalog::search(trimmed, 6);
-        if matches.is_empty() {
-            return border().height(0.0).into();
-        }
-        let active_idx = s_ac.cmd_ac_index.get() % matches.len();
-        let mut list = stack_panel()
-            .orientation(Orientation::Vertical)
-            .spacing(1.0)
-            .margin(Thickness::new(8.0, 3.0, 8.0, 3.0));
-        for (idx, entry) in matches.into_iter().enumerate() {
-            let is_sel = idx == active_idx;
-            let cmd_name = entry.target;
-            let alias_tag = if entry.aliases.is_empty() {
-                entry.target.to_string()
+            if let Some(cmd_body) = line.strip_prefix("> ") {
+                let s_rerun = Rc::clone(&s_hist);
+                let cmd_owned = cmd_body.to_string();
+                hist_panel = hist_panel.child(
+                    button()
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
+                        .horizontal_content_alignment(HorizontalAlignment::Left)
+                        .padding(Thickness::new(2.0, 0.5, 2.0, 0.5))
+                        .min_height(0.0)
+                        .background(Some(theme::brush_argb(0, 0)))
+                        .border_thickness(Thickness::uniform(0.0))
+                        .tool_tip_tip(Some(
+                            Rc::new(format!("Click to recall '{cmd_owned}'")) as BoxedValue,
+                        ))
+                        .on_click(move |_| {
+                            s_rerun.cmd_input.set(cmd_owned.clone());
+                            s_rerun.cmd_ac_navigated.set(false);
+                        })
+                        .child(
+                            text_block()
+                                .text(line.clone())
+                                .font_size(11.0)
+                                .foreground(Some(color)),
+                        ),
+                );
             } else {
-                format!("{} ({})", entry.target, entry.aliases[0])
-            };
-            let s_run = Rc::clone(&s_ac);
-            list = list.child(
-                button()
-                    .horizontal_alignment(HorizontalAlignment::Stretch)
-                    .horizontal_content_alignment(HorizontalAlignment::Left)
-                    .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                    .background(Some(if is_sel {
-                        theme::brush_rgb(theme::COLOR_SELECTED_ROW)
-                    } else {
-                        theme::brush_rgb(theme::COLOR_CHROME)
-                    }))
-                    .border_brush(Some(if is_sel {
-                        theme::brush_rgb(theme::COLOR_ACCENT)
-                    } else {
-                        theme::brush_argb(0, 0)
-                    }))
-                    .border_thickness(Thickness::new(if is_sel { 2.0 } else { 0.0 }, 0.0, 0.0, 0.0))
-                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
-                    .on_click(move |_| {
-                        s_run.cmd_input.set(String::new());
-                        s_run.cmd_ac_index.set(0);
-                        s_run.cmd_history_browsing.set(false);
-                        s_run.execute_command(cmd_name);
-                    })
-                    .child(
-                        stack_panel()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(8.0)
-                            .child(
-                                text_block()
-                                    .text(alias_tag)
-                                    .width(128.0)
-                                    .font_size(10.5)
-                                    .foreground(Some(brush_text_accent())),
-                            )
-                            .child(
-                                text_block()
-                                    .text(entry.label)
-                                    .font_size(10.5)
-                                    .foreground(Some(brush_text_bright())),
-                            )
-                            .child(
-                                text_block()
-                                    .text(format!("— {}", entry.description))
-                                    .font_size(10.0)
-                                    .foreground(Some(brush_text_muted())),
-                            ),
-                    ),
-            );
+                hist_panel = hist_panel.child(
+                    text_block()
+                        .text(line.clone())
+                        .font_size(11.0)
+                        .foreground(Some(color)),
+                );
+            }
         }
         border()
-            .background(Some(theme::brush_rgb(theme::COLOR_POPUP_BG)))
-            .border_brush(Some(brush_border()))
-            .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
-            .child(list)
+            .with(move |b| {
+                b.set_context_menu(Some(ctx.clone()));
+            })
+            .child(
+                scroll_viewer()
+                    .min_height(36.0)
+                    .max_height(88.0)
+                    .child(hist_panel),
+            )
             .into()
     });
 
-    // Dynamic prompt text + clickable CAD `[Option]` keyword pills
+    // Dynamic prompt text + active command cancel pill + clickable CAD `[Option(K)]` keyword pills
     let s_prompt = Rc::clone(&state);
     let prompt_widget = dynamic(move || -> Element {
         let _ = s_prompt.rev.get();
-        let prompt = s_prompt.controller.borrow().command_prompt();
+        let (prompt, active_label) = {
+            let c = s_prompt.controller.borrow();
+            let lbl = if c.active_tool != netdxf_shadow_studio_ui::ActiveTool::Select {
+                Some(c.active_tool.name().to_string())
+            } else if let Some(ref sv) = c.pending_sysvar_prompt {
+                Some(sv.clone())
+            } else if c.pending_tool_option_prompt.is_some() {
+                Some("OPTION".to_string())
+            } else if c.copy_base_pending {
+                Some("COPYBASE".to_string())
+            } else if c.paste_clip_pending {
+                Some("PASTECLIP".to_string())
+            } else {
+                None
+            };
+            (c.command_prompt(), lbl)
+        };
         let (prefix, opts) = parse_prompt_options(&prompt);
         let mut row = stack_panel()
             .orientation(Orientation::Horizontal)
             .spacing(4.0)
             .vertical_alignment(VerticalAlignment::Center)
-            .margin(Thickness::new(0.0, 0.0, 6.0, 0.0))
-            .child(
-                text_block()
-                    .text(format!("{prefix} "))
-                    .font_size(11.5)
-                    .foreground(Some(brush_text_accent()))
-                    .vertical_alignment(VerticalAlignment::Center),
+            .margin(Thickness::new(0.0, 0.0, 6.0, 0.0));
+        if let Some(cmd_lbl) = active_label {
+            let s_cancel = Rc::clone(&s_prompt);
+            row = row.child(
+                button()
+                    .height(20.0)
+                    .min_height(0.0)
+                    .padding(Thickness::new(6.0, 0.0, 6.0, 0.0))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .vertical_content_alignment(VerticalAlignment::Center)
+                    .background(Some(theme::brush_rgb(theme::COLOR_PRIMARY_BTN)))
+                    .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
+                    .border_thickness(Thickness::uniform(1.0))
+                    .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
+                    .tool_tip_tip(Some(
+                        Rc::new(format!("Cancel {cmd_lbl} (Esc)")) as BoxedValue,
+                    ))
+                    .on_click(move |_| {
+                        s_cancel.cmd_input.set(String::new());
+                        s_cancel.cmd_ac_navigated.set(false);
+                        {
+                            let mut c = s_cancel.controller.borrow_mut();
+                            c.cancel_tool();
+                            c.log_info("*Cancel*");
+                        }
+                        s_cancel.refresh();
+                    })
+                    .child(
+                        text_block()
+                            .text(format!("× {cmd_lbl}"))
+                            .font_size(10.0)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .foreground(Some(brush_text_bright())),
+                    ),
             );
+        }
+        row = row.child(
+            text_block()
+                .text(format!("{prefix} "))
+                .font_size(11.5)
+                .foreground(Some(brush_text_accent()))
+                .vertical_alignment(VerticalAlignment::Center),
+        );
         for (opt_label, opt_cmd) in opts {
             let s_opt = Rc::clone(&s_prompt);
             let tip = format!("Run option: {opt_label} ({opt_cmd})");
             row = row.child(
                 button()
                     .height(20.0)
-                    .padding(Thickness::new(6.0, 1.0, 6.0, 1.0))
+                    .min_height(0.0)
+                    .padding(Thickness::new(6.0, 0.0, 6.0, 0.0))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .vertical_content_alignment(VerticalAlignment::Center)
                     .background(Some(theme::brush_rgb(theme::COLOR_SURFACE_ELEVATED)))
                     .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
                     .border_thickness(Thickness::uniform(1.0))
@@ -360,6 +594,7 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
                         text_block()
                             .text(opt_label)
                             .font_size(10.0)
+                            .vertical_alignment(VerticalAlignment::Center)
                             .foreground(Some(brush_text_bright())),
                     ),
             );
@@ -558,10 +793,9 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
         .border_thickness(Thickness::new(0.0, 1.0, 0.0, 0.0))
         .child(
             grid()
-                .row_definitions("*,Auto,Auto")
+                .row_definitions("*,Auto")
                 .child(border().grid_row(0).child(history_area))
-                .child(border().grid_row(1).child(suggestions))
-                .child(input_bar.grid_row(2)),
+                .child(input_bar.grid_row(1)),
         )
         .into()
 }
@@ -675,6 +909,17 @@ pub fn build_layout_bar(state: Rc<StudioAppState>) -> Element {
                     s_rn.modal.set(StudioModal::RenameLayout);
                 });
                 ctx.items().add(Some(Control::boxed(mi_ren)));
+
+                let mi_dup = MenuItem::new();
+                mi_dup.set_header(Some(Rc::new(format!("Duplicate \"{layout_name}\""))));
+                let s_dup = Rc::clone(&s);
+                let dup_name = layout_name.clone();
+                mi_dup.click(move |_, _| {
+                    let copy_name = format!("{dup_name}_Copy");
+                    s_dup.controller.borrow_mut().create_layout(Some(&copy_name));
+                    s_dup.refresh();
+                });
+                ctx.items().add(Some(Control::boxed(mi_dup)));
 
                 let mi_m = MenuItem::new();
                 mi_m.set_header(Some(Rc::new("Switch to Model".to_string())));
@@ -991,8 +1236,8 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
 
             let s_qp = Rc::clone(&s_right);
             row = row
-                .child(aid_icon_toggle("snap", "SNAP", "Snap Mode (F9)", aids.snap, show_labels, Rc::clone(&s_right), |c| c.aids.snap = !c.aids.snap))
-                .child(aid_icon_toggle("grid", "GRID", "Display Grid (F7)", aids.grid, show_labels, Rc::clone(&s_right), |c| c.aids.grid = !c.aids.grid))
+                .child(snap_button_with_flyout(aids.snap, aids.snap_spacing, show_labels, Rc::clone(&s_right)))
+                .child(grid_button_with_flyout(aids.grid, aids.grid_spacing, show_labels, Rc::clone(&s_right)))
                 .child(aid_icon_toggle("ortho", "ORTHO", "Ortho Mode (F8)", aids.ortho, show_labels, Rc::clone(&s_right), |c| {
                     c.aids.ortho = !c.aids.ortho;
                     if c.aids.ortho {
@@ -1028,7 +1273,9 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                                 as BoxedValue,
                         ))
                         .on_click(move |_| {
-                            s_qp.quick_props_enabled.update(|v| *v = !*v);
+                            let next = !s_qp.quick_props_enabled.get_untracked();
+                            s_qp.quick_props_enabled.set(next);
+                            s_qp.controller.borrow_mut().quick_props_enabled = next;
                             s_qp.refresh();
                         })
                         .child(
@@ -1421,10 +1668,152 @@ fn units_flyout(cur_units: &str, state: Rc<StudioAppState>) -> Element {
         .into()
 }
 
+fn snap_button_with_flyout(
+    active: bool,
+    cur_spacing: f64,
+    show_label: bool,
+    state: Rc<StudioAppState>,
+) -> Element {
+    let main_btn = aid_icon_toggle(
+        "snap",
+        "SNAP",
+        "Snap Mode (F9)",
+        active,
+        show_label,
+        Rc::clone(&state),
+        |c| c.aids.snap = !c.aids.snap,
+    );
+    let fly = MenuFlyout::new();
+    fly.set_placement(PlacementMode::Top);
+    for step in [0.5_f64, 1.0, 2.5, 5.0, 10.0, 25.0] {
+        let mi = MenuItem::new();
+        let checked = (cur_spacing - step).abs() < 0.01;
+        mi.set_header(Some(Rc::new(format!(
+            "{} Snap Spacing: {step}",
+            if checked { "●" } else { "○" }
+        ))));
+        let s_m = Rc::clone(&state);
+        mi.click(move |_, _| {
+            let mut c = s_m.controller.borrow_mut();
+            c.aids.snap_spacing = step;
+            c.aids.snap = true;
+            drop(c);
+            s_m.refresh();
+        });
+        fly.items().add(Some(Control::boxed(mi)));
+    }
+    let mi_ds = MenuItem::new();
+    mi_ds.set_header(Some(Rc::new("Snap Settings… (DSETTINGS)".to_string())));
+    let s_ds = Rc::clone(&state);
+    mi_ds.click(move |_, _| s_ds.modal.set(StudioModal::DraftingSettings));
+    fly.items().add(Some(Control::boxed(mi_ds)));
+
+    let arrow_btn = button()
+        .width(14.0)
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
+        .background(Some(brush_status_off()))
+        .border_brush(Some(brush_border()))
+        .border_thickness(Thickness::new(0.0, 1.0, 1.0, 1.0))
+        .corner_radius(CornerRadius::new(0.0, 1.0, 1.0, 0.0))
+        .tool_tip_tip(Some(
+            Rc::new(format!("Snap Spacing ({cur_spacing:.2})")) as BoxedValue,
+        ))
+        .flyout(Some(fly.upcast()))
+        .child(
+            text_block()
+                .text("▴")
+                .font_size(8.5)
+                .vertical_alignment(VerticalAlignment::Center)
+                .foreground(Some(brush_text_muted())),
+        );
+    stack_panel()
+        .orientation(Orientation::Horizontal)
+        .spacing(0.0)
+        .child(main_btn)
+        .child(arrow_btn)
+        .into()
+}
+
+fn grid_button_with_flyout(
+    active: bool,
+    cur_spacing: f64,
+    show_label: bool,
+    state: Rc<StudioAppState>,
+) -> Element {
+    let main_btn = aid_icon_toggle(
+        "grid",
+        "GRID",
+        "Display Grid (F7)",
+        active,
+        show_label,
+        Rc::clone(&state),
+        |c| c.aids.grid = !c.aids.grid,
+    );
+    let fly = MenuFlyout::new();
+    fly.set_placement(PlacementMode::Top);
+    for step in [1.0_f64, 5.0, 10.0, 25.0, 50.0, 100.0] {
+        let mi = MenuItem::new();
+        let checked = (cur_spacing - step).abs() < 0.01;
+        mi.set_header(Some(Rc::new(format!(
+            "{} Grid Spacing: {step}",
+            if checked { "●" } else { "○" }
+        ))));
+        let s_m = Rc::clone(&state);
+        mi.click(move |_, _| {
+            let mut c = s_m.controller.borrow_mut();
+            c.aids.grid_spacing = step;
+            c.aids.grid = true;
+            drop(c);
+            s_m.refresh();
+        });
+        fly.items().add(Some(Control::boxed(mi)));
+    }
+    let mi_ds = MenuItem::new();
+    mi_ds.set_header(Some(Rc::new("Grid Settings… (DSETTINGS)".to_string())));
+    let s_ds = Rc::clone(&state);
+    mi_ds.click(move |_, _| s_ds.modal.set(StudioModal::DraftingSettings));
+    fly.items().add(Some(Control::boxed(mi_ds)));
+
+    let arrow_btn = button()
+        .width(14.0)
+        .height(22.0)
+        .min_height(0.0)
+        .padding(Thickness::uniform(0.0))
+        .horizontal_content_alignment(HorizontalAlignment::Center)
+        .vertical_content_alignment(VerticalAlignment::Center)
+        .background(Some(brush_status_off()))
+        .border_brush(Some(brush_border()))
+        .border_thickness(Thickness::new(0.0, 1.0, 1.0, 1.0))
+        .corner_radius(CornerRadius::new(0.0, 1.0, 1.0, 0.0))
+        .tool_tip_tip(Some(
+            Rc::new(format!("Grid Spacing ({cur_spacing:.1})")) as BoxedValue,
+        ))
+        .flyout(Some(fly.upcast()))
+        .child(
+            text_block()
+                .text("▴")
+                .font_size(8.5)
+                .vertical_alignment(VerticalAlignment::Center)
+                .foreground(Some(brush_text_muted())),
+        );
+    stack_panel()
+        .orientation(Orientation::Horizontal)
+        .spacing(0.0)
+        .child(main_btn)
+        .child(arrow_btn)
+        .into()
+}
+
 fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element {
     let fly = MenuFlyout::new();
     fly.set_placement(PlacementMode::Top);
     for (label, val) in [
+        ("4:1", 0.25),
+        ("2:1", 0.5),
         ("1:1", 1.0),
         ("1:2", 2.0),
         ("1:5", 5.0),
@@ -1442,7 +1831,11 @@ fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element
         let s_m = Rc::clone(&state);
         mi.click(move |_, _| {
             s_m.annotation_scale.set(val);
-            s_m.controller.borrow_mut().set_annotation_scale(val);
+            {
+                let mut c = s_m.controller.borrow_mut();
+                c.annotation_scale = val;
+                c.set_annotation_scale(val);
+            }
             s_m.refresh();
         });
         fly.items().add(Some(Control::boxed(mi)));
@@ -1453,6 +1846,7 @@ fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element
     mi_dlg.click(move |_, _| s_dlg.modal.set(StudioModal::AnnotationScale));
     fly.items().add(Some(Control::boxed(mi_dlg)));
 
+    let scale_label = netdxf_shadow_studio_ui::format_anno_scale(cur_scale);
     button()
         .height(22.0)
         .min_height(0.0)
@@ -1464,12 +1858,12 @@ fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element
         .border_thickness(Thickness::uniform(1.0))
         .corner_radius(CornerRadius::uniform(theme::RADIUS_SM))
         .tool_tip_tip(Some(
-            Rc::new("Annotation Scale of Current View".to_string()) as BoxedValue,
+            Rc::new(format!("Annotation Scale ({scale_label})")) as BoxedValue,
         ))
         .flyout(Some(fly.upcast()))
         .child(
             text_block()
-                .text(format!("1:{cur_scale:.0} ▴"))
+                .text(format!("{scale_label} ▴"))
                 .font_size(9.5)
                 .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_primary())),

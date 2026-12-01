@@ -558,6 +558,79 @@ pub struct CommandLogEntry {
     pub text: String,
 }
 
+/// UI action requested by headless command execution, drained by desktop/web shells.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingUiAction {
+    OpenDialog(&'static str),
+    FileOpen(Option<String>),
+    FileSave {
+        path: Option<String>,
+        encoding: DrawingEncoding,
+        version: Option<DxfVersion>,
+        save_as: bool,
+    },
+    ExportDwg(Option<String>),
+    ExportSvg(Option<String>),
+    ExportPng(Option<String>),
+    ExportJson(Option<String>),
+    LoadFont(Option<String>),
+    ResetDockLayout,
+    ToggleViewCube,
+    ToggleNavBar,
+    ToggleUcsIcon,
+    ToggleQuickProperties,
+}
+
+/// Interactive grip editing mode cycled via Spacebar while dragging a grip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GripEditMode {
+    #[default]
+    Stretch,
+    Move,
+    Rotate,
+    Scale,
+    Mirror,
+}
+
+impl GripEditMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Stretch => Self::Move,
+            Self::Move => Self::Rotate,
+            Self::Rotate => Self::Scale,
+            Self::Scale => Self::Mirror,
+            Self::Mirror => Self::Stretch,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stretch => "STRETCH",
+            Self::Move => "MOVE",
+            Self::Rotate => "ROTATE",
+            Self::Scale => "SCALE",
+            Self::Mirror => "MIRROR",
+        }
+    }
+}
+
+/// In-memory CAD entity clipboard supporting COPYCLIP / CUTCLIP / COPYBASE / PASTECLIP.
+#[derive(Debug, Clone)]
+pub struct StudioClipboard {
+    pub base_point: Vec3,
+    pub objects: Vec<ShadowObject>,
+}
+
+/// Drawing document metadata (`DWGPROPS`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DrawingProperties {
+    pub title: String,
+    pub subject: String,
+    pub author: String,
+    pub keywords: String,
+    pub comments: String,
+}
+
 /// Single open drawing document tab inside `StudioController`.
 pub struct StudioDocumentTab {
     pub id: String,
@@ -794,6 +867,43 @@ pub struct StudioController {
     pub external_agent: Option<ExternalAgentProcess>,
     pub external_agent_status: String,
     pub last_mcp_result: String,
+
+    // Unified UI action queue, sysvars, scripting, clipboard & interactive mode state
+    pub pending_ui_actions: Vec<PendingUiAction>,
+    pub pending_sysvar_prompt: Option<String>,
+    pub pending_tool_option_prompt: Option<String>,
+    pub script_session: Option<crate::studio_script::ScriptSession>,
+    pub last_erased_objects: Vec<ShadowObject>,
+    pub clipboard: Option<StudioClipboard>,
+    pub grip_edit_mode: GripEditMode,
+    pub line_committed_ids: Vec<ObjectId>,
+    pub circle_diameter_mode: bool,
+    pub copy_base_pending: bool,
+    pub paste_clip_pending: bool,
+    pub offset_distance: f64,
+    pub prev_viewport_state: Option<(Vec3, f64)>,
+
+    // Standard CAD system variable backing fields
+    pub linetype_scale: f64,
+    pub annotation_scale: f64,
+    pub dim_scale: f64,
+    pub dim_text_height: f64,
+    pub dim_arrow_size: f64,
+    pub lock_ui_mask: u8,
+    pub coords_mode: u8,
+    pub units_format: String,
+    pub units_precision: u8,
+    pub quick_props_enabled: bool,
+    pub pickbox_size: u8,
+    pub aperture_size: u8,
+    pub current_linetype: String,
+    pub fill_mode: bool,
+    pub mirr_text: bool,
+    pub ins_units: u16,
+    pub pd_mode: i16,
+    pub pd_size: f64,
+    pub filedia: bool,
+    pub drawing_props: DrawingProperties,
 }
 
 impl Default for StudioController {
@@ -896,6 +1006,39 @@ impl StudioController {
             external_agent: None,
             external_agent_status: "Disconnected (local in-process MCP active)".to_string(),
             last_mcp_result: String::new(),
+            pending_ui_actions: Vec::new(),
+            pending_sysvar_prompt: None,
+            pending_tool_option_prompt: None,
+            script_session: None,
+            last_erased_objects: Vec::new(),
+            clipboard: None,
+            grip_edit_mode: GripEditMode::Stretch,
+            line_committed_ids: Vec::new(),
+            circle_diameter_mode: false,
+            copy_base_pending: false,
+            paste_clip_pending: false,
+            offset_distance: 5.0,
+            prev_viewport_state: None,
+            linetype_scale: 1.0,
+            annotation_scale: 1.0,
+            dim_scale: 1.0,
+            dim_text_height: 2.5,
+            dim_arrow_size: 2.5,
+            lock_ui_mask: 0,
+            coords_mode: 1,
+            units_format: "Decimal".to_string(),
+            units_precision: 4,
+            quick_props_enabled: false,
+            pickbox_size: 6,
+            aperture_size: 12,
+            current_linetype: "ByLayer".to_string(),
+            fill_mode: true,
+            mirr_text: false,
+            ins_units: 4,
+            pd_mode: 0,
+            pd_size: 0.0,
+            filedia: true,
+            drawing_props: DrawingProperties::default(),
         };
         ctrl.log_info(format!(
             "Shadow CAD Studio ready — opened '{initial_sample}' sample. Type HELP or press Ctrl+K to search commands."
@@ -1296,11 +1439,45 @@ impl StudioController {
     // Tool Activation, Prompting, and Snapping
     // -------------------------------------------------------------------------
 
+    pub fn take_pending_ui_actions(&mut self) -> Vec<PendingUiAction> {
+        std::mem::take(&mut self.pending_ui_actions)
+    }
+
+    pub fn push_ui_action(&mut self, action: PendingUiAction) {
+        self.pending_ui_actions.push(action);
+    }
+
+    pub fn dragging_grip_active(&self) -> bool {
+        self.dragging_grip.is_some()
+    }
+
+    pub fn grip_edit_mode_label(&self) -> Option<&'static str> {
+        self.dragging_grip.as_ref().map(|_| self.grip_edit_mode.label())
+    }
+
+    pub fn cycle_grip_edit_mode(&mut self) -> GripEditMode {
+        self.grip_edit_mode = self.grip_edit_mode.cycle();
+        self.log_info(format!("Grip edit mode: {}", self.grip_edit_mode.label()));
+        self.grip_edit_mode
+    }
+
+    pub fn save_prev_viewport_state(&mut self) {
+        let vp = self.active_doc().viewport;
+        self.prev_viewport_state = Some((vp.center, vp.zoom));
+    }
+
     pub fn set_tool(&mut self, tool: ActiveTool) {
         self.active_tool = tool;
         self.tool_points.clear();
+        self.line_committed_ids.clear();
+        self.circle_diameter_mode = false;
+        self.copy_base_pending = false;
+        self.paste_clip_pending = false;
+        self.pending_sysvar_prompt = None;
+        self.pending_tool_option_prompt = None;
         self.marquee = None;
         self.dragging_grip = None;
+        self.grip_edit_mode = GripEditMode::Stretch;
         if tool != ActiveTool::Select {
             self.last_command = tool.name().to_string();
         }
@@ -1311,10 +1488,17 @@ impl StudioController {
     pub fn cancel_tool(&mut self) {
         self.active_tool = ActiveTool::Select;
         self.tool_points.clear();
+        self.line_committed_ids.clear();
+        self.circle_diameter_mode = false;
+        self.copy_base_pending = false;
+        self.paste_clip_pending = false;
+        self.pending_sysvar_prompt = None;
+        self.pending_tool_option_prompt = None;
         self.otrack_points.clear();
         self.polar_guide_world = None;
         self.marquee = None;
         self.dragging_grip = None;
+        self.grip_edit_mode = GripEditMode::Stretch;
         self.pan_anchor = None;
         self.one_shot_osnap = None;
         self.selection_cycling_popup = None;
@@ -1324,7 +1508,50 @@ impl StudioController {
     }
 
     pub fn command_prompt(&self) -> String {
+        if let Some(ref sv) = self.pending_sysvar_prompt {
+            let cur = self
+                .get_sysvar(sv)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            return format!("SETVAR — Enter new value for {sv} <{cur}>:");
+        }
+        if let Some(ref opt) = self.pending_tool_option_prompt {
+            return match opt.as_str() {
+                "FILLET_RADIUS" => format!(
+                    "FILLET — Specify fillet radius <{:.2}>:",
+                    self.aids.fillet_radius
+                ),
+                "CHAMFER_D1" => format!(
+                    "CHAMFER — Specify first chamfer distance <{:.2}>:",
+                    self.aids.chamfer_dist1
+                ),
+                "CHAMFER_D2" => format!(
+                    "CHAMFER — Specify second chamfer distance <{:.2}>:",
+                    self.aids.chamfer_dist2
+                ),
+                "OFFSET_DIST" => format!(
+                    "OFFSET — Specify offset distance <{:.2}> [Through(T)]:",
+                    self.offset_distance
+                ),
+                "POLYGON_SIDES" => format!(
+                    "POLYGON — Enter number of sides <{}>:",
+                    self.aids.polygon_sides
+                ),
+                "ZOOM_SUB" => {
+                    "ZOOM — Specify option [All(A)/Extents(E)/Previous(P)/Window(W)/In(I)/Out(O)] or scale factor:"
+                        .to_string()
+                }
+                _ => format!("Enter value for {opt}:"),
+            };
+        }
+        if self.copy_base_pending {
+            return "COPYBASE — Specify base point:".to_string();
+        }
+        if self.paste_clip_pending {
+            return "PASTECLIP — Specify insertion point:".to_string();
+        }
         let n = self.tool_points.len();
+        let sel_len = self.active_doc().studio.selection.len();
         match self.active_tool {
             ActiveTool::Select => "Command:".to_string(),
             ActiveTool::Pan => "PAN — Drag viewport to pan (Esc to exit):".to_string(),
@@ -1332,6 +1559,8 @@ impl StudioController {
             ActiveTool::Line => {
                 if n == 0 {
                     "LINE — Specify first point:".to_string()
+                } else if n >= 3 {
+                    "LINE — Specify next point [Close(C)/Undo(U)] (Enter to finish):".to_string()
                 } else {
                     "LINE — Specify next point [Undo(U)] (Enter to finish):".to_string()
                 }
@@ -1352,7 +1581,10 @@ impl StudioController {
             }
             ActiveTool::Polygon => {
                 if n == 0 {
-                    format!("POLYGON ({} sides) — Specify center point:", self.aids.polygon_sides)
+                    format!(
+                        "POLYGON ({} sides) — Specify center point [Sides(S)]:",
+                        self.aids.polygon_sides
+                    )
                 } else {
                     "POLYGON — Specify radius point or enter radius:".to_string()
                 }
@@ -1360,8 +1592,10 @@ impl StudioController {
             ActiveTool::Circle => {
                 if n == 0 {
                     "CIRCLE — Specify center point:".to_string()
+                } else if self.circle_diameter_mode {
+                    "CIRCLE — Specify diameter of circle:".to_string()
                 } else {
-                    "CIRCLE — Specify radius point or enter radius:".to_string()
+                    "CIRCLE — Specify radius point or enter radius [Diameter(D)]:".to_string()
                 }
             }
             ActiveTool::Arc => match n {
@@ -1382,8 +1616,14 @@ impl StudioController {
                 }
             }
             ActiveTool::Point => "POINT — Specify point location (Esc to exit):".to_string(),
-            ActiveTool::Text => format!("TEXT ('{}', H={:.1}) — Specify insertion point:", self.pending_text, self.aids.text_height),
-            ActiveTool::MText => format!("MTEXT ('{}', H={:.1}) — Specify corner point:", self.pending_text, self.aids.text_height),
+            ActiveTool::Text => format!(
+                "TEXT ('{}', H={:.1}) — Specify insertion point:",
+                self.pending_text, self.aids.text_height
+            ),
+            ActiveTool::MText => format!(
+                "MTEXT ('{}', H={:.1}) — Specify corner point:",
+                self.pending_text, self.aids.text_height
+            ),
             ActiveTool::DimLinear => match n {
                 0 => "DIMLINEAR — Specify first extension origin:".to_string(),
                 1 => "DIMLINEAR — Specify second extension origin:".to_string(),
@@ -1407,8 +1647,15 @@ impl StudioController {
                 0 => "DIMDIAMETER — Specify first point on diameter:".to_string(),
                 _ => "DIMDIAMETER — Specify opposite point on diameter:".to_string(),
             },
-            ActiveTool::Hatch => format!("HATCH ({}, S={:.2}, ∠{:.0}°) — Click region to hatch:", self.aids.hatch_pattern, self.aids.hatch_scale, self.aids.hatch_angle_deg),
-            ActiveTool::HatchPoly => format!("HATCHPOLY ({}) — Specify boundary vertex {} (Enter to fill):", self.aids.hatch_pattern, n + 1),
+            ActiveTool::Hatch => format!(
+                "HATCH ({}, S={:.2}, ∠{:.0}°) — Click region to hatch:",
+                self.aids.hatch_pattern, self.aids.hatch_scale, self.aids.hatch_angle_deg
+            ),
+            ActiveTool::HatchPoly => format!(
+                "HATCHPOLY ({}) — Specify boundary vertex {} [Close(C)/Undo(U)] (Enter to fill):",
+                self.aids.hatch_pattern,
+                n + 1
+            ),
             ActiveTool::InsertBlock => format!(
                 "INSERT ('{}', S={:.2}, ∠{:.0}°) — Specify insertion point:",
                 self.pending_block_name.as_deref().unwrap_or("Block"),
@@ -1432,7 +1679,7 @@ impl StudioController {
                 if n == 0 {
                     "COPY — Specify base point:".to_string()
                 } else {
-                    "COPY — Specify destination point:".to_string()
+                    "COPY — Specify destination point (Enter to finish):".to_string()
                 }
             }
             ActiveTool::Stretch => match n {
@@ -1452,7 +1699,7 @@ impl StudioController {
                 if n == 0 {
                     "SCALE — Specify base point:".to_string()
                 } else {
-                    "SCALE — Specify scale factor or reference point:".to_string()
+                    "SCALE — Specify scale factor or drag reference point:".to_string()
                 }
             }
             ActiveTool::Mirror => {
@@ -1462,11 +1709,44 @@ impl StudioController {
                     "MIRROR — Specify second point of mirror line:".to_string()
                 }
             }
-            ActiveTool::Offset => "OFFSET — Enter offset distance or click side point:".to_string(),
-            ActiveTool::Trim => "TRIM — Click line segment side to trim to nearest intersection:".to_string(),
-            ActiveTool::Extend => "EXTEND — Click line end to extend to nearest boundary:".to_string(),
-            ActiveTool::Fillet => format!("FILLET (R={:.2}) — Click near corner of two selected lines (or enter radius):", self.aids.fillet_radius),
-            ActiveTool::Chamfer => format!("CHAMFER (D1={:.2}, D2={:.2}) — Click near corner of two selected lines:", self.aids.chamfer_dist1, self.aids.chamfer_dist2),
+            ActiveTool::Offset => {
+                if self.offset_distance < 0.0 {
+                    "OFFSET (Through) — Click point to offset through [Distance(D)]:".to_string()
+                } else {
+                    format!(
+                        "OFFSET (D={:.2}) — Enter distance or click side point [Through(T)]:",
+                        self.offset_distance
+                    )
+                }
+            }
+            ActiveTool::Trim => {
+                "TRIM — Click line segment side to trim to nearest intersection:".to_string()
+            }
+            ActiveTool::Extend => {
+                "EXTEND — Click line end to extend to nearest boundary:".to_string()
+            }
+            ActiveTool::Fillet => {
+                let pick_hint = match sel_len {
+                    0 => "Select first line",
+                    1 => "Select second line",
+                    _ => "Click to apply fillet",
+                };
+                format!(
+                    "FILLET (R={:.2}) — {pick_hint} [Radius(R)]:",
+                    self.aids.fillet_radius
+                )
+            }
+            ActiveTool::Chamfer => {
+                let pick_hint = match sel_len {
+                    0 => "Select first line",
+                    1 => "Select second line",
+                    _ => "Click to apply chamfer",
+                };
+                format!(
+                    "CHAMFER (D1={:.2}, D2={:.2}) — {pick_hint} [Distance(D)]:",
+                    self.aids.chamfer_dist1, self.aids.chamfer_dist2
+                )
+            }
             ActiveTool::Break => {
                 if n == 0 {
                     "BREAK — Specify first break point on selected line:".to_string()
@@ -1474,9 +1754,20 @@ impl StudioController {
                     "BREAK — Specify second break point on selected line:".to_string()
                 }
             }
-            ActiveTool::BreakAtPoint => "BREAKATPOINT — Specify split point on selected line:".to_string(),
-            ActiveTool::ArrayRect => format!("ARRAY RECT ({}x{}, dX={:.1}, dY={:.1}) — Click to apply:", self.aids.array_rows, self.aids.array_cols, self.aids.array_dx, self.aids.array_dy),
-            ActiveTool::ArrayPolar => format!("ARRAY POLAR (count={}) — Specify center of polar array:", self.aids.array_polar_count),
+            ActiveTool::BreakAtPoint => {
+                "BREAKATPOINT — Specify split point on selected line:".to_string()
+            }
+            ActiveTool::ArrayRect => format!(
+                "ARRAY RECT ({}x{}, dX={:.1}, dY={:.1}) — Click to apply:",
+                self.aids.array_rows,
+                self.aids.array_cols,
+                self.aids.array_dx,
+                self.aids.array_dy
+            ),
+            ActiveTool::ArrayPolar => format!(
+                "ARRAY POLAR (count={}) — Specify center of polar array:",
+                self.aids.array_polar_count
+            ),
             ActiveTool::MeasureDistance => {
                 if n == 0 {
                     "DIST — Specify first point:".to_string()
@@ -1485,7 +1776,10 @@ impl StudioController {
                 }
             }
             ActiveTool::MeasureArea => {
-                format!("AREA — Specify vertex {} (Enter to compute):", n + 1)
+                format!(
+                    "AREA — Specify vertex {} [Undo(U)] (Enter to compute):",
+                    n + 1
+                )
             }
         }
     }
@@ -1501,9 +1795,14 @@ impl StudioController {
         let allow_osnap = self.one_shot_osnap != Some("NONE")
             && (self.aids.osnap || self.one_shot_osnap.is_some());
         if allow_osnap {
-            let tol_world = (12.0 / self.active_doc().viewport.zoom.max(1e-6)).max(1e-4);
+            let ap_px = (self.aperture_size as f64).clamp(4.0, 50.0);
+            let tol_world = (ap_px / self.active_doc().viewport.zoom.max(1e-6)).max(1e-4);
             let scene = self.active_doc_mut().render_scene();
-            let anchor = self.tool_points.last().copied();
+            let anchor = self
+                .tool_points
+                .last()
+                .copied()
+                .or_else(|| self.dragging_grip.as_ref().map(|(_, _, orig)| *orig));
             let modes = self.aids.osnap_modes.clone();
             let ov = self.one_shot_osnap;
             let want = |name: &str, flag: bool| -> bool {
@@ -1529,43 +1828,86 @@ impl StudioController {
             };
             let mut all_segments: Vec<(Vec3, Vec3)> = Vec::new();
             for item in &scene.items {
-                if !item.bounds.is_empty() && !bounds_intersects(item.bounds, aperture_bounds) {
-                    // Only skip per-segment loops if entity AABB is completely outside aperture,
-                    // except Center snap which can sit at the center of a large circle!
-                    let short_ty = snap_doc
-                        .objects
-                        .get(&item.entity)
-                        .map(|o| o.short_type())
-                        .unwrap_or("");
-                    if matches!(short_ty, "Circle" | "Arc" | "Ellipse") {
-                        let ctr = item.bounds.center();
+                let obj_opt = snap_doc.objects.get(&item.entity);
+                let short_ty = obj_opt.map(|o| o.short_type()).unwrap_or("");
+
+                // True Center / Quadrant / Tangent snaps from entity properties for Circle, Arc, Ellipse
+                if matches!(short_ty, "Circle" | "Arc" | "Ellipse") {
+                    if let Some(obj) = obj_opt {
+                        let ctr = read_vec3(&obj.properties, "Center")
+                            .unwrap_or_else(|| item.bounds.center());
                         if want("Center", modes.center) {
                             consider((ctr - world).length(), "Center", ctr);
                         }
-                        if want("Tangent", modes.tangent) {
-                            if let Some(a) = anchor {
-                                let r = (item.bounds.width() * 0.5).max(0.01);
-                                let d_vec = a - ctr;
-                                let d_len = d_vec.length();
-                                if d_len > r + 1e-4 {
-                                    let base_ang = d_vec.y.atan2(d_vec.x);
-                                    let alpha = (r / d_len).acos();
-                                    for sign in [-1.0, 1.0] {
-                                        let t_ang = base_ang + sign * alpha;
-                                        let t_pt = Vec3::new(ctr.x + r * t_ang.cos(), ctr.y + r * t_ang.sin(), ctr.z);
-                                        consider((t_pt - world).length(), "Tangent", t_pt);
+                        if short_ty == "Ellipse" {
+                            let maj = snap_doc.read(item.entity.clone()).field("MajorAxis").number(0.0) * 0.5;
+                            let min = snap_doc.read(item.entity.clone()).field("MinorAxis").number(0.0) * 0.5;
+                            let rot = snap_doc.read(item.entity.clone()).field("Rotation").number(0.0).to_radians();
+                            let (sr, cr) = rot.sin_cos();
+                            if want("Quadrant", modes.quadrant) && maj > 1e-6 && min > 1e-6 {
+                                let quads = [
+                                    Vec3::new(ctr.x + maj * cr, ctr.y + maj * sr, ctr.z),
+                                    Vec3::new(ctr.x - maj * cr, ctr.y - maj * sr, ctr.z),
+                                    Vec3::new(ctr.x - min * sr, ctr.y + min * cr, ctr.z),
+                                    Vec3::new(ctr.x + min * sr, ctr.y - min * cr, ctr.z),
+                                ];
+                                for q in quads {
+                                    consider((q - world).length(), "Quadrant", q);
+                                }
+                            }
+                        } else {
+                            let r = snap_doc
+                                .read(item.entity.clone())
+                                .field("Radius")
+                                .number((item.bounds.width() * 0.5).max(0.01))
+                                .max(0.01);
+                            if want("Quadrant", modes.quadrant) {
+                                let (sa, sweep) = if short_ty == "Arc" {
+                                    let s = snap_doc.read(item.entity.clone()).field("StartAngle").number(0.0).rem_euclid(360.0);
+                                    let e = snap_doc.read(item.entity.clone()).field("EndAngle").number(360.0).rem_euclid(360.0);
+                                    let mut sw = (e - s).rem_euclid(360.0);
+                                    if sw < 1e-4 {
+                                        sw = 360.0;
+                                    }
+                                    (s, sw)
+                                } else {
+                                    (0.0, 360.0)
+                                };
+                                for q_deg in [0.0_f64, 90.0, 180.0, 270.0] {
+                                    let rel = (q_deg - sa).rem_euclid(360.0);
+                                    if short_ty == "Circle" || rel <= sweep + 1e-3 {
+                                        let rad = q_deg.to_radians();
+                                        let q = Vec3::new(ctr.x + r * rad.cos(), ctr.y + r * rad.sin(), ctr.z);
+                                        consider((q - world).length(), "Quadrant", q);
+                                    }
+                                }
+                            }
+                            if want("Tangent", modes.tangent) {
+                                if let Some(a) = anchor {
+                                    let d_vec = a - ctr;
+                                    let d_len = d_vec.length();
+                                    if d_len > r + 1e-4 {
+                                        let base_ang = d_vec.y.atan2(d_vec.x);
+                                        let alpha = (r / d_len).acos();
+                                        for sign in [-1.0, 1.0] {
+                                            let t_ang = base_ang + sign * alpha;
+                                            let t_pt = Vec3::new(
+                                                ctr.x + r * t_ang.cos(),
+                                                ctr.y + r * t_ang.sin(),
+                                                ctr.z,
+                                            );
+                                            consider((t_pt - world).length(), "Tangent", t_pt);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+                }
+
+                if !item.bounds.is_empty() && !bounds_intersects(item.bounds, aperture_bounds) {
                     continue;
                 }
-                let short_ty = snap_doc
-                    .objects
-                    .get(&item.entity)
-                    .map(|o| o.short_type())
-                    .unwrap_or("");
                 for c in item.contours.iter().chain(item.strokes.iter()) {
                     if want("Endpoint", modes.endpoint) {
                         for &pt in &c.points {
@@ -1598,48 +1940,15 @@ impl StudioController {
                         }
                     }
                 }
-                if !item.bounds.is_empty() {
-                    if matches!(short_ty, "Circle" | "Arc" | "Ellipse") {
-                        let ctr = item.bounds.center();
-                        if want("Center", modes.center) {
-                            consider((ctr - world).length(), "Center", ctr);
-                        }
-                        if want("Quadrant", modes.quadrant) {
-                            let quads = [
-                                Vec3::xy(item.bounds.min_x, ctr.y),
-                                Vec3::xy(item.bounds.max_x, ctr.y),
-                                Vec3::xy(ctr.x, item.bounds.min_y),
-                                Vec3::xy(ctr.x, item.bounds.max_y),
-                            ];
-                            for q in quads {
-                                consider((q - world).length(), "Quadrant", q);
-                            }
-                        }
-                        if want("Tangent", modes.tangent) {
-                            if let Some(a) = anchor {
-                                let r = (item.bounds.width() * 0.5).max(0.01);
-                                let d_vec = a - ctr;
-                                let d_len = d_vec.length();
-                                if d_len > r + 1e-4 {
-                                    let base_ang = d_vec.y.atan2(d_vec.x);
-                                    let alpha = (r / d_len).acos();
-                                    for sign in [-1.0, 1.0] {
-                                        let t_ang = base_ang + sign * alpha;
-                                        let t_pt = Vec3::new(ctr.x + r * t_ang.cos(), ctr.y + r * t_ang.sin(), ctr.z);
-                                        consider((t_pt - world).length(), "Tangent", t_pt);
-                                    }
-                                }
-                            }
-                        }
-                    } else if matches!(short_ty, "Insert" | "Text" | "MText" | "Point")
-                        && want("Insertion", modes.insertion)
-                    {
-                        let ins = snap_doc
-                            .read(item.entity.clone())
-                            .field("Position")
-                            .vector(Vec3::xy(item.bounds.min_x, item.bounds.min_y));
-                        consider((ins - world).length(), "Insertion", ins);
-                    }
+                if !item.bounds.is_empty()
+                    && matches!(short_ty, "Insert" | "Text" | "MText" | "Point")
+                    && want("Insertion", modes.insertion)
+                {
+                    let ins = snap_doc
+                        .read(item.entity.clone())
+                        .field("Position")
+                        .vector(Vec3::xy(item.bounds.min_x, item.bounds.min_y));
+                    consider((ins - world).length(), "Insertion", ins);
                 }
             }
             if want("Intersection", modes.intersection) && all_segments.len() >= 2 {
@@ -1700,11 +2009,14 @@ impl StudioController {
                     }
                     self.otrack_points.push(hit.world);
                 }
-            } else if self.active_tool != ActiveTool::Select {
+            } else if self.active_tool != ActiveTool::Select || self.dragging_grip.is_some() {
                 let vp = self.active_doc().viewport;
                 let mut candidates = self.otrack_points.clone();
                 if let Some(&last) = self.tool_points.last() {
                     candidates.push(last);
+                }
+                if let Some((_, _, orig)) = self.dragging_grip {
+                    candidates.push(orig);
                 }
                 for anchor in candidates {
                     let a_scr = vp.world_to_screen(anchor);
@@ -1720,8 +2032,14 @@ impl StudioController {
             self.otrack_points.clear();
         }
 
-        // 3. Ortho or Polar constraint relative to last tool point
-        if let Some(&anchor) = self.tool_points.last() {
+        // 3. Ortho or Polar constraint relative to last tool point or active grip origin
+        let constraint_anchor = self
+            .tool_points
+            .last()
+            .copied()
+            .or_else(|| self.dragging_grip.as_ref().map(|(_, _, orig)| *orig));
+        if let Some(anchor) = constraint_anchor {
+            let before_constraint = world;
             let delta = world - anchor;
             if self.aids.ortho {
                 let (deg, len) = if delta.x.abs() >= delta.y.abs() {
@@ -1752,6 +2070,10 @@ impl StudioController {
                         self.polar_guide_world = Some((anchor, world, deg, len));
                     }
                 }
+            }
+            // Clear stale OSNAP badge if Ortho/Polar moved the point away from the snapped target
+            if (world - before_constraint).length() > 1e-4 {
+                self.active_snap = None;
             }
         }
 
@@ -1834,11 +2156,12 @@ impl StudioController {
         self.cursor_world = world;
 
         // Live hover entity highlight, rollover tooltip target & selection-cycling overlap badge
-        if self.active_tool == ActiveTool::Select
+        if (self.active_tool == ActiveTool::Select || self.is_awaiting_pick_object())
             && self.dragging_grip.is_none()
             && self.selection_cycling_popup.is_none()
         {
-            let hits = self.hit_test_entities(screen_x, screen_y, 7.0);
+            let pick_px = (self.pickbox_size as f64).clamp(4.0, 24.0) + 1.0;
+            let hits = self.hit_test_entities(screen_x, screen_y, pick_px);
             self.hover_overlap_count = hits.len();
             self.hover_highlight_entity = hits.into_iter().next();
         } else if self.selection_cycling_popup.is_none() {
@@ -1865,20 +2188,18 @@ impl StudioController {
             return;
         }
 
-        // Right-click -> auto-select hovered entity if idle, open context menu, or finish active tool
+        // Right-click -> open context menu (both idle & active tool; UI offers Enter/Cancel/Options when active)
         if button == CadMouseButton::Right {
             self.selection_cycling_popup = None;
-            if self.active_tool == ActiveTool::Select {
-                if self.active_doc().studio.selection.is_empty() {
-                    let hits = self.hit_test_entities(screen_x, screen_y, 8.0);
-                    if let Some(first) = hits.into_iter().next() {
-                        self.active_doc_mut().studio.selection = vec![first];
-                    }
+            if self.active_tool == ActiveTool::Select
+                && self.active_doc().studio.selection.is_empty()
+            {
+                let hits = self.hit_test_entities(screen_x, screen_y, 8.0);
+                if let Some(first) = hits.into_iter().next() {
+                    self.active_doc_mut().studio.selection = vec![first];
                 }
-                self.context_menu_pos = Some((screen_x, screen_y));
-            } else {
-                self.finish_or_cancel_tool();
             }
+            self.context_menu_pos = Some((screen_x, screen_y));
             return;
         }
 
@@ -1888,7 +2209,22 @@ impl StudioController {
         self.context_menu_pos = None;
         self.selection_cycling_popup = None;
 
+        // Pending COPYBASE or PASTECLIP point pick
+        if self.copy_base_pending {
+            let world = self.resolve_world_point(screen_x, screen_y);
+            self.copy_base_pending = false;
+            self.copy_selection_to_clipboard(Some(world));
+            return;
+        }
+        if self.paste_clip_pending {
+            let world = self.resolve_world_point(screen_x, screen_y);
+            self.paste_clip_pending = false;
+            self.paste_clipboard_at(world);
+            return;
+        }
+
         if self.active_tool == ActiveTool::ZoomWindow {
+            self.save_prev_viewport_state();
             self.marquee = Some(MarqueeRect {
                 start_x: screen_x,
                 start_y: screen_y,
@@ -1902,11 +2238,13 @@ impl StudioController {
         if self.active_tool == ActiveTool::Select {
             // Check grip hit first on currently selected entities
             if let Some((oid, grip_idx, grip_world)) = self.hit_test_grip(screen_x, screen_y, 8.0) {
+                self.grip_edit_mode = GripEditMode::Stretch;
                 self.dragging_grip = Some((oid, grip_idx, grip_world));
                 return;
             }
             // Hit-test entities at click point
-            let hits = self.hit_test_entities(screen_x, screen_y, 8.0);
+            let pick_px = (self.pickbox_size as f64).clamp(4.0, 24.0) + 2.0;
+            let hits = self.hit_test_entities(screen_x, screen_y, pick_px);
             if !hits.is_empty() {
                 self.selection_cycle_candidates = hits.clone();
                 self.selection_cycle_index = 0;
@@ -1962,6 +2300,34 @@ impl StudioController {
             return;
         }
 
+        // Interactive 2-line pick for FILLET and CHAMFER
+        if matches!(self.active_tool, ActiveTool::Fillet | ActiveTool::Chamfer)
+            && self.active_doc().studio.selection.len() < 2
+        {
+            let hits = self.hit_test_entities(screen_x, screen_y, 8.0);
+            if let Some(chosen) = hits.into_iter().next() {
+                let already = self.active_doc().studio.selection.contains(&chosen);
+                if !already {
+                    self.active_doc_mut().studio.selection.push(chosen);
+                }
+                let count = self.active_doc().studio.selection.len();
+                if count >= 2 {
+                    if self.active_tool == ActiveTool::Fillet {
+                        self.fillet_selection(self.aids.fillet_radius);
+                    } else {
+                        self.chamfer_selection(self.aids.chamfer_dist1, self.aids.chamfer_dist2);
+                    }
+                    self.active_doc_mut().studio.selection.clear();
+                } else {
+                    self.log_info(format!(
+                        "{}: selected first line — click second line.",
+                        self.active_tool.name()
+                    ));
+                }
+                return;
+            }
+        }
+
         // Verb-Noun selection: when a selection-requiring Modify command starts with empty selection,
         // clicking an entity selects it (or starts a marquee) before picking base/target points.
         let needs_selection_first = matches!(
@@ -1972,8 +2338,6 @@ impl StudioController {
                 | ActiveTool::Scale
                 | ActiveTool::Mirror
                 | ActiveTool::Offset
-                | ActiveTool::Fillet
-                | ActiveTool::Chamfer
                 | ActiveTool::Break
                 | ActiveTool::BreakAtPoint
                 | ActiveTool::ArrayRect
@@ -2025,9 +2389,10 @@ impl StudioController {
             return;
         }
 
-        if let Some((oid, grip_idx, _orig)) = self.dragging_grip.take() {
+        if let Some((oid, grip_idx, orig_grip)) = self.dragging_grip.take() {
             let new_world = self.resolve_world_point(screen_x, screen_y);
-            self.apply_grip_move(&oid, grip_idx, new_world);
+            self.apply_grip_move(&oid, grip_idx, orig_grip, new_world);
+            self.grip_edit_mode = GripEditMode::Stretch;
             return;
         }
 
@@ -2085,20 +2450,26 @@ impl StudioController {
                     }
                     let count = selected.len();
                     if shift {
+                        // Standard CAD Shift+Marquee removes matched entities from current selection
                         let cur = &mut self.active_doc_mut().studio.selection;
-                        for id in selected {
-                            if !cur.contains(&id) {
-                                cur.push(id);
+                        let mut removed = 0usize;
+                        for id in &selected {
+                            if let Some(pos) = cur.iter().position(|existing| existing == id) {
+                                cur.remove(pos);
+                                removed += 1;
                             }
+                        }
+                        if removed > 0 {
+                            self.log_info(format!("Deselected {removed} object(s)."));
                         }
                     } else {
                         self.active_doc_mut().studio.selection = selected;
-                    }
-                    if count > 0 {
-                        self.log_info(format!(
-                            "Selected {count} object(s) ({}).",
-                            if m.crossing { "crossing" } else { "window" }
-                        ));
+                        if count > 0 {
+                            self.log_info(format!(
+                                "Selected {count} object(s) ({}).",
+                                if m.crossing { "crossing" } else { "window" }
+                            ));
+                        }
                     }
                 }
             }
@@ -2162,6 +2533,26 @@ impl StudioController {
             }
             ("a" | "A", true, false) => {
                 self.select_all_visible();
+                true
+            }
+            ("c" | "C", true, false) => {
+                self.copy_selection_to_clipboard(None);
+                true
+            }
+            ("c" | "C", true, true) => {
+                self.dispatch_catalog_target("COPYBASE", "");
+                true
+            }
+            ("x" | "X", true, false) => {
+                self.cut_selection_to_clipboard();
+                true
+            }
+            ("v" | "V", true, false) => {
+                self.dispatch_catalog_target("PASTECLIP", "");
+                true
+            }
+            ("Space", false, false) if self.dragging_grip.is_some() => {
+                self.cycle_grip_edit_mode();
                 true
             }
             ("0" | "D0", true, false) => {
@@ -2280,8 +2671,14 @@ impl StudioController {
         if ids.is_empty() {
             return 0;
         }
+        let snap = self.active_doc().studio.current_snapshot();
+        let erased_backup: Vec<ShadowObject> = ids
+            .iter()
+            .filter_map(|id| snap.objects.get(id).map(|o| (**o).clone()))
+            .collect();
         let count = ids.len();
         if self.active_doc_mut().commit_patch_ops(Vec::new(), ids) {
+            self.last_erased_objects = erased_backup;
             self.active_doc_mut().studio.selection.clear();
             self.log_info(format!("Erased {count} object(s)."));
             count
@@ -2343,7 +2740,8 @@ impl StudioController {
         match self.active_tool {
             ActiveTool::Line => {
                 if let Some(&prev) = self.tool_points.last() {
-                    self.commit_line(prev, pt);
+                    let id = self.commit_line(prev, pt);
+                    self.line_committed_ids.push(id);
                 }
                 self.tool_points.push(pt);
             }
@@ -2391,9 +2789,15 @@ impl StudioController {
             }
             ActiveTool::Circle => {
                 if let Some(&center) = self.tool_points.first() {
-                    let radius = (pt - center).length().max(0.1);
+                    let dist = (pt - center).length().max(0.1);
+                    let radius = if self.circle_diameter_mode {
+                        (dist * 0.5).max(0.1)
+                    } else {
+                        dist
+                    };
                     self.commit_circle(center, radius);
                     self.tool_points.clear();
+                    self.circle_diameter_mode = false;
                     self.active_tool = ActiveTool::Select;
                 } else {
                     self.tool_points.push(pt);
@@ -2502,17 +2906,23 @@ impl StudioController {
                 }
             }
             ActiveTool::Hatch => {
-                let layer = self.active_doc().current_layer.clone();
                 let pat = self.aids.hatch_pattern.clone();
                 let sc = self.aids.hatch_scale;
                 let ang = self.aids.hatch_angle_deg;
-                let id = self
-                    .active_doc_mut()
-                    .studio
-                    .cad_create_hatch(&layer, &pat, sc, ang);
-                self.active_doc_mut().invalidate_scene();
-                self.active_doc_mut().dirty = true;
-                self.log_info(format!("Created {pat} hatch (scale={sc:.2}, angle={ang:.1}°, {id:?})."));
+                let boundary_id = self.active_doc().studio.selection.first().cloned();
+                let mut props = self.base_entity_props();
+                props.insert("PatternName".into(), ShadowValue::from_string(&pat));
+                props.insert("PatternScale".into(), ShadowValue::from_f64(sc));
+                props.insert("PatternAngle".into(), ShadowValue::from_f64(ang));
+                props.insert("PickPoint".into(), ShadowValue::from_vec3(pt, false));
+                if let Some(bid) = boundary_id {
+                    props.insert("BoundaryId".into(), ShadowValue::from_string(bid.as_str()));
+                }
+                let id = self.commit_entity("Create Hatch", "netDxf.Entities.Hatch", props);
+                self.log_info(format!(
+                    "Created {pat} hatch (scale={sc:.2}, angle={ang:.1}°, {}).",
+                    id.as_str()
+                ));
                 self.active_tool = ActiveTool::Select;
             }
             ActiveTool::InsertBlock => {
@@ -2577,7 +2987,8 @@ impl StudioController {
             }
             ActiveTool::Scale => {
                 if let Some(&base) = self.tool_points.first() {
-                    let factor = ((pt - base).length() / 20.0).clamp(0.1, 20.0);
+                    let ref_dist = self.compute_scale_reference_distance(base);
+                    let factor = ((pt - base).length() / ref_dist).clamp(0.05, 50.0);
                     self.rotate_or_scale_selection(base, 0.0, factor);
                     self.tool_points.clear();
                     self.active_tool = ActiveTool::Select;
@@ -2595,12 +3006,14 @@ impl StudioController {
                 }
             }
             ActiveTool::Offset => {
-                let dist = self
-                    .tool_points
-                    .first()
-                    .map(|&p0| (pt - p0).length())
-                    .unwrap_or(5.0)
-                    .max(0.5);
+                let dist = if self.offset_distance < 0.0 {
+                    // Through mode: compute perpendicular distance from selected entity to clicked point
+                    self.compute_through_offset_distance(pt).max(0.1)
+                } else if let Some(&p0) = self.tool_points.first() {
+                    (pt - p0).length().max(0.1)
+                } else {
+                    self.offset_distance.max(0.1)
+                };
                 self.offset_selection_toward(dist, Some(pt));
                 self.tool_points.clear();
                 // Keep Offset active for repeated offsets until Esc/Enter
@@ -2989,6 +3402,62 @@ impl StudioController {
         }
     }
 
+    fn compute_scale_reference_distance(&mut self, pivot: Vec3) -> f64 {
+        let sel: BTreeSet<ObjectId> = self.active_doc().studio.selection.iter().cloned().collect();
+        let scene = self.active_doc_mut().render_scene();
+        let mut max_d = 0.0_f64;
+        for item in &scene.items {
+            if sel.contains(&item.entity) && !item.bounds.is_empty() {
+                for corner in [
+                    Vec3::xy(item.bounds.min_x, item.bounds.min_y),
+                    Vec3::xy(item.bounds.max_x, item.bounds.min_y),
+                    Vec3::xy(item.bounds.max_x, item.bounds.max_y),
+                    Vec3::xy(item.bounds.min_x, item.bounds.max_y),
+                ] {
+                    let d = (corner - pivot).length();
+                    if d > max_d {
+                        max_d = d;
+                    }
+                }
+            }
+        }
+        if max_d > 1e-3 {
+            max_d
+        } else {
+            10.0
+        }
+    }
+
+    fn compute_through_offset_distance(&self, side_pt: Vec3) -> f64 {
+        let Some(first_id) = self.active_doc().studio.selection.first() else {
+            return 5.0;
+        };
+        let snap = self.active_doc().studio.current_snapshot();
+        let Some(obj) = snap.objects.get(first_id) else {
+            return 5.0;
+        };
+        match obj.short_type() {
+            "Line" => {
+                if let (Some(a), Some(b)) = (
+                    read_vec3(&obj.properties, "StartPoint"),
+                    read_vec3(&obj.properties, "EndPoint"),
+                ) {
+                    let dir = (b - a).normalized();
+                    let perp = Vec3::new(-dir.y, dir.x, 0.0);
+                    return Vec3::dot(side_pt - a, perp).abs().max(0.1);
+                }
+            }
+            "Circle" | "Arc" => {
+                if let Some(ctr) = read_vec3(&obj.properties, "Center") {
+                    let r = snap.read(first_id.clone()).field("Radius").number(1.0);
+                    return ((side_pt - ctr).length() - r).abs().max(0.1);
+                }
+            }
+            _ => {}
+        }
+        5.0
+    }
+
     fn mirror_selection(&mut self, p1: Vec3, p2: Vec3) {
         let ids = self.active_doc().studio.selection.clone();
         if ids.is_empty() {
@@ -2999,6 +3468,7 @@ impl StudioController {
         if dir.length() < 1e-6 {
             return;
         }
+        let mirr_text = self.mirr_text;
         let snap = self.active_doc().studio.current_snapshot();
         let mut upserts = Vec::new();
         for (i, id) in ids.iter().enumerate() {
@@ -3009,7 +3479,7 @@ impl StudioController {
                     snap.objects.len() + i + 1,
                     id.as_str()
                 ));
-                mirror_object_properties(&mut mirrored.properties, p1, dir);
+                mirror_object_properties(&mut mirrored.properties, p1, dir, mirr_text);
                 upserts.push(mirrored);
             }
         }
@@ -3018,12 +3488,62 @@ impl StudioController {
         }
     }
 
-    fn apply_grip_move(&mut self, oid: &ObjectId, grip_idx: usize, new_pos: Vec3) {
+    fn apply_grip_move(&mut self, oid: &ObjectId, grip_idx: usize, orig_grip: Vec3, new_pos: Vec3) {
         let snap = self.active_doc().studio.current_snapshot();
         let Some(orig) = snap.objects.get(oid) else {
             return;
         };
         let mut updated = (**orig).clone();
+        match self.grip_edit_mode {
+            GripEditMode::Move => {
+                translate_object_properties(&mut updated.properties, new_pos - orig_grip);
+                if self.active_doc_mut().commit_patch_ops(vec![updated], Vec::new()) {
+                    self.log_info(format!(
+                        "Grip MOVE {} -> ({:.2}, {:.2}).",
+                        oid.as_str(),
+                        new_pos.x,
+                        new_pos.y
+                    ));
+                }
+                return;
+            }
+            GripEditMode::Rotate => {
+                let d = new_pos - orig_grip;
+                if d.length() > 1e-4 {
+                    let ang = d.y.atan2(d.x);
+                    let (sa, ca) = ang.sin_cos();
+                    affine_transform_object_properties(&mut updated.properties, orig_grip, ca, sa, 1.0);
+                    if self.active_doc_mut().commit_patch_ops(vec![updated], Vec::new()) {
+                        self.log_info(format!(
+                            "Grip ROTATE {} by {:.1}°.",
+                            oid.as_str(),
+                            ang.to_degrees()
+                        ));
+                    }
+                }
+                return;
+            }
+            GripEditMode::Scale => {
+                let ref_dist = self.compute_scale_reference_distance(orig_grip);
+                let factor = ((new_pos - orig_grip).length() / ref_dist).clamp(0.05, 50.0);
+                affine_transform_object_properties(&mut updated.properties, orig_grip, 1.0, 0.0, factor);
+                if self.active_doc_mut().commit_patch_ops(vec![updated], Vec::new()) {
+                    self.log_info(format!("Grip SCALE {} x{factor:.2}.", oid.as_str()));
+                }
+                return;
+            }
+            GripEditMode::Mirror => {
+                let dir = (new_pos - orig_grip).normalized();
+                if dir.length() > 1e-6 {
+                    mirror_object_properties(&mut updated.properties, orig_grip, dir, self.mirr_text);
+                    if self.active_doc_mut().commit_patch_ops(vec![updated], Vec::new()) {
+                        self.log_info(format!("Grip MIRROR {}.", oid.as_str()));
+                    }
+                }
+                return;
+            }
+            GripEditMode::Stretch => {}
+        }
         match orig.short_type() {
             "Line" => {
                 let s = read_vec3(&updated.properties, "StartPoint").unwrap_or(Vec3::ZERO);
@@ -3059,6 +3579,31 @@ impl StudioController {
                             "Position".into(),
                             ShadowValue::from_vec3(Vec3::xy(new_pos.x, new_pos.y), true),
                         );
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+            "Polyline3D" => {
+                if let Some(ShadowValue::Sequence(seq)) = updated.properties.get_mut("Vertexes") {
+                    if let Some(item) = seq.items.get_mut(grip_idx) {
+                        match item {
+                            ShadowValue::Structure(st) => {
+                                if st.fields.contains_key("Position") {
+                                    st.fields.insert(
+                                        "Position".into(),
+                                        ShadowValue::from_vec3(new_pos, false),
+                                    );
+                                } else {
+                                    *item = ShadowValue::from_vec3(new_pos, false);
+                                }
+                            }
+                            _ => {
+                                *item = ShadowValue::from_vec3(new_pos, false);
+                            }
+                        }
                     } else {
                         return;
                     }
@@ -3146,14 +3691,41 @@ impl StudioController {
     // CAD Command Line Execution & Recent Commands / Layout CRUD
     // -------------------------------------------------------------------------
 
-    /// Returns deduplicated MRU executed commands (most recent first).
+    /// Returns deduplicated MRU executed CAD commands (most recent first),
+    /// filtering out bare coordinates, numbers, and single-letter sub-options.
     pub fn recent_commands(&self, limit: usize) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
         for cmd in self.command_input_history.iter().rev() {
             let trimmed = cmd.trim();
-            if !trimmed.is_empty() && seen.insert(trimmed.to_ascii_uppercase()) {
-                out.push(trimmed.to_string());
+            if trimmed.is_empty()
+                || trimmed.starts_with('@')
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('=')
+                || trimmed.contains(',')
+            {
+                continue;
+            }
+            if StudioCommandCatalog::eval_numeric(trimmed).is_some() {
+                continue;
+            }
+            let first = trimmed.split_whitespace().next().unwrap_or("");
+            let clean_first = first.strip_prefix('\'').unwrap_or(first);
+            let canonical = if let Some(entry) = StudioCommandCatalog::resolve(clean_first) {
+                // Skip pure single-char suboptions that happened to be typed mid-command
+                if clean_first.len() == 1
+                    && matches!(clean_first.to_ascii_uppercase().as_str(), "U" | "C" | "D" | "R" | "T")
+                {
+                    continue;
+                }
+                entry.target.to_string()
+            } else if let Some(sv) = crate::studio_sysvars::SysVarRegistry::lookup(clean_first) {
+                sv.name.to_string()
+            } else {
+                continue;
+            };
+            if seen.insert(canonical.clone()) {
+                out.push(canonical);
                 if out.len() >= limit {
                     break;
                 }
@@ -3277,6 +3849,25 @@ impl StudioController {
             }));
         }
         if trimmed.is_empty() {
+            if self.pending_sysvar_prompt.take().is_some() {
+                self.log_info("Kept current system variable value.");
+                return;
+            }
+            if self.pending_tool_option_prompt.take().is_some() {
+                self.log_info("Kept current option value.");
+                return;
+            }
+            if self.copy_base_pending {
+                self.copy_base_pending = false;
+                self.copy_selection_to_clipboard(None);
+                return;
+            }
+            if self.paste_clip_pending {
+                self.paste_clip_pending = false;
+                let pt = self.cursor_world;
+                self.paste_clipboard_at(pt);
+                return;
+            }
             if self.active_tool != ActiveTool::Select {
                 self.finish_or_cancel_tool();
             } else if !self.last_command.is_empty() {
@@ -3288,14 +3879,68 @@ impl StudioController {
 
         if self.command_input_history.last().map(String::as_str) != Some(trimmed) {
             self.command_input_history.push(trimmed.to_string());
-            if self.command_input_history.len() > 100 {
+            if self.command_input_history.len() > 200 {
                 self.command_input_history.remove(0);
             }
         }
         self.command_history_cursor = None;
         self.log_command(format!("> {trimmed}"));
 
-        // One-shot OSNAP override tokens (END, MID, CEN, QUA, INT, PER, NEA, INS, TAN, NONE)
+        // 1. Transparent command prefix `'command` (runs without cancelling active tool or tool_points)
+        if let Some(transparent_body) = trimmed.strip_prefix('\'') {
+            let tbody = transparent_body.trim();
+            if !tbody.is_empty() {
+                self.execute_transparent_command(tbody);
+            }
+            return;
+        }
+
+        // 2. Pending interactive system variable value prompt
+        if let Some(sv_name) = self.pending_sysvar_prompt.take() {
+            match self.set_sysvar(&sv_name, trimmed) {
+                Ok(msg) => self.log_info(msg),
+                Err(err) => self.log_error(err),
+            }
+            return;
+        }
+
+        // 3. Pending interactive tool option prompt
+        if let Some(opt_key) = self.pending_tool_option_prompt.take() {
+            self.handle_pending_tool_option(&opt_key, trimmed);
+            return;
+        }
+
+        // 4. Pending COPYBASE or PASTECLIP coordinate input
+        if self.copy_base_pending {
+            if let Some(ParsedCoordInput::Point(pt)) =
+                StudioCommandCatalog::parse_coordinate(trimmed, Some(self.cursor_world))
+            {
+                self.copy_base_pending = false;
+                self.copy_selection_to_clipboard(Some(pt));
+                return;
+            }
+        }
+        if self.paste_clip_pending {
+            if let Some(ParsedCoordInput::Point(pt)) =
+                StudioCommandCatalog::parse_coordinate(trimmed, Some(self.cursor_world))
+            {
+                self.paste_clip_pending = false;
+                self.paste_clipboard_at(pt);
+                return;
+            }
+        }
+
+        // 5. Direct calculator expression `=expr` when idle
+        if trimmed.starts_with('=') && self.active_tool == ActiveTool::Select {
+            if let Some(val) = StudioCommandCatalog::eval_numeric(trimmed) {
+                self.log_info(format!("= {val:.6}"));
+            } else {
+                self.log_error(format!("Invalid expression '{trimmed}'."));
+            }
+            return;
+        }
+
+        // 6. One-shot OSNAP override tokens (END, MID, CEN, QUA, INT, PER, NEA, INS, TAN, NONE)
         let upper = trimmed.to_ascii_uppercase();
         if matches!(
             upper.as_str(),
@@ -3319,8 +3964,23 @@ impl StudioController {
             return;
         }
 
-        // If a multi-point tool is active, try sub-options, coordinates, or scalar input first
+        // 7. If a multi-point or modify tool is active, try tool-specific sub-options, coordinates, or scalar input first
         if self.active_tool != ActiveTool::Select {
+            // LINE Close(C)
+            if (upper == "C" || upper == "CLOSE")
+                && self.active_tool == ActiveTool::Line
+                && self.tool_points.len() >= 3
+            {
+                let first = self.tool_points[0];
+                let last = *self.tool_points.last().unwrap();
+                self.commit_line(last, first);
+                self.tool_points.clear();
+                self.line_committed_ids.clear();
+                self.active_tool = ActiveTool::Select;
+                self.log_info("Closed line loop.");
+                return;
+            }
+            // PLINE / HATCHPOLY Close(C)
             if (upper == "C" || upper == "CLOSE")
                 && matches!(self.active_tool, ActiveTool::Polyline | ActiveTool::HatchPoly)
                 && self.tool_points.len() >= 3
@@ -3334,10 +3994,28 @@ impl StudioController {
                 self.active_tool = ActiveTool::Select;
                 return;
             }
+            // LINE Undo(U) — truly removes the last committed Line entity!
+            if (upper == "U" || upper == "UNDO")
+                && self.active_tool == ActiveTool::Line
+                && !self.tool_points.is_empty()
+            {
+                self.tool_points.pop();
+                if let Some(last_id) = self.line_committed_ids.pop() {
+                    let _ = self
+                        .active_doc_mut()
+                        .commit_patch_ops(Vec::new(), vec![last_id]);
+                }
+                self.log_info("Undid last line segment.");
+                return;
+            }
+            // PLINE / SPLINE / HATCHPOLY / AREA Undo(U)
             if (upper == "U" || upper == "UNDO")
                 && matches!(
                     self.active_tool,
-                    ActiveTool::Line | ActiveTool::Polyline | ActiveTool::Spline | ActiveTool::HatchPoly
+                    ActiveTool::Polyline
+                        | ActiveTool::Spline
+                        | ActiveTool::HatchPoly
+                        | ActiveTool::MeasureArea
                 )
                 && !self.tool_points.is_empty()
             {
@@ -3345,6 +4023,77 @@ impl StudioController {
                 self.log_info("Undid last vertex.");
                 return;
             }
+            // CIRCLE Diameter(D)
+            if (upper == "D" || upper == "DIAMETER")
+                && self.active_tool == ActiveTool::Circle
+                && !self.tool_points.is_empty()
+            {
+                self.circle_diameter_mode = true;
+                self.log_info("CIRCLE: specify diameter of circle.");
+                return;
+            }
+            // POLYGON Sides(S)
+            if self.active_tool == ActiveTool::Polygon {
+                if upper == "S" || upper == "SIDES" {
+                    self.pending_tool_option_prompt = Some("POLYGON_SIDES".to_string());
+                    self.log_info(self.command_prompt());
+                    return;
+                }
+                if let Some(rest_s) = upper.strip_prefix("S ").or_else(|| upper.strip_prefix("SIDES ")) {
+                    self.handle_pending_tool_option("POLYGON_SIDES", rest_s.trim());
+                    return;
+                }
+            }
+            // FILLET Radius(R)
+            if self.active_tool == ActiveTool::Fillet {
+                if upper == "R" || upper == "RADIUS" {
+                    self.pending_tool_option_prompt = Some("FILLET_RADIUS".to_string());
+                    self.log_info(self.command_prompt());
+                    return;
+                }
+                if let Some(rest_r) = upper.strip_prefix("R ").or_else(|| upper.strip_prefix("RADIUS ")) {
+                    self.handle_pending_tool_option("FILLET_RADIUS", rest_r.trim());
+                    return;
+                }
+            }
+            // CHAMFER Distance(D)
+            if self.active_tool == ActiveTool::Chamfer {
+                if upper == "D" || upper == "DISTANCE" || upper == "DISTANCES" {
+                    self.pending_tool_option_prompt = Some("CHAMFER_D1".to_string());
+                    self.log_info(self.command_prompt());
+                    return;
+                }
+                if let Some(rest_d) = upper.strip_prefix("D ").or_else(|| upper.strip_prefix("DISTANCE ")) {
+                    let parts: Vec<&str> = rest_d.split_whitespace().collect();
+                    if let Some(d1) = parts.first().and_then(|s| StudioCommandCatalog::eval_numeric(s)) {
+                        self.aids.chamfer_dist1 = d1.max(0.0);
+                        let d2 = parts
+                            .get(1)
+                            .and_then(|s| StudioCommandCatalog::eval_numeric(s))
+                            .unwrap_or(d1);
+                        self.aids.chamfer_dist2 = d2.max(0.0);
+                        self.log_info(format!(
+                            "Chamfer distances set to {:.2}, {:.2}.",
+                            self.aids.chamfer_dist1, self.aids.chamfer_dist2
+                        ));
+                        return;
+                    }
+                }
+            }
+            // OFFSET Through(T) / Distance(D)
+            if self.active_tool == ActiveTool::Offset {
+                if upper == "T" || upper == "THROUGH" {
+                    self.offset_distance = -1.0;
+                    self.log_info("OFFSET: Through mode enabled — click through point.");
+                    return;
+                }
+                if upper == "D" || upper == "DISTANCE" {
+                    self.pending_tool_option_prompt = Some("OFFSET_DIST".to_string());
+                    self.log_info(self.command_prompt());
+                    return;
+                }
+            }
+
             if let Some(parsed) =
                 StudioCommandCatalog::parse_coordinate(trimmed, self.tool_points.last().copied())
             {
@@ -3356,8 +4105,14 @@ impl StudioController {
                     ParsedCoordInput::Scalar(val) => {
                         if self.active_tool == ActiveTool::Circle && !self.tool_points.is_empty() {
                             let ctr = self.tool_points[0];
-                            self.commit_circle(ctr, val.max(0.1));
+                            let radius = if self.circle_diameter_mode {
+                                (val * 0.5).max(0.1)
+                            } else {
+                                val.max(0.1)
+                            };
+                            self.commit_circle(ctr, radius);
                             self.tool_points.clear();
+                            self.circle_diameter_mode = false;
                             self.active_tool = ActiveTool::Select;
                             return;
                         }
@@ -3372,8 +4127,15 @@ impl StudioController {
                             self.log_info(format!("Fillet radius set to {:.2}.", self.aids.fillet_radius));
                             return;
                         }
+                        if self.active_tool == ActiveTool::Chamfer {
+                            self.aids.chamfer_dist1 = val.max(0.0);
+                            self.aids.chamfer_dist2 = val.max(0.0);
+                            self.log_info(format!("Chamfer distances set to {:.2}.", val.max(0.0)));
+                            return;
+                        }
                         if self.active_tool == ActiveTool::Offset {
-                            self.offset_selection_toward(val, None);
+                            self.offset_distance = val.max(0.05);
+                            self.offset_selection_toward(self.offset_distance, None);
                             self.active_tool = ActiveTool::Select;
                             return;
                         }
@@ -3391,14 +4153,9 @@ impl StudioController {
                             self.active_tool = ActiveTool::Select;
                             return;
                         }
-                        // Bare distance along cursor direction for Line / Polyline / Move / Copy
+                        // Direct Distance Entry along cursor direction, respecting Ortho / Polar constraints!
                         if let Some(&anchor) = self.tool_points.last() {
-                            let dir_raw = self.cursor_world - anchor;
-                            let dir = if dir_raw.length() > 1e-6 {
-                                dir_raw.normalized()
-                            } else {
-                                Vec3::new(1.0, 0.0, 0.0)
-                            };
+                            let dir = self.constrained_direct_distance_dir(anchor);
                             self.submit_tool_point(anchor + dir * val);
                             return;
                         }
@@ -3407,13 +4164,34 @@ impl StudioController {
             }
         }
 
-        // Split into command token + optional rest argument
+        // 8. Split into command token + optional rest argument
         let mut split = trimmed.splitn(2, char::is_whitespace);
         let token = split.next().unwrap_or("");
         let rest = split.next().map(str::trim).unwrap_or("");
 
         if let Some(entry) = StudioCommandCatalog::resolve(token) {
+            if !matches!(entry.target, "UNDO" | "REDO" | "SELECT") {
+                self.last_command = entry.target.to_string();
+            }
             self.dispatch_catalog_target(entry.target, rest);
+        } else if let Some(sv) = crate::studio_sysvars::SysVarRegistry::lookup(token) {
+            if rest.is_empty() {
+                let cur = self
+                    .get_sysvar(sv.name)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                if sv.read_only {
+                    self.log_info(format!("{} = {cur} (read-only)", sv.name));
+                } else {
+                    self.pending_sysvar_prompt = Some(sv.name.to_string());
+                    self.log_info(format!("Enter new value for {} <{cur}>:", sv.name));
+                }
+            } else {
+                match self.set_sysvar(sv.name, rest) {
+                    Ok(msg) => self.log_info(msg),
+                    Err(err) => self.log_error(err),
+                }
+            }
         } else {
             self.log_error(format!(
                 "Unknown command '{token}'. Type HELP or press Ctrl+K to search commands."
@@ -3421,9 +4199,382 @@ impl StudioController {
         }
     }
 
+    fn constrained_direct_distance_dir(&self, anchor: Vec3) -> Vec3 {
+        let raw = self.cursor_world - anchor;
+        let len = raw.x.hypot(raw.y);
+        if len < 1e-6 {
+            return Vec3::new(1.0, 0.0, 0.0);
+        }
+        if self.aids.ortho {
+            if raw.x.abs() >= raw.y.abs() {
+                Vec3::new(if raw.x >= 0.0 { 1.0 } else { -1.0 }, 0.0, 0.0)
+            } else {
+                Vec3::new(0.0, if raw.y >= 0.0 { 1.0 } else { -1.0 }, 0.0)
+            }
+        } else if self.aids.polar && self.aids.polar_angle_deg > 1.0 {
+            let step = self.aids.polar_angle_deg.to_radians();
+            let ang = raw.y.atan2(raw.x);
+            let snapped = (ang / step).round() * step;
+            Vec3::new(snapped.cos(), snapped.sin(), 0.0)
+        } else {
+            Vec3::new(raw.x / len, raw.y / len, 0.0)
+        }
+    }
+
+    fn execute_transparent_command(&mut self, body: &str) {
+        let mut split = body.splitn(2, char::is_whitespace);
+        let token = split.next().unwrap_or("");
+        let rest = split.next().map(str::trim).unwrap_or("");
+        let upper = token.to_ascii_uppercase();
+        match upper.as_str() {
+            "GRID" => {
+                self.aids.grid = !self.aids.grid;
+                self.log_info(format!("'GRID {}", if self.aids.grid { "ON" } else { "OFF" }));
+            }
+            "SNAP" => {
+                self.aids.snap = !self.aids.snap;
+                self.log_info(format!("'SNAP {}", if self.aids.snap { "ON" } else { "OFF" }));
+            }
+            "ORTHO" => {
+                self.aids.ortho = !self.aids.ortho;
+                if self.aids.ortho {
+                    self.aids.polar = false;
+                }
+                self.log_info(format!("'ORTHO {}", if self.aids.ortho { "ON" } else { "OFF" }));
+            }
+            "POLAR" => {
+                self.aids.polar = !self.aids.polar;
+                if self.aids.polar {
+                    self.aids.ortho = false;
+                }
+                self.log_info(format!("'POLAR {}", if self.aids.polar { "ON" } else { "OFF" }));
+            }
+            "OSNAP" => {
+                self.aids.osnap = !self.aids.osnap;
+                self.log_info(format!("'OSNAP {}", if self.aids.osnap { "ON" } else { "OFF" }));
+            }
+            "OTRACK" => {
+                self.aids.otrack = !self.aids.otrack;
+                self.log_info(format!("'OTRACK {}", if self.aids.otrack { "ON" } else { "OFF" }));
+            }
+            "ZE" | "ZOOMEXTENTS" | "FIT" => {
+                self.save_prev_viewport_state();
+                self.zoom_extents();
+            }
+            "ZI" | "ZOOMIN" => {
+                self.save_prev_viewport_state();
+                self.zoom_by(1.25);
+            }
+            "ZO" | "ZOOMOUT" => {
+                self.save_prev_viewport_state();
+                self.zoom_by(0.8);
+            }
+            "Z" | "ZOOM" => {
+                self.handle_zoom_subcommand(if rest.is_empty() { "E" } else { rest });
+            }
+            "R" | "REDRAW" | "REDRAWALL" => {
+                self.active_doc_mut().invalidate_scene();
+                self.log_info("'REDRAW completed.");
+            }
+            "CAL" | "CALC" => {
+                if let Some(val) = StudioCommandCatalog::eval_numeric(rest) {
+                    self.log_info(format!("'CAL = {val:.6}"));
+                } else {
+                    self.log_error(format!("'CAL invalid expression: '{rest}'."));
+                }
+            }
+            "ID" => {
+                let p = self.cursor_world;
+                self.log_info(format!("'ID X = {:.4}  Y = {:.4}  Z = {:.4}", p.x, p.y, p.z));
+            }
+            "SETVAR" | "SET" => {
+                self.handle_setvar_command(rest);
+            }
+            _ => {
+                if let Some(sv) = crate::studio_sysvars::SysVarRegistry::lookup(token) {
+                    if rest.is_empty() {
+                        let cur = self
+                            .get_sysvar(sv.name)
+                            .map(|v| v.to_string())
+                            .unwrap_or_default();
+                        self.log_info(format!("'{} = {cur}", sv.name));
+                    } else {
+                        match self.set_sysvar(sv.name, rest) {
+                            Ok(msg) => self.log_info(format!("'{msg}")),
+                            Err(err) => self.log_error(err),
+                        }
+                    }
+                } else {
+                    self.log_error(format!(
+                        "Command '{token}' cannot be used transparently (try 'GRID, 'ORTHO, 'OSNAP, 'ZE, 'CAL, 'ID, or a system variable)."
+                    ));
+                }
+            }
+        }
+    }
+
+    fn handle_pending_tool_option(&mut self, opt_key: &str, value: &str) {
+        match opt_key {
+            "FILLET_RADIUS" => {
+                if let Some(r) = StudioCommandCatalog::eval_numeric(value) {
+                    self.aids.fillet_radius = r.max(0.0);
+                    self.log_info(format!("FILLET radius = {:.2}.", self.aids.fillet_radius));
+                } else {
+                    self.log_error(format!("Invalid fillet radius '{value}'."));
+                }
+            }
+            "CHAMFER_D1" => {
+                if let Some(d1) = StudioCommandCatalog::eval_numeric(value) {
+                    self.aids.chamfer_dist1 = d1.max(0.0);
+                    self.pending_tool_option_prompt = Some("CHAMFER_D2".to_string());
+                    self.log_info(self.command_prompt());
+                } else {
+                    self.log_error(format!("Invalid first chamfer distance '{value}'."));
+                }
+            }
+            "CHAMFER_D2" => {
+                if let Some(d2) = StudioCommandCatalog::eval_numeric(value) {
+                    self.aids.chamfer_dist2 = d2.max(0.0);
+                    self.log_info(format!(
+                        "CHAMFER distances = {:.2}, {:.2}.",
+                        self.aids.chamfer_dist1, self.aids.chamfer_dist2
+                    ));
+                } else {
+                    self.log_error(format!("Invalid second chamfer distance '{value}'."));
+                }
+            }
+            "OFFSET_DIST" => {
+                if value.eq_ignore_ascii_case("T") || value.eq_ignore_ascii_case("THROUGH") {
+                    self.offset_distance = -1.0;
+                    self.log_info("OFFSET set to Through mode.");
+                } else if let Some(d) = StudioCommandCatalog::eval_numeric(value) {
+                    self.offset_distance = d.max(0.05);
+                    self.log_info(format!("OFFSET distance = {:.2}.", self.offset_distance));
+                } else {
+                    self.log_error(format!("Invalid offset distance '{value}'."));
+                }
+            }
+            "POLYGON_SIDES" => {
+                if let Some(n) = StudioCommandCatalog::eval_numeric(value) {
+                    self.aids.polygon_sides = (n.round() as usize).clamp(3, 64);
+                    self.log_info(format!("POLYGON sides = {}.", self.aids.polygon_sides));
+                } else {
+                    self.log_error(format!("Invalid side count '{value}'."));
+                }
+            }
+            "ZOOM_SUB" => {
+                self.handle_zoom_subcommand(value);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_zoom_subcommand(&mut self, arg: &str) {
+        let a = arg.trim();
+        let u = a.to_ascii_uppercase();
+        match u.as_str() {
+            "" | "E" | "EXTENTS" | "A" | "ALL" => {
+                self.save_prev_viewport_state();
+                self.zoom_extents();
+                self.log_info("Zoomed to extents.");
+            }
+            "W" | "WINDOW" => {
+                self.save_prev_viewport_state();
+                self.set_tool(ActiveTool::ZoomWindow);
+            }
+            "I" | "IN" => {
+                self.save_prev_viewport_state();
+                self.zoom_by(1.25);
+                self.log_info("Zoomed in (1.25x).");
+            }
+            "O" | "OUT" => {
+                self.save_prev_viewport_state();
+                self.zoom_by(0.8);
+                self.log_info("Zoomed out (0.8x).");
+            }
+            "P" | "PREVIOUS" | "PREV" => {
+                if let Some((prev_center, prev_zoom)) = self.prev_viewport_state.take() {
+                    let cur_vp = self.active_doc().viewport;
+                    self.prev_viewport_state = Some((cur_vp.center, cur_vp.zoom));
+                    let vp = &mut self.active_doc_mut().viewport;
+                    vp.center = prev_center;
+                    vp.zoom = prev_zoom;
+                    self.log_info("Restored previous zoom view.");
+                } else {
+                    self.log_info("No previous zoom view stored.");
+                }
+            }
+            _ => {
+                let factor_str = u
+                    .strip_suffix("XP")
+                    .or_else(|| u.strip_suffix('X'))
+                    .unwrap_or(&u);
+                if let Some(f) = StudioCommandCatalog::eval_numeric(factor_str) {
+                    if f > 0.0 {
+                        self.save_prev_viewport_state();
+                        self.zoom_by(f.clamp(0.05, 50.0));
+                        self.log_info(format!("Zoomed by {f:.2}x."));
+                        return;
+                    }
+                }
+                self.log_error(format!(
+                    "Unknown ZOOM option '{a}'. Use All(A), Extents(E), Previous(P), Window(W), In(I), Out(O), or <factor>x."
+                ));
+            }
+        }
+    }
+
+    fn handle_setvar_command(&mut self, arg: &str) {
+        let trimmed = arg.trim();
+        if trimmed.is_empty() {
+            self.push_ui_action(PendingUiAction::OpenDialog("SystemVariables"));
+            self.log_info("SETVAR — Opened System Variables editor (or type SETVAR ? / SETVAR <name> <value>).");
+            return;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let first = parts.next().unwrap_or("");
+        let rest = parts.next().map(str::trim).unwrap_or("");
+        if first == "?" {
+            let pat = if rest.is_empty() { "*" } else { rest };
+            let rows = self.list_sysvars(pat);
+            self.log_info(format!("SETVAR '{pat}' — {} variable(s):", rows.len()));
+            for (entry, val) in rows.iter().take(30) {
+                let ro = if entry.read_only { " (read-only)" } else { "" };
+                self.log_info(format!("  {:<22} = {:<12}{ro}", entry.name, val));
+            }
+            if rows.len() > 30 {
+                self.log_info(format!("  ... and {} more (open SYSVDLG to browse all).", rows.len() - 30));
+            }
+            return;
+        }
+        if let Some(sv) = crate::studio_sysvars::SysVarRegistry::lookup(first) {
+            if rest.is_empty() {
+                let cur = self
+                    .get_sysvar(sv.name)
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                if sv.read_only {
+                    self.log_info(format!("{} = {cur} (read-only)", sv.name));
+                } else {
+                    self.pending_sysvar_prompt = Some(sv.name.to_string());
+                    self.log_info(format!("Enter new value for {} <{cur}>:", sv.name));
+                }
+            } else {
+                match self.set_sysvar(sv.name, rest) {
+                    Ok(msg) => self.log_info(msg),
+                    Err(err) => self.log_error(err),
+                }
+            }
+        } else {
+            self.log_error(format!("Unknown system variable '{first}'. Type SETVAR ? to list all."));
+        }
+    }
+
     pub fn dispatch_catalog_target(&mut self, target: &str, arg: &str) {
         match target {
             "NEW" => self.new_blank_document(),
+            "OPEN" => {
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    if let Err(e) = self.open_file_path(std::path::Path::new(cleaned)) {
+                        self.log_error(e);
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::FileOpen(None));
+                }
+            }
+            "SAVE" => {
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    if let Err(e) = self.save_active_file(
+                        std::path::Path::new(cleaned),
+                        DrawingEncoding::DxfAscii,
+                        None,
+                    ) {
+                        self.log_error(e);
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::FileSave {
+                        path: None,
+                        encoding: DrawingEncoding::DxfAscii,
+                        version: None,
+                        save_as: false,
+                    });
+                }
+            }
+            "SAVEAS" => {
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    if let Err(e) = self.save_active_file(
+                        std::path::Path::new(cleaned),
+                        DrawingEncoding::DxfAscii,
+                        None,
+                    ) {
+                        self.log_error(e);
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::FileSave {
+                        path: None,
+                        encoding: DrawingEncoding::DxfAscii,
+                        version: None,
+                        save_as: true,
+                    });
+                }
+            }
+            "SAVEBIN" => {
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    if let Err(e) = self.save_active_file(
+                        std::path::Path::new(cleaned),
+                        DrawingEncoding::DxfBinary,
+                        None,
+                    ) {
+                        self.log_error(e);
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::FileSave {
+                        path: None,
+                        encoding: DrawingEncoding::DxfBinary,
+                        version: None,
+                        save_as: true,
+                    });
+                }
+            }
+            "SAVER12" => {
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    if let Err(e) = self.save_active_file(
+                        std::path::Path::new(cleaned),
+                        DrawingEncoding::DxfAscii,
+                        Some(DxfVersion::AutoCad12),
+                    ) {
+                        self.log_error(e);
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::FileSave {
+                        path: None,
+                        encoding: DrawingEncoding::DxfAscii,
+                        version: Some(DxfVersion::AutoCad12),
+                        save_as: true,
+                    });
+                }
+            }
+            "EXPORTDWG" => {
+                let cleaned = arg.trim().trim_matches('"');
+                self.push_ui_action(PendingUiAction::ExportDwg(
+                    (!cleaned.is_empty()).then(|| cleaned.to_string()),
+                ));
+            }
+            "EXPORTSVG" => {
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    if let Err(e) = self.export_active_svg(std::path::Path::new(cleaned)) {
+                        self.log_error(e);
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::ExportSvg(None));
+                }
+            }
             "DEMO" => {
                 let sample = if arg.is_empty() { "pid" } else { arg };
                 self.open_sample_tab(sample);
@@ -3433,17 +4584,35 @@ impl StudioController {
                 self.log_info(format!("Saved {saved} open drawing(s)."));
             }
             "EXPORTPNG" => {
-                let path = if arg.is_empty() { "viewport.png" } else { arg };
-                match self.export_active_png(std::path::Path::new(path), 1600, 1000) {
-                    Ok(n) => self.log_info(format!("Exported PNG ({n} bytes) to '{path}'.")),
-                    Err(e) => self.log_error(e),
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    match self.export_active_png(std::path::Path::new(cleaned), 1600, 1000) {
+                        Ok(n) => self.log_info(format!("Exported PNG ({n} bytes) to '{cleaned}'.")),
+                        Err(e) => self.log_error(e),
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::ExportPng(None));
                 }
             }
             "EXPORTJSON" => {
-                let path = if arg.is_empty() { "snapshot.json" } else { arg };
-                match self.export_active_snapshot_json(std::path::Path::new(path)) {
-                    Ok(n) => self.log_info(format!("Exported snapshot JSON ({n} bytes) to '{path}'.")),
-                    Err(e) => self.log_error(e),
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    match self.export_active_snapshot_json(std::path::Path::new(cleaned)) {
+                        Ok(n) => self.log_info(format!("Exported snapshot JSON ({n} bytes) to '{cleaned}'.")),
+                        Err(e) => self.log_error(e),
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::ExportJson(None));
+                }
+            }
+            "LOADFONT" => {
+                let cleaned = arg.trim().trim_matches('"');
+                if !cleaned.is_empty() {
+                    if let Err(e) = self.load_shx_font_file(std::path::Path::new(cleaned)) {
+                        self.log_error(e);
+                    }
+                } else {
+                    self.push_ui_action(PendingUiAction::LoadFont(None));
                 }
             }
             "CLOSE" => self.close_document(self.active_doc_index),
@@ -3458,17 +4627,79 @@ impl StudioController {
             "REDO" => {
                 self.redo();
             }
-            "ZOOMEXTENTS" => self.zoom_extents(),
-            "ZOOMIN" => self.zoom_by(1.25),
-            "ZOOMOUT" => self.zoom_by(0.8),
-            "ZOOMWINDOW" => self.set_tool(ActiveTool::ZoomWindow),
+            "OOPS" => {
+                self.oops_restore_last_erased();
+            }
+            "COPYCLIP" => {
+                self.copy_selection_to_clipboard(None);
+            }
+            "CUTCLIP" => {
+                self.cut_selection_to_clipboard();
+            }
+            "COPYBASE" => {
+                if self.active_doc().studio.selection.is_empty() {
+                    self.log_error("COPYBASE: select entities first.");
+                } else if let Some(ParsedCoordInput::Point(pt)) =
+                    StudioCommandCatalog::parse_coordinate(arg, None)
+                {
+                    self.copy_selection_to_clipboard(Some(pt));
+                } else {
+                    self.copy_base_pending = true;
+                    self.log_info("COPYBASE — Specify base point:");
+                }
+            }
+            "PASTECLIP" => {
+                if self.clipboard.is_none() {
+                    self.log_error("PASTECLIP: clipboard is empty.");
+                } else if let Some(ParsedCoordInput::Point(pt)) =
+                    StudioCommandCatalog::parse_coordinate(arg, None)
+                {
+                    self.paste_clipboard_at(pt);
+                } else {
+                    self.paste_clip_pending = true;
+                    self.log_info("PASTECLIP — Specify insertion point:");
+                }
+            }
+            "ZOOM" => {
+                if arg.is_empty() {
+                    self.pending_tool_option_prompt = Some("ZOOM_SUB".to_string());
+                    self.log_info(self.command_prompt());
+                } else {
+                    self.handle_zoom_subcommand(arg);
+                }
+            }
+            "ZOOMEXTENTS" => {
+                self.save_prev_viewport_state();
+                self.zoom_extents();
+            }
+            "ZOOMIN" => {
+                self.save_prev_viewport_state();
+                self.zoom_by(1.25);
+            }
+            "ZOOMOUT" => {
+                self.save_prev_viewport_state();
+                self.zoom_by(0.8);
+            }
+            "ZOOMWINDOW" => {
+                self.save_prev_viewport_state();
+                self.set_tool(ActiveTool::ZoomWindow);
+            }
             "PAN" => self.set_tool(ActiveTool::Pan),
             "REGEN" => {
                 self.active_doc_mut().invalidate_scene();
                 let _ = self.active_doc_mut().render_scene();
                 self.log_info("Regenerated drawing.");
             }
+            "REDRAW" => {
+                self.active_doc_mut().invalidate_scene();
+                self.otrack_points.clear();
+                self.polar_guide_world = None;
+                self.log_info("Redrew viewport.");
+            }
             "SELECTALL" => self.select_all_visible(),
+            "SELECTSIMILAR" => {
+                self.select_similar_to_selection();
+            }
             "SELECT" => self.cancel_tool(),
             "LINE" => self.set_tool(ActiveTool::Line),
             "PLINE" => self.set_tool(ActiveTool::Polyline),
@@ -3509,22 +4740,56 @@ impl StudioController {
             "DIMANGULAR" => self.set_tool(ActiveTool::DimAngular),
             "DIMRADIUS" => self.set_tool(ActiveTool::DimRadial),
             "DIMDIAMETER" => self.set_tool(ActiveTool::DimDiametric),
+            "DIMSTYLE" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("DimStyle"));
+            }
+            "STYLE" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("TextStyle"));
+            }
+            "CANNOSCALE" => {
+                if arg.is_empty() {
+                    let cur = crate::studio_sysvars::format_anno_scale(self.annotation_scale);
+                    self.pending_sysvar_prompt = Some("CANNOSCALE".to_string());
+                    self.log_info(format!("Enter new value for CANNOSCALE <{cur}>:"));
+                } else {
+                    match self.set_sysvar("CANNOSCALE", arg) {
+                        Ok(msg) => self.log_info(msg),
+                        Err(e) => self.log_error(e),
+                    }
+                }
+            }
             "MOVE" => self.set_tool(ActiveTool::Move),
             "COPY" => self.set_tool(ActiveTool::Copy),
             "STRETCH" => self.set_tool(ActiveTool::Stretch),
             "ROTATE" => self.set_tool(ActiveTool::Rotate),
             "SCALE" => self.set_tool(ActiveTool::Scale),
             "MIRROR" => self.set_tool(ActiveTool::Mirror),
-            "OFFSET" => self.set_tool(ActiveTool::Offset),
+            "OFFSET" => {
+                if let Some(d) = StudioCommandCatalog::eval_numeric(arg) {
+                    self.offset_distance = d.max(0.05);
+                }
+                self.set_tool(ActiveTool::Offset);
+            }
             "TRIM" => self.set_tool(ActiveTool::Trim),
             "EXTEND" => self.set_tool(ActiveTool::Extend),
             "FILLET" => {
-                if let Ok(r) = arg.parse::<f64>() {
+                if let Some(r) = StudioCommandCatalog::eval_numeric(arg) {
                     self.aids.fillet_radius = r.max(0.0);
                 }
                 self.set_tool(ActiveTool::Fillet);
             }
-            "CHAMFER" => self.set_tool(ActiveTool::Chamfer),
+            "CHAMFER" => {
+                let parts: Vec<&str> = arg.split_whitespace().collect();
+                if let Some(d1) = parts.first().and_then(|s| StudioCommandCatalog::eval_numeric(s)) {
+                    self.aids.chamfer_dist1 = d1.max(0.0);
+                    let d2 = parts
+                        .get(1)
+                        .and_then(|s| StudioCommandCatalog::eval_numeric(s))
+                        .unwrap_or(d1);
+                    self.aids.chamfer_dist2 = d2.max(0.0);
+                }
+                self.set_tool(ActiveTool::Chamfer);
+            }
             "BREAK" => self.set_tool(ActiveTool::Break),
             "BREAKATPOINT" => self.set_tool(ActiveTool::BreakAtPoint),
             "ARRAY" => self.set_tool(ActiveTool::ArrayRect),
@@ -3536,7 +4801,7 @@ impl StudioController {
                 self.explode_selection();
             }
             "MATCHPROP" => {
-                self.assign_current_layer_to_selection();
+                self.apply_match_properties_to_selection();
             }
             "QSELECT" => {
                 self.quick_select_similar();
@@ -3546,17 +4811,126 @@ impl StudioController {
             }
             "DIST" => self.set_tool(ActiveTool::MeasureDistance),
             "AREA" => self.set_tool(ActiveTool::MeasureArea),
-            "LAYER" => self.open_palette(PaletteId::Layers),
+            "ID" => {
+                let p = if let Some(ParsedCoordInput::Point(pt)) =
+                    StudioCommandCatalog::parse_coordinate(arg, None)
+                {
+                    pt
+                } else {
+                    self.cursor_world
+                };
+                self.log_info(format!("ID: X = {:.4}  Y = {:.4}  Z = {:.4}", p.x, p.y, p.z));
+            }
+            "LIST" => {
+                let lines = self.list_selection_report();
+                if lines.is_empty() {
+                    self.log_info("LIST: no entities selected.");
+                } else {
+                    for line in lines {
+                        self.log_info(line);
+                    }
+                }
+            }
+            "CAL" => {
+                if arg.is_empty() {
+                    self.log_info("CAL — Usage: CAL <expression> (e.g. CAL sqrt(3^2+4^2) or =sin(30)*100).");
+                } else if let Some(val) = StudioCommandCatalog::eval_numeric(arg) {
+                    self.log_info(format!("CAL: {arg} = {val:.6}"));
+                } else {
+                    self.log_error(format!("CAL: invalid expression '{arg}'."));
+                }
+            }
+            "LAYER" => {
+                self.open_palette(PaletteId::Layers);
+                self.push_ui_action(PendingUiAction::OpenDialog("LayerManager"));
+            }
             "LAYISO" => self.isolate_selected_layers(),
             "LAYUNISO" => self.unisolate_layers(),
+            "LAYOFF" => self.layer_off_command(arg),
+            "LAYON" => self.layer_on_all(),
+            "LAYFRZ" => self.layer_freeze_command(arg),
+            "LAYTHW" => self.layer_thaw_all(),
+            "LAYLCK" => self.layer_lock_command(arg),
+            "LAYULK" => self.layer_unlock_command(arg),
+            "LAYMCUR" => self.layer_make_current_from_selection(),
             "LAYERSTATE" => {
-                let name = if arg.is_empty() { "State1" } else { arg };
-                self.capture_layer_state(name);
+                if arg.is_empty() {
+                    self.push_ui_action(PendingUiAction::OpenDialog("LayerStates"));
+                } else {
+                    self.capture_layer_state(arg);
+                }
+            }
+            "LINETYPE" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("Linetype"));
+            }
+            "LTSCALE" => {
+                if arg.is_empty() {
+                    self.pending_sysvar_prompt = Some("LTSCALE".to_string());
+                    self.log_info(format!("Enter new value for LTSCALE <{:.2}>:", self.linetype_scale));
+                } else {
+                    match self.set_sysvar("LTSCALE", arg) {
+                        Ok(msg) => self.log_info(msg),
+                        Err(e) => self.log_error(e),
+                    }
+                }
+            }
+            "LAYOUT" => {
+                let mut parts = arg.split_whitespace();
+                let sub = parts.next().unwrap_or("").to_ascii_uppercase();
+                let name_arg = parts.next();
+                match sub.as_str() {
+                    "NEW" | "N" => {
+                        self.create_layout(name_arg);
+                    }
+                    "DELETE" | "D" => {
+                        if let Some(n) = name_arg {
+                            self.delete_layout(n);
+                        } else {
+                            self.log_error("LAYOUT DELETE requires a layout name.");
+                        }
+                    }
+                    "SET" | "S" => {
+                        if let Some(n) = name_arg {
+                            self.set_active_layout(n);
+                        }
+                    }
+                    "RENAME" | "R" => {
+                        if let (Some(old), Some(new_n)) = (name_arg, parts.next()) {
+                            self.rename_layout(old, new_n);
+                        }
+                    }
+                    "" => {
+                        let layouts = self.active_doc().studio.layouts();
+                        self.log_info(format!(
+                            "Layouts: {} (active: {}). Usage: LAYOUT NEW/SET/RENAME/DELETE <name>.",
+                            layouts.join(", "),
+                            self.active_doc().active_layout
+                        ));
+                    }
+                    _ => {
+                        self.set_active_layout(arg);
+                    }
+                }
+            }
+            "MSPACE" => {
+                self.set_active_layout("Model");
+            }
+            "PSPACE" => {
+                let layouts = self.active_doc().studio.layouts();
+                if let Some(paper) = layouts.into_iter().find(|l| !l.eq_ignore_ascii_case("Model")) {
+                    self.set_active_layout(paper);
+                } else {
+                    self.create_layout(Some("Layout1"));
+                }
             }
             "BLOCKS" => self.open_palette(PaletteId::Blocks),
             "BLOCK" => {
-                let name = if arg.is_empty() { "CustomBlock" } else { arg };
-                self.create_block_from_selection(name);
+                if arg.is_empty() && self.active_doc().studio.selection.is_empty() {
+                    self.push_ui_action(PendingUiAction::OpenDialog("BlockManager"));
+                } else {
+                    let name = if arg.is_empty() { "CustomBlock" } else { arg };
+                    self.create_block_from_selection(name);
+                }
             }
             "BLOCKRENAME" => {
                 let mut parts = arg.split_whitespace();
@@ -3573,8 +4947,10 @@ impl StudioController {
             "INSERT" => {
                 if !arg.is_empty() {
                     self.pending_block_name = Some(arg.to_string());
+                    self.set_tool(ActiveTool::InsertBlock);
+                } else {
+                    self.set_tool(ActiveTool::InsertBlock);
                 }
-                self.set_tool(ActiveTool::InsertBlock);
             }
             "BEDIT" => {
                 let name = if !arg.is_empty() {
@@ -3617,7 +4993,10 @@ impl StudioController {
                 self.active_doc_mut().invalidate_scene();
                 self.log_info(format!("Closed block editor ({closed:?})."));
             }
-            "BATTMAN" | "ATTDEF" | "EATTEDIT" => self.open_palette(PaletteId::Blocks),
+            "BATTMAN" | "ATTDEF" | "EATTEDIT" => {
+                self.open_palette(PaletteId::Blocks);
+                self.push_ui_action(PendingUiAction::OpenDialog("Attributes"));
+            }
             "ATTSYNC" => {
                 let name = if arg.is_empty() { "*" } else { arg };
                 let summary = self.active_doc().studio.cad_synchronize_attributes(name);
@@ -3626,7 +5005,72 @@ impl StudioController {
                     summary.synced
                 ));
             }
+            "SCRIPT" => {
+                let cleaned = arg.trim().trim_matches('"');
+                if cleaned.is_empty() {
+                    self.push_ui_action(PendingUiAction::OpenDialog("ScriptRunner"));
+                } else if let Some(sample) = crate::studio_script::built_in_sample_scripts()
+                    .iter()
+                    .find(|s| s.id.eq_ignore_ascii_case(cleaned) || s.name.eq_ignore_ascii_case(cleaned))
+                {
+                    self.run_script_source(sample.name, sample.source);
+                } else {
+                    match self.run_script_file(std::path::Path::new(cleaned)) {
+                        Ok(_) => {}
+                        Err(e) => self.log_error(e),
+                    }
+                }
+            }
+            "RSCRIPT" => {
+                if let Some(ref mut sess) = self.script_session {
+                    sess.cursor = 0;
+                    sess.paused = false;
+                    self.resume_script_session(false);
+                } else {
+                    self.log_error("RSCRIPT: no script has been run yet.");
+                }
+            }
+            "RESUME" => {
+                self.resume_script_session(false);
+            }
+            "DELAY" => {
+                let ms = arg.trim().parse::<u64>().unwrap_or(0);
+                self.log_info(format!("DELAY {ms} ms."));
+            }
+            "SETVAR" => {
+                self.handle_setvar_command(arg);
+            }
+            "SYSVDLG" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("SystemVariables"));
+            }
+            "DWGPROPS" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("DrawingProperties"));
+            }
+            "UNITS" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("Units"));
+            }
+            "PLOT" | "PAGESETUP" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("PageSetup"));
+            }
+            "DSETTINGS" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("DraftingSettings"));
+            }
+            "CMDSEARCH" => {
+                self.push_ui_action(PendingUiAction::OpenDialog("CommandSearch"));
+            }
             "PROPERTIES" => self.open_palette(PaletteId::Properties),
+            "PROPERTIESCLOSE" => {
+                self.palette_open = false;
+                self.log_info("Closed Properties palette.");
+            }
+            "QUICKPROPERTIES" => {
+                self.quick_props_enabled = !self.quick_props_enabled;
+                self.push_ui_action(PendingUiAction::ToggleQuickProperties);
+                self.log_info(format!(
+                    "QUICKPROPERTIES {}",
+                    if self.quick_props_enabled { "ON" } else { "OFF" }
+                ));
+            }
             "EXPLORER" => self.open_palette(PaletteId::Explorer),
             "GRAPH" => self.open_palette(PaletteId::Graph),
             "REFERENCES" => {
@@ -3660,21 +5104,43 @@ impl StudioController {
             "WORKSPACE" => self.open_palette(PaletteId::Workspaces),
             "PALETTES" => self.palette_open = !self.palette_open,
             "DOCK" => self.toggle_palette_dock(),
+            "DOCKRESET" => {
+                self.push_ui_action(PendingUiAction::ResetDockLayout);
+                self.log_info("Dock layout reset requested.");
+            }
             "CLEANSCREEN" => self.toggle_clean_screen(),
             "RIBBON" => self.ribbon_mode = self.ribbon_mode.cycle(),
             "MENUBAR" => {
-                self.aids.show_menu_bar = !self.aids.show_menu_bar;
+                if arg.is_empty() {
+                    self.aids.show_menu_bar = !self.aids.show_menu_bar;
+                } else {
+                    let _ = self.set_sysvar("MENUBAR", arg);
+                }
                 self.log_info(format!(
                     "MENUBAR={}",
                     if self.aids.show_menu_bar { 1 } else { 0 }
                 ));
             }
             "LOCKUI" => {
-                self.aids.lock_ui = !self.aids.lock_ui;
-                self.log_info(format!(
-                    "LOCKUI={}",
-                    if self.aids.lock_ui { 1 } else { 0 }
-                ));
+                if arg.is_empty() {
+                    self.aids.lock_ui = !self.aids.lock_ui;
+                    self.lock_ui_mask = if self.aids.lock_ui { 15 } else { 0 };
+                } else {
+                    let _ = self.set_sysvar("LOCKUI", arg);
+                }
+                self.log_info(format!("LOCKUI={}", self.lock_ui_mask));
+            }
+            "VIEWCUBE" => {
+                self.push_ui_action(PendingUiAction::ToggleViewCube);
+                self.log_info("Toggled ViewCube visibility.");
+            }
+            "NAVBAR" => {
+                self.push_ui_action(PendingUiAction::ToggleNavBar);
+                self.log_info("Toggled Navigation Bar visibility.");
+            }
+            "UCSICON" => {
+                self.push_ui_action(PendingUiAction::ToggleUcsIcon);
+                self.log_info("Toggled UCS Icon visibility.");
             }
             "OTRACK" => {
                 self.aids.otrack = !self.aids.otrack;
@@ -3688,14 +5154,20 @@ impl StudioController {
                 ));
             }
             "COMMANDLINE" => self.command_line_visible = !self.command_line_visible,
-            "TEXTSCR" => self.command_history_open = !self.command_history_open,
-            "RESETUI" => self.reset_ui(),
+            "TEXTSCR" => {
+                self.command_history_open = !self.command_history_open;
+                self.push_ui_action(PendingUiAction::OpenDialog("CommandTextWindow"));
+            }
+            "RESETUI" => {
+                self.reset_ui();
+                self.push_ui_action(PendingUiAction::ResetDockLayout);
+            }
             "OPTIONS" => {
-                self.aids.osnap = !self.aids.osnap;
-                self.log_info(format!("OSNAP={}", self.aids.osnap));
+                self.push_ui_action(PendingUiAction::OpenDialog("DraftingSettings"));
             }
             "HELP" => {
-                self.log_info("Commands: LINE (L), PLINE (PL), RECTANG (REC), POLYGON (POL), CIRCLE (C), ARC (A), ELLIPSE (EL), SPLINE (SPL), POINT (PO), TEXT (T), MTEXT (MT), DIMLINEAR (DLI), DIMANGULAR (DAN), HATCH (H), HATCHPOLY (HP), MOVE (M), COPY (CO), STRETCH (S), ROTATE (RO), SCALE (SC), MIRROR (MI), OFFSET (O), TRIM (TR), EXTEND (EX), FILLET (F), CHAMFER (CHA), BREAK (BR), ARRAY (AR), JOIN (J), EXPLODE (X), ERASE (E), DIST (DI), AREA (AA), UNDO (U), REDO, ZOOMEXTENTS (ZE), LAYER (LA), BLOCK (B), INSERT (I), AUDIT, GRAPH, REFERENCES, EDITPREVIEWS, WORKFLOWS, AGENTS.");
+                self.push_ui_action(PendingUiAction::OpenDialog("Help"));
+                self.log_info("Commands: LINE (L), PLINE (PL), RECTANG (REC), POLYGON (POL), CIRCLE (C), ARC (A), ELLIPSE (EL), SPLINE (SPL), POINT (PO), TEXT (T), MTEXT (MT), DIMLINEAR (DLI), DIMANGULAR (DAN), HATCH (H), HATCHPOLY (HP), MOVE (M), COPY (CO), STRETCH (S), ROTATE (RO), SCALE (SC), MIRROR (MI), OFFSET (O), TRIM (TR), EXTEND (EX), FILLET (F), CHAMFER (CHA), BREAK (BR), ARRAY (AR), JOIN (J), EXPLODE (X), ERASE (E), OOPS, COPYCLIP/PASTECLIP, DIST (DI), AREA (AA), ID, LIST, CAL, SETVAR, SYSVDLG, SCRIPT, UNITS, DIMSTYLE, LINETYPE, STYLE, PLOT, DWGPROPS, UNDO (U), REDO, ZOOM (Z), LAYER (LA), LAYOFF/LAYON/LAYFRZ/LAYTHW/LAYLCK/LAYULK/LAYMCUR, BLOCK (B), INSERT (I), AUDIT, PURGE, GRAPH, REFERENCES, WORKFLOWS, AGENTS.");
             }
             other => {
                 self.log_info(format!("Action '{other}' triggered."));
@@ -4046,7 +5518,21 @@ impl StudioController {
                     if let Some(&pivot) = self.tool_points.first() {
                         let a = vp.world_to_screen(pivot);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
-                        let factor = ((cur_w - pivot).length() / 20.0).clamp(0.1, 20.0);
+                        let mut max_d = 0.0_f64;
+                        for item in &scene.items {
+                            if selection.contains(&item.entity) && !item.bounds.is_empty() {
+                                for corner in [
+                                    Vec3::xy(item.bounds.min_x, item.bounds.min_y),
+                                    Vec3::xy(item.bounds.max_x, item.bounds.min_y),
+                                    Vec3::xy(item.bounds.max_x, item.bounds.max_y),
+                                    Vec3::xy(item.bounds.min_x, item.bounds.max_y),
+                                ] {
+                                    max_d = max_d.max((corner - pivot).length());
+                                }
+                            }
+                        }
+                        let ref_dist = if max_d > 1e-3 { max_d } else { 10.0 };
+                        let factor = ((cur_w - pivot).length() / ref_dist).clamp(0.05, 50.0);
                         let sc = |p: Vec3| pivot + (p - pivot) * factor;
                         for item in &scene.items {
                             if selection.contains(&item.entity) {
@@ -4176,7 +5662,7 @@ impl StudioController {
             let b_s = vp.world_to_screen(b_w);
             let dx = b_s.x - a_s.x;
             let dy = b_s.y - a_s.y;
-            let len = (dx * dx + dy * dy).hypot(0.0).max(1e-6);
+            let len = dx.hypot(dy).max(1e-6);
             let ext = vp.width.max(vp.height) * 1.5;
             let end_s = (a_s.x + (dx / len) * ext, a_s.y + (dy / len) * ext);
             PolarGuideRay {
@@ -4188,7 +5674,8 @@ impl StudioController {
             }
         });
 
-        // Snapped grip drag preview line + live delta label
+        // Snapped grip drag preview line + live mode & delta label
+        let grip_mode_lbl = self.grip_edit_mode.label();
         let grip_drag_preview = self.dragging_grip.as_ref().map(|(_, _, orig)| {
             let os = vp.world_to_screen(*orig);
             let target_s = vp.world_to_screen(self.cursor_world);
@@ -4198,7 +5685,7 @@ impl StudioController {
                 .to_degrees();
             preview_labels.push((
                 ((os.x + target_s.x) * 0.5, (os.y + target_s.y) * 0.5 - 16.0),
-                format!("Δ={d:.2} ∠{ang:.1}°"),
+                format!("[{grip_mode_lbl}] Δ={d:.2} ∠{ang:.1}° (Space=Mode)"),
             ));
             ((os.x, os.y), (target_s.x, target_s.y))
         });
@@ -4557,14 +6044,53 @@ pub(crate) fn affine_transform_object_properties(
             v.z,
         )
     };
+    let delta_deg = sin_a.atan2(cos_a).to_degrees();
     for key in ["StartPoint", "EndPoint", "Center", "Position"] {
         if let Some(v) = read_vec3(props, key) {
             props.insert(key.into(), ShadowValue::from_vec3(xform(v), false));
         }
     }
-    if let Some(ShadowValue::Atom(a)) = props.get("Radius") {
-        if let Ok(r) = a.text.parse::<f64>() {
-            props.insert("Radius".into(), ShadowValue::from_f64((r * scale).max(0.01)));
+    for key in ["Radius", "MajorAxis", "MinorAxis", "Height"] {
+        if let Some(ShadowValue::Atom(a)) = props.get(key) {
+            if let Ok(v) = a.text.parse::<f64>() {
+                props.insert(key.into(), ShadowValue::from_f64((v * scale).max(0.01)));
+            }
+        }
+    }
+    if let Some(sc_v) = read_vec3(props, "Scale") {
+        props.insert(
+            "Scale".into(),
+            ShadowValue::from_vec3(
+                Vec3::new(
+                    (sc_v.x * scale).max(0.01),
+                    (sc_v.y * scale).max(0.01),
+                    (sc_v.z * scale).max(0.01),
+                ),
+                false,
+            ),
+        );
+    }
+    if delta_deg.abs() > 1e-6 {
+        if let Some(ShadowValue::Atom(a)) = props.get("Rotation") {
+            if let Ok(r) = a.text.parse::<f64>() {
+                props.insert(
+                    "Rotation".into(),
+                    ShadowValue::from_f64((r + delta_deg).rem_euclid(360.0)),
+                );
+            }
+        }
+        // Arc StartAngle & EndAngle (only when Radius exists so Ellipse 0..360 stays intact)
+        if props.contains_key("Radius") {
+            for key in ["StartAngle", "EndAngle"] {
+                if let Some(ShadowValue::Atom(a)) = props.get(key) {
+                    if let Ok(ang) = a.text.parse::<f64>() {
+                        props.insert(
+                            key.into(),
+                            ShadowValue::from_f64((ang + delta_deg).rem_euclid(360.0)),
+                        );
+                    }
+                }
+            }
         }
     }
     if let Some(ShadowValue::Sequence(seq)) = props.get_mut("Vertexes") {
@@ -4573,21 +6099,72 @@ pub(crate) fn affine_transform_object_properties(
                 if let Some(v) = read_vec3(&st.fields, "Position") {
                     st.fields
                         .insert("Position".into(), ShadowValue::from_vec3(xform(v), true));
+                } else if let (Some(x), Some(y)) = (
+                    st.fields.get("X").and_then(|v| match v {
+                        ShadowValue::Atom(a) => a.text.parse::<f64>().ok(),
+                        _ => None,
+                    }),
+                    st.fields.get("Y").and_then(|v| match v {
+                        ShadowValue::Atom(a) => a.text.parse::<f64>().ok(),
+                        _ => None,
+                    }),
+                ) {
+                    let z = st
+                        .fields
+                        .get("Z")
+                        .and_then(|v| match v {
+                            ShadowValue::Atom(a) => a.text.parse::<f64>().ok(),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0);
+                    *item = ShadowValue::from_vec3(xform(Vec3::new(x, y, z)), false);
                 }
             }
         }
     }
 }
 
-fn mirror_object_properties(props: &mut BTreeMap<String, ShadowValue>, p1: Vec3, dir: Vec3) {
+fn mirror_object_properties(
+    props: &mut BTreeMap<String, ShadowValue>,
+    p1: Vec3,
+    dir: Vec3,
+    mirr_text: bool,
+) {
     let reflect = |v: Vec3| -> Vec3 {
         let rel = v - p1;
         let proj = dir * Vec3::dot(rel, dir);
         p1 + proj * 2.0 - rel
     };
+    let axis_deg = dir.y.atan2(dir.x).to_degrees();
+    let reflect_deg = |deg: f64| (2.0 * axis_deg - deg).rem_euclid(360.0);
+
     for key in ["StartPoint", "EndPoint", "Center", "Position"] {
         if let Some(v) = read_vec3(props, key) {
             props.insert(key.into(), ShadowValue::from_vec3(reflect(v), false));
+        }
+    }
+    // Mirror Arc angles & swap start/end so CCW sweep matches reflected geometry
+    if props.contains_key("Radius") {
+        let sa = props.get("StartAngle").and_then(|v| match v {
+            ShadowValue::Atom(a) => a.text.parse::<f64>().ok(),
+            _ => None,
+        });
+        let ea = props.get("EndAngle").and_then(|v| match v {
+            ShadowValue::Atom(a) => a.text.parse::<f64>().ok(),
+            _ => None,
+        });
+        if let (Some(s), Some(e)) = (sa, ea) {
+            props.insert("StartAngle".into(), ShadowValue::from_f64(reflect_deg(e)));
+            props.insert("EndAngle".into(), ShadowValue::from_f64(reflect_deg(s)));
+        }
+    }
+    // Mirror Ellipse & Insert rotation (and Text/MText rotation when MIRRTEXT=1)
+    let is_text = props.contains_key("Value") && props.contains_key("Height");
+    if (!is_text || mirr_text) && props.contains_key("Rotation") {
+        if let Some(ShadowValue::Atom(a)) = props.get("Rotation") {
+            if let Ok(r) = a.text.parse::<f64>() {
+                props.insert("Rotation".into(), ShadowValue::from_f64(reflect_deg(r)));
+            }
         }
     }
     if let Some(ShadowValue::Sequence(seq)) = props.get_mut("Vertexes") {
@@ -4596,6 +6173,25 @@ fn mirror_object_properties(props: &mut BTreeMap<String, ShadowValue>, p1: Vec3,
                 if let Some(v) = read_vec3(&st.fields, "Position") {
                     st.fields
                         .insert("Position".into(), ShadowValue::from_vec3(reflect(v), true));
+                } else if let (Some(x), Some(y)) = (
+                    st.fields.get("X").and_then(|v| match v {
+                        ShadowValue::Atom(a) => a.text.parse::<f64>().ok(),
+                        _ => None,
+                    }),
+                    st.fields.get("Y").and_then(|v| match v {
+                        ShadowValue::Atom(a) => a.text.parse::<f64>().ok(),
+                        _ => None,
+                    }),
+                ) {
+                    let z = st
+                        .fields
+                        .get("Z")
+                        .and_then(|v| match v {
+                            ShadowValue::Atom(a) => a.text.parse::<f64>().ok(),
+                            _ => None,
+                        })
+                        .unwrap_or(0.0);
+                    *item = ShadowValue::from_vec3(reflect(Vec3::new(x, y, z)), false);
                 }
             }
         }

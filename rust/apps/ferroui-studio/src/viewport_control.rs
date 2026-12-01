@@ -228,7 +228,12 @@ impl InputElementImpl for CadViewportControl {
                         }
                     }
                 }
+            } else if btn == CadMouseButton::Right && shift {
+                ctrl.context_menu_pos = None;
+                ctrl.selection_cycling_popup = None;
+                state.osnap_override_menu_pos.set(Some((pos.x, pos.y)));
             } else {
+                state.osnap_override_menu_pos.set(None);
                 ctrl.pointer_down(pos.x, pos.y, btn, shift);
             }
         }
@@ -320,138 +325,40 @@ impl InputElementImpl for CadViewportControl {
         let shift_mod = mods.contains(KeyModifiers::SHIFT);
         let alt_mod = mods.contains(KeyModifiers::ALT);
 
-        // If user has typed characters via Type-Anywhere capture, BackSpace deletes from cmd_input,
-        // Return/Space submits the typed command, and Escape clears it.
+        // Viewport-local keys (Escape, Delete, Shift+Space selection cycle, Space grip cycle)
         if !ctrl_mod && !alt_mod && state.modal.get_untracked() == StudioModal::None {
-            let buffered = state.cmd_input.get_untracked();
-            if !buffered.is_empty() {
-                match e.key {
-                    Key::Back => {
-                        let mut cur = buffered;
-                        cur.pop();
-                        state.cmd_input.set(cur);
-                        state.cmd_ac_index.set(0);
-                        e.set_handled(true);
-                        return;
-                    }
-                    Key::Return if !shift_mod => {
-                        state.cmd_input.set(String::new());
-                        state.cmd_ac_index.set(0);
-                        state.execute_command(&buffered);
-                        e.set_handled(true);
-                        return;
-                    }
-                    Key::Space if !shift_mod => {
-                        let up = buffered.trim_start().to_ascii_uppercase();
-                        if up.starts_with("TEXT ") || up.starts_with("MTEXT ") {
-                            let mut cur = buffered;
-                            cur.push(' ');
-                            state.cmd_input.set(cur);
-                        } else {
-                            state.cmd_input.set(String::new());
-                            state.cmd_ac_index.set(0);
-                            state.execute_command(&buffered);
-                        }
-                        e.set_handled(true);
-                        return;
-                    }
-                    Key::Escape => {
-                        state.cmd_input.set(String::new());
-                        state.cmd_ac_index.set(0);
-                        if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
-                            ctrl.cancel_tool();
-                        }
-                        state.refresh();
-                        e.set_handled(true);
-                        return;
-                    }
-                    _ => {}
+            if e.key == Key::Escape {
+                state.cmd_input.set(String::new());
+                state.cmd_ac_index.set(0);
+                state.cmd_ac_navigated.set(false);
+                state.osnap_override_menu_pos.set(None);
+                if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+                    ctrl.cancel_tool();
+                    ctrl.log_info("*Cancel*");
                 }
+                state.refresh();
+                e.set_handled(true);
+                return;
             }
-        }
-
-        // Viewport-local keys ONLY (global shortcuts are handled once by wire_global_shortcuts
-        // in main.rs so toggles & Undo/New never double-fire!).
-        let key_name = match e.key {
-            Key::Escape if !ctrl_mod => Some("Escape"),
-            Key::Return if !ctrl_mod => Some("Return"),
-            Key::Space if !ctrl_mod && !shift_mod => Some("Return"),
-            Key::Delete if !ctrl_mod => Some("Delete"),
-            Key::Back if !ctrl_mod => Some("BackSpace"),
-            Key::Space if shift_mod && !ctrl_mod => Some("Space"),
-            _ => None,
-        };
-        if let Some(name) = key_name {
-            if let Ok(mut ctrl) = state.controller.try_borrow_mut()
-                && ctrl.handle_key(name, ctrl_mod, shift_mod)
+            if e.key == Key::Space && shift_mod {
+                if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+                    ctrl.cycle_selection();
+                }
+                state.refresh();
+                e.set_handled(true);
+                return;
+            }
+            if matches!(e.key, Key::Delete | Key::Back)
+                && state.cmd_input.get_untracked().is_empty()
+                && let Ok(mut ctrl) = state.controller.try_borrow_mut()
+                && ctrl.handle_key("Delete", false, false)
             {
                 drop(ctrl);
                 e.set_handled(true);
                 state.refresh();
+                return;
             }
-            return;
-        }
-
-        // CAD Type-Anywhere Command & Coordinate Capture: typing letters, digits, or coordinate
-        // symbols (`,`, `.`, `-`, `+`, `/`, `@`, `#`, `<`) while the viewport has focus appends
-        // directly to the command line input!
-        if !ctrl_mod && !alt_mod && state.modal.get_untracked() == StudioModal::None {
-            let ch = match e.key {
-                Key::A => Some('A'),
-                Key::B => Some('B'),
-                Key::C => Some('C'),
-                Key::D => Some('D'),
-                Key::E => Some('E'),
-                Key::F => Some('F'),
-                Key::G => Some('G'),
-                Key::H => Some('H'),
-                Key::I => Some('I'),
-                Key::J => Some('J'),
-                Key::K => Some('K'),
-                Key::L => Some('L'),
-                Key::M => Some('M'),
-                Key::N => Some('N'),
-                Key::O => Some('O'),
-                Key::P => Some('P'),
-                Key::Q => Some('Q'),
-                Key::R => Some('R'),
-                Key::S => Some('S'),
-                Key::T => Some('T'),
-                Key::U => Some('U'),
-                Key::V => Some('V'),
-                Key::W => Some('W'),
-                Key::X => Some('X'),
-                Key::Y => Some('Y'),
-                Key::Z => Some('Z'),
-                Key::D0 if shift_mod => Some(')'),
-                Key::D0 | Key::NumPad0 => Some('0'),
-                Key::D1 | Key::NumPad1 => Some('1'),
-                Key::D2 if shift_mod => Some('@'),
-                Key::D2 | Key::NumPad2 => Some('2'),
-                Key::D3 if shift_mod => Some('#'),
-                Key::D3 | Key::NumPad3 => Some('3'),
-                Key::D4 | Key::NumPad4 => Some('4'),
-                Key::D5 | Key::NumPad5 => Some('5'),
-                Key::D6 | Key::NumPad6 => Some('6'),
-                Key::D7 | Key::NumPad7 => Some('7'),
-                Key::D8 if shift_mod => Some('*'),
-                Key::D8 | Key::NumPad8 => Some('8'),
-                Key::D9 if shift_mod => Some('('),
-                Key::D9 | Key::NumPad9 => Some('9'),
-                Key::Multiply => Some('*'),
-                Key::OemComma if shift_mod => Some('<'),
-                Key::OemComma => Some(','),
-                Key::OemPeriod | Key::Decimal => Some('.'),
-                Key::OemMinus | Key::Subtract => Some('-'),
-                Key::OemPlus | Key::Add => Some('+'),
-                Key::Oem2 | Key::Divide => Some('/'),
-                _ => None,
-            };
-            if let Some(c) = ch {
-                let mut cur = state.cmd_input.get_untracked();
-                cur.push(c);
-                state.cmd_input.set(cur);
-                state.cmd_ac_index.set(0);
+            if crate::state::handle_type_anywhere_key(&state, e.key, shift_mod) {
                 e.set_handled(true);
             }
         }
@@ -483,7 +390,9 @@ impl VisualImpl for CadViewportControl {
         };
 
         let bound_doc_id = this.doc_id.borrow().clone();
-        let Ok((backend_mode, active_tool, is_panning, awaiting_pick, frame, rollover)) =
+        let rw = (w as u32).clamp(1, 2048);
+        let rh = (h as u32).clamp(1, 2048);
+        let Ok((backend_mode, active_tool, is_panning, awaiting_pick, frame, rollover, raster_rgba)) =
             state.controller.try_borrow_mut().map(|mut ctrl| {
                 let prev_idx = ctrl.active_doc_index;
                 let mut swapped = false;
@@ -503,10 +412,15 @@ impl VisualImpl for CadViewportControl {
                     .hover_highlight_id
                     .as_ref()
                     .and_then(|eid| ctrl.rollover_entity_summary(eid));
+                let rgba = if mode == RenderBackendMode::SkiaRaster {
+                    Some(ctrl.render_active_rgba8(rw, rh))
+                } else {
+                    None
+                };
                 if swapped {
                     ctrl.active_doc_index = prev_idx;
                 }
-                (mode, tool, pan, pick, f, roll)
+                (mode, tool, pan, pick, f, roll, rgba)
             })
         else {
             context.pop(clip);
@@ -529,11 +443,10 @@ impl VisualImpl for CadViewportControl {
         }
 
         // 3. CAD Scene (either FerroUI Direct Vector or Skia Raster WriteableBitmap)
-        if backend_mode == RenderBackendMode::SkiaRaster {
-            let rw = (w as u32).clamp(1, 2048);
-            let rh = (h as u32).clamp(1, 2048);
-            let rgba = state.controller.borrow_mut().render_active_rgba8(rw, rh);
-            draw_rgba_bitmap(this, context, rw, rh, &rgba, clip_rect);
+        if backend_mode == RenderBackendMode::SkiaRaster
+            && let Some(ref rgba) = raster_rgba
+        {
+            draw_rgba_bitmap(this, context, rw, rh, rgba, clip_rect);
         } else {
             draw_vector_scene(context, &frame, w, h);
         }
@@ -868,8 +781,13 @@ impl VisualImpl for CadViewportControl {
                 let hud_border = make_pen(if is_typing { 0xFF60_CDFF } else { 0xFF7A_9BBB }, if is_typing { 1.4 } else { 1.0 }, None);
                 let hud_fg = if is_typing { 0xFFF5_F9FF } else { 0xFF1B_2531 };
                 let box_w = (hud.len() as f64 * 6.8 + 16.0).clamp(110.0, 420.0);
+                let hud_y_offset = if frame.polar_guide.is_some() || frame.active_snap.is_some() {
+                    30.0
+                } else {
+                    22.0
+                };
                 let hx = (px + 18.0).clamp(4.0, (w - box_w - 4.0).max(4.0));
-                let hy = (py + 22.0).clamp(4.0, (h - 26.0).max(4.0));
+                let hy = (py + hud_y_offset).clamp(4.0, (h - 26.0).max(4.0));
                 let rect = Rect::new(hx, hy, box_w, 22.0);
                 context.fill_rectangle(&hud_bg, rect, 3.0);
                 context.draw_rectangle_outline(&hud_border, rect, 3.0);
@@ -2061,19 +1979,96 @@ pub fn build_viewport_overlay_host(
                 .into()
         }));
 
-    // Floating Selection Cycling Popup & Right-Click Context Menu
+    // Floating Selection Cycling Popup, Shift+Right-Click OSNAP Override Menu & Context Menu
     let s_pop = Rc::clone(&state);
     let popups = dynamic(move || -> Element {
         let _ = s_pop.rev.get();
-        let (cycle_popup, ctx_pos, last_cmd, has_sel) = {
+        let osnap_pos = s_pop.osnap_override_menu_pos.get();
+        let (cycle_popup, ctx_pos, last_cmd, has_sel, active_tool, cur_prompt, recents, has_clip) = {
             let ctrl = s_pop.controller.borrow();
             (
                 ctrl.selection_cycling_popup.clone(),
                 ctrl.context_menu_pos,
                 ctrl.last_command.clone(),
                 !ctrl.active_doc().studio.selection.is_empty(),
+                ctrl.active_tool,
+                ctrl.command_prompt(),
+                ctrl.recent_commands(3),
+                ctrl.clipboard.is_some(),
             )
         };
+
+        // Shift+Right-Click One-Shot OSNAP Override Menu
+        if let Some((ox, oy)) = osnap_pos {
+            let mut col = stack_panel().spacing(2.5).child(
+                text_block()
+                    .text("OSNAP Override (One-Shot)")
+                    .font_size(10.5)
+                    .foreground(Some(brush_text_accent()))
+                    .margin(Thickness::new(2.0, 0.0, 2.0, 2.0)),
+            );
+            for (lbl, tok) in [
+                ("Endpoint (END)", "END"),
+                ("Midpoint (MID)", "MID"),
+                ("Center (CEN)", "CEN"),
+                ("Quadrant (QUA)", "QUA"),
+                ("Intersection (INT)", "INT"),
+                ("Perpendicular (PER)", "PER"),
+                ("Tangent (TAN)", "TAN"),
+                ("Nearest (NEA)", "NEA"),
+                ("Insertion (INS)", "INS"),
+                ("None (NONE)", "NONE"),
+            ] {
+                let s_ov = Rc::clone(&s_pop);
+                col = col.child(chrome_btn(lbl, move || {
+                    s_ov.osnap_override_menu_pos.set(None);
+                    let mode = match tok {
+                        "END" => "Endpoint",
+                        "MID" => "Midpoint",
+                        "CEN" => "Center",
+                        "QUA" => "Quadrant",
+                        "INT" => "Intersection",
+                        "PER" => "Perpendicular",
+                        "TAN" => "Tangent",
+                        "NEA" => "Nearest",
+                        "INS" => "Insertion",
+                        _ => "NONE",
+                    };
+                    if let Ok(mut ctrl) = s_ov.controller.try_borrow_mut() {
+                        ctrl.one_shot_osnap = Some(mode);
+                        ctrl.log_info(format!("One-shot OSNAP override: {mode}"));
+                    }
+                    s_ov.refresh();
+                }));
+            }
+            let s_ds = Rc::clone(&s_pop);
+            col = col.child(chrome_btn("Drafting Settings…", move || {
+                s_ds.osnap_override_menu_pos.set(None);
+                s_ds.modal.set(StudioModal::DraftingSettings);
+            }));
+            let (vw, vh) = s_pop
+                .viewport_control
+                .borrow()
+                .as_ref()
+                .map(|v| {
+                    let b = v.bounds();
+                    (b.width.max(320.0), b.height.max(240.0))
+                })
+                .unwrap_or((1000.0, 640.0));
+            let mx = (ox + 6.0).clamp(8.0, (vw - 190.0).max(8.0));
+            let my = (oy + 6.0).clamp(8.0, (vh - 340.0).max(8.0));
+            return border()
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .vertical_alignment(VerticalAlignment::Top)
+                .margin(Thickness::new(mx, my, 0.0, 0.0))
+                .background(Some(theme::brush_argb(0xF4, theme::COLOR_POPUP_BG)))
+                .border_brush(Some(theme::brush_rgb(theme::COLOR_ACCENT)))
+                .border_thickness(Thickness::uniform(1.0))
+                .corner_radius(CornerRadius::uniform(theme::RADIUS_LG))
+                .padding(Thickness::uniform(7.0))
+                .child(col)
+                .into();
+        }
 
         if let Some(((px, py), rows)) = cycle_popup {
             let mut col = stack_panel().spacing(3.0);
@@ -2190,68 +2185,146 @@ pub fn build_viewport_overlay_host(
 
         if let Some((cx, cy)) = ctx_pos {
             let mut col = stack_panel().spacing(3.0);
-            let repeat_label = format!("Repeat {last_cmd}");
-            let s_rep = Rc::clone(&s_pop);
-            col = col.child(chrome_btn(&repeat_label, move || {
-                let mut ctrl = s_rep.controller.borrow_mut();
-                ctrl.context_menu_pos = None;
-                let cmd = ctrl.last_command.clone();
-                ctrl.execute_command_line(&cmd);
-                drop(ctrl);
-                s_rep.refresh();
-            }));
-            for (label, target) in [
-                ("Undo (Ctrl+Z)", "UNDO"),
-                ("Redo (Ctrl+Y)", "REDO"),
-                ("Pan", "PAN"),
-                ("Zoom Extents", "ZOOMEXTENTS"),
-                ("Zoom Window", "ZOOMWINDOW"),
-                ("Properties (Ctrl+1)", "PROPERTIES"),
-                ("Select All (Ctrl+A)", "SELECTALL"),
-            ] {
-                let s_it = Rc::clone(&s_pop);
-                col = col.child(chrome_btn(label, move || {
-                    if let Ok(mut ctrl) = s_it.controller.try_borrow_mut() {
+            if active_tool != ActiveTool::Select {
+                // Active-Command Context Menu (Enter, Cancel, parsed [Option(K)] keywords, Snap Overrides, Pan/Zoom)
+                col = col.child(
+                    text_block()
+                        .text(format!("Active: {}", active_tool.name()))
+                        .font_size(10.5)
+                        .foreground(Some(brush_text_accent()))
+                        .margin(Thickness::new(2.0, 0.0, 2.0, 2.0)),
+                );
+                let s_ent = Rc::clone(&s_pop);
+                col = col.child(chrome_btn("Enter (Finish)", move || {
+                    if let Ok(mut ctrl) = s_ent.controller.try_borrow_mut() {
                         ctrl.context_menu_pos = None;
-                        ctrl.dispatch_catalog_target(target, "");
+                        ctrl.finish_or_cancel_tool();
                     }
-                    if target == "PROPERTIES" {
-                        s_it.sync_dock_active_palette();
-                    }
-                    s_it.refresh();
+                    s_ent.refresh();
                 }));
-            }
-            if has_sel {
+                let s_can = Rc::clone(&s_pop);
+                col = col.child(chrome_btn("Cancel (Esc)", move || {
+                    if let Ok(mut ctrl) = s_can.controller.try_borrow_mut() {
+                        ctrl.context_menu_pos = None;
+                        ctrl.cancel_tool();
+                        ctrl.log_info("*Cancel*");
+                    }
+                    s_can.refresh();
+                }));
+                let (_, opts) = crate::command_bar::parse_prompt_options(&cur_prompt);
+                for (opt_label, opt_cmd) in opts {
+                    let s_o = Rc::clone(&s_pop);
+                    col = col.child(chrome_btn(&opt_label, move || {
+                        if let Ok(mut ctrl) = s_o.controller.try_borrow_mut() {
+                            ctrl.context_menu_pos = None;
+                        }
+                        s_o.execute_command(&opt_cmd);
+                    }));
+                }
+                let s_ov = Rc::clone(&s_pop);
+                col = col.child(chrome_btn("Snap Overrides (Shift+RClick)…", move || {
+                    if let Ok(mut ctrl) = s_ov.controller.try_borrow_mut() {
+                        ctrl.context_menu_pos = None;
+                    }
+                    s_ov.osnap_override_menu_pos.set(Some((cx, cy)));
+                }));
+                for (label, target) in [("Zoom Extents ('ZE)", "'ZE"), ("Pan", "PAN")] {
+                    let s_it = Rc::clone(&s_pop);
+                    col = col.child(chrome_btn(label, move || {
+                        if let Ok(mut ctrl) = s_it.controller.try_borrow_mut() {
+                            ctrl.context_menu_pos = None;
+                        }
+                        s_it.execute_command(target);
+                    }));
+                }
+            } else {
+                // Idle / Selection Context Menu
+                let repeat_label = format!("Repeat {last_cmd}");
+                let s_rep = Rc::clone(&s_pop);
+                col = col.child(chrome_btn(&repeat_label, move || {
+                    let cmd = {
+                        let mut ctrl = s_rep.controller.borrow_mut();
+                        ctrl.context_menu_pos = None;
+                        ctrl.last_command.clone()
+                    };
+                    s_rep.execute_command(&cmd);
+                }));
+                for rc_cmd in &recents {
+                    if rc_cmd.eq_ignore_ascii_case(&last_cmd) {
+                        continue;
+                    }
+                    let s_r = Rc::clone(&s_pop);
+                    let c_str = rc_cmd.clone();
+                    col = col.child(chrome_btn(&format!("Recent: {rc_cmd}"), move || {
+                        if let Ok(mut ctrl) = s_r.controller.try_borrow_mut() {
+                            ctrl.context_menu_pos = None;
+                        }
+                        s_r.execute_command(&c_str);
+                    }));
+                }
                 for (label, target) in [
-                    ("Move (M)", "MOVE"),
-                    ("Copy (CO)", "COPY"),
-                    ("Rotate (RO)", "ROTATE"),
-                    ("Scale (SC)", "SCALE"),
-                    ("Mirror (MI)", "MIRROR"),
-                    ("Isolate Layer", "LAYISO"),
-                    ("Match Current Layer", "MATCHPROP"),
-                    ("Explode", "EXPLODE"),
-                    ("Erase Selection (Del)", "ERASE"),
+                    ("Undo (Ctrl+Z)", "UNDO"),
+                    ("Redo (Ctrl+Y)", "REDO"),
+                    ("Pan", "PAN"),
+                    ("Zoom Extents", "ZOOMEXTENTS"),
+                    ("Zoom Window", "ZOOMWINDOW"),
+                    ("Quick Select… (QSELECT)", "QSELECT"),
+                    ("Properties (Ctrl+1)", "PROPERTIES"),
+                    ("Select All (Ctrl+A)", "SELECTALL"),
                 ] {
                     let s_it = Rc::clone(&s_pop);
                     col = col.child(chrome_btn(label, move || {
                         if let Ok(mut ctrl) = s_it.controller.try_borrow_mut() {
                             ctrl.context_menu_pos = None;
-                            ctrl.dispatch_catalog_target(target, "");
                         }
-                        s_it.refresh();
+                        s_it.execute_command(target);
                     }));
                 }
-                let s_diff = Rc::clone(&s_pop);
-                col = col.child(chrome_btn("Stage Move Diff (+10,+10)", move || {
-                    if let Ok(mut ctrl) = s_diff.controller.try_borrow_mut() {
-                        ctrl.context_menu_pos = None;
-                        ctrl.create_move_edit_preview(10.0, 10.0);
-                        ctrl.open_palette(PaletteId::EditPreviews);
+                if has_clip {
+                    let s_p = Rc::clone(&s_pop);
+                    col = col.child(chrome_btn("Paste (Ctrl+V)", move || {
+                        if let Ok(mut ctrl) = s_p.controller.try_borrow_mut() {
+                            ctrl.context_menu_pos = None;
+                        }
+                        s_p.execute_command("PASTECLIP");
+                    }));
+                }
+                if has_sel {
+                    for (label, target) in [
+                        ("Cut (Ctrl+X)", "CUTCLIP"),
+                        ("Copy to Clipboard (Ctrl+C)", "COPYCLIP"),
+                        ("Copy with Base Point", "COPYBASE"),
+                        ("Select Similar", "SELECTSIMILAR"),
+                        ("List Properties (LIST)", "LIST"),
+                        ("Move (M)", "MOVE"),
+                        ("Copy (CO)", "COPY"),
+                        ("Rotate (RO)", "ROTATE"),
+                        ("Scale (SC)", "SCALE"),
+                        ("Mirror (MI)", "MIRROR"),
+                        ("Match Properties (MA)", "MATCHPROP"),
+                        ("Isolate Layer (LAYISO)", "LAYISO"),
+                        ("Explode (X)", "EXPLODE"),
+                        ("Erase Selection (Del)", "ERASE"),
+                    ] {
+                        let s_it = Rc::clone(&s_pop);
+                        col = col.child(chrome_btn(label, move || {
+                            if let Ok(mut ctrl) = s_it.controller.try_borrow_mut() {
+                                ctrl.context_menu_pos = None;
+                            }
+                            s_it.execute_command(target);
+                        }));
                     }
-                    s_diff.sync_dock_active_palette();
-                    s_diff.refresh();
-                }));
+                    let s_diff = Rc::clone(&s_pop);
+                    col = col.child(chrome_btn("Stage Move Diff (+10,+10)", move || {
+                        if let Ok(mut ctrl) = s_diff.controller.try_borrow_mut() {
+                            ctrl.context_menu_pos = None;
+                            ctrl.create_move_edit_preview(10.0, 10.0);
+                            ctrl.open_palette(PaletteId::EditPreviews);
+                        }
+                        s_diff.sync_dock_active_palette();
+                        s_diff.refresh();
+                    }));
+                }
             }
             let s_close = Rc::clone(&s_pop);
             col = col.child(chrome_btn("Close Menu", move || {

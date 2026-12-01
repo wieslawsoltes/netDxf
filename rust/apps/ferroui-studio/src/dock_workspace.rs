@@ -1493,6 +1493,11 @@ impl StudioDockHost {
                 return;
             };
             let id = d.id();
+            if id == "tool.agents" {
+                s_closed.agent_dock_open.set(false);
+                s_closed.refresh();
+                return;
+            }
             if let Some(doc_id) = dock_id_to_doc_id(&id) {
                 let mut closed = false;
                 if let Ok(mut ctrl) = s_closed.controller.try_borrow_mut()
