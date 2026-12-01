@@ -193,7 +193,14 @@ jobs:
               raise RuntimeError('The deployed manifest did not converge to the tested commit.') from error
 
           with sync_playwright() as playwright:
-              browser = playwright.chromium.launch(headless=True)
+              browser = playwright.chromium.launch(
+                  headless=True,
+                  args=[
+                      '--use-gl=angle',
+                      '--use-angle=swiftshader',
+                      '--enable-unsafe-swiftshader',
+                  ],
+              )
               try:
                   context = browser.new_context(viewport={'width': 1440, 'height': 900})
                   page = context.new_page()

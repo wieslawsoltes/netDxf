@@ -114,19 +114,20 @@ class CoreWorkflowTests(unittest.TestCase):
         self.assertNotIn('dotnet pack', self.pages)
         self.assertNotIn('nuget push', self.pages)
         self.assertNotIn('uses: ./.github/workflows/', self.pages)
-        # Upload only the standalone WASM application after source, asset and real-browser checks.
-        publish = build.index('dotnet publish ')
-        validate = build.index('python tools/ci/shadow_studio_browser.py --published')
-        browser_test = build.index('python shadow/tests/blazor_studio_browser.py --published')
+        # Upload only the standalone Rust FerroUI WASM application after build, asset and real-browser checks.
+        wasm_build = build.index('external/FerroUI/scripts/build-browser.sh netdxf-ferroui-studio-browser')
+        validate = build.index('python3 tools/ci/ferroui_studio_pages.py --prepare artifacts/ferroui-studio-browser')
+        smoke_test = build.index('external/FerroUI/scripts/apps/smoke-site.mjs')
+        browser_test = build.index('--verify artifacts/ferroui-studio-browser')
         upload_index = build.index('uses: actions/upload-pages-artifact@')
-        self.assertLess(build.index('python tools/ci/shadow_studio_browser.py --check-source'), publish)
-        self.assertLess(publish, validate)
-        self.assertLess(validate, browser_test)
+        self.assertLess(wasm_build, validate)
+        self.assertLess(validate, smoke_test)
+        self.assertLess(smoke_test, browser_test)
         self.assertLess(browser_test, upload_index)
-        self.assertIn('netDxf.Shadow.Studio.Browser/netDxf.Shadow.Studio.Browser.csproj', build)
+        self.assertIn('FERROUI_BROWSER_WORKSPACE="$PWD/rust/apps"', build)
         self.assertNotIn('python tools/ci/shadow_studio_pages.py', build)
         upload = build.split('uses: actions/upload-pages-artifact@', 1)[1].split('      - name:', 1)[0]
-        self.assertIn('          path: artifacts/shadow-studio-browser/wwwroot\n', upload)
+        self.assertIn('          path: artifacts/ferroui-studio-browser\n', upload)
 
     def test_qualification_requires_tests_and_every_runtime(self):
         self.assertIn('needs: [conformance, runtime-evidence, shadow]', job(self.build, 'qualify'))
