@@ -1,0 +1,71 @@
+html, body, #out {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #171b21;
+  color: #e4e8ef;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+#out {
+  position: relative;
+}
+
+.ferroui-splash {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  box-sizing: border-box;
+  background: radial-gradient(circle at 50% 35%, #222933 0%, #171b21 72%);
+  color: #e4e8ef;
+}
+
+.ferroui-splash.splash-close {
+  display: none;
+}
+
+.ferroui-splash[data-failed] {
+  color: #fca5a5;
+  white-space: pre-wrap;
+  font-size: 14px;
+}
+
+.splash-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.splash-emblem {
+  width: 52px;
+  height: 52px;
+  border-radius: 10px;
+  background: #c9333a;
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+}
+
+.splash-card h1 {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  color: #f3f6fb;
+}
+
+.splash-subtitle {
+  margin: 0;
+  font-size: 13px;
+  color: #93a1b5;
+}

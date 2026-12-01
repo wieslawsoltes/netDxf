@@ -5,7 +5,20 @@ edition = "2024"
 rust-version = "1.93"
 license = "MIT"
 publish = false
-description = "Full native FerroUI + FerroRibbon desktop CAD studio application for netDxf.Shadow"
+description = "Full native FerroUI + FerroRibbon CAD studio library and desktop application for netDxf.Shadow"
+
+[lib]
+name = "netdxf_ferroui_studio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "netdxf-ferroui-studio"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:ferroui-desktop", "ferroui-view/desktop"]
 
 [dependencies]
 netdxf = { path = "../../netdxf" }
@@ -26,9 +39,9 @@ ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
 ferroui-controls-color-picker = { path = "../../../external/FerroUI/src/FerroUI.Controls.ColorPicker" }
 ferroui-treedatagrid-core = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.TreeDataGrid.Core" }
 ferroui-controls-treedatagrid = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.Controls.TreeDataGrid" }
-ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop" }
+ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop", optional = true }
 ferroui-dialogs = { path = "../../../external/FerroUI/src/FerroUI.Dialogs" }
-ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", features = ["desktop", "color-picker", "treedatagrid"] }
+ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", default-features = false, features = ["color-picker", "treedatagrid"] }
 ferroui-themes-winui = { path = "../../../external/FerroUI/src/FerroUI.Themes.WinUI" }
 ferroribbon = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon" }
 ferroribbon-core = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon.Core" }
@@ -46,9 +59,3 @@ ferrodock-serializer-system-text-json-reactiveui = { path = "../../../external/F
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ferroui-x11 = { path = "../../../external/FerroUI/src/FerroUI.X11" }
-
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false

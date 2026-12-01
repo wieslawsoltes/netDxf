@@ -19,7 +19,7 @@ use std::rc::Rc;
 /// Extracts clickable CAD `[Opt1/Opt2/...]` keyword options from a command prompt string.
 /// Returns `(prefix, Vec<(display_label, dispatch_token)>)` so `Close(C)` displays `"Close(C)"`
 /// and dispatches `"C"` (or the base keyword when no parenthesized hotkey is present).
-pub(crate) fn parse_prompt_options(prompt: &str) -> (String, Vec<(String, String)>) {
+pub fn parse_prompt_options(prompt: &str) -> (String, Vec<(String, String)>) {
     if let (Some(l), Some(r)) = (prompt.find('['), prompt.rfind(']'))
         && r > l + 1
     {
@@ -636,7 +636,7 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
             .flyout(Some(fly.upcast()))
             .child(
                 text_block()
-                    .text("◷")
+                    .text("↑")
                     .font_size(11.5)
                     .vertical_alignment(VerticalAlignment::Center)
                     .foreground(Some(brush_text_muted())),
@@ -648,8 +648,8 @@ pub fn build_command_bar(state: Rc<StudioAppState>) -> Element {
     let hist_chevron = dynamic(move || -> Element {
         let open = s_hist_icon.cmd_history_open.get();
         text_block()
-            .text(if open { "⌄" } else { "⌃" })
-            .font_size(12.0)
+            .text(if open { "▼" } else { "▲" })
+            .font_size(8.5)
             .vertical_alignment(VerticalAlignment::Center)
             .foreground(Some(brush_text_muted()))
             .into()
@@ -1190,7 +1190,7 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                         .flyout(Some(space_fly.upcast()))
                         .child(
                             text_block()
-                                .text(format!("{space} ▴"))
+                                .text(format!("{space} ▲"))
                                 .font_size(10.0)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_primary())),
@@ -1599,7 +1599,7 @@ fn polar_button_with_flyout(
         .flyout(Some(fly.upcast()))
         .child(
             text_block()
-                .text("▴")
+                .text("▲")
                 .font_size(8.5)
                 .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_muted())),
@@ -1660,7 +1660,7 @@ fn units_flyout(cur_units: &str, state: Rc<StudioAppState>) -> Element {
         .flyout(Some(fly.upcast()))
         .child(
             text_block()
-                .text(format!("{short} ▴"))
+                .text(format!("{short} ▲"))
                 .font_size(9.5)
                 .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_primary())),
@@ -1725,7 +1725,7 @@ fn snap_button_with_flyout(
         .flyout(Some(fly.upcast()))
         .child(
             text_block()
-                .text("▴")
+                .text("▲")
                 .font_size(8.5)
                 .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_muted())),
@@ -1795,7 +1795,7 @@ fn grid_button_with_flyout(
         .flyout(Some(fly.upcast()))
         .child(
             text_block()
-                .text("▴")
+                .text("▲")
                 .font_size(8.5)
                 .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_muted())),
@@ -1863,7 +1863,7 @@ fn annotation_scale_flyout(cur_scale: f64, state: Rc<StudioAppState>) -> Element
         .flyout(Some(fly.upcast()))
         .child(
             text_block()
-                .text(format!("{scale_label} ▴"))
+                .text(format!("{scale_label} ▲"))
                 .font_size(9.5)
                 .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_primary())),
@@ -1972,7 +1972,7 @@ fn osnap_button_with_flyout(
         let mi = MenuItem::new();
         mi.set_header(Some(Rc::new(format!(
             "{} {name}",
-            if checked { "☑" } else { "☐" }
+            if checked { "✓" } else { "□" }
         ))));
         let s_m = Rc::clone(&state);
         mi.click(move |_, _| {
@@ -2043,7 +2043,7 @@ fn osnap_button_with_flyout(
         .flyout(Some(fly.upcast()))
         .child(
             text_block()
-                .text("▴")
+                .text("▲")
                 .font_size(8.5)
                 .vertical_alignment(VerticalAlignment::Center)
                 .foreground(Some(brush_text_muted())),
@@ -2071,7 +2071,7 @@ fn lock_ui_button_with_flyout(mask: u8, state: Rc<StudioAppState>) -> Element {
         let on = (mask & bit) != 0;
         mi.set_header(Some(Rc::new(format!(
             "{} {label}",
-            if on { "☑" } else { "☐" }
+            if on { "✓" } else { "□" }
         ))));
         let s_b = Rc::clone(&state);
         mi.click(move |_, _| s_b.toggle_lock_bit(bit));
@@ -2137,7 +2137,7 @@ fn status_customize_button(state: Rc<StudioAppState>) -> Element {
     let mi_c = MenuItem::new();
     mi_c.set_header(Some(Rc::new(format!(
         "{} Coordinates",
-        if show_coords { "☑" } else { "☐" }
+        if show_coords { "✓" } else { "□" }
     ))));
     let s_c = Rc::clone(&state);
     mi_c.click(move |_, _| {
@@ -2150,7 +2150,7 @@ fn status_customize_button(state: Rc<StudioAppState>) -> Element {
     let mi_l = MenuItem::new();
     mi_l.set_header(Some(Rc::new(format!(
         "{} Show Text Labels on Drafting Aids",
-        if show_labels { "☑" } else { "☐" }
+        if show_labels { "✓" } else { "□" }
     ))));
     let s_l = Rc::clone(&state);
     mi_l.click(move |_, _| {
@@ -2163,7 +2163,7 @@ fn status_customize_button(state: Rc<StudioAppState>) -> Element {
     let mb_on = state.controller.borrow().aids.show_menu_bar;
     mi_mb.set_header(Some(Rc::new(format!(
         "{} Classic Menu Bar (MENUBAR)",
-        if mb_on { "☑" } else { "☐" }
+        if mb_on { "✓" } else { "□" }
     ))));
     let s_mb = Rc::clone(&state);
     mi_mb.click(move |_, _| s_mb.execute_command("MENUBAR"));

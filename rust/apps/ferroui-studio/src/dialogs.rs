@@ -426,7 +426,7 @@ fn build_settings_dialog(state: Rc<StudioAppState>) -> Element {
                         toggle_fn(&mut s.controller.borrow_mut());
                         s.refresh();
                     })
-                    .child(text_block().text(format!("{} {}", if on { "☑" } else { "☐" }, label)).font_size(10.5)),
+                    .child(text_block().text(format!("{} {}", if on { "✓" } else { "□" }, label)).font_size(10.5)),
             );
         }
 
@@ -1294,14 +1294,14 @@ fn build_linetype_manager_dialog(state: Rc<StudioAppState>) -> Element {
                 .map(|lt| {
                     let upper = lt.to_ascii_uppercase();
                     let preview = match upper.as_str() {
-                        "DASHED" | "DASHED2" => "── ── ── ──",
-                        "CENTER" | "CENTER2" => "──── ─ ────",
+                        "DASHED" | "DASHED2" => "-- -- -- --",
+                        "CENTER" | "CENTER2" => "---- - ----",
                         "HIDDEN" | "HIDDEN2" => "- - - - - -",
-                        "PHANTOM" => "──── - - ──",
+                        "PHANTOM" => "---- - - --",
                         "DOT" | "DOTTED" => "· · · · · ·",
                         "BYLAYER" => "(Inherit Layer)",
                         "BYBLOCK" => "(Inherit Block)",
-                        _ => "───────────",
+                        _ => "-----------",
                     };
                     let desc = match upper.as_str() {
                         "DASHED" | "DASHED2" => "Dashed line",

@@ -1519,7 +1519,7 @@ pub fn build_agents_tab_enhanced(state: Rc<StudioAppState>) -> Element {
                     .flyout(Some(perm_fly.upcast()))
                     .child(
                         text_block()
-                            .text(format!("{perm_short} ▴"))
+                            .text(format!("{perm_short} ▲"))
                             .font_size(10.0)
                             .vertical_alignment(VerticalAlignment::Center)
                             .foreground(Some(brush_text_primary())),

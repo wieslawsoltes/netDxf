@@ -779,8 +779,8 @@ impl VisualImpl for CadViewportControl {
             let typed_buf = state.cmd_input.get_untracked();
             let hud_display = if !typed_buf.is_empty() && frame.aids.dynamic_input {
                 Some(match &frame.dynamic_hud {
-                    Some(base) => format!("{base}  ▸ {typed_buf}▌"),
-                    None => format!("▸ {typed_buf}▌"),
+                    Some(base) => format!("{base}  ▶ {typed_buf}▶"),
+                    None => format!("▶ {typed_buf}▶"),
                 })
             } else {
                 frame.dynamic_hud.clone()
@@ -1382,7 +1382,7 @@ pub fn build_viewport_overlay_host(
                 let mi = MenuItem::new();
                 mi.set_header(Some(Rc::new(format!(
                     "{} {lbl}",
-                    if checked { "☑" } else { "☐" }
+                    if checked { "✓" } else { "□" }
                 ))));
                 let s = Rc::clone(&s_hdr);
                 mi.click(move |_, _| match action {
@@ -1460,7 +1460,7 @@ pub fn build_viewport_overlay_host(
                 let mi = MenuItem::new();
                 mi.set_header(Some(Rc::new(format!(
                     "{} {lbl}",
-                    if checked { "☑" } else { "☐" }
+                    if checked { "✓" } else { "□" }
                 ))));
                 let s = Rc::clone(&s_hdr);
                 mi.click(move |_, _| {
@@ -1649,7 +1649,7 @@ pub fn build_viewport_overlay_host(
                             .flyout(Some(layer_fly.upcast()))
                             .child(
                                 text_block()
-                                    .text(format!("Layer: {cur_layer} ▾"))
+                                    .text(format!("Layer: {cur_layer} ▼"))
                                     .font_size(10.0)
                                     .foreground(Some(brush_text_primary())),
                             ),
@@ -1662,7 +1662,7 @@ pub fn build_viewport_overlay_host(
                             .flyout(Some(lt_fly.upcast()))
                             .child(
                                 text_block()
-                                    .text(format!("{cur_lt} ▾"))
+                                    .text(format!("{cur_lt} ▼"))
                                     .font_size(10.0)
                                     .foreground(Some(brush_text_primary())),
                             ),

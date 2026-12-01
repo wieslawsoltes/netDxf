@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "ferroui-cad-controls"
 version = "0.1.0"

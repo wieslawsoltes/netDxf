@@ -1138,47 +1138,56 @@ impl StudioController {
         self.log_info("Closed all other drawings.");
     }
 
-    pub fn open_file_path(&mut self, path: &std::path::Path) -> Result<(), String> {
-        let bytes = std::fs::read(path)
-            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-        let dxf_bytes = if DrawingExchange::is_dwg(&bytes) {
+    pub fn open_file_bytes(&mut self, title: &str, bytes: &[u8]) -> Result<(), String> {
+        let dxf_bytes = if DrawingExchange::is_dwg(bytes) {
             let exchange = DrawingExchange::default();
             let mut doc = exchange
-                .convert_dwg_via_cli(&bytes, &DwgConverterConfig::libre_dwg())
+                .convert_dwg_via_cli(bytes, &DwgConverterConfig::libre_dwg())
                 .map_err(|e| e.message)?;
             doc.save_to_bytes(false)
                 .map_err(|e| format!("DWG conversion DXF save failed: {e}"))?
         } else {
-            bytes
+            bytes.to_vec()
         };
-        let title = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Opened.dxf")
-            .to_string();
         let n = self.next_doc_seq;
         self.next_doc_seq += 1;
         let tab = StudioDocumentTab::from_dxf_bytes(
             format!("doc-{n}"),
-            title.clone(),
-            Some(path.to_path_buf()),
+            title.to_string(),
+            None,
             &dxf_bytes,
         )?;
         self.documents.push(tab);
         self.active_doc_index = self.documents.len() - 1;
         self.cancel_tool();
-        self.log_info(format!("Opened '{}' ({} entities).", title, self.active_doc().studio.current_snapshot().entity_ids.len()));
+        self.log_info(format!(
+            "Opened '{}' ({} entities).",
+            title,
+            self.active_doc().studio.current_snapshot().entity_ids.len()
+        ));
         Ok(())
     }
 
-    pub fn save_active_file(
-        &mut self,
-        path: &std::path::Path,
+    pub fn open_file_path(&mut self, path: &std::path::Path) -> Result<(), String> {
+        let bytes = std::fs::read(path)
+            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Opened.dxf")
+            .to_string();
+        self.open_file_bytes(&title, &bytes)?;
+        self.active_doc_mut().file_path = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    pub fn encode_active_file_bytes(
+        &self,
         encoding: DrawingEncoding,
         version: Option<DxfVersion>,
-    ) -> Result<usize, String> {
+    ) -> Result<Vec<u8>, String> {
         let is_binary = matches!(encoding, DrawingEncoding::DxfBinary);
-        let bytes = if let Some(ver) = version {
+        if let Some(ver) = version {
             let raw = self
                 .active_doc()
                 .studio
@@ -1188,13 +1197,22 @@ impl StudioController {
             let res = exchange
                 .convert(&raw, encoding, Some(ver))
                 .map_err(|e| e.message)?;
-            res.content
+            Ok(res.content)
         } else {
             self.active_doc()
                 .studio
                 .export_dxf_bytes(is_binary)
-                .map_err(|e| e.to_string())?
-        };
+                .map_err(|e| e.to_string())
+        }
+    }
+
+    pub fn save_active_file(
+        &mut self,
+        path: &std::path::Path,
+        encoding: DrawingEncoding,
+        version: Option<DxfVersion>,
+    ) -> Result<usize, String> {
+        let bytes = self.encode_active_file_bytes(encoding, version)?;
         std::fs::write(path, &bytes)
             .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
         let tab = self.active_doc_mut();
@@ -1247,6 +1265,12 @@ impl StudioController {
         self.skia_backend.render_pixels(&scene, &frame)
     }
 
+    pub fn load_shx_font_bytes(&mut self, name: &str, bytes: &[u8]) {
+        self.active_doc_mut().studio.load_font(name, bytes);
+        self.active_doc_mut().invalidate_scene();
+        self.log_info(format!("Loaded SHX font '{name}' ({} bytes).", bytes.len()));
+    }
+
     pub fn load_shx_font_file(&mut self, path: &std::path::Path) -> Result<(), String> {
         let bytes = std::fs::read(path)
             .map_err(|e| format!("Failed to read font '{}': {e}", path.display()))?;
@@ -1255,9 +1279,7 @@ impl StudioController {
             .and_then(|s| s.to_str())
             .unwrap_or("custom.shx")
             .to_string();
-        self.active_doc_mut().studio.load_font(&name, &bytes);
-        self.active_doc_mut().invalidate_scene();
-        self.log_info(format!("Loaded SHX font '{name}' ({} bytes).", bytes.len()));
+        self.load_shx_font_bytes(&name, &bytes);
         Ok(())
     }
 

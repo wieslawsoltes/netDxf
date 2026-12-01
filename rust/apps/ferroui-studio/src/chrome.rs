@@ -582,7 +582,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
             .flyout(Some(pal_fly.upcast()))
             .child(
                 text_block()
-                    .text("Palettes ▾")
+                    .text("Palettes ▼")
                     .font_size(11.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .foreground(Some(brush_text_primary())),
@@ -640,7 +640,7 @@ pub fn build_document_tabs(state: Rc<StudioAppState>) -> Element {
                     .child(shell_icon("workspace", 13.0, theme::COLOR_TEXT_PRIMARY))
                     .child(
                         text_block()
-                            .text("Workspaces ▾")
+                            .text("Workspaces ▼")
                             .font_size(11.0)
                             .vertical_alignment(VerticalAlignment::Center)
                             .foreground(Some(brush_text_primary())),

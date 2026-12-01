@@ -253,7 +253,7 @@ fn prop_flyout_value_btn(
                 .child(
                     text_block()
                         .grid_column(1)
-                        .text("▾")
+                        .text("▼")
                         .font_size(9.5)
                         .foreground(Some(brush_text_muted()))
                         .vertical_alignment(VerticalAlignment::Center),
@@ -457,13 +457,13 @@ fn build_property_value_editor(
                 let mi = MenuItem::new();
                 let is_cur = row.value.eq_ignore_ascii_case(lt);
                 let glyph = match lt.to_ascii_uppercase().as_str() {
-                    "DASHED" | "DASHED2" => "── ──",
-                    "CENTER" | "CENTER2" => "─── ─",
+                    "DASHED" | "DASHED2" => "-- --",
+                    "CENTER" | "CENTER2" => "--- -",
                     "HIDDEN" | "HIDDEN2" => "- - -",
-                    "PHANTOM" => "── - -",
+                    "PHANTOM" => "-- - -",
                     "DOT" | "DOTTED" => "· · ·",
                     "BYLAYER" | "BYBLOCK" => "     ",
-                    _ => "─────",
+                    _ => "-----",
                 };
                 mi.set_header(Some(Rc::new(format!(
                     "{} {glyph}  {lt}",
@@ -489,13 +489,13 @@ fn build_property_value_editor(
                 let mi = MenuItem::new();
                 let is_cur = row.value.eq_ignore_ascii_case(lbl);
                 let bar = if raw_lw <= 0 {
-                    "──"
+                    "--"
                 } else if raw_lw <= 25 {
-                    "━━"
+                    "——"
                 } else if raw_lw <= 50 {
-                    "▬▬"
+                    "▪▪"
                 } else {
-                    "██"
+                    "■■"
                 };
                 mi.set_header(Some(Rc::new(format!(
                     "{} {bar}  {lbl}",
@@ -707,7 +707,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                                 .child(
                                     text_block()
                                         .grid_column(1)
-                                        .text("▾")
+                                        .text("▼")
                                         .font_size(10.0)
                                         .foreground(Some(brush_text_muted()))
                                         .vertical_alignment(VerticalAlignment::Center),
@@ -766,8 +766,8 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                         })
                         .child(
                             text_block()
-                                .text("⊞")
-                                .font_size(12.0)
+                                .text("All")
+                                .font_size(9.5)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_primary())),
                         ),
@@ -791,8 +791,8 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                         })
                         .child(
                             text_block()
-                                .text("⚡")
-                                .font_size(11.5)
+                                .text("QS")
+                                .font_size(9.5)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_accent())),
                         ),
@@ -820,8 +820,8 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
                         })
                         .child(
                             text_block()
-                                .text("✕")
-                                .font_size(10.5)
+                                .text("×")
+                                .font_size(12.0)
                                 .vertical_alignment(VerticalAlignment::Center)
                                 .foreground(Some(brush_text_muted())),
                         ),
@@ -1563,7 +1563,7 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         .flyout(Some(lt_fly.upcast()))
                         .child(
                             text_block()
-                                .text(format!("{cur_lt} ▾"))
+                                .text(format!("{cur_lt} ▼"))
                                 .font_size(10.0)
                                 .foreground(Some(brush_text_primary())),
                         ),
@@ -1577,7 +1577,7 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         .flyout(Some(lw_fly.upcast()))
                         .child(
                             text_block()
-                                .text(format!("{cur_lwt} ▾"))
+                                .text(format!("{cur_lwt} ▼"))
                                 .font_size(10.0)
                                 .foreground(Some(brush_text_primary())),
                         ),
@@ -1591,7 +1591,7 @@ fn build_layers_palette(state: Rc<StudioAppState>) -> Element {
                         .flyout(Some(tr_fly.upcast()))
                         .child(
                             text_block()
-                                .text(format!("Tr {cur_tr} ▾"))
+                                .text(format!("Tr {cur_tr} ▼"))
                                 .font_size(10.0)
                                 .foreground(Some(brush_text_primary())),
                         ),

@@ -6,21 +6,23 @@ use ferroui_base::media::immutable::ImmutableSolidColorBrush;
 use ferroui_base::media::{Color, IBrush};
 use ferroui_base::platform::storage::{
     FilePickerFileType, FilePickerOpenOptions, FilePickerSaveOptions, IStorageItem,
+    IStorageProvider,
 };
 use ferroui_base::threading::Dispatcher;
 use ferroui_base::{Ref, WeakRef};
 use ferroui_cad_controls::theme;
-use ferroui_controls::Window;
+use ferroui_controls::{TopLevel, Window};
 use ferroui_view::prelude::*;
 use netdxf::header::DxfVersion;
 use netdxf_shadow_exchange_dwg::DrawingEncoding;
 use netdxf_shadow_studio_ui::StudioController;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::rc::{Rc, Weak};
 
-thread_local! {
+ferroui_base::ferro_thread_local! {
     static UI_THREAD_STATE: RefCell<Option<Weak<StudioAppState>>> = const { RefCell::new(None) };
 }
 
@@ -160,6 +162,7 @@ pub struct StudioAppState {
     pub annotation_scale: Signal<f64>,
     pub zoom_syncing: Cell<bool>,
     pub shutting_down: Cell<bool>,
+    pub top_level: RefCell<Option<Ref<TopLevel>>>,
     pub window: RefCell<Option<Ref<Window>>>,
     pub viewport_control: RefCell<Option<Ref<CadViewportControl>>>,
     pub viewport_controls: RefCell<Vec<WeakRef<CadViewportControl>>>,
@@ -172,12 +175,16 @@ pub struct StudioAppState {
 impl StudioAppState {
     pub fn new(initial_sample: &str, initial_file: Option<&str>) -> Rc<Self> {
         let mut ctrl = StudioController::new(initial_sample);
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = ctrl.load_preferences_from_disk();
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(path) = initial_file
             && let Err(e) = ctrl.open_file_path(std::path::Path::new(path))
         {
             ctrl.log_error(e);
         }
+        #[cfg(target_arch = "wasm32")]
+        let _ = initial_file;
         let initial_menu_bar = ctrl.aids.show_menu_bar;
         let initial_cmd_vis = ctrl.command_line_visible;
         let mut initial_recents = ctrl.recent_files.clone();
@@ -287,6 +294,7 @@ impl StudioAppState {
             annotation_scale: signal(1.0),
             zoom_syncing: Cell::new(false),
             shutting_down: Cell::new(false),
+            top_level: RefCell::new(None),
             window: RefCell::new(None),
             viewport_control: RefCell::new(None),
             viewport_controls: RefCell::new(Vec::new()),
@@ -780,14 +788,23 @@ impl StudioAppState {
         self.persist_preferences();
     }
 
-    /// Opens the native OS Open File sheet immediately (`.dxf`, `.dwg`, `.shx`) and loads
+    fn active_storage_provider(&self) -> Option<Rc<dyn IStorageProvider>> {
+        if let Some(win) = self.window.borrow().clone() {
+            return Some(win.storage_provider());
+        }
+        self.top_level
+            .borrow()
+            .clone()
+            .map(|tl| tl.storage_provider())
+    }
+
+    /// Opens the native OS or browser Open File picker (`.dxf`, `.dwg`, `.shx`) and loads
     /// all selected drawings/fonts directly without any intermediate path-input modal.
     pub fn open_file_native(self: &Rc<Self>) {
-        let Some(win) = self.window.borrow().clone() else {
+        let Some(sp) = self.active_storage_provider() else {
             self.modal.set(StudioModal::OpenFile);
             return;
         };
-        let sp = win.storage_provider();
         if !sp.can_open() {
             self.modal.set(StudioModal::OpenFile);
             return;
@@ -840,6 +857,48 @@ impl StudioAppState {
                                     s.controller.borrow_mut().log_error(err);
                                 }
                             }
+                        } else {
+                            let name = item.name();
+                            let ext = Path::new(&name)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            match file.open_read_async().await {
+                                Ok(mut reader) => {
+                                    let mut bytes = Vec::new();
+                                    if let Err(err) = reader.read_to_end(&mut bytes) {
+                                        s.controller
+                                            .borrow_mut()
+                                            .log_error(format!("Failed to read '{name}': {err}"));
+                                        continue;
+                                    }
+                                    let res = if ext == "shx" || ext == "shp" {
+                                        s.controller
+                                            .borrow_mut()
+                                            .load_shx_font_bytes(&name, &bytes);
+                                        Ok(())
+                                    } else {
+                                        s.controller
+                                            .borrow_mut()
+                                            .open_file_bytes(&name, &bytes)
+                                    };
+                                    match res {
+                                        Ok(()) => {
+                                            s.controller.borrow_mut().toast_message =
+                                                Some(format!("Opened {name}"));
+                                        }
+                                        Err(err) => {
+                                            s.controller.borrow_mut().log_error(err);
+                                        }
+                                    }
+                                }
+                                Err(err) => {
+                                    s.controller
+                                        .borrow_mut()
+                                        .log_error(format!("Failed to open '{name}': {err}"));
+                                }
+                            }
                         }
                     }
                     s.modal.set(StudioModal::None);
@@ -856,13 +915,12 @@ impl StudioAppState {
         }));
     }
 
-    /// Opens the native OS Open File sheet specifically for loading `.shx` / `.shp` vector fonts.
+    /// Opens the native OS or browser Open File picker specifically for `.shx` / `.shp` vector fonts.
     pub fn open_shx_font_native(self: &Rc<Self>) {
-        let Some(win) = self.window.borrow().clone() else {
+        let Some(sp) = self.active_storage_provider() else {
             self.modal.set(StudioModal::OpenFile);
             return;
         };
-        let sp = win.storage_provider();
         if !sp.can_open() {
             self.modal.set(StudioModal::OpenFile);
             return;
@@ -891,6 +949,16 @@ impl StudioAppState {
                                 .unwrap_or(&local_path);
                             s.controller.borrow_mut().toast_message =
                                 Some(format!("Loaded SHX font {fname}"));
+                        }
+                    } else {
+                        let name = item.name();
+                        if let Ok(mut reader) = file.open_read_async().await {
+                            let mut bytes = Vec::new();
+                            if reader.read_to_end(&mut bytes).is_ok() {
+                                s.controller.borrow_mut().load_shx_font_bytes(&name, &bytes);
+                                s.controller.borrow_mut().toast_message =
+                                    Some(format!("Loaded SHX font {name}"));
+                            }
                         }
                     }
                 }
@@ -943,11 +1011,10 @@ impl StudioAppState {
     /// `preset`: `None` (DXF 2018 ASCII / auto by extension), `Some("dxf-bin")`, `Some("dxf-r12")`,
     /// `Some("dwg")`, `Some("svg")`, `Some("png")`, `Some("json")`, `Some("csv")`.
     pub fn save_file_as_native(self: &Rc<Self>, preset: Option<&'static str>) {
-        let Some(win) = self.window.borrow().clone() else {
+        let Some(sp) = self.active_storage_provider() else {
             self.modal.set(StudioModal::SaveFile);
             return;
         };
-        let sp = win.storage_provider();
         if !sp.can_save() {
             self.modal.set(StudioModal::SaveFile);
             return;
@@ -1223,6 +1290,95 @@ impl StudioAppState {
                             }
                         }
                         s.refresh();
+                    } else {
+                        let name = item.name();
+                        let ext = Path::new(&name)
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .unwrap_or(default_ext)
+                            .to_ascii_lowercase();
+                        let payload: Result<Vec<u8>, String> = match preset {
+                            Some("svg") => Ok(s.controller.borrow_mut().render_active_svg().into_bytes()),
+                            Some("png") => {
+                                let (pw, ph) = s.plot_png_dimensions();
+                                Ok(s.controller.borrow_mut().render_active_png_bytes(pw, ph))
+                            }
+                            Some("scr") => Ok(s.script_text.get_untracked().into_bytes()),
+                            Some("workflow-json") => {
+                                let c = s.controller.borrow();
+                                Ok(serde_json::to_string_pretty(&serde_json::json!({
+                                    "name": c.workflow_name,
+                                    "steps": c.recorded_workflow_steps,
+                                }))
+                                .unwrap_or_else(|_| "{}".to_string())
+                                .into_bytes())
+                            }
+                            Some("json") => s
+                                .controller
+                                .borrow()
+                                .active_snapshot_json_string()
+                                .map(String::into_bytes),
+                            Some("csv") => {
+                                let mod_id = s.controller.borrow().active_module_id.clone();
+                                Ok(s.controller.borrow_mut().schedule_csv_string(&mod_id).into_bytes())
+                            }
+                            Some("dwg") => s.controller.borrow().encode_active_file_bytes(
+                                DrawingEncoding::Dwg,
+                                Some(DxfVersion::AutoCad2018),
+                            ),
+                            Some("dxf-r12") => s.controller.borrow().encode_active_file_bytes(
+                                DrawingEncoding::DxfAscii,
+                                Some(DxfVersion::AutoCad12),
+                            ),
+                            Some("dxf-bin") => s.controller.borrow().encode_active_file_bytes(
+                                DrawingEncoding::DxfBinary,
+                                Some(DxfVersion::AutoCad2018),
+                            ),
+                            _ => match ext.as_str() {
+                                "svg" => Ok(s.controller.borrow_mut().render_active_svg().into_bytes()),
+                                "png" => Ok(s.controller.borrow_mut().render_active_png_bytes(1600, 1000)),
+                                "json" => s
+                                    .controller
+                                    .borrow()
+                                    .active_snapshot_json_string()
+                                    .map(String::into_bytes),
+                                "dwg" => s.controller.borrow().encode_active_file_bytes(
+                                    DrawingEncoding::Dwg,
+                                    Some(DxfVersion::AutoCad2018),
+                                ),
+                                _ => s.controller.borrow().encode_active_file_bytes(
+                                    DrawingEncoding::DxfAscii,
+                                    Some(DxfVersion::AutoCad2018),
+                                ),
+                            },
+                        };
+                        match payload {
+                            Ok(bytes) => match file.open_write_async().await {
+                                Ok(mut writer) => {
+                                    if let Err(err) = writer.write_all(&bytes).and_then(|()| writer.flush()) {
+                                        s.controller
+                                            .borrow_mut()
+                                            .log_error(format!("Failed to write '{name}': {err}"));
+                                    } else {
+                                        {
+                                            let mut c = s.controller.borrow_mut();
+                                            c.active_doc_mut().dirty = false;
+                                            c.toast_message = Some(format!("Saved {name}"));
+                                        }
+                                        s.modal.set(StudioModal::None);
+                                    }
+                                }
+                                Err(err) => {
+                                    s.controller
+                                        .borrow_mut()
+                                        .log_error(format!("Failed to open '{name}' for save: {err}"));
+                                }
+                            },
+                            Err(err) => {
+                                s.controller.borrow_mut().log_error(err);
+                            }
+                        }
+                        s.refresh();
                     }
                 }
                 Ok(None) => {} // user cancelled
@@ -1256,12 +1412,11 @@ impl StudioAppState {
         self.refresh();
     }
 
-    /// Opens a `.scr` CAD script file via the native OS file picker and loads it into the Script Runner.
+    /// Opens a `.scr` CAD script file via the native OS or browser file picker and loads it into the Script Runner.
     pub fn open_script_file_native(self: &Rc<Self>) {
-        let Some(win) = self.window.borrow().clone() else {
+        let Some(sp) = self.active_storage_provider() else {
             return;
         };
-        let sp = win.storage_provider();
         if !sp.can_open() {
             return;
         }
@@ -1293,6 +1448,25 @@ impl StudioAppState {
                             s.refresh();
                         }
                     }
+                } else {
+                    let name = item.name();
+                    if let Ok(mut reader) = file.open_read_async().await {
+                        let mut text = String::new();
+                        match reader.read_to_string(&mut text) {
+                            Ok(_) => {
+                                s.script_text.set(text);
+                                s.script_status_summary.set(format!("Loaded script: {name}"));
+                                s.modal.set(StudioModal::ScriptRunner);
+                                s.refresh();
+                            }
+                            Err(e) => {
+                                s.controller
+                                    .borrow_mut()
+                                    .log_error(format!("Failed to read script: {e}"));
+                                s.refresh();
+                            }
+                        }
+                    }
                 }
             }
         }));
@@ -1304,6 +1478,7 @@ impl StudioAppState {
         if let Some(tb) = self.title_bar_control.borrow_mut().take() {
             tb.detach_from_window();
         }
+        *self.top_level.borrow_mut() = None;
         *self.window.borrow_mut() = None;
         *self.viewport_control.borrow_mut() = None;
         self.viewport_controls.borrow_mut().clear();
@@ -1326,6 +1501,7 @@ impl StudioAppState {
             if ribbon_json.is_some() {
                 ctrl.ribbon_state_json = ribbon_json;
             }
+            #[cfg(not(target_arch = "wasm32"))]
             let _ = ctrl.save_preferences_to_disk();
         }
     }

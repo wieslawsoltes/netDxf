@@ -191,23 +191,24 @@ impl VisualImpl for CadViewCube {
         ));
         context.fill_rectangle(&home_bg, home_rect, RADIUS_MD as f32);
         context.draw_rectangle_outline(&home_border, home_rect, RADIUS_MD as f32);
-        let home_ft = FormattedText::new(
-            "⌂",
-            locale!("en-US"),
-            FlowDirection::LeftToRight,
-            tf.clone(),
-            12.0,
+        // Vector Home house glyph (works identically on desktop and WebAssembly without system fallback fonts)
+        let home_pen: Rc<dyn IPen> = Rc::new(ImmutablePen::new(
             Some(Rc::new(ImmutableSolidColorBrush::new(Color::from_rgb(
                 0xE8, 0xF0, 0xFA,
-            ))) as Rc<dyn IBrush>),
-        );
-        context.draw_text(
-            &home_ft,
-            Point::new(
-                home_rect.x + (home_rect.width - home_ft.width()) * 0.5,
-                home_rect.y + (home_rect.height - home_ft.height()) * 0.5 - 1.0,
-            ),
-        );
+            ))) as Rc<dyn IImmutableBrush>),
+            1.35,
+            None,
+            PenLineCap::Round,
+            PenLineJoin::Round,
+            10.0,
+        ));
+        let hcx = home_rect.x + home_rect.width * 0.5;
+        let hcy = home_rect.y + home_rect.height * 0.5;
+        context.draw_line(&home_pen, Point::new(hcx - 5.0, hcy + 0.5), Point::new(hcx, hcy - 4.5));
+        context.draw_line(&home_pen, Point::new(hcx, hcy - 4.5), Point::new(hcx + 5.0, hcy + 0.5));
+        context.draw_line(&home_pen, Point::new(hcx - 3.5, hcy - 0.5), Point::new(hcx - 3.5, hcy + 4.5));
+        context.draw_line(&home_pen, Point::new(hcx - 3.5, hcy + 4.5), Point::new(hcx + 3.5, hcy + 4.5));
+        context.draw_line(&home_pen, Point::new(hcx + 3.5, hcy + 4.5), Point::new(hcx + 3.5, hcy - 0.5));
 
         // Cardinal tick marks
         let tick_pen: Rc<dyn IPen> = Rc::new(ImmutablePen::new(

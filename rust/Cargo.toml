@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-exclude = ["apps/ferroui-studio"]
+exclude = ["apps"]
 members = [
     "netdxf",
     "shadow/netdxf-shadow",

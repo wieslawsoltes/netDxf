@@ -1419,23 +1419,31 @@ impl StudioController {
         saved
     }
 
-    pub fn export_active_png(&mut self, path: &Path, width: u32, height: u32) -> Result<usize, String> {
+    pub fn render_active_png_bytes(&mut self, width: u32, height: u32) -> Vec<u8> {
         let rgba = self.render_active_rgba8(width, height);
-        let png_bytes = encode_rgba_to_png(width, height, &rgba);
+        encode_rgba_to_png(width, height, &rgba)
+    }
+
+    pub fn export_active_png(&mut self, path: &Path, width: u32, height: u32) -> Result<usize, String> {
+        let png_bytes = self.render_active_png_bytes(width, height);
         std::fs::write(path, &png_bytes)
             .map_err(|e| format!("Failed to write PNG '{}': {e}", path.display()))?;
         Ok(png_bytes.len())
     }
 
-    pub fn export_active_snapshot_json(&self, path: &Path) -> Result<usize, String> {
+    pub fn active_snapshot_json_string(&self) -> Result<String, String> {
         let state = self.active_doc().studio.cad_state();
-        let text = serde_json::to_string_pretty(&state).map_err(|e| e.to_string())?;
+        serde_json::to_string_pretty(&state).map_err(|e| e.to_string())
+    }
+
+    pub fn export_active_snapshot_json(&self, path: &Path) -> Result<usize, String> {
+        let text = self.active_snapshot_json_string()?;
         std::fs::write(path, text.as_bytes())
             .map_err(|e| format!("Failed to write JSON '{}': {e}", path.display()))?;
         Ok(text.len())
     }
 
-    pub fn export_schedule_csv(&mut self, module_id: &str, path: &Path) -> Result<usize, String> {
+    pub fn schedule_csv_string(&mut self, module_id: &str) -> String {
         let req = CadModuleScheduleRequest {
             module_id: module_id.to_string(),
             module: module_id.to_string(),
@@ -1454,6 +1462,11 @@ impl StudioController {
                 csv.push_str(&format!("\"{tag}\",\"{cls}\",\"{grp}\",\"{eid}\",{len:.4}\n"));
             }
         }
+        csv
+    }
+
+    pub fn export_schedule_csv(&mut self, module_id: &str, path: &Path) -> Result<usize, String> {
+        let csv = self.schedule_csv_string(module_id);
         std::fs::write(path, csv.as_bytes())
             .map_err(|e| format!("Failed to write CSV '{}': {e}", path.display()))?;
         self.log_info(format!("Exported {module_id} schedule CSV to '{}'.", path.display()));
