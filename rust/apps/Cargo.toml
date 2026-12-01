@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "ferroui-cad-controls",
+    "ferroui-studio",
+    "ferroui-studio-browser",
+]
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.browser]
+inherits = "release"
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.browser.package.ferroui-base]
+opt-level = "s"
+
+[profile.browser.package.ferroui-controls]
+opt-level = "s"
+
+[profile.browser.package.ferroui-markup-xaml]
+opt-level = 3
+
+[profile.browser.package.ferroui-markup]
+opt-level = 3
+
+[profile.browser.package.roxmltree]
+opt-level = 3

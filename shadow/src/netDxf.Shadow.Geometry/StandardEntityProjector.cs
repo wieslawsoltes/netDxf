@@ -76,29 +76,83 @@ public sealed partial class StandardEntityProjector : IEntityProjector
                 diagnostic = issues.Count == 0 ? null : string.Join(" ", issues);
                 return true;
             case "Face3D":
+            {
+                var face3d = new[] { entity["FirstVertex"].Vector(), entity["SecondVertex"].Vector(), entity["ThirdVertex"].Vector(), entity["FourthVertex"].Vector() };
+                var flags = ParseFace3DEdgeFlags(entity["EdgeFlags"]);
+                var edgeContours = ImmutableArray.CreateBuilder<CadContour>();
+                for (var i = 0; i < 4; i++)
+                {
+                    if ((flags & (1 << i)) != 0) continue;
+                    var a = face3d[i];
+                    var b = face3d[(i + 1) % 4];
+                    if ((a - b).Length <= 1e-9) continue;
+                    edgeContours.Add(new([new LineCurve(a, b)], false));
+                }
+                geometry = new(edgeContours.ToImmutable(), false); return true;
+            }
             case "Solid":
             case "Trace":
                 var face = new[] { entity["FirstVertex"].Vector(), entity["SecondVertex"].Vector(), entity["ThirdVertex"].Vector(), entity["FourthVertex"].Vector() };
-                if (entity.Type != "Face3D")
-                {
-                    (face[2], face[3]) = (face[3], face[2]);
-                    face = face.Select(v => basis.Point(v with { Z = entity["Elevation"].Number(v.Z) })).ToArray();
-                }
+                (face[2], face[3]) = (face[3], face[2]);
+                face = face.Select(v => basis.Point(v with { Z = entity["Elevation"].Number(v.Z) })).ToArray();
                 geometry = Polyline(face, true) with { Filled = true }; return true;
             case "Mesh":
             case "PolyfaceMesh":
                 var meshVertices = entity["Vertexes"].Items.Select(Position).ToArray();
                 var contours = ImmutableArray.CreateBuilder<CadContour>();
+                var isPolyface = entity.Type == "PolyfaceMesh";
+                var hasInvisibleEdge = false;
                 foreach (var f in entity["Faces"].Items)
                 {
-                    var indices = (f["VertexIndexes"].Exists ? f["VertexIndexes"].Items : f.Items).Select(v => (int)v.Number()).ToArray();
-                    var points = indices.Select(index => entity.Type == "PolyfaceMesh" ? Math.Abs(index) - 1 : index)
-                        .Where(index => index >= 0 && index < meshVertices.Length).Select(index => meshVertices[index]).ToArray();
-                    if (points.Length >= 3) contours.AddRange(Polyline(points, true).Contours);
+                    var rawIndices = (f["VertexIndexes"].Exists ? f["VertexIndexes"].Items : f.Items).Select(v => (int)v.Number()).ToArray();
+                    if (isPolyface && rawIndices.Any(idx => idx < 0))
+                    {
+                        hasInvisibleEdge = true;
+                        var resolved = rawIndices
+                            .Select(idx => (Visible: idx > 0, Index: Math.Abs(idx) - 1))
+                            .Where(item => item.Index >= 0 && item.Index < meshVertices.Length)
+                            .ToArray();
+                        for (var i = 0; i < resolved.Length; i++)
+                        {
+                            if (!resolved[i].Visible) continue;
+                            var a = meshVertices[resolved[i].Index];
+                            var b = meshVertices[resolved[(i + 1) % resolved.Length].Index];
+                            if ((a - b).Length > 1e-9) contours.Add(new([new LineCurve(a, b)], false));
+                        }
+                    }
+                    else
+                    {
+                        var points = rawIndices.Select(index => isPolyface ? Math.Abs(index) - 1 : index)
+                            .Where(index => index >= 0 && index < meshVertices.Length).Select(index => meshVertices[index]).ToArray();
+                        if (points.Length >= 3) contours.AddRange(Polyline(points, true).Contours);
+                    }
                 }
-                geometry = new(contours.ToImmutable(), true); return true;
+                geometry = new(contours.ToImmutable(), !hasInvisibleEdge); return true;
             default: return false;
         }
+    }
+
+    private static int ParseFace3DEdgeFlags(ShadowReader value)
+    {
+        if (!value.Exists) return 0;
+        var text = value.Text;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            var numeric = value.Number(double.NaN);
+            return double.IsNaN(numeric) ? 0 : (int)numeric;
+        }
+        if (int.TryParse(text, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+        var flags = 0;
+        foreach (var token in text.Split(new[] { ',', '|', ' ' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (token.Equals("First", StringComparison.OrdinalIgnoreCase)) flags |= 1;
+            else if (token.Equals("Second", StringComparison.OrdinalIgnoreCase)) flags |= 2;
+            else if (token.Equals("Third", StringComparison.OrdinalIgnoreCase)) flags |= 4;
+            else if (token.Equals("Fourth", StringComparison.OrdinalIgnoreCase)) flags |= 8;
+            else if (token.Equals("All", StringComparison.OrdinalIgnoreCase)) flags |= 15;
+        }
+        return flags;
     }
 
     private static Vec3 Position(ShadowReader value) => value["Position"].Exists ? value["Position"].Vector() : value.Vector();

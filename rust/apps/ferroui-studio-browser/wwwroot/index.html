@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <title>netDxf Shadow Studio — FerroUI WebAssembly</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./app.css">
+  <link rel="modulepreload" href="./main.js">
+  <link rel="modulepreload" href="./netdxf-ferroui-studio-browser.js">
+  <link rel="modulepreload" href="./ferroui.js">
+  <link rel="modulepreload" href="./ferroui-loader.js">
+  <link rel="preload" href="./netdxf_ferroui_studio_browser.wasm" as="fetch" type="application/wasm" crossorigin>
+</head>
+<body>
+  <div id="out">
+    <div class="ferroui-splash" role="status" aria-live="polite">
+      <div class="splash-card">
+        <div class="splash-emblem" aria-hidden="true">S</div>
+        <h1>netDxf Shadow Studio</h1>
+        <p class="splash-subtitle">Loading Rust + FerroUI WebAssembly CAD workspace…</p>
+      </div>
+    </div>
+  </div>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>

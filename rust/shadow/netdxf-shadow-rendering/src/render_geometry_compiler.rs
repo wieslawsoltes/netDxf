@@ -1,0 +1,175 @@
+use crate::{
+    ITextLayoutEngine, RenderContour, RenderRegion, RenderStrokeGroup, RichTextLayoutResult,
+};
+use netdxf_shadow::{Bounds2, Vec3};
+use netdxf_shadow_geometry::{CadContour, CadGeometry, Curve3, CurveSampler, SamplingOptions};
+
+/// Compiled render geometry data produced from a [`CadGeometry`] (`RenderGeometryCompiler.cs`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RenderGeometryData {
+    pub contours: Vec<RenderContour>,
+    pub regions: Vec<RenderRegion>,
+    pub strokes: Vec<RenderStrokeGroup>,
+    pub bounds: Bounds2,
+    pub text_layout: Option<RichTextLayoutResult>,
+}
+
+/// Samples analytic [`CadGeometry`] curves, regions, stroke groups, text, and images into
+/// bounded render contours (`RenderGeometryCompiler.cs`).
+pub struct RenderGeometryCompiler;
+
+impl RenderGeometryCompiler {
+    pub const MAXIMUM_ENTITY_POINTS: usize = 4_000_000;
+
+    pub fn compile(
+        geometry: &CadGeometry,
+        sampling: &SamplingOptions,
+        text_engine: &dyn ITextLayoutEngine,
+    ) -> RenderGeometryData {
+        let mut bounds = Bounds2::EMPTY;
+        let mut total_points = 0usize;
+
+        let contours = compile_contours(&geometry.contours, sampling, &mut bounds, &mut total_points);
+        let mut regions = Vec::with_capacity(geometry.regions.len());
+        for region in &geometry.regions {
+            regions.push(RenderRegion {
+                contours: compile_contours(&region.contours, sampling, &mut bounds, &mut total_points),
+                fill_rule: region.fill_rule,
+                argb: region.argb,
+                gradient: region.gradient.clone(),
+            });
+        }
+        let mut strokes = Vec::with_capacity(geometry.stroke_groups.len());
+        for group in &geometry.stroke_groups {
+            strokes.push(RenderStrokeGroup {
+                contours: compile_contours(&group.contours, sampling, &mut bounds, &mut total_points),
+                argb: group.argb,
+            });
+        }
+
+        let mut text_layout = None;
+        for text in &geometry.texts {
+            if text.height > 0.0 {
+                let doc = crate::RichText::parse_with_mode(
+                    &text.content,
+                    crate::RichTextStyle {
+                        font: if text.font.is_empty() {
+                            "Arial".into()
+                        } else {
+                            text.font.clone()
+                        },
+                        font_family: if text.font_family.is_empty() {
+                            "Arial".into()
+                        } else {
+                            text.font_family.clone()
+                        },
+                        height: text.height,
+                        width_factor: text.width_factor.max(1e-3),
+                        oblique_degrees: text.oblique_angle,
+                        ..Default::default()
+                    },
+                    &crate::RichTextParseOptions::default(),
+                    text.multiline,
+                );
+                let layout = crate::RichTextLayout::layout_aligned(
+                    &doc,
+                    text_engine,
+                    text.line_spacing.factor,
+                    text.width,
+                    &text.alignment,
+                );
+                if !layout.bounds.is_empty() {
+                    let b = layout.bounds;
+                    for x in [b.min_x, b.max_x] {
+                        for y in [b.min_y, b.max_y] {
+                            let pt = text.origin + text.x_axis * x + text.y_axis * y;
+                            bounds = bounds.include(pt);
+                        }
+                    }
+                }
+                if text_layout.is_none() {
+                    text_layout = Some(layout);
+                }
+            }
+        }
+
+        for image in &geometry.images {
+            if image.visible {
+                for &corner in &image.corners {
+                    bounds = bounds.include(corner);
+                }
+            }
+        }
+
+        for &pt in &geometry.points {
+            bounds = bounds.include(pt);
+        }
+
+        RenderGeometryData {
+            contours,
+            regions,
+            strokes,
+            bounds,
+            text_layout,
+        }
+    }
+}
+
+fn compile_contours(
+    source: &[CadContour],
+    sampling: &SamplingOptions,
+    bounds: &mut Bounds2,
+    total_points: &mut usize,
+) -> Vec<RenderContour> {
+    let mut result = Vec::with_capacity(source.len());
+    for contour in source {
+        let mut vertices: Vec<Vec3> = Vec::with_capacity(contour.curves.len().min(1023) + 1);
+        for curve in &contour.curves {
+            match curve {
+                Curve3::Line(line) => {
+                    let skip_first = vertices
+                        .last()
+                        .copied()
+                        .is_some_and(|last| Vec3::distance(last, line.a) < 1e-12);
+                    if !skip_first && *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS
+                    {
+                        *total_points += 1;
+                        vertices.push(line.a);
+                        *bounds = bounds.include(line.a);
+                    }
+                    if *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
+                        *total_points += 1;
+                        vertices.push(line.b);
+                        *bounds = bounds.include(line.b);
+                    }
+                }
+                other => {
+                    let sampled = CurveSampler::sample(other, sampling);
+                    let start_idx = if !sampled.is_empty()
+                        && vertices
+                            .last()
+                            .copied()
+                            .is_some_and(|last| Vec3::distance(last, sampled[0]) < 1e-12)
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    for &pt in sampled.iter().skip(start_idx) {
+                        if *total_points >= RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
+                            break;
+                        }
+                        *total_points += 1;
+                        vertices.push(pt);
+                        *bounds = bounds.include(pt);
+                    }
+                }
+            }
+        }
+        result.push(RenderContour {
+            points: vertices,
+            closed: contour.closed,
+        });
+    }
+    result
+}

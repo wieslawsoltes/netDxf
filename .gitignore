@@ -20,6 +20,7 @@ x86/
 build/
 bld/
 [Bb]in/
+!rust/**/src/bin/
 [Oo]bj/
 
 # Visual Studo 2015 cache/options directory
@@ -203,3 +204,10 @@ __pycache__/
 
 # Generated conformance fixtures, reports, and source audit output
 /artifacts/
+
+# Rust build artifacts
+/rust/target/
+rust/Cargo.lock
+/rust/apps/*/target/
+rust/apps/*/Cargo.lock
+

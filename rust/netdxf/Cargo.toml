@@ -1,0 +1,34 @@
+[package]
+name = "netdxf"
+description = "High-performance idiomatic Rust port of the netDxf AutoCAD DXF reader/writer library"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "netdxf-field-audit"
+path = "src/bin/netdxf_field_audit.rs"
+
+[[bin]]
+name = "test-dxf-document"
+path = "src/bin/test_dxf_document.rs"
+
+[[bench]]
+name = "dxf_benchmarks"
+harness = false
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags.workspace = true
+indexmap.workspace = true
+rustc-hash.workspace = true
+thiserror.workspace = true
+encoding_rs.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

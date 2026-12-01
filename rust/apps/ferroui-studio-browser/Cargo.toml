@@ -1,0 +1,27 @@
+[package]
+name = "netdxf-ferroui-studio-browser"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+autotests = false
+autobenches = false
+autoexamples = false
+description = "Native FerroUI WebAssembly browser host for netDxf Shadow CAD Studio"
+
+[[bin]]
+name = "netdxf-ferroui-studio-browser"
+path = "src/main.rs"
+
+[dependencies]
+netdxf-ferroui-studio = { path = "../ferroui-studio", default-features = false }
+netdxf-shadow-studio-ui = { path = "../../shadow/netdxf-shadow-studio-ui" }
+ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base", features = ["type-tables"] }
+ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
+ferroui-browser = { path = "../../../external/FerroUI/src/Browser/FerroUI.Browser", features = ["skia"] }
+ferroui-fonts-inter = { path = "../../../external/FerroUI/src/FerroUI.Fonts.Inter" }
+ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", default-features = false, features = ["color-picker", "treedatagrid"] }
+ferrodock-settings = { path = "../../../external/FerroUI/src/Dock/FerroDock.Settings" }
+serde_json = "1"
+wasm-bindgen = "=0.2.129"

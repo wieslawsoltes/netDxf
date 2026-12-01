@@ -1,0 +1,61 @@
+[package]
+name = "netdxf-ferroui-studio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+description = "Full native FerroUI + FerroRibbon CAD studio library and desktop application for netDxf.Shadow"
+
+[lib]
+name = "netdxf_ferroui_studio"
+path = "src/lib.rs"
+
+[[bin]]
+name = "netdxf-ferroui-studio"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = ["desktop"]
+desktop = ["dep:ferroui-desktop", "ferroui-view/desktop"]
+
+[dependencies]
+netdxf = { path = "../../netdxf" }
+netdxf-shadow = { path = "../../shadow/netdxf-shadow" }
+netdxf-shadow-agents = { path = "../../shadow/netdxf-shadow-agents" }
+netdxf-shadow-exchange-dwg = { path = "../../shadow/netdxf-shadow-exchange-dwg" }
+netdxf-shadow-geometry = { path = "../../shadow/netdxf-shadow-geometry" }
+netdxf-shadow-mcp = { path = "../../shadow/netdxf-shadow-mcp" }
+netdxf-shadow-rendering = { path = "../../shadow/netdxf-shadow-rendering" }
+netdxf-shadow-studio-core = { path = "../../shadow/netdxf-shadow-studio-core" }
+netdxf-shadow-studio-ui = { path = "../../shadow/netdxf-shadow-studio-ui" }
+ferroui-cad-controls = { path = "../ferroui-cad-controls" }
+serde_json = "1"
+ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base", features = ["type-tables"] }
+ferroui-system = { path = "../../../external/FerroUI/src/FerroUI.System" }
+ferroui-markup-xaml = { path = "../../../external/FerroUI/src/Markup/FerroUI.Markup.Xaml" }
+ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
+ferroui-controls-color-picker = { path = "../../../external/FerroUI/src/FerroUI.Controls.ColorPicker" }
+ferroui-treedatagrid-core = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.TreeDataGrid.Core" }
+ferroui-controls-treedatagrid = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.Controls.TreeDataGrid" }
+ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop", optional = true }
+ferroui-dialogs = { path = "../../../external/FerroUI/src/FerroUI.Dialogs" }
+ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", default-features = false, features = ["color-picker", "treedatagrid"] }
+ferroui-themes-winui = { path = "../../../external/FerroUI/src/FerroUI.Themes.WinUI" }
+ferroribbon = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon" }
+ferroribbon-core = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon.Core" }
+ferrodock-model = { path = "../../../external/FerroUI/src/Dock/FerroDock.Model" }
+ferrodock-model-reactiveui = { path = "../../../external/FerroUI/src/Dock/FerroDock.Model.ReactiveUI" }
+ferrodock-model-reactiveui-ferro = { path = "../../../external/FerroUI/src/Dock/FerroDock.Model.ReactiveUI.Ferro" }
+ferrodock-ferro = { path = "../../../external/FerroUI/src/Dock/FerroDock.Ferro" }
+ferrodock-settings = { path = "../../../external/FerroUI/src/Dock/FerroDock.Settings" }
+ferrodock-controls-deferred-content-control = { path = "../../../external/FerroUI/src/Dock/FerroDock.Controls.DeferredContentControl" }
+ferrodock-controls-proportional-stack-panel = { path = "../../../external/FerroUI/src/Dock/FerroDock.Controls.ProportionalStackPanel" }
+ferrodock-controls-recycling = { path = "../../../external/FerroUI/src/Dock/FerroDock.Controls.Recycling" }
+ferrodock-ferro-themes-fluent = { path = "../../../external/FerroUI/src/Dock/FerroDock.Ferro.Themes.Fluent" }
+ferrodock-serializer-system-text-json = { path = "../../../external/FerroUI/src/Dock/FerroDock.Serializer.SystemTextJson" }
+ferrodock-serializer-system-text-json-reactiveui = { path = "../../../external/FerroUI/src/Dock/FerroDock.Serializer.SystemTextJson.ReactiveUI" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ferroui-x11 = { path = "../../../external/FerroUI/src/FerroUI.X11" }

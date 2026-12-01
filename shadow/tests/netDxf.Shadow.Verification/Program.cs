@@ -40,7 +40,9 @@ internal static class Program
             ("editor/isolated memory branch and snapping", EditorBranch),
             ("render/backend swap, PNG and safe SVG", RenderBackends),
             ("sample/state, render, graph, synchronization and save", IntegratedStudio),
-            ("performance/10k lines and snapshot acquisition", PerformanceSmoke)
+            ("performance/10k lines and snapshot acquisition", PerformanceSmoke),
+            ("backport/reader legacy codepage, dimstyle code 5, text width, paper space 67", BackportReaderFixes),
+            ("backport/geometry face3d edgeflags, polyfacemesh invisible edges, hatch fallback", BackportGeometryFixes)
         ];
         var failures = 0;
         foreach (var test in tests)
@@ -356,5 +358,89 @@ internal static class Program
             entities = 10000, objects = snapshot.Objects.Count, captureMs, allocatedBytes = bytes,
             millionSnapshotReadsMs = readsMs, noOpRefreshMs = refreshMs
         }));
+    }
+
+    private static void BackportReaderFixes()
+    {
+        // Build a valid AutoCad2000 DXF, then inject the 4 legacy patterns our backports fix:
+        // 1. Non-underscore DOS850 $DWGCODEPAGE
+        // 2. Legacy DIMSTYLE code 5 string arrow block name ("_DOT")
+        // 3. Out-of-range TEXT width factor (group code 41 = 0.0 -> must clamp to 1.0, not TextSize)
+        // 4. Paper-space LINE (67=1) with no 330 owner handle -> must route to *Paper_Space
+        var seed = new DxfDocument(netDxf.Header.DxfVersion.AutoCad2000);
+        seed.DrawingVariables.TextSize = 9.0;
+        seed.Entities.Add(new Text("WidthFallback", Vector2.Zero, 5.0));
+        using var seedStream = new MemoryStream();
+        seed.Save(seedStream);
+        var dxfText = Encoding.ASCII.GetString(seedStream.ToArray()).Replace("\r\n", "\n");
+        // 1. Replace ANSI_1252 with DOS850
+        dxfText = dxfText.Replace("ANSI_1252", "DOS850");
+        // 2. Inject legacy DIMBLK code 5 string "_DOT" into Standard DIMSTYLE
+        dxfText = dxfText.Replace("AcDbDimStyleTableRecord\n2\nStandard\n", "AcDbDimStyleTableRecord\n2\nStandard\n5\n_DOT\n");
+        // 3. Set Text width factor (41) to invalid 0.0
+        dxfText = dxfText.Replace("WidthFallback\n", "WidthFallback\n41\n0.0\n");
+        // 4. Add a paper-space LINE with 67=1 and no 330 owner before ENDSEC of ENTITIES
+        var entitiesIdx = dxfText.IndexOf("ENTITIES\n", StringComparison.Ordinal);
+        var entitiesEnd = dxfText.IndexOf("0\nENDSEC\n", entitiesIdx, StringComparison.Ordinal);
+        Require(entitiesIdx > 0 && entitiesEnd > entitiesIdx, "Seed DXF must contain ENTITIES section.");
+        const string paperLine =
+            "0\nLINE\n5\nFFF1\n100\nAcDbEntity\n67\n1\n8\n0\n100\nAcDbLine\n10\n0.0\n20\n0.0\n30\n0.0\n11\n10.0\n21\n0.0\n31\n0.0\n";
+        dxfText = dxfText.Insert(entitiesEnd, paperLine);
+
+        using var stream = new MemoryStream(Encoding.ASCII.GetBytes(dxfText));
+        var doc = DxfDocument.Load(stream);
+        Require(doc is not null, "DXF with DOS850, legacy DIMSTYLE code 5, bad text width, and code 67 must load.");
+        Require(doc!.Entities.Texts.Count() == 1, "Expected 1 model-space text.");
+        Near(doc.Entities.Texts.First().WidthFactor, 1.0, 1e-6);
+        Require(!doc.Entities.Lines.Any(), "Group 67=1 line without 330 owner must route out of Model space.");
+        var paperSpace = doc.Blocks["*Paper_Space"];
+        Require(paperSpace is not null && paperSpace.Entities.OfType<Line>().Any(),
+            "Group 67=1 line without 330 owner must route to *Paper_Space.");
+    }
+
+    private static void BackportGeometryFixes()
+    {
+        // 1. Face3D EdgeFlags hides invisible edges and stays wireframe (Filled = false)
+        var doc = new DxfDocument();
+        var face = new Face3D(
+            new Vector3(0, 0, 0),
+            new Vector3(10, 0, 0),
+            new Vector3(10, 10, 0),
+            new Vector3(0, 10, 0))
+        {
+            EdgeFlags = Face3DEdgeFlags.Second | Face3DEdgeFlags.Fourth
+        };
+        doc.Entities.Add(face);
+
+        // 2. PolyfaceMesh negative vertex index hides that edge
+        var mesh = new PolyfaceMesh(
+            [new Vector3(20, 0, 0), new Vector3(30, 0, 0), new Vector3(30, 10, 0), new Vector3(20, 10, 0)],
+            [new PolyfaceMeshFace([1, -2, 3, -4])]);
+        doc.Entities.Add(mesh);
+
+        // 3. Degenerate zero-spacing hatch pattern must fall back to boundary contours rather than dropping entity
+        var pattern = new HatchPattern("DEGEN");
+        pattern.LineDefinitions.Add(new HatchPatternLineDefinition
+        {
+            Angle = 0,
+            Origin = Vector2.Zero,
+            Delta = Vector2.Zero
+        });
+        var hatch = new Hatch(pattern, [new HatchBoundaryPath([new Line(new Vector2(40, 0), new Vector2(50, 0)), new Line(new Vector2(50, 0), new Vector2(50, 10)), new Line(new Vector2(50, 10), new Vector2(40, 10)), new Line(new Vector2(40, 10), new Vector2(40, 0))])], false);
+        doc.Entities.Add(hatch);
+
+        var session = new ShadowSession(doc);
+        var builder = new CadSceneBuilder();
+        var scene = builder.Build(session.Current, new SceneOptions { Layout = "Model" });
+
+        var faceOcc = scene.Occurrences.First(o => o.Entity == Id(face));
+        Require(!faceOcc.Geometry.Filled, "Face3D must not be filled.");
+        Require(faceOcc.Geometry.Contours.Length == 2, $"Face3D with 2 hidden edges should emit 2 visible contours, got {faceOcc.Geometry.Contours.Length}.");
+
+        var meshOcc = scene.Occurrences.First(o => o.Entity == Id(mesh));
+        Require(meshOcc.Geometry.Contours.Length == 2, $"PolyfaceMesh face [1,-2,3,-4] should emit 2 visible edges, got {meshOcc.Geometry.Contours.Length}.");
+
+        var hatchOcc = scene.Occurrences.First(o => o.Entity == Id(hatch));
+        Require(hatchOcc.Geometry.Contours.Length >= 1, "Degenerate hatch pattern should fall back to boundary contours instead of empty geometry.");
     }
 }
