@@ -17,6 +17,9 @@ pub mod ribbon;
 pub mod state;
 pub mod viewport_control;
 
+ferroui_markup_xaml::include_compiled_xaml!();
+use compiled_markup::THEME_PARTS_FERROUI_THEMES_WINUI_WINUITHEME as WINUI_THEME_PARTS;
+
 use crate::chrome::{build_classic_menubar, build_document_tabs};
 use crate::command_bar::{
     build_command_autocomplete_overlay, build_command_bar, build_layout_bar, build_status_bar,
@@ -58,10 +61,10 @@ pub fn browser_font_options() -> FontManagerOptions {
     }
 }
 
-/// Installs WinUI Compact, Fluent CAD, TreeDataGrid, ColorPicker, FerroRibbon, and FerroDock themes.
+/// Installs trimmed WinUI Compact, Fluent CAD, TreeDataGrid, ColorPicker, FerroRibbon, and FerroDock themes.
 pub fn install_studio_themes(app: &Ref<Application>) {
     app.set_requested_theme_variant(Some(ThemeVariant::dark()));
-    let winui_theme = ferroui_themes_winui::WinUITheme::new();
+    let winui_theme = ferroui_themes_winui::WinUITheme::with_parts(None, WINUI_THEME_PARTS);
     winui_theme.set_density_style(ferroui_themes_winui::DensityStyle::Compact);
     app.styles().add(winui_theme.as_style());
     ferroui_cad_controls::theme::install_fluent_cad_styles(app);

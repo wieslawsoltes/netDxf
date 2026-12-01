@@ -25,7 +25,7 @@ use ferrodock_ferro_themes_fluent::{DockFluentTheme, DockFluentThemeManager};
 use ferrodock_model::controls::{IDocumentDock, IRootDock};
 use ferrodock_model::core::{
     Alignment, DockCapabilityPolicy, DockCapabilityPolicyImpl, DockFloatingWindowHostMode,
-    DockOperation, GripMode, IDock, IDockSerializer, IDockable, IFactory, IFactoryEvents,
+    DockOperation, GripMode, IDock, IDockable, IFactory, IFactoryEvents,
     Orientation as DockOrientation,
 };
 use ferrodock_model_reactiveui::controls::{
@@ -205,7 +205,6 @@ fn workspace_dock_plan(workspace_name: &str) -> WorkspaceDockPlan {
 pub fn install_dock_theme(app: &Ref<Application>) {
     ferrodock_ferro::register_types();
     ferrodock_model_reactiveui_ferro::register_types();
-    ferrodock_ferro_themes_fluent::register_types();
 
     app.set_requested_theme_variant(Some(ThemeVariant::dark()));
 
@@ -2148,25 +2147,105 @@ impl StudioDockHost {
         }
     }
 
-    /// Serializes the active FerroDock layout to JSON.
+    /// Serializes the active Studio FerroDock layout snapshot to JSON.
     pub fn export_layout_json(&self) -> Option<String> {
-        let ser = ferrodock_serializer_system_text_json_reactiveui::create_serializer().ok()?;
-        let root_dyn: Rc<dyn IRootDock> = self.root.borrow().clone();
-        ser.serialize(root_dyn).ok()
+        let state = self.state_weak.upgrade()?;
+        let ctrl = state.controller.borrow();
+        let active_palette = palette_tool_id(ctrl.active_palette);
+        let dock_side = match ctrl.palette_dock {
+            PaletteDockSide::Left => "left",
+            PaletteDockSide::Right => "right",
+            PaletteDockSide::Dual => "dual",
+        };
+        let agent_open = state.agent_dock_open.get_untracked();
+        let workspace = ctrl.active_workspace_name.clone();
+        let root = self.root.borrow().clone();
+        let mut pinned_ids: Vec<String> = Vec::new();
+        for list in [
+            root.left_pinned_dockables(),
+            root.right_pinned_dockables(),
+            root.top_pinned_dockables(),
+            root.bottom_pinned_dockables(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for item in list.iter().flatten() {
+                let id = item.id();
+                if !id.is_empty() && !pinned_ids.contains(&id) {
+                    pinned_ids.push(id);
+                }
+            }
+        }
+        serde_json::to_string_pretty(&serde_json::json!({
+            "schema": "netdxf-shadow-dock-layout/v1",
+            "workspace": workspace,
+            "activePalette": active_palette,
+            "dockSide": dock_side,
+            "agentOpen": agent_open,
+            "pinnedTools": pinned_ids,
+        }))
+        .ok()
     }
 
-    /// Restores a previously serialized FerroDock JSON layout.
+    /// Restores a previously serialized Studio FerroDock layout JSON snapshot.
     pub fn load_layout_json(&self, json: &str) -> bool {
-        let Ok(ser) = ferrodock_serializer_system_text_json_reactiveui::create_serializer() else {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
             return false;
         };
-        let Ok(Some(restored)) = ser.deserialize::<Rc<dyn IRootDock>>(Some(json)) else {
+        let Some(obj) = value.as_object() else {
             return false;
         };
-        self.dock_control.set_layout(None);
-        self.recycling.clear();
-        *self.root.borrow_mut() = restored.clone();
-        self.dock_control.set_layout(Some(restored));
+        let Some(state) = self.state_weak.upgrade() else {
+            return false;
+        };
+
+        let workspace = obj
+            .get("workspace")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| state.controller.borrow().active_workspace_name.clone());
+        let dock_side = match obj.get("dockSide").and_then(|v| v.as_str()) {
+            Some("left") => PaletteDockSide::Left,
+            Some("right") => PaletteDockSide::Right,
+            Some("dual") => PaletteDockSide::Dual,
+            _ => state.controller.borrow().palette_dock,
+        };
+        let agent_open = obj
+            .get("agentOpen")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| state.agent_dock_open.get_untracked());
+        let active_palette = obj
+            .get("activePalette")
+            .and_then(|v| v.as_str())
+            .and_then(tool_id_to_palette)
+            .unwrap_or_else(|| state.controller.borrow().active_palette);
+
+        {
+            let mut ctrl = state.controller.borrow_mut();
+            ctrl.active_workspace_name = workspace.clone();
+            ctrl.active_palette = active_palette;
+            ctrl.palette_dock = dock_side;
+        }
+        state.agent_dock_open.set(agent_open);
+        self.rebuild_layout(&workspace, active_palette, dock_side, agent_open);
+
+        if let Some(pinned) = obj.get("pinnedTools").and_then(|v| v.as_array()) {
+            let root = self.root.borrow().clone();
+            let root_dyn: Rc<dyn IDock> = root.clone();
+            for id in pinned.iter().filter_map(|v| v.as_str()) {
+                let target_id = id.to_string();
+                if let Some(dockable) = self.factory.find_dockable(
+                    Some(root_dyn.clone()),
+                    Some(Rc::new(move |d: Option<Rc<dyn IDockable>>| {
+                        d.is_some_and(|x| x.id() == target_id)
+                    })),
+                ) && !self.factory.is_dockable_pinned(Some(dockable.clone()), Some(root.clone()))
+                {
+                    self.factory.pin_dockable(Some(dockable));
+                }
+            }
+        }
         true
     }
 }

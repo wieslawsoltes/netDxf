@@ -1,0 +1,2 @@
+# Include FerroUI's Emscripten browser link settings (`wasm32-unknown-emscripten`).
+include = ["../../../external/FerroUI/.cargo/config.toml"]

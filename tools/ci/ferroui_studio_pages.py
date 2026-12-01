@@ -16,6 +16,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 
+WASM_FILENAME = "netdxf_ferroui_studio_browser.wasm"
+WASM_BR_FILENAME = "netdxf_ferroui_studio_browser.wasm.br"
+
 REQUIRED_ASSETS = (
     "index.html",
     "main.js",
@@ -26,20 +29,105 @@ REQUIRED_ASSETS = (
     "ferroui-sw.js",
     "storage.js",
     "netdxf-ferroui-studio-browser.js",
-    "netdxf_ferroui_studio_browser.wasm",
+    "assets/fonts/Inter-Regular.ttf",
+    "assets/fonts/Inter-Medium.ttf",
+    "assets/fonts/Inter-SemiBold.ttf",
+    "assets/fonts/Inter-Bold.ttf",
+    "vendor/brotli/brotli_dec_wasm.js",
+    "vendor/brotli/brotli_dec_wasm_bg.wasm",
+    "vendor/brotli/LICENSE-MIT.txt",
 )
 
 
-def prepare(site: Path) -> None:
+def compress_wasm_brotli(src: Path, dst: Path, quality: int = 11) -> int:
+    """Compress `src` to `dst` using Node's built-in Brotli compressor (no external deps)."""
+    if not (0 <= quality <= 11):
+        raise ValueError(f"Brotli quality must be 0..=11, got {quality}")
+    script = (
+        "const fs=require('node:fs'), zlib=require('node:zlib');"
+        "const [src, dst, q] = process.argv.slice(1);"
+        "const raw = fs.readFileSync(src);"
+        "const br = zlib.brotliCompressSync(raw, { params: {"
+        "  [zlib.constants.BROTLI_PARAM_QUALITY]: Number(q),"
+        "  [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length,"
+        "} });"
+        "fs.writeFileSync(dst, br);"
+    )
+    subprocess.run(
+        ["node", "-e", script, str(src), str(dst), str(quality)],
+        check=True,
+    )
+    size = dst.stat().st_size
+    if size <= 0:
+        raise ValueError(f"Brotli output is empty: {dst}")
+    return size
+
+
+def rewrite_index_for_brotli(index_path: Path) -> None:
+    """Configure `index.html` to preload and stream-decode `netdxf_ferroui_studio_browser.wasm.br`."""
+    html = index_path.read_text(encoding="utf-8")
+    encoding_meta_raw = '<meta name="shadow-wasm-encoding" content="raw">'
+    encoding_meta_br = '<meta name="shadow-wasm-encoding" content="br">'
+    if encoding_meta_raw in html:
+        html = html.replace(encoding_meta_raw, encoding_meta_br, 1)
+    elif encoding_meta_br not in html:
+        raise ValueError("index.html is missing <meta name=\"shadow-wasm-encoding\" ...>")
+
+    preload_raw = (
+        '<link rel="preload" href="./netdxf_ferroui_studio_browser.wasm" '
+        'as="fetch" type="application/wasm" crossorigin>'
+    )
+    preload_br = (
+        '<link rel="preload" href="./netdxf_ferroui_studio_browser.wasm.br" '
+        'as="fetch" crossorigin>'
+    )
+    if preload_raw in html:
+        html = html.replace(preload_raw, preload_br, 1)
+    elif preload_br not in html:
+        raise ValueError("index.html is missing the WebAssembly preload link")
+
+    index_path.write_text(html, encoding="utf-8")
+
+
+def prepare(site: Path, *, brotli_quality: int = 11, keep_raw_wasm: bool = False) -> None:
     if not site.is_dir():
         raise ValueError(f"Browser site directory does not exist: {site}")
     for rel in REQUIRED_ASSETS:
         if not (site / rel).is_file():
             raise ValueError(f"Missing required FerroUI browser site asset: {rel}")
 
-    wasm_size = (site / "netdxf_ferroui_studio_browser.wasm").stat().st_size
-    if wasm_size <= 0:
-        raise ValueError("Published WebAssembly payload is empty.")
+    wasm_path = site / WASM_FILENAME
+    wasm_br_path = site / WASM_BR_FILENAME
+
+    wasm_encoding = "raw"
+    raw_wasm_size = 0
+    published_wasm_size = 0
+
+    if brotli_quality > 0:
+        if wasm_path.is_file():
+            raw_wasm_size = wasm_path.stat().st_size
+            if raw_wasm_size <= 0:
+                raise ValueError("Published WebAssembly payload is empty.")
+            published_wasm_size = compress_wasm_brotli(wasm_path, wasm_br_path, quality=brotli_quality)
+            if not keep_raw_wasm:
+                wasm_path.unlink()
+        elif wasm_br_path.is_file():
+            published_wasm_size = wasm_br_path.stat().st_size
+            if published_wasm_size <= 0:
+                raise ValueError("Published Brotli WebAssembly payload is empty.")
+        else:
+            raise ValueError(
+                f"Missing WebAssembly payload: expected {WASM_FILENAME} or {WASM_BR_FILENAME}"
+            )
+        rewrite_index_for_brotli(site / "index.html")
+        wasm_encoding = "br"
+    else:
+        if not wasm_path.is_file():
+            raise ValueError(f"Missing required FerroUI browser site asset: {WASM_FILENAME}")
+        raw_wasm_size = wasm_path.stat().st_size
+        published_wasm_size = raw_wasm_size
+        if published_wasm_size <= 0:
+            raise ValueError("Published WebAssembly payload is empty.")
 
     (site / ".nojekyll").write_text("", encoding="utf-8")
     (site / "404.html").write_text(
@@ -59,8 +147,12 @@ def prepare(site: Path) -> None:
         "commit": commit,
         "serverRequired": False,
         "entry": "index.html",
+        "wasmEncoding": wasm_encoding,
+        "wasmPublishedBytes": published_wasm_size,
         "assets": [],
     }
+    if raw_wasm_size > 0:
+        manifest["wasmRawBytes"] = raw_wasm_size
     for file in sorted(site.rglob("*")):
         if file.is_file() and file.name != "studio-manifest.json":
             data = file.read_bytes()
@@ -76,7 +168,9 @@ def prepare(site: Path) -> None:
     )
     print(
         f"PASS: prepared {len(manifest['assets'])} FerroUI WebAssembly assets "
-        f"(wasm={wasm_size:,} bytes, commit={commit[:12]})."
+        f"(encoding={wasm_encoding}, wasm={published_wasm_size:,} bytes"
+        + (f", raw={raw_wasm_size:,} bytes" if raw_wasm_size else "")
+        + f", commit={commit[:12]})."
     )
 
 
@@ -99,6 +193,8 @@ class _SubpathHandler(http.server.SimpleHTTPRequestHandler):
     def guess_type(self, path: str) -> str:
         if path.endswith(".wasm"):
             return "application/wasm"
+        if path.endswith(".br"):
+            return "application/octet-stream"
         if path.endswith(".js") or path.endswith(".mjs"):
             return "application/javascript"
         return super().guess_type(path)
@@ -262,13 +358,28 @@ def verify(site: Path, screenshot: Path | None) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare", type=Path, help="Prepare and validate GitHub Pages assets")
+    parser.add_argument(
+        "--brotli-quality",
+        type=int,
+        default=11,
+        help="Brotli compression quality for .wasm.br (1..11, or 0 to disable)",
+    )
+    parser.add_argument(
+        "--keep-raw-wasm",
+        action="store_true",
+        help="Retain the uncompressed .wasm beside .wasm.br during --prepare",
+    )
     parser.add_argument("--verify", type=Path, help="Verify built site in headless Chromium")
     parser.add_argument("--screenshot", type=Path, help="Optional screenshot output path")
     args = parser.parse_args()
     if not args.prepare and not args.verify:
         parser.error("Choose --prepare <dir> and/or --verify <dir>.")
     if args.prepare:
-        prepare(args.prepare.resolve())
+        prepare(
+            args.prepare.resolve(),
+            brotli_quality=args.brotli_quality,
+            keep_raw_wasm=args.keep_raw_wasm,
+        )
     if args.verify:
         verify(args.verify.resolve(), args.screenshot.resolve() if args.screenshot else None)
 

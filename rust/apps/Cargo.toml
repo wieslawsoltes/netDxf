@@ -12,10 +12,57 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# FerroUI release profile: thin LTO + abort on panic (removes unwind tables and landing pads).
 [profile.release]
 lto = "thin"
-codegen-units = 1
+panic = "abort"
 
+# Release with unwinding, for tools that isolate panics.
+[profile.release-unwind]
+inherits = "release"
+panic = "unwind"
+
+# Fast local release iteration without cross-crate LTO.
+[profile.fast-release]
+inherits = "release"
+lto = false
+panic = "unwind"
+
+# FerroUI official shipping desktop profile (`cargo build --profile dist`):
+# fat LTO in 1 CGU, symbols stripped, abort on panic, and cold theme/dialog crates at opt-level "z".
+[profile.dist]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[profile.dist-unwind]
+inherits = "dist"
+panic = "unwind"
+
+[profile.dist.package.ferroui-themes-winui]
+opt-level = "z"
+
+[profile.dist.package.ferroui-dialogs]
+opt-level = "z"
+
+[profile.dist.package.ferrodock-ferro-themes-fluent]
+opt-level = "z"
+
+[profile.dist.package.ferroui-controls-color-picker]
+opt-level = "z"
+
+[profile.dist.package.ferroui-controls-treedatagrid]
+opt-level = "z"
+
+[profile.dist.package.ferroribbon]
+opt-level = "z"
+
+# FerroUI official WebAssembly browser profile (`scripts/build-browser.sh`):
+# cold crates at opt-level "z" with thin LTO + 1 CGU + abort on panic (fits 16 GB CI runners
+# while staying within ~1.4% of fat LTO), hot framework & CAD viewport crates at "s" for
+# interactive frame rate, and compiled markup runtime at 3 for fast startup.
 [profile.browser]
 inherits = "release"
 opt-level = "z"
@@ -35,5 +82,8 @@ opt-level = 3
 [profile.browser.package.ferroui-markup]
 opt-level = 3
 
-[profile.browser.package.roxmltree]
-opt-level = 3
+[profile.browser.package.netdxf-shadow-geometry]
+opt-level = "s"
+
+[profile.browser.package.netdxf-shadow-rendering]
+opt-level = "s"

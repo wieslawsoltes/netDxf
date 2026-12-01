@@ -399,25 +399,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrodock-serializer-system-text-json"
-version = "0.6.0"
-dependencies = [
- "ferrodock-model",
- "ryu",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ferrodock-serializer-system-text-json-reactiveui"
-version = "0.6.0"
-dependencies = [
- "ferrodock-model",
- "ferrodock-model-reactiveui",
- "ferrodock-serializer-system-text-json",
-]
-
-[[package]]
 name = "ferrodock-settings"
 version = "0.6.0"
 dependencies = [
@@ -600,15 +581,6 @@ dependencies = [
  "ferroui-markup-xaml",
  "ferroui-system",
  "sysinfo",
-]
-
-[[package]]
-name = "ferroui-fonts-inter"
-version = "0.6.0"
-dependencies = [
- "ferroui-base",
- "ferroui-controls",
- "url",
 ]
 
 [[package]]
@@ -1427,18 +1399,16 @@ dependencies = [
  "ferrodock-model",
  "ferrodock-model-reactiveui",
  "ferrodock-model-reactiveui-ferro",
- "ferrodock-serializer-system-text-json",
- "ferrodock-serializer-system-text-json-reactiveui",
  "ferrodock-settings",
  "ferroribbon",
  "ferroribbon-core",
  "ferroui-base",
+ "ferroui-build",
  "ferroui-cad-controls",
  "ferroui-controls",
  "ferroui-controls-color-picker",
  "ferroui-controls-treedatagrid",
  "ferroui-desktop",
- "ferroui-dialogs",
  "ferroui-markup-xaml",
  "ferroui-system",
  "ferroui-themes-winui",
@@ -1450,7 +1420,6 @@ dependencies = [
  "netdxf-shadow-agents",
  "netdxf-shadow-exchange-dwg",
  "netdxf-shadow-geometry",
- "netdxf-shadow-mcp",
  "netdxf-shadow-rendering",
  "netdxf-shadow-studio-core",
  "netdxf-shadow-studio-ui",
@@ -1465,7 +1434,6 @@ dependencies = [
  "ferroui-base",
  "ferroui-browser",
  "ferroui-controls",
- "ferroui-fonts-inter",
  "ferroui-view",
  "netdxf-ferroui-studio",
  "netdxf-shadow-studio-ui",
