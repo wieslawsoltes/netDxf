@@ -19,7 +19,7 @@ required-features = ["desktop"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:ferroui-desktop", "ferroui-view/desktop"]
+desktop = ["dep:ferroui-desktop", "dep:ferroui-progpu", "ferroui-view/desktop"]
 
 [package.metadata.ferroui]
 theme-trimming = true
@@ -91,6 +91,7 @@ ferroui-controls-color-picker = { path = "../../../external/FerroUI/src/FerroUI.
 ferroui-treedatagrid-core = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.TreeDataGrid.Core" }
 ferroui-controls-treedatagrid = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.Controls.TreeDataGrid" }
 ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop", optional = true }
+ferroui-progpu = { path = "../../../external/FerroUI/src/ProGPU/FerroUI.ProGPU", optional = true }
 ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", default-features = false, features = ["color-picker", "treedatagrid"] }
 ferroui-themes-winui = { path = "../../../external/FerroUI/src/FerroUI.Themes.WinUI" }
 ferroribbon = { path = "../../../external/FerroUI/components/FerroRibbon/src/FerroRibbon" }

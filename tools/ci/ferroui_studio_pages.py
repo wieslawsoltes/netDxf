@@ -228,13 +228,22 @@ def verify(site: Path, screenshot: Path | None) -> None:
         url = f"http://127.0.0.1:{port}{prefix}/"
         try:
             with sync_playwright() as p:
+                launch_args = [
+                    "--enable-unsafe-webgpu",
+                    "--use-gl=angle",
+                    "--use-angle=swiftshader",
+                    "--enable-unsafe-swiftshader",
+                ]
+                import sys as _sys
+                if _sys.platform.startswith("linux"):
+                    launch_args.extend([
+                        "--enable-features=Vulkan",
+                        "--use-vulkan=swiftshader",
+                        "--use-webgpu-adapter=swiftshader",
+                    ])
                 browser = p.chromium.launch(
                     headless=True,
-                    args=[
-                        "--use-gl=angle",
-                        "--use-angle=swiftshader",
-                        "--enable-unsafe-swiftshader",
-                    ],
+                    args=launch_args,
                 )
                 context = browser.new_context(viewport={"width": 1440, "height": 900})
                 page = context.new_page()

@@ -19,10 +19,12 @@ use ferroui_base::{
     Ref,
 };
 use ferroui_browser::interop::canvas_helper::{
-    RENDER_TARGET_KIND_SOFTWARE, RENDER_TARGET_KIND_WEB_GL,
+    RENDER_TARGET_KIND_SOFTWARE, RENDER_TARGET_KIND_WEB_GL, RENDER_TARGET_KIND_WEB_GPU,
 };
 use ferroui_browser::rendering::RenderStatistics;
-use ferroui_browser::{BrowserAppBuilder, BrowserPlatformOptions, BrowserRenderingMode};
+use ferroui_browser::{
+    BrowserAppBuilder, BrowserPlatformOptions, BrowserRenderer, BrowserRenderingMode,
+};
 use ferroui_controls::{
     AppBuilder, Application, ApplicationImpl, ApplicationImplExt, NewApplication, TopLevel,
 };
@@ -107,7 +109,14 @@ fn query_param<'a>(href: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn parse_browser_options(href: &str) -> BrowserPlatformOptions {
-    let mut options = BrowserPlatformOptions::default();
+    let mut options = BrowserPlatformOptions {
+        renderer: BrowserRenderer::ProGpu,
+        rendering_mode: vec![
+            BrowserRenderingMode::WebGPU,
+            BrowserRenderingMode::Software2D,
+        ],
+        ..Default::default()
+    };
     if let Some(raw_modes) = query_param(href, "RenderingMode") {
         let modes: Vec<BrowserRenderingMode> = raw_modes
             .split(';')
@@ -161,6 +170,8 @@ pub fn run_main(href: &str) {
         INITIAL_WORKSPACE.with(|slot| *slot.borrow_mut() = Some(ws.replace("%20", " ")));
     }
 
+    use ferroui_progpu::ProGpuApplicationExtensions;
+    ferroui_browser::register_progpu_renderer(|builder| builder.use_progpu());
     let options = parse_browser_options(href);
     AppBuilder::configure::<BrowserStudioApp>()
         .configure_fonts(|fm: &Rc<FontManager>| {
@@ -187,6 +198,7 @@ pub fn run_main(href: &str) {
 pub fn studio_state() -> String {
     let stats = RenderStatistics::current();
     let render_kind = match stats.frame_kind {
+        RENDER_TARGET_KIND_WEB_GPU => "webgpu",
         RENDER_TARGET_KIND_WEB_GL => "webgl",
         RENDER_TARGET_KIND_SOFTWARE => "software",
         _ => "none",

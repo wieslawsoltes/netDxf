@@ -40,6 +40,8 @@ jobs:
         with:
           persist-credentials: false
           submodules: true
+      - name: Initialize nested ProGPU submodule
+        run: git -C external/FerroUI submodule update --init third_party/ProGPU
       - name: Read pinned FerroUI browser toolchain versions
         id: pins
         working-directory: external/FerroUI
