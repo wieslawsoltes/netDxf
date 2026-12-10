@@ -149,7 +149,7 @@ impl RenderHost {
     }
 
     pub fn backends(&self) -> Vec<&'static str> {
-        vec!["skia", "svg"]
+        vec!["progpu", "skia", "svg"]
     }
 
     pub fn swap(&mut self, backend: Box<dyn IRenderBackend>) {

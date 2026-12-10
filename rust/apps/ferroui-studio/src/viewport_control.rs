@@ -5,6 +5,7 @@ use crate::state::{
     brush_text_bright, brush_text_muted, brush_text_primary, brush_warn_bg, StudioAppState,
     StudioModal,
 };
+use crate::viewport_renderer::{argb_to_color, ensure_dark_bg_contrast, ViewportRendererState};
 use ferroui_base::input::{
     Cursor, InputElement, InputElementImpl, Key, KeyEventArgs, KeyModifiers, MouseButton,
     PointerEventArgs, PointerPressedEventArgs, PointerReleasedEventArgs, PointerWheelEventArgs,
@@ -15,40 +16,40 @@ use ferroui_base::layout::{HorizontalAlignment, LayoutableImpl, Orientation, Ver
 use ferroui_base::media::imaging::WriteableBitmap;
 use ferroui_base::media::immutable::{ImmutableDashStyle, ImmutablePen, ImmutableSolidColorBrush};
 use ferroui_base::media::{
-    Color, DrawingContext, FillRule, FlowDirection, FormattedText, Geometry, IBrush,
-    IImmutableBrush, IPen, PenLineCap, PenLineJoin, StreamGeometry,
+    DrawingContext, FlowDirection, FormattedText, IBrush, IImmutableBrush, IPen, PenLineCap,
+    PenLineJoin,
 };
-use ferroui_base::platform::{AlphaFormat, IGeometryContext, PixelFormat};
+use ferroui_base::platform::{AlphaFormat, PixelFormat};
 use ferroui_base::utilities::locale;
 use ferroui_base::{
     ferro_class, ferro_class_info, ferro_impl_classes, instantiate, BoxedValue, CornerRadius,
-    FerroObjectImpl, Matrix, PixelSize, Point, Rect, Ref, StyledElementImpl, Thickness, Vector,
+    FerroObjectImpl, PixelSize, Point, Rect, Ref, StyledElementImpl, Thickness, Vector,
     VisualImpl,
 };
 use ferroui_cad_controls::theme;
 use ferroui_controls::{Control, ControlImpl, MenuFlyout, MenuItem, PlacementMode};
 use ferroui_view::prelude::*;
-use netdxf_shadow::Vec3;
 use netdxf_shadow_studio_ui::{
-    ActiveTool, CadMouseButton, PaletteId, RenderBackendMode, ViewportFrameData,
-    ViewportProjectionMode,
+    ActiveTool, CadMouseButton, PaletteId, RenderBackendMode, ViewportProjectionMode,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Custom hardware-accelerated FerroUI CAD Viewport control.
+/// Custom hardware-accelerated FerroUI CAD Viewport control (ProGPU + Skia parity).
 ///
-/// Renders the live `RenderScene` either directly via FerroUI's Skia-backed `DrawingContext`
-/// (`FerroVector`) or through `SkiaRenderBackend` → `WriteableBitmap` (`SkiaRaster`), together
-/// with grid lines, world axes, filled hatch polygons, dashed linetypes, entity text, selection
-/// halos, entity grips, topology graph overlays, rubber-band drafting previews, drag marquee box,
-/// OSNAP markers, crosshair, UCS triad, compass, and dynamic HUD.
+/// Renders the live `RenderScene` either directly via the batched retained-geometry
+/// [`ViewportRendererState`] on FerroUI's ProGPU or Skia `DrawingContext` (`FerroVector`),
+/// or through `ProGpuRenderBackend` / `SkiaRenderBackend` → `WriteableBitmap` (`ProGpuRaster` /
+/// `SkiaRaster`), together with grid lines, world axes, filled hatch polygons, dashed linetypes,
+/// entity text, selection halos, entity grips, topology graph overlays, rubber-band drafting
+/// previews, drag marquee box, OSNAP markers, crosshair, UCS triad, compass, and dynamic HUD.
 #[repr(C)]
 pub struct CadViewportControl {
     base: Control,
     state: RefCell<Option<Rc<StudioAppState>>>,
     doc_id: RefCell<Option<String>>,
     raster_bitmap: RefCell<Option<(u32, u32, WriteableBitmap)>>,
+    renderer: RefCell<ViewportRendererState>,
     active_cursor: std::cell::Cell<Option<StandardCursorType>>,
 }
 
@@ -69,6 +70,7 @@ impl CadViewportControl {
             state: RefCell::new(None),
             doc_id: RefCell::new(None),
             raster_bitmap: RefCell::new(None),
+            renderer: RefCell::new(ViewportRendererState::new()),
             active_cursor: std::cell::Cell::new(None),
         }
     }
@@ -383,6 +385,7 @@ impl VisualImpl for CadViewportControl {
         if let Some((_, _, old)) = this.raster_bitmap.borrow_mut().take() {
             old.dispose();
         }
+        this.renderer.borrow_mut().clear_caches();
     }
 
     fn render(this: &Self, context: &mut DrawingContext) {
@@ -422,7 +425,10 @@ impl VisualImpl for CadViewportControl {
                     .hover_highlight_id
                     .as_ref()
                     .and_then(|eid| ctrl.rollover_entity_summary(eid));
-                let rgba = if mode == RenderBackendMode::SkiaRaster {
+                let rgba = if matches!(
+                    mode,
+                    RenderBackendMode::ProGpuRaster | RenderBackendMode::SkiaRaster
+                ) {
                     Some(ctrl.render_active_rgba8(rw, rh))
                 } else {
                     None
@@ -447,37 +453,36 @@ impl VisualImpl for CadViewportControl {
         let bg_brush = make_brush(bg_argb);
         context.fill_rectangle(&bg_brush, clip_rect, 0.0);
 
-        // 2. Grid & World Origin Axes
+        // 2. Grid & World Origin Axes (batched 2-draw-call StreamGeometry fast path)
         if frame.aids.grid {
-            draw_grid(context, &frame, w, h);
+            this.renderer
+                .borrow_mut()
+                .draw_grid_batched(context, &frame, w, h);
         }
 
-        // 3. CAD Scene (either FerroUI Direct Vector or Skia Raster WriteableBitmap)
-        if backend_mode == RenderBackendMode::SkiaRaster
-            && let Some(ref rgba) = raster_rgba
+        // 3. CAD Scene (Retained-Geometry FerroUI Direct Vector on ProGPU/Skia, or Raster WriteableBitmap)
+        if matches!(
+            backend_mode,
+            RenderBackendMode::ProGpuRaster | RenderBackendMode::SkiaRaster
+        ) && let Some(ref rgba) = raster_rgba
         {
             draw_rgba_bitmap(this, context, rw, rh, rgba, clip_rect);
         } else {
-            draw_vector_scene(context, &frame, w, h);
+            let stats = {
+                let mut renderer = this.renderer.borrow_mut();
+                renderer.draw_vector_scene_fast(context, &frame, w, h);
+                renderer.stats()
+            };
+            if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+                ctrl.viewport_render_stats = stats;
+            }
         }
 
-        // 4. Topology Graph Overlay (when enabled)
+        // 4. Topology Graph Overlay (batched edges + consecutive analytic node ellipses)
         if !frame.graph_edges.is_empty() {
-            let edge_pen = make_pen(0xBB38_BDF8, 1.25, None);
-            let node_brush = make_brush(0xFF0E_A5E9);
-            for &((x0, y0), (x1, y1)) in &frame.graph_edges {
-                context.draw_line(&edge_pen, Point::new(x0, y0), Point::new(x1, y1));
-                context.draw_ellipse(
-                    Some(&node_brush),
-                    None,
-                    Rect::new(x0 - 3.0, y0 - 3.0, 6.0, 6.0),
-                );
-                context.draw_ellipse(
-                    Some(&node_brush),
-                    None,
-                    Rect::new(x1 - 3.0, y1 - 3.0, 6.0, 6.0),
-                );
-            }
+            this.renderer
+                .borrow_mut()
+                .draw_graph_overlay_batched(context, &frame.graph_edges);
         }
 
         // 5. Rubber-band drafting preview, ghost insertion preview, OTRACK guides & markers,
@@ -490,11 +495,9 @@ impl VisualImpl for CadViewportControl {
             }
         }
         if !frame.otrack_markers.is_empty() {
-            let tick_pen = make_pen(0xFFA8_EF68, 1.4, None);
-            for &(mx, my) in &frame.otrack_markers {
-                context.draw_line(&tick_pen, Point::new(mx - 4.0, my), Point::new(mx + 4.0, my));
-                context.draw_line(&tick_pen, Point::new(mx, my - 4.0), Point::new(mx, my + 4.0));
-            }
+            this.renderer
+                .borrow_mut()
+                .draw_otrack_markers_batched(context, &frame.otrack_markers);
         }
         if let Some(ray) = frame.polar_guide {
             let dash = Rc::new(ImmutableDashStyle::new(Some(&[5.0, 4.0]), 0.0));
@@ -961,334 +964,6 @@ fn draw_rgba_bitmap(
     }
 }
 
-fn draw_grid(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h: f64) {
-    let vp = frame.viewport;
-    if !vp.zoom.is_finite() || vp.zoom <= 0.0 || !w.is_finite() || !h.is_finite() {
-        return;
-    }
-    let base_step = if frame.aids.grid_spacing.is_finite() {
-        frame.aids.grid_spacing.max(1.0)
-    } else {
-        10.0
-    };
-    // Adapt grid spacing dynamically so grid lines stay between 16px and 120px apart (bounded loop!)
-    let mut step = base_step;
-    for _ in 0..32 {
-        if step * vp.zoom >= 18.0 || !step.is_finite() {
-            break;
-        }
-        step *= 5.0;
-    }
-    for _ in 0..32 {
-        if step * vp.zoom <= 140.0 || step <= 0.05 || !step.is_finite() {
-            break;
-        }
-        step /= 5.0;
-    }
-    if !step.is_finite() || step <= 0.0 {
-        return;
-    }
-
-    let tl = vp.screen_to_world(Vec3::xy(0.0, 0.0));
-    let br = vp.screen_to_world(Vec3::xy(w, h));
-    let min_x = tl.x.min(br.x);
-    let max_x = tl.x.max(br.x);
-    let min_y = tl.y.min(br.y);
-    let max_y = tl.y.max(br.y);
-    if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
-        return;
-    }
-
-    // Exact Shadow Studio grid & axis colors (`cad/viewport.mjs:361-363`)
-    let minor_pen = make_pen(0xFF29_313B, 1.0, None);
-    let major_pen = make_pen(0xFF33_3E49, 1.0, None);
-
-    let fx0 = (min_x / step).floor();
-    let fx1 = (max_x / step).ceil();
-    if fx0.is_finite() && fx1.is_finite() && (fx1 - fx0) >= 0.0 && (fx1 - fx0) < 400.0 {
-        let ix0 = fx0 as i64;
-        let ix1 = fx1 as i64;
-        if ix0 <= ix1 && ix1.saturating_sub(ix0) < 400 {
-            for ix in ix0..=ix1 {
-                let wx = (ix as f64) * step;
-                let sx = vp.world_to_screen(Vec3::xy(wx, 0.0)).x;
-                let pen = if ix % 5 == 0 { &major_pen } else { &minor_pen };
-                context.draw_line(pen, Point::new(sx, 0.0), Point::new(sx, h));
-            }
-        }
-    }
-
-    let fy0 = (min_y / step).floor();
-    let fy1 = (max_y / step).ceil();
-    if fy0.is_finite() && fy1.is_finite() && (fy1 - fy0) >= 0.0 && (fy1 - fy0) < 400.0 {
-        let iy0 = fy0 as i64;
-        let iy1 = fy1 as i64;
-        if iy0 <= iy1 && iy1.saturating_sub(iy0) < 400 {
-            for iy in iy0..=iy1 {
-                let wy = (iy as f64) * step;
-                let sy = vp.world_to_screen(Vec3::xy(0.0, wy)).y;
-                let pen = if iy % 5 == 0 { &major_pen } else { &minor_pen };
-                context.draw_line(pen, Point::new(0.0, sy), Point::new(w, sy));
-            }
-        }
-    }
-
-    // World origin X (`#72404B`) and Y (`#386356`) axes
-    let origin = vp.world_to_screen(Vec3::ZERO);
-    if origin.y >= 0.0 && origin.y <= h {
-        let x_axis = make_pen(0xFF72_404B, 1.25, None);
-        context.draw_line(&x_axis, Point::new(0.0, origin.y), Point::new(w, origin.y));
-    }
-    if origin.x >= 0.0 && origin.x <= w {
-        let y_axis = make_pen(0xFF38_6356, 1.25, None);
-        context.draw_line(&y_axis, Point::new(origin.x, 0.0), Point::new(origin.x, h));
-    }
-}
-
-fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h: f64) {
-    let vp = frame.viewport;
-    let show_lwt = frame.aids.lineweight_display;
-
-    for item in &frame.scene.items {
-        // Fast viewport frustum culling for large drawings (10k+ entities)
-        if !item.bounds.is_empty() {
-            let s0 = vp.world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.min_y));
-            let s1 = vp.world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.max_y));
-            let sx_min = s0.x.min(s1.x);
-            let sx_max = s0.x.max(s1.x);
-            let sy_min = s0.y.min(s1.y);
-            let sy_max = s0.y.max(s1.y);
-            if sx_max < -16.0 || sx_min > w + 16.0 || sy_max < -16.0 || sy_min > h + 16.0 {
-                continue;
-            }
-        }
-
-        let is_selected = frame.selection.contains(&item.entity);
-        let is_hover = frame.hover_highlight_id.as_ref() == Some(&item.entity);
-        let is_diff_added = frame.diff_added.contains(&item.entity);
-        let is_diff_changed = frame.diff_changed.contains(&item.entity);
-        let is_diff_removed = frame.diff_removed.contains(&item.entity);
-        let stroke_argb = if is_hover {
-            0xFF22_D3EE
-        } else if is_diff_added {
-            0xFF4A_DE80
-        } else if is_diff_changed {
-            0xFFF5_9E0B
-        } else if is_diff_removed {
-            0xFFEF_4444
-        } else if is_selected {
-            0xFF38_BDF8
-        } else {
-            ensure_dark_bg_contrast(item.paint.argb)
-        };
-        let stroke_width = if is_hover || is_diff_changed || is_diff_added || is_diff_removed {
-            2.6
-        } else if is_selected {
-            2.4
-        } else if show_lwt {
-            (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0)
-        } else {
-            1.0
-        };
-
-        // Optional Paper Space viewport clipping rectangle
-        let item_clip_token = item
-            .clips
-            .first()
-            .or(item.clip.as_ref())
-            .filter(|c| !c.bounds.is_empty())
-            .map(|c| {
-                let c0 = vp.world_to_screen(Vec3::xy(c.bounds.min_x, c.bounds.min_y));
-                let c1 = vp.world_to_screen(Vec3::xy(c.bounds.max_x, c.bounds.max_y));
-                let cx0 = c0.x.min(c1.x);
-                let cy0 = c0.y.min(c1.y);
-                let cw = (c0.x - c1.x).abs().max(1.0);
-                let ch = (c0.y - c1.y).abs().max(1.0);
-                context.push_clip(Rect::new(cx0, cy0, cw, ch))
-            });
-
-        // 1. Filled regions (Hatches / Solids / Wide Polylines) — joint multi-contour geometry preserves islands/holes!
-        for region in &item.regions {
-            if region.contours.is_empty() {
-                continue;
-            }
-            let fill_argb = ensure_dark_bg_contrast(region.argb.unwrap_or(stroke_argb));
-            let fill_brush = make_brush(fill_argb);
-            let geom = StreamGeometry::new();
-            let mut has_fig = false;
-            {
-                let mut gctx = geom.open();
-                gctx.set_fill_rule(match region.fill_rule {
-                    netdxf_shadow_geometry::CadFillRule::NonZero => FillRule::NonZero,
-                    netdxf_shadow_geometry::CadFillRule::EvenOdd => FillRule::EvenOdd,
-                });
-                for c in &region.contours {
-                    if c.points.len() < 3 {
-                        continue;
-                    }
-                    let p0 = vp.world_to_screen(c.points[0]);
-                    gctx.begin_figure(Point::new(p0.x, p0.y), true);
-                    for &pt in &c.points[1..] {
-                        let s = vp.world_to_screen(pt);
-                        gctx.line_to(Point::new(s.x, s.y), true);
-                    }
-                    gctx.end_figure(true);
-                    has_fig = true;
-                }
-            }
-            if has_fig {
-                let base_geom: &Ref<Geometry> = geom.upcast_ref();
-                context.draw_geometry(Some(&fill_brush), None, base_geom);
-            }
-        }
-
-        // 2. Analytic DXF Linetype dash splitting + crisp strokes & dots
-        let pen = make_pen(stroke_argb, stroke_width, None);
-        let dot_brush = make_brush(stroke_argb);
-        let dot_r = (stroke_width * 0.75).max(1.0);
-
-        for c in item.contours.iter().chain(item.strokes.iter()) {
-            if let Some(ref pat) = item.paint.pattern
-                && !pat.dashes.is_empty()
-            {
-                // Apply analytic DXF dash pattern only when pattern period is visually discernible (>2px)
-                let period_px: f64 = pat.dashes.iter().map(|d| d.abs() * vp.zoom).sum();
-                if period_px >= 2.5 {
-                    for styled in pat.apply(c) {
-                        draw_contour(context, &pen, &dot_brush, dot_r, &styled, vp);
-                    }
-                } else {
-                    draw_contour(context, &pen, &dot_brush, dot_r, c, vp);
-                }
-            } else {
-                draw_contour(context, &pen, &dot_brush, dot_r, c, vp);
-            }
-        }
-
-        for grp in &item.stroke_groups {
-            let g_argb = if is_selected {
-                0xFF38_BDF8
-            } else {
-                ensure_dark_bg_contrast(grp.argb.unwrap_or(item.paint.argb))
-            };
-            let g_pen = make_pen(g_argb, stroke_width, None);
-            let g_dot = make_brush(g_argb);
-            for c in &grp.contours {
-                draw_contour(context, &g_pen, &g_dot, dot_r, c, vp);
-            }
-        }
-
-        // 3. CAD-accurate RichText / Text / MText / Attribute rendering (true scale, rotation, alignment, multiline)
-        if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
-            let y_scale = ct.y_axis.length().max(1e-6);
-            let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
-            let has_rot = angle_rad.abs() > 1e-3;
-            for run in &layout.runs {
-                if run.text.is_empty() {
-                    continue;
-                }
-                let font_px = run.style.height * y_scale * vp.zoom;
-                if !font_px.is_finite() || font_px < 1.4 {
-                    continue; // skip sub-pixel or non-finite labels
-                }
-                let draw_px = font_px.clamp(1.5, 256.0);
-                // Baseline point in world space -> screen space; top-left of text sits ~0.88*draw_px above baseline
-                let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
-                let s = vp.world_to_screen(world_base);
-                let run_argb = if is_selected || is_hover {
-                    stroke_argb
-                } else {
-                    ensure_dark_bg_contrast(run.style.argb.unwrap_or(item.paint.argb))
-                };
-                if has_rot {
-                    let pushed = context.push_transform(Matrix::create_rotation_at(
-                        angle_rad,
-                        Point::new(s.x, s.y),
-                    ));
-                    draw_cad_text_run(context, &run.text, s.x, s.y - draw_px * 0.92, draw_px, run_argb);
-                    context.pop(pushed);
-                } else {
-                    draw_cad_text_run(context, &run.text, s.x, s.y - draw_px * 0.92, draw_px, run_argb);
-                }
-            }
-            for rule in &layout.rules {
-                let p0 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1);
-                let p1 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2);
-                if (p1.x - p0.x).hypot(p1.y - p0.y) < 1.5 {
-                    continue;
-                }
-                let r_argb = if is_selected || is_hover {
-                    stroke_argb
-                } else {
-                    ensure_dark_bg_contrast(rule.color.unwrap_or(item.paint.argb))
-                };
-                let rw = rule.thickness * y_scale * vp.zoom;
-                let r_pen = make_pen(
-                    r_argb,
-                    if rw.is_finite() { rw.clamp(0.75, 3.0) } else { 1.0 },
-                    None,
-                );
-                context.draw_line(&r_pen, Point::new(p0.x, p0.y), Point::new(p1.x, p1.y));
-            }
-        } else if let Some(ref text) = item.text
-            && !text.trim().is_empty()
-        {
-            let origin = if !item.bounds.is_empty() {
-                Vec3::xy(item.bounds.min_x, item.bounds.max_y)
-            } else {
-                item.source_to_world.point(Vec3::ZERO)
-            };
-            let s = vp.world_to_screen(origin);
-            let world_h = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
-                item.bounds.height()
-            } else {
-                2.5
-            };
-            let font_px = world_h * vp.zoom;
-            if font_px >= 1.4 {
-                draw_cad_text_run(context, text, s.x, s.y, font_px.clamp(1.5, 256.0), stroke_argb);
-            }
-        }
-        if let Some(tok) = item_clip_token {
-            context.pop(tok);
-        }
-    }
-}
-
-fn draw_contour(
-    context: &mut DrawingContext,
-    pen: &Rc<dyn IPen>,
-    dot_brush: &Rc<dyn IBrush>,
-    dot_r: f64,
-    c: &netdxf_shadow_rendering::RenderContour,
-    vp: netdxf_shadow_rendering::Viewport,
-) {
-    if c.points.is_empty() {
-        return;
-    }
-    if c.points.len() == 1
-        || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
-    {
-        let s = vp.world_to_screen(c.points[0]);
-        context.draw_ellipse(
-            Some(dot_brush),
-            None,
-            Rect::new(s.x - dot_r, s.y - dot_r, dot_r * 2.0, dot_r * 2.0),
-        );
-        return;
-    }
-    let mut prev = vp.world_to_screen(c.points[0]);
-    for &p in &c.points[1..] {
-        let cur = vp.world_to_screen(p);
-        context.draw_line(pen, Point::new(prev.x, prev.y), Point::new(cur.x, cur.y));
-        prev = cur;
-    }
-    if c.closed {
-        let first = vp.world_to_screen(c.points[0]);
-        context.draw_line(pen, Point::new(prev.x, prev.y), Point::new(first.x, first.y));
-    }
-}
-
 fn viewport_heading_flyout_btn(label: &str, tooltip: &str, flyout: Ref<MenuFlyout>) -> Element {
     button()
         .height(22.0)
@@ -1436,6 +1111,7 @@ pub fn build_viewport_overlay_host(
             style_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
             for mode in [
                 RenderBackendMode::FerroVector,
+                RenderBackendMode::ProGpuRaster,
                 RenderBackendMode::SkiaRaster,
                 RenderBackendMode::SvgPreview,
             ] {
@@ -2385,26 +2061,6 @@ pub fn build_viewport_overlay_host(
         .into()
 }
 
-fn ensure_dark_bg_contrast(argb: u32) -> u32 {
-    // CadSceneBuilder already maps neutral ACI index 7 to DEFAULT_NEUTRAL_ARGB (0xFFE4E8EF).
-    // Preserve explicit TrueColor blacks/darks (e.g. black ink over white hatch sheets) matching .NET SkiaRenderBackend.
-    let a = if (argb >> 24) == 0 {
-        0xFF00_0000
-    } else {
-        argb & 0xFF00_0000
-    };
-    a | (argb & 0x00FF_FFFF)
-}
-
-fn argb_to_color(argb: u32) -> Color {
-    Color::new(
-        ((argb >> 24) & 0xFF) as u8,
-        ((argb >> 16) & 0xFF) as u8,
-        ((argb >> 8) & 0xFF) as u8,
-        (argb & 0xFF) as u8,
-    )
-}
-
 fn make_brush(argb: u32) -> Rc<dyn IBrush> {
     Rc::new(ImmutableSolidColorBrush::new(argb_to_color(argb)))
 }
@@ -2420,25 +2076,6 @@ fn make_pen(argb: u32, thickness: f64, dash: Option<Rc<ImmutableDashStyle>>) -> 
         PenLineJoin::Round,
         10.0,
     ))
-}
-
-fn draw_cad_text_run(
-    context: &mut DrawingContext,
-    text: &str,
-    x: f64,
-    y: f64,
-    size: f64,
-    argb: u32,
-) {
-    let ft = FormattedText::new(
-        text,
-        locale!("en-US"),
-        FlowDirection::LeftToRight,
-        theme::ui_typeface(),
-        size,
-        Some(make_brush(argb)),
-    );
-    context.draw_text(&ft, Point::new(x, y));
 }
 
 fn draw_label(

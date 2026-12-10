@@ -8,6 +8,7 @@ use netdxf_shadow_agents::{AgentOptions, AgentPermissionMode, AgentSession};
 use netdxf_shadow_agents_hosting::ExternalAgentProcess;
 use netdxf_shadow_exchange_dwg::{DrawingEncoding, DrawingExchange, DwgConverterConfig};
 use netdxf_shadow_rendering::{RenderFrame, RenderScene, Viewport};
+use netdxf_shadow_rendering_progpu::ProGpuRenderBackend;
 use netdxf_shadow_rendering_skia::SkiaRenderBackend;
 use netdxf_shadow_studio_core::{
     CadBlockBeginRequest, CadBlockFinishRequest, CadHealthRequest, PropertyRequest, Studio,
@@ -211,6 +212,7 @@ impl ViewportProjectionMode {
 pub enum RenderBackendMode {
     #[default]
     FerroVector,
+    ProGpuRaster,
     SkiaRaster,
     SvgPreview,
 }
@@ -219,6 +221,7 @@ impl RenderBackendMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::FerroVector => "FerroUI Vector",
+            Self::ProGpuRaster => "ProGPU Raster",
             Self::SkiaRaster => "Skia Raster",
             Self::SvgPreview => "SVG Vector",
         }
@@ -226,11 +229,30 @@ impl RenderBackendMode {
 
     pub fn cycle(self) -> Self {
         match self {
-            Self::FerroVector => Self::SkiaRaster,
+            Self::FerroVector => Self::ProGpuRaster,
+            Self::ProGpuRaster => Self::SkiaRaster,
             Self::SkiaRaster => Self::SvgPreview,
             Self::SvgPreview => Self::FerroVector,
         }
     }
+}
+
+/// Real-time viewport rendering and geometry batching telemetry populated by the host CAD viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ViewportRenderStats {
+    pub last_frame_ms: f64,
+    pub avg_frame_ms: f64,
+    pub total_frames: u64,
+    pub scene_items: usize,
+    pub visible_items: usize,
+    pub culled_items: usize,
+    pub stroke_batches: usize,
+    pub fill_batches: usize,
+    pub dot_instances: usize,
+    pub text_runs: usize,
+    pub cache_hits: u64,
+    pub cache_rebuilds: u64,
+    pub oversized_fills_clipped: usize,
 }
 
 /// Active interactive CAD tool in the viewport.
@@ -861,8 +883,11 @@ pub struct StudioController {
     pub ribbon_state_json: Option<String>,
     pub recent_files: Vec<String>,
 
-    // Embedded Skia backend, Agent session, and optional external child-process RPC host
+    // Embedded ProGPU + Skia backends, active host renderer info, Agent session, and RPC host
+    pub progpu_backend: ProGpuRenderBackend,
     pub skia_backend: SkiaRenderBackend,
+    pub host_renderer_name: String,
+    pub viewport_render_stats: ViewportRenderStats,
     pub agent_session: AgentSession,
     pub external_agent: Option<ExternalAgentProcess>,
     pub external_agent_status: String,
@@ -1001,7 +1026,10 @@ impl StudioController {
             attached_agent_references: Vec::new(),
             ribbon_state_json: None,
             recent_files: Vec::new(),
+            progpu_backend: ProGpuRenderBackend::new(),
             skia_backend: SkiaRenderBackend::new(),
+            host_renderer_name: "ProGPU".to_string(),
+            viewport_render_stats: ViewportRenderStats::default(),
             agent_session: AgentSession::new(agent_opts),
             external_agent: None,
             external_agent_status: "Disconnected (local in-process MCP active)".to_string(),
@@ -1262,7 +1290,17 @@ impl StudioController {
             background_argb: bg,
             ..RenderFrame::default()
         };
-        self.skia_backend.render_pixels(&scene, &frame)
+        match self.render_backend {
+            RenderBackendMode::ProGpuRaster => self.progpu_backend.render_pixels(&scene, &frame),
+            RenderBackendMode::SkiaRaster => self.skia_backend.render_pixels(&scene, &frame),
+            RenderBackendMode::FerroVector | RenderBackendMode::SvgPreview => {
+                if self.host_renderer_name.to_ascii_lowercase().contains("progpu") {
+                    self.progpu_backend.render_pixels(&scene, &frame)
+                } else {
+                    self.skia_backend.render_pixels(&scene, &frame)
+                }
+            }
+        }
     }
 
     pub fn load_shx_font_bytes(&mut self, name: &str, bytes: &[u8]) {

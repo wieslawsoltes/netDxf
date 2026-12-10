@@ -579,7 +579,9 @@ version = "0.7.0-preview.1"
 dependencies = [
  "ferroui-base",
  "ferroui-controls",
+ "ferroui-harfbuzz",
  "ferroui-opengl",
+ "ferroui-skia",
  "js-sys",
  "url",
  "wasm-bindgen",
@@ -935,17 +937,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferroui-themes-fluent"
-version = "0.7.0-preview.1"
-dependencies = [
- "ferroui-base",
- "ferroui-build",
- "ferroui-controls",
- "ferroui-dialogs",
- "ferroui-markup-xaml",
-]
-
-[[package]]
 name = "ferroui-themes-winui"
 version = "0.7.0-preview.1"
 dependencies = [
@@ -976,9 +967,7 @@ dependencies = [
  "ferroui-controls",
  "ferroui-controls-color-picker",
  "ferroui-controls-treedatagrid",
- "ferroui-desktop",
  "ferroui-markup",
- "ferroui-themes-fluent",
  "ferroui-view-macros",
 ]
 
@@ -1183,7 +1172,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror",
- "windows 0.61.3",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -1649,11 +1638,13 @@ dependencies = [
  "ferroui-controls-treedatagrid",
  "ferroui-desktop",
  "ferroui-markup-xaml",
+ "ferroui-native",
  "ferroui-progpu",
  "ferroui-system",
  "ferroui-themes-winui",
  "ferroui-treedatagrid-core",
  "ferroui-view",
+ "ferroui-win32",
  "ferroui-x11",
  "netdxf",
  "netdxf-shadow",
@@ -1661,6 +1652,7 @@ dependencies = [
  "netdxf-shadow-exchange-dwg",
  "netdxf-shadow-geometry",
  "netdxf-shadow-rendering",
+ "netdxf-shadow-rendering-progpu",
  "netdxf-shadow-studio-core",
  "netdxf-shadow-studio-ui",
  "serde_json",
@@ -1675,6 +1667,7 @@ dependencies = [
  "ferroui-browser",
  "ferroui-controls",
  "ferroui-progpu",
+ "ferroui-skia",
  "ferroui-view",
  "netdxf-ferroui-studio",
  "netdxf-shadow-studio-ui",
@@ -1884,6 +1877,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "netdxf-shadow-rendering-progpu"
+version = "0.1.0"
+dependencies = [
+ "netdxf-shadow",
+ "netdxf-shadow-geometry",
+ "netdxf-shadow-rendering",
+ "serde",
+]
+
+[[package]]
 name = "netdxf-shadow-rendering-shx"
 version = "0.1.0"
 dependencies = [
@@ -1966,6 +1969,7 @@ dependencies = [
  "netdxf-shadow-pid",
  "netdxf-shadow-piping",
  "netdxf-shadow-rendering",
+ "netdxf-shadow-rendering-progpu",
  "netdxf-shadow-rendering-skia",
  "netdxf-shadow-samples",
  "netdxf-shadow-studio-core",

@@ -933,6 +933,7 @@ fn build_properties_palette(state: Rc<StudioAppState>) -> Element {
             ren_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
             for m in [
                 RenderBackendMode::FerroVector,
+                RenderBackendMode::ProGpuRaster,
                 RenderBackendMode::SkiaRaster,
                 RenderBackendMode::SvgPreview,
             ] {

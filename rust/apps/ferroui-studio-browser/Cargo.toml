@@ -9,19 +9,29 @@ build = "build.rs"
 autotests = false
 autobenches = false
 autoexamples = false
-description = "Native FerroUI WebAssembly browser host for netDxf Shadow CAD Studio"
+description = "Native FerroUI WebAssembly browser host for netDxf Shadow CAD Studio (ProGPU default with Skia parity)"
 
 [[bin]]
 name = "netdxf-ferroui-studio-browser"
 path = "src/main.rs"
+
+# ProGPU (WebGPU JS binary packet bridge) is the default browser rendering engine.
+# Skia (WebGL2 / Software2D) remains first-class via `--no-default-features --features skia`
+# or compiled alongside ProGPU via `--features dual` (`?Renderer=ProGPU` / `?Renderer=Skia`).
+[features]
+default = ["progpu"]
+progpu = ["dep:ferroui-progpu", "ferroui-browser/progpu"]
+skia = ["dep:ferroui-skia", "ferroui-browser/skia"]
+dual = ["progpu", "skia"]
 
 [dependencies]
 netdxf-ferroui-studio = { path = "../ferroui-studio", default-features = false }
 netdxf-shadow-studio-ui = { path = "../../shadow/netdxf-shadow-studio-ui" }
 ferroui-base = { path = "../../../external/FerroUI/src/FerroUI.Base" }
 ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
-ferroui-browser = { path = "../../../external/FerroUI/src/Browser/FerroUI.Browser", default-features = false, features = ["progpu"] }
-ferroui-progpu = { path = "../../../external/FerroUI/src/ProGPU/FerroUI.ProGPU" }
+ferroui-browser = { path = "../../../external/FerroUI/src/Browser/FerroUI.Browser", default-features = false }
+ferroui-progpu = { path = "../../../external/FerroUI/src/ProGPU/FerroUI.ProGPU", optional = true }
+ferroui-skia = { path = "../../../external/FerroUI/src/Skia/FerroUI.Skia", optional = true }
 ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", default-features = false, features = ["color-picker", "treedatagrid"] }
 ferrodock-settings = { path = "../../../external/FerroUI/src/Dock/FerroDock.Settings" }
 serde_json = "1"

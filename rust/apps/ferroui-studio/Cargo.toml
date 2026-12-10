@@ -18,8 +18,11 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [features]
-default = ["desktop"]
-desktop = ["dep:ferroui-desktop", "dep:ferroui-progpu", "ferroui-view/desktop"]
+default = ["desktop", "progpu"]
+desktop = []
+progpu = ["dep:ferroui-progpu"]
+skia = ["dep:ferroui-desktop", "ferroui-desktop/skia"]
+dual = ["desktop", "progpu", "skia"]
 
 [package.metadata.ferroui]
 theme-trimming = true
@@ -79,6 +82,7 @@ netdxf-shadow-agents = { path = "../../shadow/netdxf-shadow-agents" }
 netdxf-shadow-exchange-dwg = { path = "../../shadow/netdxf-shadow-exchange-dwg" }
 netdxf-shadow-geometry = { path = "../../shadow/netdxf-shadow-geometry" }
 netdxf-shadow-rendering = { path = "../../shadow/netdxf-shadow-rendering" }
+netdxf-shadow-rendering-progpu = { path = "../../shadow/netdxf-shadow-rendering-progpu" }
 netdxf-shadow-studio-core = { path = "../../shadow/netdxf-shadow-studio-core" }
 netdxf-shadow-studio-ui = { path = "../../shadow/netdxf-shadow-studio-ui" }
 ferroui-cad-controls = { path = "../ferroui-cad-controls" }
@@ -90,7 +94,7 @@ ferroui-controls = { path = "../../../external/FerroUI/src/FerroUI.Controls" }
 ferroui-controls-color-picker = { path = "../../../external/FerroUI/src/FerroUI.Controls.ColorPicker" }
 ferroui-treedatagrid-core = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.TreeDataGrid.Core" }
 ferroui-controls-treedatagrid = { path = "../../../external/FerroUI/src/TreeDataGrid/FerroUI.Controls.TreeDataGrid" }
-ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop", optional = true }
+ferroui-desktop = { path = "../../../external/FerroUI/src/FerroUI.Desktop", default-features = false, optional = true }
 ferroui-progpu = { path = "../../../external/FerroUI/src/ProGPU/FerroUI.ProGPU", optional = true }
 ferroui-view = { path = "../../../external/FerroUI/src/FerroUI.View", default-features = false, features = ["color-picker", "treedatagrid"] }
 ferroui-themes-winui = { path = "../../../external/FerroUI/src/FerroUI.Themes.WinUI" }
@@ -108,6 +112,12 @@ ferrodock-ferro-themes-fluent = { path = "../../../external/FerroUI/src/Dock/Fer
 
 [build-dependencies]
 ferroui-build = { path = "../../../external/FerroUI/src/FerroUI.Build.Tasks" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ferroui-native = { path = "../../../external/FerroUI/src/FerroUI.Native", features = ["alerts"] }
+
+[target.'cfg(windows)'.dependencies]
+ferroui-win32 = { path = "../../../external/FerroUI/src/Windows/FerroUI.Win32", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ferroui-x11 = { path = "../../../external/FerroUI/src/FerroUI.X11" }

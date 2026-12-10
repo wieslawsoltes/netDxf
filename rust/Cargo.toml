@@ -15,6 +15,7 @@ members = [
     "shadow/netdxf-shadow-health",
     "shadow/netdxf-shadow-dimensions",
     "shadow/netdxf-shadow-rendering",
+    "shadow/netdxf-shadow-rendering-progpu",
     "shadow/netdxf-shadow-rendering-shx",
     "shadow/netdxf-shadow-rendering-skia",
     "shadow/netdxf-shadow-editor",
@@ -66,6 +67,7 @@ netdxf-shadow-graph = { path = "shadow/netdxf-shadow-graph" }
 netdxf-shadow-health = { path = "shadow/netdxf-shadow-health" }
 netdxf-shadow-dimensions = { path = "shadow/netdxf-shadow-dimensions" }
 netdxf-shadow-rendering = { path = "shadow/netdxf-shadow-rendering" }
+netdxf-shadow-rendering-progpu = { path = "shadow/netdxf-shadow-rendering-progpu" }
 netdxf-shadow-rendering-shx = { path = "shadow/netdxf-shadow-rendering-shx" }
 netdxf-shadow-rendering-skia = { path = "shadow/netdxf-shadow-rendering-skia" }
 netdxf-shadow-editor = { path = "shadow/netdxf-shadow-editor" }

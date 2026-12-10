@@ -16,6 +16,7 @@ pub mod palettes_extra;
 pub mod ribbon;
 pub mod state;
 pub mod viewport_control;
+pub mod viewport_renderer;
 
 ferroui_markup_xaml::include_compiled_xaml!();
 use compiled_markup::THEME_PARTS_FERROUI_THEMES_WINUI_WINUITHEME as WINUI_THEME_PARTS;

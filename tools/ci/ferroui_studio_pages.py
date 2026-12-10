@@ -11,6 +11,7 @@ import mimetypes
 from pathlib import Path
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 
@@ -144,6 +145,7 @@ def prepare(site: Path, *, brotli_quality: int = 11, keep_raw_wasm: bool = False
     manifest = {
         "runtime": "ferroui-webassembly",
         "engine": "rust-ferroui",
+        "defaultRenderer": "ProGPU",
         "commit": commit,
         "serverRequired": False,
         "entry": "index.html",
@@ -220,6 +222,27 @@ def _start_static_server(site: Path, prefix: str):
     return server, port
 
 
+def _chromium_launch_args() -> list[str]:
+    """Chromium flags matching `external/FerroUI/scripts/browser/harness.mjs` for WebGPU + WebGL2."""
+    args = [
+        "--enable-unsafe-webgpu",
+        "--enable-unsafe-swiftshader",
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--ignore-gpu-blocklist",
+    ]
+    if sys.platform.startswith("linux"):
+        args.extend(
+            [
+                "--enable-features=Vulkan",
+                "--use-vulkan=swiftshader",
+                "--use-webgpu-adapter=swiftshader",
+                "--disable-dev-shm-usage",
+            ]
+        )
+    return args
+
+
 def verify(site: Path, screenshot: Path | None) -> None:
     from playwright.sync_api import sync_playwright
 
@@ -228,22 +251,9 @@ def verify(site: Path, screenshot: Path | None) -> None:
         url = f"http://127.0.0.1:{port}{prefix}/"
         try:
             with sync_playwright() as p:
-                launch_args = [
-                    "--enable-unsafe-webgpu",
-                    "--use-gl=angle",
-                    "--use-angle=swiftshader",
-                    "--enable-unsafe-swiftshader",
-                ]
-                import sys as _sys
-                if _sys.platform.startswith("linux"):
-                    launch_args.extend([
-                        "--enable-features=Vulkan",
-                        "--use-vulkan=swiftshader",
-                        "--use-webgpu-adapter=swiftshader",
-                    ])
                 browser = p.chromium.launch(
                     headless=True,
-                    args=launch_args,
+                    args=_chromium_launch_args(),
                 )
                 context = browser.new_context(viewport={"width": 1440, "height": 900})
                 page = context.new_page()
@@ -298,6 +308,7 @@ def verify(site: Path, screenshot: Path | None) -> None:
                 assert initial_state.get("runtime") == "ferroui-webassembly", initial_state
                 assert initial_state.get("entities", 0) > 0, initial_state
                 assert initial_state.get("renderFrames", 0) >= 1, initial_state
+                assert initial_state.get("renderKind") in ("webgpu", "webgl", "software"), initial_state
 
                 if screenshot and prefix == "":
                     screenshot.parent.mkdir(parents=True, exist_ok=True)
@@ -353,7 +364,8 @@ def verify(site: Path, screenshot: Path | None) -> None:
                 assert not fatal_console_errors, f"Console errors at {url}: {fatal_console_errors}"
                 print(
                     f"PASS: verified FerroUI Studio Browser at {prefix or '/'} "
-                    f"(frames={initial_state['renderFrames']}, kind={initial_state['renderKind']}, "
+                    f"(backend={initial_state.get('renderBackend')}, kind={initial_state['renderKind']}, "
+                    f"frames={initial_state['renderFrames']}, "
                     f"canvas={int(canvas_box['width'])}x{int(canvas_box['height'])}).",
                     flush=True,
                 )

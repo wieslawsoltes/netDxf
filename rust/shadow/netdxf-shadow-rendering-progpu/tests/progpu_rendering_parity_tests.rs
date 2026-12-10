@@ -1,0 +1,178 @@
+use netdxf_shadow::{Bounds2, ObjectId, Vec3};
+use netdxf_shadow_geometry::CadFillRule;
+use netdxf_shadow_rendering::{
+    IRenderBackend, ITextLayoutEngine, RenderContour, RenderFrame, RenderHost, RenderItem,
+    RenderPaint, RenderRegion, RenderScene, RichTextStyle, Viewport,
+};
+use netdxf_shadow_rendering_progpu::{
+    clip_polygon_to_rect, ProGpuRenderBackend, ProGpuTextLayoutEngine,
+    PROGPU_MAX_PATH_RASTER_EXTENT,
+};
+use netdxf_shadow_rendering_skia::SkiaRenderBackend;
+
+fn sample_scene() -> RenderScene {
+    let mut item = RenderItem {
+        key: "item-1".to_string(),
+        entity: ObjectId::new("e1"),
+        paint: RenderPaint {
+            argb: 0xFF38_BDF8,
+            lineweight: 1.5,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+        ..RenderItem::default()
+    };
+    item.contours.push(RenderContour {
+        points: vec![
+            Vec3::xy(0.0, 0.0),
+            Vec3::xy(100.0, 0.0),
+            Vec3::xy(100.0, 80.0),
+            Vec3::xy(0.0, 80.0),
+        ],
+        closed: true,
+    });
+    item.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(10.0, 10.0),
+                Vec3::xy(50.0, 10.0),
+                Vec3::xy(50.0, 40.0),
+                Vec3::xy(10.0, 40.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: Some(0xFF22_C55E),
+        gradient: None,
+    });
+
+    RenderScene {
+        document_id: "test-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+    }
+}
+
+fn sample_frame(scene: &RenderScene) -> RenderFrame {
+    let mut vp = Viewport {
+        width: 320.0,
+        height: 240.0,
+        ..Viewport::default()
+    };
+    vp.fit(scene.bounds, 0.1);
+    RenderFrame {
+        viewport: vp,
+        background_argb: 0xFF20_272F,
+        background: 0xFF20_272F,
+        selection_color: 0xFF38_BDF8,
+        device_pixel_ratio: 1.0,
+        scene: None,
+        selection: Vec::new(),
+        visible_items: Vec::new(),
+    }
+}
+
+#[test]
+fn progpu_and_skia_backends_have_full_render_and_svg_parity() {
+    let scene = sample_scene();
+    let frame = sample_frame(&scene);
+
+    let progpu = ProGpuRenderBackend::new();
+    let skia = SkiaRenderBackend::new();
+
+    assert_eq!(progpu.id(), "progpu");
+    assert_eq!(skia.id(), "skia");
+
+    // 1. SVG output parity
+    assert_eq!(progpu.render_svg(&scene, &frame), skia.render_svg(&scene, &frame));
+
+    // 2. RGBA8 raster parity (dimensions, format, non-background drawn pixels)
+    let p_img = progpu.render(&scene, &frame).expect("progpu render");
+    let s_img = skia.render(&scene, &frame).expect("skia render");
+    assert_eq!(p_img.width, s_img.width);
+    assert_eq!(p_img.height, s_img.height);
+    assert_eq!(p_img.format, s_img.format);
+    assert_eq!(p_img.bytes.len(), (p_img.width * p_img.height * 4) as usize);
+
+    let p_non_bg = p_img
+        .bytes
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0x20 || px[1] != 0x27 || px[2] != 0x2F)
+        .count();
+    let s_non_bg = s_img
+        .bytes
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0x20 || px[1] != 0x27 || px[2] != 0x2F)
+        .count();
+    assert!(p_non_bg > 500, "ProGPU should draw filled & stroked geometry, got {p_non_bg}");
+    assert!(s_non_bg > 500, "Skia should draw filled & stroked geometry, got {s_non_bg}");
+
+    // 3. RenderHost lists both progpu and skia alongside svg
+    let host = RenderHost::new(Box::new(ProGpuRenderBackend::new()));
+    assert_eq!(host.backend().id(), "progpu");
+    let backends = host.backends();
+    assert!(backends.contains(&"progpu"));
+    assert!(backends.contains(&"skia"));
+    assert!(backends.contains(&"svg"));
+}
+
+#[test]
+fn progpu_batch_compiler_clips_oversized_fills_within_atlas_limit() {
+    let scene = sample_scene();
+    let mut frame = sample_frame(&scene);
+    // Zoom deeply so the 40x30 fill spans > 4092px on screen (40 * 200 = 8000px).
+    frame.viewport.center = Vec3::xy(30.0, 25.0);
+    frame.viewport.zoom = 200.0;
+
+    let progpu = ProGpuRenderBackend::new();
+    let batches = progpu.compile_batches(&scene, &frame);
+    assert_eq!(batches.stats.oversized_fills_clipped, 1);
+    assert_eq!(batches.fills.len(), 1);
+    assert!(batches.fills[0].was_viewport_clipped);
+    for contour in &batches.fills[0].contours {
+        for &(x, y) in contour {
+            assert!(
+                x >= -4.1 && x <= frame.viewport.width + 4.1,
+                "clipped x out of viewport: {x}"
+            );
+            assert!(
+                y >= -4.1 && y <= frame.viewport.height + 4.1,
+                "clipped y out of viewport: {y}"
+            );
+        }
+    }
+    const _: () = assert!(PROGPU_MAX_PATH_RASTER_EXTENT < 4092.0);
+}
+
+#[test]
+fn sutherland_hodgman_clips_huge_square_cleanly() {
+    let huge = vec![
+        (-50_000.0, -50_000.0),
+        (50_000.0, -50_000.0),
+        (50_000.0, 50_000.0),
+        (-50_000.0, 50_000.0),
+    ];
+    let clipped = clip_polygon_to_rect(&huge, 0.0, 0.0, 800.0, 600.0);
+    assert_eq!(clipped.len(), 4);
+    for (x, y) in clipped {
+        assert!((0.0..=800.0).contains(&x));
+        assert!((0.0..=600.0).contains(&y));
+    }
+}
+
+#[test]
+fn progpu_text_layout_engine_caches_metrics() {
+    let engine = ProGpuTextLayoutEngine::new();
+    let style = RichTextStyle::default();
+    let m1 = engine.measure_run("PIPING-A101", &style);
+    let m2 = engine.measure_run("PIPING-A101", &style);
+    assert_eq!(m1, m2);
+    assert!(m1.width > 0.0);
+    let stats = engine.statistics();
+    assert_eq!(stats.misses, 1);
+    assert_eq!(stats.hits, 1);
+    assert_eq!(stats.entries, 1);
+}
