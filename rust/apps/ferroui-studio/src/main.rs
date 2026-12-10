@@ -26,6 +26,7 @@ use ferroui_base::threading::{DispatcherPriority, DispatcherTimer};
 use ferroui_base::{PixelSize, Ref, Vector, Visual};
 use ferroui_controls::{AppBuilder, Application, Window};
 use ferroui_desktop::AppBuilderDesktopExtensions;
+use ferroui_progpu::ProGpuApplicationExtensions;
 use ferroui_view::prelude::*;
 use netdxf_ferroui_studio::ribbon::ribbon_font_options;
 use netdxf_ferroui_studio::state::{StudioAppState, StudioModal};
@@ -1660,6 +1661,7 @@ fn main() {
 
     builder
         .use_platform_detect()
+        .use_progpu()
         .show_dockable_preview_on_drag(true)
         .set_drag_preview_opacity(0.76)
         .use_floating_dock_adorner(true)
