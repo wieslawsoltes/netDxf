@@ -170,6 +170,8 @@ pub fn run_main(href: &str) {
         INITIAL_WORKSPACE.with(|slot| *slot.borrow_mut() = Some(ws.replace("%20", " ")));
     }
 
+    use ferroui_progpu::ProGpuApplicationExtensions;
+    ferroui_browser::register_progpu_renderer(|builder| builder.use_progpu());
     let options = parse_browser_options(href);
     AppBuilder::configure::<BrowserStudioApp>()
         .configure_fonts(|fm: &Rc<FontManager>| {
