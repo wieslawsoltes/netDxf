@@ -112,7 +112,7 @@ fn parse_browser_options(href: &str) -> BrowserPlatformOptions {
     let mut options = BrowserPlatformOptions {
         renderer: BrowserRenderer::ProGpu,
         rendering_mode: vec![
-            BrowserRenderingMode::WebGpu,
+            BrowserRenderingMode::WebGPU,
             BrowserRenderingMode::Software2D,
         ],
         ..Default::default()
