@@ -72,6 +72,8 @@ public sealed record CadOccurrence(string Key, ObjectId Entity, ImmutableArray<O
     public bool IsPresentationOnly { get; init; }
     /// <summary>Optional world-space clipping polygons inherited from enclosing Insert XCLIP / SPATIAL_FILTER boundaries.</summary>
     public ImmutableArray<ImmutableArray<Vec3>> ClipPolygons { get; init; } = [];
+    /// <summary>Parallel inversion flags for <see cref="ClipPolygons"/>; true keeps geometry outside the polygon.</summary>
+    public ImmutableArray<bool> ClipInversions { get; init; } = [];
 }
 public sealed record CadScene(Guid DocumentId, long Revision, string Layout, ImmutableArray<CadOccurrence> Occurrences,
     ImmutableArray<ShadowDiagnostic> Diagnostics);

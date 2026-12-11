@@ -16,6 +16,7 @@ pub struct ShapeStyle {
     pub oblique_angle: f64,
     pub flags: i16,
     pub text_generation: i16,
+    pub is_unnamed: bool,
 }
 
 impl ShapeStyle {
@@ -31,6 +32,7 @@ impl ShapeStyle {
             oblique_angle: 0.0,
             flags: 1,
             text_generation: 0,
+            is_unnamed: false,
         })
     }
 

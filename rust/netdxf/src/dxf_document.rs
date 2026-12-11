@@ -202,36 +202,156 @@ impl DxfDocument {
         if let Ok(parsed) = u64::from_str_radix(self.drawing_variables.handle_seed.trim(), 16) {
             max_existing = max_existing.max(parsed);
         }
-        let mut observe = |h: Option<&str>| {
+        fn observe_handle(max_existing: &mut u64, h: Option<&str>) {
             if let Some(s) = h {
                 if let Ok(v) = u64::from_str_radix(s.trim(), 16) {
-                    max_existing = max_existing.max(v.saturating_add(1));
-                }
-            }
-        };
-        observe(self.layer_table_object.handle.as_deref());
-        observe(self.layer_table_object.extension_dictionary_handle.as_deref());
-        for e in self.entities.all() {
-            observe(e.common().object.handle.as_deref());
-            if let EntityObject::Insert(ins) = e {
-                for a in &ins.attributes {
-                    observe(a.object.handle.as_deref());
+                    *max_existing = (*max_existing).max(v.saturating_add(1));
                 }
             }
         }
+        fn observe_entity(max_existing: &mut u64, e: &EntityObject) {
+            observe_handle(max_existing, e.common().object.handle.as_deref());
+            observe_handle(
+                max_existing,
+                e.common().object.extension_dictionary_handle.as_deref(),
+            );
+            match e {
+                EntityObject::Insert(ins) => {
+                    observe_handle(max_existing, ins.attribute_sequence_end_handle.as_deref());
+                    for a in &ins.attributes {
+                        observe_handle(max_existing, a.object.handle.as_deref());
+                        observe_handle(
+                            max_existing,
+                            a.object.extension_dictionary_handle.as_deref(),
+                        );
+                    }
+                }
+                EntityObject::Polyline2D(p) => {
+                    observe_handle(max_existing, p.end_sequence_handle.as_deref());
+                }
+                EntityObject::Polyline3D(p) => {
+                    observe_handle(max_existing, p.end_sequence_handle.as_deref());
+                }
+                EntityObject::PolyfaceMesh(p) => {
+                    observe_handle(max_existing, p.end_sequence_handle.as_deref());
+                }
+                EntityObject::PolygonMesh(p) => {
+                    observe_handle(max_existing, p.end_sequence_handle.as_deref());
+                }
+                EntityObject::Image(img) => {
+                    observe_handle(max_existing, img.reactor_handle.as_deref());
+                }
+                _ => {}
+            }
+        }
+        observe_handle(&mut max_existing, self.layer_table_object.handle.as_deref());
+        observe_handle(
+            &mut max_existing,
+            self.layer_table_object
+                .extension_dictionary_handle
+                .as_deref(),
+        );
+        macro_rules! observe_table {
+            ($table:expr) => {
+                for item in $table.iter() {
+                    observe_handle(
+                        &mut max_existing,
+                        item.table_data().object.handle.as_deref(),
+                    );
+                    observe_handle(
+                        &mut max_existing,
+                        item.table_data()
+                            .object
+                            .extension_dictionary_handle
+                            .as_deref(),
+                    );
+                }
+            };
+        }
+        observe_table!(self.application_registries);
+        observe_table!(self.vports);
+        observe_table!(self.linetypes);
+        observe_table!(self.layers);
+        observe_table!(self.text_styles);
+        observe_table!(self.shape_styles);
+        observe_table!(self.views);
+        observe_table!(self.ucss);
+        observe_table!(self.dimension_styles);
+        observe_table!(self.mline_styles);
+        observe_table!(self.mleader_styles);
+        observe_table!(self.table_styles);
+        observe_table!(self.groups);
+        observe_table!(self.layouts);
+        observe_table!(self.layer_states);
+        observe_table!(self.image_definitions);
+        observe_table!(self.underlay_dgn_definitions);
+        observe_table!(self.underlay_dwf_definitions);
+        observe_table!(self.underlay_pdf_definitions);
+        observe_handle(&mut max_existing, self.raster_variables.object.handle.as_deref());
+        observe_handle(
+            &mut max_existing,
+            self.raster_variables
+                .object
+                .extension_dictionary_handle
+                .as_deref(),
+        );
+        if let Some(wv) = &self.wipeout_variables {
+            observe_handle(&mut max_existing, wv.object.handle.as_deref());
+            observe_handle(
+                &mut max_existing,
+                wv.object.extension_dictionary_handle.as_deref(),
+            );
+        }
+        if let Some(geo) = &self.geo_data {
+            observe_handle(&mut max_existing, geo.object.handle.as_deref());
+            observe_handle(
+                &mut max_existing,
+                geo.object.extension_dictionary_handle.as_deref(),
+            );
+        }
+        if let Some(sun) = &self.sun {
+            observe_handle(&mut max_existing, sun.object.handle.as_deref());
+            observe_handle(
+                &mut max_existing,
+                sun.object.extension_dictionary_handle.as_deref(),
+            );
+        }
+        for study in &self.sun_studies {
+            observe_handle(&mut max_existing, study.object.handle.as_deref());
+            observe_handle(
+                &mut max_existing,
+                study.object.extension_dictionary_handle.as_deref(),
+            );
+        }
+        for e in self.entities.all() {
+            observe_entity(&mut max_existing, e);
+        }
         for blk in self.blocks.iter() {
-            observe(blk.record.object.handle.as_deref());
-            observe(blk.table.object.handle.as_deref());
-            observe(blk.end.object.handle.as_deref());
+            observe_handle(&mut max_existing, blk.record.object.handle.as_deref());
+            observe_handle(
+                &mut max_existing,
+                blk.record.object.extension_dictionary_handle.as_deref(),
+            );
+            observe_handle(&mut max_existing, blk.table.object.handle.as_deref());
+            observe_handle(
+                &mut max_existing,
+                blk.table.object.extension_dictionary_handle.as_deref(),
+            );
+            observe_handle(&mut max_existing, blk.end.object.handle.as_deref());
             for e in &blk.entities {
-                observe(e.common().object.handle.as_deref());
+                observe_entity(&mut max_existing, e);
             }
             for attdef in blk.attribute_definitions.values() {
-                observe(attdef.object.handle.as_deref());
+                observe_handle(&mut max_existing, attdef.object.handle.as_deref());
+                observe_handle(
+                    &mut max_existing,
+                    attdef.object.extension_dictionary_handle.as_deref(),
+                );
             }
         }
         for rec in self.object_database.items() {
-            observe(Some(&rec.handle));
+            observe_handle(&mut max_existing, Some(&rec.handle));
+            observe_handle(&mut max_existing, rec.extension_dictionary.as_deref());
         }
         let mut seed = max_existing;
         macro_rules! assign_table {
@@ -265,6 +385,13 @@ impl DxfDocument {
             for e in &mut block.entities {
                 if e.common().object.handle.is_none() {
                     seed = e.common_mut().object.assign_handle(seed);
+                }
+                if let EntityObject::Insert(ins) = e {
+                    for a in &mut ins.attributes {
+                        if a.object.handle.is_none() {
+                            seed = a.object.assign_handle(seed);
+                        }
+                    }
                 }
             }
             for attdef in block.attribute_definitions.values_mut() {

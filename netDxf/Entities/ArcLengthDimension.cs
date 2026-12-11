@@ -449,7 +449,7 @@ namespace netDxf.Entities
             this.Radius = newRadius;
             this.Elevation = newCenter.Z;
 
-            if (Math.Sign(transformation.M11 * transformation.M22 * transformation.M33) < 0)
+            if (Math.Sign(transformation.Determinant()) < 0)
             {
                 this.EndAngle = Vector2.Angle(startPoint) * MathHelper.RadToDeg;
                 this.StartAngle = Vector2.Angle(endPoint) * MathHelper.RadToDeg;
@@ -562,6 +562,7 @@ namespace netDxf.Entities
                 TextReferencePoint = this.TextReferencePoint,
                 TextPositionManuallySet = this.TextPositionManuallySet,
                 TextRotation = this.TextRotation,
+                HorizontalDirection = this.HorizontalDirection,
                 AttachmentPoint = this.AttachmentPoint,
                 LineSpacingStyle = this.LineSpacingStyle,
                 LineSpacingFactor = this.LineSpacingFactor,

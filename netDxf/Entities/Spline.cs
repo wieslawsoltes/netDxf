@@ -362,6 +362,7 @@ namespace netDxf.Entities
             this.creationMethod = source.creationMethod;
             this.isClosedPeriodic = source.isClosedPeriodic;
             this.hasExplicitPeriodicControlPoints = source.hasExplicitPeriodicControlPoints;
+            this.HasPlanarNormal = source.HasPlanarNormal;
             this.knotParameterization = source.knotParameterization;
             this.knotTolerance = source.knotTolerance;
             this.ctrlPointTolerance = source.ctrlPointTolerance;

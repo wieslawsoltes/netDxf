@@ -100,12 +100,16 @@ public sealed partial class RenderCompiler
         if (!occurrence.ClipPolygons.IsDefaultOrEmpty)
         {
             var builder = ImmutableArray.CreateBuilder<RenderClip>(occurrence.ClipPolygons.Length);
-            foreach (var poly in occurrence.ClipPolygons)
+            for (var i = 0; i < occurrence.ClipPolygons.Length; i++)
             {
+                var poly = occurrence.ClipPolygons[i];
                 if (poly.IsDefaultOrEmpty || poly.Length < 3) continue;
                 var b = Bounds2.Empty;
                 foreach (var p in poly) b = b.Include(p);
-                builder.Add(new RenderClip([new RenderContour(poly, true)], b));
+                var inverted = !occurrence.ClipInversions.IsDefaultOrEmpty
+                    && i < occurrence.ClipInversions.Length
+                    && occurrence.ClipInversions[i];
+                builder.Add(new RenderClip([new RenderContour(poly, true)], b, inverted));
             }
             clips = builder.ToImmutable();
         }

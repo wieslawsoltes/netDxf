@@ -1,7 +1,12 @@
 use crate::{ShxExecutionOptions, ShxFont, ShxFontCatalog, ShxGlyphCompiler};
 use netdxf_shadow::{Affine3, ObjectId, ShadowSnapshot, Vec3};
 use netdxf_shadow_geometry::{
-    CadContour, CadGeometry, Curve3, ICacheableEntityProjector, IEntityProjector, LineCurve,
+    CadContour, CadFillRule, CadGeometry, CadRegion, CadStrokeGroup, CadTextProjection, Curve3,
+    ICacheableEntityProjector, IEntityProjector, LineCurve,
+};
+use netdxf_shadow_rendering::{
+    ITextLayoutEngine, RichText, RichTextLayout, RichTextParseOptions, RichTextStyle,
+    TextRunMetrics,
 };
 use serde::{Deserialize, Serialize};
 
@@ -115,7 +120,10 @@ impl IEntityProjector for ShxEntityProjector {
 
         let frame = Affine3::move_by(position) * basis * Affine3::rotate_z(rotation);
         let mut out_contours = Vec::new();
+        let mut out_stroke_groups: Vec<CadStrokeGroup> = Vec::new();
+        let mut out_regions: Vec<CadRegion> = Vec::new();
         let mut total_curves = 0usize;
+        let max_curves = self.options.maximum_curves.max(1_000);
 
         let map_pt = |gx: f64, gy: f64, cursor_x: f64, cursor_y: f64| -> Vec3 {
             let lx = (cursor_x + gx * width_factor + gy * oblique) * scale;
@@ -147,7 +155,8 @@ impl IEntityProjector for ShxEntityProjector {
                                     }));
                                 }
                                 other => {
-                                    let pts = netdxf_shadow_geometry::CurveSampler::sample(&other, &sample_opts);
+                                    let pts =
+                                        netdxf_shadow_geometry::CurveSampler::sample(&other, &sample_opts);
                                     for w in pts.windows(2) {
                                         curves.push(Curve3::Line(LineCurve {
                                             a: map_pt(w[0].x, w[0].y, 0.0, 0.0),
@@ -161,84 +170,108 @@ impl IEntityProjector for ShxEntityProjector {
                             out_contours.push(CadContour {
                                 curves,
                                 closed: c.closed,
+                                restart_linetype_at_curves: false,
                             });
                         }
                     }
                 }
             }
         } else {
-            let raw_text = reader.field("Value").text().to_string();
-            let is_mtext = ty == "MText" || reader.field("HasMText").boolean(false);
-            let parsed = netdxf_shadow_rendering::RichText::parse_with_mode(
-                &raw_text,
-                netdxf_shadow_rendering::RichTextStyle {
-                    height,
-                    width_factor,
-                    oblique_degrees: reader.field("ObliqueAngle").number(0.0),
-                    ..Default::default()
-                },
-                &netdxf_shadow_rendering::RichTextParseOptions::default(),
-                is_mtext,
+            // Use CadTextProjection::read_display_source so AttributeDefinition renders Tag and
+            // inherits TextStyle WidthFactor / ObliqueAngle / IsBackward / IsUpsideDown.
+            let Some(src) = CadTextProjection::read_display_source(snapshot, entity_id) else {
+                return Some(CadGeometry::default());
+            };
+            let cad_text = src.text;
+            let text_frame = Affine3 {
+                x: cad_text.x_axis,
+                y: cad_text.y_axis,
+                z: Vec3::cross(cad_text.x_axis, cad_text.y_axis),
+                translation: cad_text.origin,
+            };
+            let base_style = RichTextStyle {
+                font_family: cad_text.font_family.clone(),
+                height: cad_text.height,
+                width_factor: cad_text.width_factor,
+                oblique_degrees: cad_text.oblique_angle,
+                ..Default::default()
+            };
+            let parsed = RichText::parse_with_mode(
+                &cad_text.content,
+                base_style,
+                &RichTextParseOptions::default(),
+                cad_text.is_mtext,
             );
-            let mut cursor_x = 0.0f64;
-            let mut cursor_y = 0.0f64;
-            let line_step = (font.above as f64 + font.below as f64).max(units_above) * 1.35;
+            let engine = ShxTextMeasureEngine {
+                font,
+                units_above,
+                exec_opts,
+            };
+            let layout = RichTextLayout::layout_aligned_with_options(
+                &parsed,
+                &engine,
+                cad_text.line_spacing.factor,
+                cad_text.line_spacing.exact,
+                cad_text.width,
+                &cad_text.alignment,
+            );
+
+            let sample_opts = netdxf_shadow_geometry::SamplingOptions {
+                tolerance: 0.05,
+                ..Default::default()
+            };
             let mut emitted_chars = 0usize;
             let max_chars = self.options.maximum_characters.max(1);
 
-            for inline in &parsed.inlines {
-                let run_h_scale = (inline.style.height / height).clamp(0.1, 10.0);
-                let run_wf = inline.style.width_factor.max(1e-3);
-                let run_oblique = inline.style.oblique_degrees.to_radians().tan();
-                for ch in inline.text.chars() {
-                    if emitted_chars >= max_chars {
+            for run in &layout.runs {
+                let run_scale = run.style.height.max(1e-6) / units_above;
+                let run_wf = run.style.width_factor.max(1e-3);
+                let run_oblique = run.style.oblique_degrees.to_radians().tan();
+                let mut cursor_x_local = run.x;
+                let base_y_local = run.y;
+                let mut run_contours: Vec<CadContour> = Vec::new();
+
+                for ch in run.text.chars() {
+                    if emitted_chars >= max_chars || total_curves >= max_curves {
                         break;
                     }
                     emitted_chars += 1;
-                    if ch == '\n' {
-                        cursor_x = 0.0;
-                        cursor_y -= line_step;
-                        continue;
-                    }
-                    if ch == '\r' {
+                    if ch == '\r' || ch == '\n' {
                         continue;
                     }
                     let code = if ch == '\u{00A0}' { ' ' as u32 } else { ch as u32 };
                     if let Some(glyph) = ShxGlyphCompiler::compile(font, code, &exec_opts) {
-                        let sample_opts = netdxf_shadow_geometry::SamplingOptions {
-                            tolerance: 0.05,
-                            ..Default::default()
-                        };
-                        let map_inline = |gx: f64, gy: f64, cx: f64, cy: f64| -> Vec3 {
-                            let sgx = gx * run_h_scale;
-                            let sgy = gy * run_h_scale;
-                            let lx = (cx + sgx * run_wf + sgy * run_oblique) * scale;
-                            let ly = (cy + sgy) * scale;
-                            frame.point(Vec3::new(lx, ly, 0.0))
+                        let map_glyph = |gx: f64, gy: f64, cx: f64| -> Vec3 {
+                            let lx = cx + (gx * run_wf + gy * run_oblique) * run_scale;
+                            let ly = base_y_local + gy * run_scale;
+                            text_frame.point(Vec3::new(lx, ly, 0.0))
                         };
                         for c in glyph.contours {
                             let mut curves = Vec::with_capacity(c.curves.len());
                             for cv in c.curves {
-                                if total_curves >= self.options.maximum_curves.max(1_000) {
+                                if total_curves >= max_curves {
                                     break;
                                 }
                                 match cv {
                                     Curve3::Line(l) => {
                                         curves.push(Curve3::Line(LineCurve {
-                                            a: map_inline(l.a.x, l.a.y, cursor_x, cursor_y),
-                                            b: map_inline(l.b.x, l.b.y, cursor_x, cursor_y),
+                                            a: map_glyph(l.a.x, l.a.y, cursor_x_local),
+                                            b: map_glyph(l.b.x, l.b.y, cursor_x_local),
                                         }));
                                         total_curves += 1;
                                     }
                                     other => {
-                                        let pts = netdxf_shadow_geometry::CurveSampler::sample(&other, &sample_opts);
+                                        let pts = netdxf_shadow_geometry::CurveSampler::sample(
+                                            &other,
+                                            &sample_opts,
+                                        );
                                         for w in pts.windows(2) {
-                                            if total_curves >= self.options.maximum_curves.max(1_000) {
+                                            if total_curves >= max_curves {
                                                 break;
                                             }
                                             curves.push(Curve3::Line(LineCurve {
-                                                a: map_inline(w[0].x, w[0].y, cursor_x, cursor_y),
-                                                b: map_inline(w[1].x, w[1].y, cursor_x, cursor_y),
+                                                a: map_glyph(w[0].x, w[0].y, cursor_x_local),
+                                                b: map_glyph(w[1].x, w[1].y, cursor_x_local),
                                             }));
                                             total_curves += 1;
                                         }
@@ -246,9 +279,10 @@ impl IEntityProjector for ShxEntityProjector {
                                 }
                             }
                             if !curves.is_empty() {
-                                out_contours.push(CadContour {
+                                run_contours.push(CadContour {
                                     curves,
                                     closed: c.closed,
+                                    restart_linetype_at_curves: false,
                                 });
                             }
                         }
@@ -259,18 +293,105 @@ impl IEntityProjector for ShxEntityProjector {
                         } else {
                             units_above * 0.6
                         };
-                        cursor_x += adv * run_h_scale * run_wf;
+                        cursor_x_local += adv * run_scale * run_wf;
                     } else {
-                        cursor_x += units_above * 0.6 * run_h_scale * run_wf;
+                        cursor_x_local += units_above * 0.6 * run_scale * run_wf;
                     }
                 }
+
+                if !run_contours.is_empty() {
+                    if let Some(argb) = run.style.argb {
+                        out_stroke_groups.push(CadStrokeGroup {
+                            contours: run_contours,
+                            argb: Some(argb),
+                        });
+                    } else {
+                        out_contours.extend(run_contours);
+                    }
+                }
+            }
+
+            // Emit underline / overline / strikethrough / stacked-fraction bar rules as filled quads
+            for rule in &layout.rules {
+                if total_curves + 4 > max_curves {
+                    break;
+                }
+                let a = Vec3::xy(rule.x1, rule.y1);
+                let b = Vec3::xy(rule.x2, rule.y2);
+                let d = b - a;
+                let len = d.length();
+                if len <= 1e-9 {
+                    continue;
+                }
+                let half_t = (rule.thickness.max(1e-4)) * 0.5;
+                let n = Vec3::xy(-d.y / len, d.x / len) * half_t;
+                let p0 = text_frame.point(a + n);
+                let p1 = text_frame.point(b + n);
+                let p2 = text_frame.point(b - n);
+                let p3 = text_frame.point(a - n);
+                total_curves += 4;
+                out_regions.push(CadRegion {
+                    contours: vec![CadContour {
+                        curves: vec![
+                            Curve3::Line(LineCurve { a: p0, b: p1 }),
+                            Curve3::Line(LineCurve { a: p1, b: p2 }),
+                            Curve3::Line(LineCurve { a: p2, b: p3 }),
+                            Curve3::Line(LineCurve { a: p3, b: p0 }),
+                        ],
+                        closed: true,
+                        restart_linetype_at_curves: false,
+                    }],
+                    fill_rule: CadFillRule::EvenOdd,
+                    argb: rule.color,
+                    gradient: None,
+                });
             }
         }
 
         Some(CadGeometry {
             contours: out_contours,
+            regions: out_regions,
+            stroke_groups: out_stroke_groups,
             ..Default::default()
         })
+    }
+}
+
+struct ShxTextMeasureEngine<'a> {
+    font: &'a ShxFont,
+    units_above: f64,
+    exec_opts: ShxExecutionOptions,
+}
+
+impl<'a> ITextLayoutEngine for ShxTextMeasureEngine<'a> {
+    fn measure_run(&self, text: &str, style: &RichTextStyle) -> TextRunMetrics {
+        let scale = style.height.max(1e-6) / self.units_above;
+        let wf = style.width_factor.max(1e-3);
+        let mut width = 0.0;
+        for ch in text.chars() {
+            if ch == '\r' || ch == '\n' {
+                continue;
+            }
+            let code = if ch == '\u{00A0}' { ' ' as u32 } else { ch as u32 };
+            let adv = if let Some(glyph) = ShxGlyphCompiler::compile(self.font, code, &self.exec_opts)
+            {
+                if glyph.advance.abs() > 1e-6 {
+                    glyph.advance
+                } else if !glyph.bounds.is_empty() {
+                    glyph.bounds.width()
+                } else {
+                    self.units_above * 0.6
+                }
+            } else {
+                self.units_above * 0.6
+            };
+            width += adv * scale * wf;
+        }
+        TextRunMetrics {
+            width,
+            ascent: style.height,
+            descent: (self.font.below as f64).max(0.0) * scale,
+        }
     }
 }
 

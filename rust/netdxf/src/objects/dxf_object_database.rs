@@ -75,6 +75,37 @@ impl DxfDatabaseObjectPayload {
             Self::Opaque(_) => "OPAQUE",
         }
     }
+
+    /// Returns a reference to the underlying [`crate::dxf_object::DxfObject`] metadata.
+    pub fn dxf_object(&self) -> &crate::dxf_object::DxfObject {
+        match self {
+            Self::Dictionary(v) => &v.object,
+            Self::DictionaryWithDefault(v) => &v.dictionary.object,
+            Self::DictionaryVariable(v) => &v.object,
+            Self::XRecord(v) => &v.object,
+            Self::IdBuffer(v) => &v.object,
+            Self::Placeholder(v) => &v.object,
+            Self::SortentsTable(v) => &v.object,
+            Self::SpatialFilter(v) => &v.object,
+            Self::SpatialIndex(v) => &v.object,
+            Self::LayerIndex(v) => &v.object,
+            Self::LightList(v) => &v.object,
+            Self::PlotSettings(v) => &v.object,
+            Self::SectionSettings(v) => &v.object,
+            Self::SectionManager(v) => &v.object,
+            Self::DataTable(v) => &v.object,
+            Self::VbaProject(v) => &v.object,
+            Self::WipeoutVariables(v) => &v.object,
+            Self::TableStyle(v) => &v.table.object,
+            Self::MLeaderStyle(v) => &v.table.object,
+            Self::GeoData(v) => &v.object,
+            Self::Sun(v) => &v.object,
+            Self::SunStudy(v) => &v.object,
+            Self::Field(v) => &v.object,
+            Self::DimAssoc(v) => &v.object,
+            Self::Opaque(v) => &v.object,
+        }
+    }
 }
 
 /// A registered object entry inside [`DxfObjectDatabase`].
@@ -162,6 +193,50 @@ impl DxfObjectDatabase {
     /// Handle of the root named object dictionary.
     pub fn root_handle(&self) -> &str {
         &self.root_handle
+    }
+
+    /// Updates the root named object dictionary handle when a loaded DXF uses a non-default
+    /// root handle (e.g. a `DICTIONARY` whose `330` owner is `"0"`).
+    /// When `remove_previous_if_empty` is `true`, removes the previous default root record if it
+    /// is still an empty unowned dictionary placeholder.
+    pub fn set_root_handle(&mut self, handle: &str, remove_previous_if_empty: bool) {
+        let norm = normalize_handle(handle);
+        if norm.is_empty() || is_null_handle(&norm) || norm == self.root_handle {
+            return;
+        }
+        if !matches!(
+            self.objects.get(&norm).map(|r| &r.payload),
+            Some(DxfDatabaseObjectPayload::Dictionary(_))
+        ) {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.root_handle, norm);
+        if remove_previous_if_empty {
+            let can_remove = self.objects.get(&prev).is_some_and(|r| {
+                r.owner_handle.is_none()
+                    && match &r.payload {
+                        DxfDatabaseObjectPayload::Dictionary(d) => d.entries.is_empty(),
+                        _ => false,
+                    }
+            });
+            if can_remove {
+                self.objects.shift_remove(&prev);
+            }
+        }
+    }
+
+    /// Looks up a named entry directly inside the root named object dictionary, returning its target handle.
+    pub fn root_entry_handle(&self, name: &str) -> Option<&str> {
+        let rec = self.objects.get(&self.root_handle)?;
+        let entries = match &rec.payload {
+            DxfDatabaseObjectPayload::Dictionary(d) => &d.entries,
+            DxfDatabaseObjectPayload::DictionaryWithDefault(d) => &d.dictionary.entries,
+            _ => return None,
+        };
+        entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.target_handle.as_str())
     }
 
     /// Returns a reference to the root named object dictionary.

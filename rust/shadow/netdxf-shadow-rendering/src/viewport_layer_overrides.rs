@@ -27,6 +27,29 @@ pub struct ViewportLayerProfile {
     pub overrides: BTreeMap<String, ViewportLayerOverride>,
 }
 
+impl ViewportLayerOverride {
+    /// Applies visual overrides (color, transparency, lineweight) to a [`RenderPaint`].
+    pub fn apply_to_paint(&self, paint: &mut RenderPaint) {
+        if let Some(argb) = self.argb {
+            paint.argb = argb;
+        } else if let Some(rgb) = self.rgb {
+            let alpha = paint.argb & 0xFF00_0000;
+            let a = if alpha == 0 { 0xFF00_0000 } else { alpha };
+            paint.argb = a | (rgb & 0x00FF_FFFF);
+        }
+        if let Some(tp) = self.transparency_percent {
+            let clamped = tp.min(90) as u32;
+            let alpha = ((100 - clamped) * 255 / 100) & 0xFF;
+            paint.argb = (paint.argb & 0x00FF_FFFF) | (alpha << 24);
+        }
+        if let Some(lw) = self.lineweight_millimeters.or(self.lineweight) {
+            if lw.is_finite() && lw >= 0.0 {
+                paint.lineweight = lw;
+            }
+        }
+    }
+}
+
 impl ViewportLayerProfile {
     pub fn empty() -> Self {
         Self::default()
@@ -34,6 +57,17 @@ impl ViewportLayerProfile {
 
     pub fn layers(&self) -> &BTreeMap<String, ViewportLayerOverride> {
         &self.overrides
+    }
+
+    pub fn lookup(&self, layer_name: &str) -> Option<&ViewportLayerOverride> {
+        if let Some(ov) = self.overrides.get(layer_name) {
+            return Some(ov);
+        }
+        let lower = layer_name.to_ascii_lowercase();
+        self.overrides
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == lower)
+            .map(|(_, v)| v)
     }
 }
 
@@ -65,6 +99,10 @@ pub struct ViewportOverrideCatalog {
 
 impl ViewportOverrideCatalog {
     pub fn for_plot(&self, viewport: &ObjectId) -> Option<&ViewportLayerProfile> {
+        self.profiles.get(viewport)
+    }
+
+    pub fn for_viewport(&self, viewport: &ObjectId) -> Option<&ViewportLayerProfile> {
         self.profiles.get(viewport)
     }
 }

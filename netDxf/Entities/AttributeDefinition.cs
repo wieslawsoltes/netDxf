@@ -109,6 +109,7 @@ namespace netDxf.Entities
         private double widthFactor;
         private double obliqueAngle;
         private double rotation;
+        private double thickness;
         private TextAlignment alignment;
         private bool isBackward;
         private bool isUpsideDown;
@@ -445,6 +446,15 @@ namespace netDxf.Entities
         }
 
         /// <summary>
+        /// Gets or sets the attribute definition thickness (group code 39).
+        /// </summary>
+        public double Thickness
+        {
+            get { return this.thickness; }
+            set { this.thickness = value; }
+        }
+
+        /// <summary>
         /// Gets or sets the text alignment.
         /// </summary>
         public TextAlignment Alignment
@@ -703,6 +713,7 @@ namespace netDxf.Entities
                 Position = this.position,
                 Flags = this.flags,
                 Rotation = this.rotation,
+                Thickness = this.thickness,
                 Alignment = this.alignment,
                 IsBackward = this.isBackward,
                 IsUpsideDown = this.isUpsideDown

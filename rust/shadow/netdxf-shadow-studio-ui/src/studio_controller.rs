@@ -672,8 +672,105 @@ pub struct StudioDocumentTab {
     pub cached_scene_layout: String,
     pub cached_scene: Option<Arc<RenderScene>>,
     cached_entity_items: HashMap<ObjectId, Vec<usize>>,
+    cached_spatial_grid: SceneSpatialGrid,
     cached_selection_vec: Vec<ObjectId>,
     cached_selection_set: Arc<BTreeSet<ObjectId>>,
+}
+
+/// Lightweight uniform 2D spatial grid over `RenderScene::items` bounds for O(1) OSNAP & pickbox queries.
+struct SceneSpatialGrid {
+    bounds: Bounds2,
+    cols: usize,
+    rows: usize,
+    cells: Vec<Vec<usize>>,
+    overflow: Vec<usize>,
+    active: bool,
+}
+
+impl SceneSpatialGrid {
+    fn empty() -> Self {
+        Self {
+            bounds: Bounds2::EMPTY,
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            overflow: Vec::new(),
+            active: false,
+        }
+    }
+
+    fn build(scene: &RenderScene) -> Self {
+        let n = scene.items.len();
+        if n < 64 || scene.bounds.is_empty() {
+            return Self::empty();
+        }
+        let w = scene.bounds.width();
+        let h = scene.bounds.height();
+        if !w.is_finite() || !h.is_finite() || w <= 1e-9 || h <= 1e-9 {
+            return Self::empty();
+        }
+        let side = if n >= 8192 { 32 } else if n >= 1024 { 16 } else { 8 };
+        let mut cells: Vec<Vec<usize>> = (0..(side * side)).map(|_| Vec::new()).collect();
+        let mut overflow = Vec::new();
+        let inv_w = (side as f64) / w;
+        let inv_h = (side as f64) / h;
+        for (idx, item) in scene.items.iter().enumerate() {
+            if item.bounds.is_empty() {
+                continue;
+            }
+            let x0 = ((item.bounds.min_x - scene.bounds.min_x) * inv_w).floor().clamp(0.0, (side - 1) as f64) as usize;
+            let x1 = ((item.bounds.max_x - scene.bounds.min_x) * inv_w).floor().clamp(0.0, (side - 1) as f64) as usize;
+            let y0 = ((item.bounds.min_y - scene.bounds.min_y) * inv_h).floor().clamp(0.0, (side - 1) as f64) as usize;
+            let y1 = ((item.bounds.max_y - scene.bounds.min_y) * inv_h).floor().clamp(0.0, (side - 1) as f64) as usize;
+            let span = (x1 - x0 + 1) * (y1 - y0 + 1);
+            if span > 16 {
+                overflow.push(idx);
+            } else {
+                for cy in y0..=y1 {
+                    let row = cy * side;
+                    for cx in x0..=x1 {
+                        cells[row + cx].push(idx);
+                    }
+                }
+            }
+        }
+        Self {
+            bounds: scene.bounds,
+            cols: side,
+            rows: side,
+            cells,
+            overflow,
+            active: true,
+        }
+    }
+
+    fn query(&self, query_bounds: Bounds2, total_items: usize, out: &mut Vec<usize>) {
+        out.clear();
+        if !self.active {
+            out.extend(0..total_items);
+            return;
+        }
+        if !bounds_intersects(self.bounds, query_bounds) {
+            return;
+        }
+        let inv_w = (self.cols as f64) / self.bounds.width();
+        let inv_h = (self.rows as f64) / self.bounds.height();
+        let x0 = ((query_bounds.min_x - self.bounds.min_x) * inv_w).floor().clamp(0.0, (self.cols - 1) as f64) as usize;
+        let x1 = ((query_bounds.max_x - self.bounds.min_x) * inv_w).floor().clamp(0.0, (self.cols - 1) as f64) as usize;
+        let y0 = ((query_bounds.min_y - self.bounds.min_y) * inv_h).floor().clamp(0.0, (self.rows - 1) as f64) as usize;
+        let y1 = ((query_bounds.max_y - self.bounds.min_y) * inv_h).floor().clamp(0.0, (self.rows - 1) as f64) as usize;
+        for cy in y0..=y1 {
+            let row = cy * self.cols;
+            for cx in x0..=x1 {
+                out.extend_from_slice(&self.cells[row + cx]);
+            }
+        }
+        out.extend_from_slice(&self.overflow);
+        if (x1 > x0 || y1 > y0) && out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
 }
 
 fn build_entity_item_index(scene: &RenderScene) -> HashMap<ObjectId, Vec<usize>> {
@@ -695,6 +792,7 @@ impl StudioDocumentTab {
         };
         let scene = Arc::new(studio.compile_render_scene("Model"));
         let entity_index = build_entity_item_index(&scene);
+        let spatial_grid = SceneSpatialGrid::build(&scene);
         fit_viewport_to_bounds(&mut viewport, scene.bounds, 0.12);
         let rev = studio.current_snapshot().revision;
         Self {
@@ -715,6 +813,7 @@ impl StudioDocumentTab {
             cached_scene_layout: "Model".to_string(),
             cached_scene: Some(scene),
             cached_entity_items: entity_index,
+            cached_spatial_grid: spatial_grid,
             cached_selection_vec: Vec::new(),
             cached_selection_set: Arc::new(BTreeSet::new()),
         }
@@ -736,6 +835,7 @@ impl StudioDocumentTab {
         };
         let scene = Arc::new(studio.compile_render_scene("Model"));
         let entity_index = build_entity_item_index(&scene);
+        let spatial_grid = SceneSpatialGrid::build(&scene);
         fit_viewport_to_bounds(&mut viewport, scene.bounds, 0.12);
         let rev = studio.current_snapshot().revision;
         Ok(Self {
@@ -756,6 +856,7 @@ impl StudioDocumentTab {
             cached_scene_layout: "Model".to_string(),
             cached_scene: Some(scene),
             cached_entity_items: entity_index,
+            cached_spatial_grid: spatial_grid,
             cached_selection_vec: Vec::new(),
             cached_selection_set: Arc::new(BTreeSet::new()),
         })
@@ -819,6 +920,7 @@ impl StudioDocumentTab {
         }
         let scene = Arc::new(self.studio.compile_render_scene(&self.active_layout));
         self.cached_entity_items = build_entity_item_index(&scene);
+        self.cached_spatial_grid = SceneSpatialGrid::build(&scene);
         self.cached_scene_revision = rev;
         self.cached_scene_layout = self.active_layout.clone();
         self.cached_scene = Some(Arc::clone(&scene));
@@ -828,6 +930,7 @@ impl StudioDocumentTab {
     pub fn invalidate_scene(&mut self) {
         self.cached_scene = None;
         self.cached_entity_items.clear();
+        self.cached_spatial_grid = SceneSpatialGrid::empty();
     }
 
     pub fn zoom_extents(&mut self) {
@@ -1918,7 +2021,15 @@ impl StudioController {
                 max_y: world.y + tol_world * 1.6,
             };
             let mut all_segments: Vec<(Vec3, Vec3)> = Vec::new();
-            for item in &scene.items {
+            let mut candidates: Vec<usize> = Vec::new();
+            self.active_doc()
+                .cached_spatial_grid
+                .query(aperture_bounds, scene.items.len(), &mut candidates);
+            for &idx in &candidates {
+                let item = &scene.items[idx];
+                if !item.bounds.is_empty() && !bounds_intersects(item.bounds, aperture_bounds) {
+                    continue;
+                }
                 let obj_opt = snap_doc.objects.get(&item.entity);
                 let short_ty = obj_opt.map(|o| o.short_type()).unwrap_or("");
 
@@ -5286,8 +5397,19 @@ impl StudioController {
             .screen_to_world(Vec3::xy(sx, sy));
         let tol = (pixel_tol / self.active_doc().viewport.zoom.max(1e-6)).max(1e-5);
         let scene = self.active_doc_mut().render_scene();
+        let pick_bounds = Bounds2 {
+            min_x: world.x - tol,
+            min_y: world.y - tol,
+            max_x: world.x + tol,
+            max_y: world.y + tol,
+        };
+        let mut candidates: Vec<usize> = Vec::new();
+        self.active_doc()
+            .cached_spatial_grid
+            .query(pick_bounds, scene.items.len(), &mut candidates);
         let mut scored: Vec<(f64, ObjectId)> = Vec::new();
-        for item in &scene.items {
+        for &idx in &candidates {
+            let item = &scene.items[idx];
             if item.bounds.is_empty() {
                 continue;
             }

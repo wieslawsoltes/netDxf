@@ -771,7 +771,23 @@ namespace netDxf.Entities
                         newDistances[j].Add(this.Vertexes[i].Distances[j][k]*newScale);
                     }
                 }
-                this.vertexes[i] = new MLineVertex(position, direction, miter, newDistances);
+                List<double>[] newFill = null;
+                if (this.Vertexes[i].AreaFillParameters != null)
+                {
+                    newFill = new List<double>[this.Vertexes[i].AreaFillParameters.Length];
+                    for (int j = 0; j < newFill.Length; j++)
+                    {
+                        newFill[j] = new List<double>();
+                        if (this.Vertexes[i].AreaFillParameters[j] != null)
+                        {
+                            for (int k = 0; k < this.Vertexes[i].AreaFillParameters[j].Count; k++)
+                            {
+                                newFill[j].Add(this.Vertexes[i].AreaFillParameters[j][k] * newScale);
+                            }
+                        }
+                    }
+                }
+                this.vertexes[i] = new MLineVertex(position, direction, miter, newDistances, newFill);
             }
 
             if (Vector2.CrossProduct(this.Vertexes[0].Miter, this.Vertexes[0].Direction) < 0) newScale = -newScale;

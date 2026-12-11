@@ -1,9 +1,10 @@
 use crate::{
-    PaperItemProjection, PaperSpaceOptions, PaperViewportProjection, RenderClip, RenderItem,
-    RenderScene,
+    PaperItemProjection, PaperSpaceOptions, PaperViewportProjection, PerspectiveCamera,
+    PerspectiveItemProjection, PerspectiveOptions, RenderClip, RenderItem, RenderScene,
+    StrokePattern, ViewportLayerOverride, ViewportLayerProfile, ViewportOverrideCatalog,
 };
 use netdxf_shadow::{Affine3, Bounds2, ObjectId, ShadowSnapshot, Vec3};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Active paper-space viewport descriptor extracted from a [`ShadowSnapshot`].
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +47,30 @@ impl PaperSpaceCompiler {
         paper_scene: &mut RenderScene,
         options: &PaperSpaceOptions,
     ) {
+        self.compose_with_overrides(
+            snapshot,
+            layout_name,
+            model_scene,
+            paper_scene,
+            options,
+            None,
+            &BTreeMap::new(),
+        );
+    }
+
+    /// Composes model-space items into paper-space viewports with full perspective projection
+    /// and per-viewport layer overrides (`ViewportOverrideCatalog` and fallback layer map).
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_with_overrides(
+        &self,
+        snapshot: &ShadowSnapshot,
+        layout_name: &str,
+        model_scene: &RenderScene,
+        paper_scene: &mut RenderScene,
+        options: &PaperSpaceOptions,
+        catalog: Option<&ViewportOverrideCatalog>,
+        layer_overrides: &BTreeMap<String, ViewportLayerOverride>,
+    ) {
         let max_vp = if options.maximum_viewports > 0 {
             options.maximum_viewports
         } else {
@@ -62,22 +87,99 @@ impl PaperSpaceCompiler {
             return;
         }
         let ps_lt_scale = snapshot.document().field("PsLtScale").boolean(false);
+        let fallback_profile = if layer_overrides.is_empty() {
+            None
+        } else {
+            Some(ViewportLayerProfile {
+                overrides: layer_overrides.clone(),
+            })
+        };
+
         let mut projected_items = Vec::new();
         for vp in &viewports {
+            let vp_profile = if options.respect_layer_overrides
+                || catalog.is_some()
+                || fallback_profile.is_some()
+            {
+                catalog
+                    .and_then(|c| c.for_viewport(&vp.entity))
+                    .or(fallback_profile.as_ref())
+            } else {
+                None
+            };
+
+            // Apply viewport-local thaw/freeze overrides to a local frozen set
+            let mut effective_frozen = vp.frozen_layers.clone();
+            if let Some(profile) = vp_profile {
+                for (layer_name, ov) in profile.layers() {
+                    let key = if ov.layer.is_empty() {
+                        layer_name.to_ascii_lowercase()
+                    } else {
+                        ov.layer.to_ascii_lowercase()
+                    };
+                    match ov.frozen {
+                        Some(true) => {
+                            effective_frozen.insert(key);
+                        }
+                        Some(false) => {
+                            effective_frozen.remove(&key);
+                        }
+                        None => {}
+                    }
+                }
+            }
+
             for item in &model_scene.items {
                 if projected_items.len() + paper_scene.items.len() >= max_items {
                     break;
                 }
-                if is_frozen(snapshot, item, &vp.frozen_layers) {
+                if is_frozen(snapshot, item, &effective_frozen) {
                     continue;
                 }
-                if let Some(projected) = PaperItemProjection::project_with_psltscale(
-                    item,
-                    &vp.projection,
-                    vp.back,
-                    vp.front,
-                    ps_lt_scale,
-                ) {
+
+                // Apply per-viewport visual overrides (color, lineweight, transparency, linetype)
+                // to a temporary clone only when an override matches this item's layer.
+                let mut overridden_buf: Option<RenderItem> = None;
+                if let Some(profile) = vp_profile {
+                    if let Some(ov) = profile.lookup(&item.layer) {
+                        let mut cloned = item.clone();
+                        ov.apply_to_paint(&mut cloned.paint);
+                        if let Some(ref lt_name) = ov.linetype {
+                            if let Some(dashes) = lookup_linetype_dashes(snapshot, lt_name) {
+                                cloned.paint.pattern = if dashes.is_empty() {
+                                    None
+                                } else {
+                                    Some(StrokePattern {
+                                        dashes,
+                                        phase: 0.0,
+                                    })
+                                };
+                            }
+                        }
+                        overridden_buf = Some(cloned);
+                    }
+                }
+                let src_item = overridden_buf.as_ref().unwrap_or(item);
+
+                let projected_opt = if vp.projection.perspective.is_some() {
+                    PerspectiveItemProjection::project(
+                        src_item,
+                        &vp.projection,
+                        vp.back,
+                        vp.front,
+                        ps_lt_scale,
+                    )
+                } else {
+                    PaperItemProjection::project_with_psltscale(
+                        src_item,
+                        &vp.projection,
+                        vp.back,
+                        vp.front,
+                        ps_lt_scale,
+                    )
+                };
+
+                if let Some(projected) = projected_opt {
                     if !projected.bounds.is_empty() {
                         paper_scene.bounds = paper_scene.bounds.union(projected.bounds);
                     }
@@ -148,25 +250,64 @@ impl PaperSpaceCompiler {
             if width <= 0.0 || height <= 0.0 {
                 continue;
             }
-            let view_height = r.field("ViewHeight").number(height).max(1e-9);
-            let scale = height / view_height;
-            let view_center = r.field("ViewCenter").vector(Vec3::ZERO);
-            let view_target = r.field("ViewTarget").vector(Vec3::ZERO);
+            let mut view_height = r.field("ViewHeight").number(height).max(1e-9);
+            let is_perspective = (status & 1) != 0;
             let raw_dir = r.field("ViewDirection").vector(Vec3::UNIT_Z);
-            let view_dir = if raw_dir.length() > 1e-12 {
-                raw_dir.normalized()
+            let raw_dir_len = raw_dir.length();
+            let view_dir = if raw_dir_len > 1e-12 {
+                raw_dir / raw_dir_len
             } else {
                 Vec3::UNIT_Z
             };
+            let eye_dist = if raw_dir_len > 1e-6 {
+                raw_dir_len
+            } else {
+                view_height.max(1.0)
+            };
+            if is_perspective {
+                let lens = r.field("LensLength").number(0.0);
+                if lens > 1e-6 && lens.is_finite() {
+                    let lens_h = eye_dist * (24.0 / lens);
+                    if lens_h > 1e-9 && lens_h.is_finite() {
+                        view_height = lens_h;
+                    }
+                }
+            }
+            let scale = height / view_height;
+            let view_center = r.field("ViewCenter").vector(Vec3::ZERO);
+            let view_target = r.field("ViewTarget").vector(Vec3::ZERO);
             let twist_rad = r.field("TwistAngle").number(0.0).to_radians();
             let cam_basis = Affine3::object_coordinates(view_dir) * Affine3::rotate_z(-twist_rad);
             let world_to_view = cam_basis.try_inverse(1e-10).unwrap_or(Affine3::IDENTITY)
                 * Affine3::move_by(-view_target);
-            let model_to_paper = Affine3::move_by(center)
-                * Affine3::scale(Vec3::new(scale, scale, scale))
-                * Affine3::move_by(-view_center)
+            // Keep Z unscaled (world units along view direction) so back/front clip planes and
+            // perspective homogeneous depth W = 1 - z / eye_dist operate in exact model depth.
+            let model_to_paper = Affine3::move_by(Vec3::new(
+                center.x - view_center.x * scale,
+                center.y - view_center.y * scale,
+                0.0,
+            )) * Affine3::scale(Vec3::new(scale, scale, 1.0))
                 * world_to_view;
             let paper_to_model = model_to_paper.try_inverse(1e-10).unwrap_or(Affine3::IDENTITY);
+
+            let perspective = if is_perspective {
+                let fov_deg = (2.0 * (view_height / (2.0 * eye_dist)).atan())
+                    .to_degrees()
+                    .clamp(1.0, 175.0);
+                Some(PerspectiveCamera {
+                    eye: view_target + view_dir * eye_dist,
+                    target: view_target,
+                    up: cam_basis.y,
+                    options: PerspectiveOptions {
+                        fov_degrees: fov_deg,
+                        near_plane: (eye_dist * 0.01).max(1e-4),
+                        far_plane: (eye_dist * 1000.0).max(100_000.0),
+                        ..Default::default()
+                    },
+                })
+            } else {
+                None
+            };
 
             let half_w = width * 0.5;
             let half_h = height * 0.5;
@@ -183,17 +324,21 @@ impl PaperSpaceCompiler {
                 Vec3::xy(clip_bounds.min_x, clip_bounds.max_y),
             ];
 
-            // Non-rectangular polygonal ClippingBoundary support (NonRectangularClipping = 65536)
-            if let Some(clip_ent_id) = r.field("ClippingBoundary").id() {
-                if let Some(poly) = project_clipping_boundary_polygon(snapshot, clip_ent_id) {
-                    if poly.len() >= 3 {
-                        let mut cb = Bounds2::EMPTY;
-                        for &p in &poly {
-                            cb = cb.include(p);
-                        }
-                        if !cb.is_empty() {
-                            clip_bounds = cb;
-                            clip_poly = poly;
+            // Non-rectangular polygonal ClippingBoundary support strictly gated on
+            // ViewportStatusFlags::NonRectangularClipping (65536) when Status is present.
+            let has_non_rect_clip = (status & 65_536) != 0 || !r.field("Status").exists();
+            if has_non_rect_clip {
+                if let Some(clip_ent_id) = r.field("ClippingBoundary").id() {
+                    if let Some(poly) = project_clipping_boundary_polygon(snapshot, clip_ent_id) {
+                        if poly.len() >= 3 {
+                            let mut cb = Bounds2::EMPTY;
+                            for &p in &poly {
+                                cb = cb.include(p);
+                            }
+                            if !cb.is_empty() {
+                                clip_bounds = cb;
+                                clip_poly = poly;
+                            }
                         }
                     }
                 }
@@ -212,14 +357,19 @@ impl PaperSpaceCompiler {
                 }
             }
 
-            // Gate depth clip planes strictly on ViewportStatusFlags (FrontClipping = 2, BackClipping = 4)
+            // Gate depth clip planes strictly on ViewportStatusFlags:
+            // FrontClipping = 2, BackClipping = 4, FrontClipNotAtEye = 16
             let back = if (status & 4) != 0 && r.field("BackClipPlane").exists() {
                 r.field("BackClipPlane").number(f64::NEG_INFINITY)
             } else {
                 f64::NEG_INFINITY
             };
-            let front = if (status & 2) != 0 && r.field("FrontClipPlane").exists() {
-                r.field("FrontClipPlane").number(f64::INFINITY)
+            let front = if (status & 2) != 0 {
+                if (status & 16) != 0 && r.field("FrontClipPlane").exists() {
+                    r.field("FrontClipPlane").number(f64::INFINITY)
+                } else {
+                    eye_dist
+                }
             } else {
                 f64::INFINITY
             };
@@ -234,7 +384,7 @@ impl PaperSpaceCompiler {
                         model_to_paper,
                         paper_to_model,
                         scale,
-                        perspective: None,
+                        perspective,
                         clip: RenderClip {
                             bounds: clip_bounds,
                             polygon: clip_poly,
@@ -307,4 +457,26 @@ fn is_frozen(snapshot: &ShadowSnapshot, item: &RenderItem, frozen: &BTreeSet<Str
         inherited = layer;
     }
     false
+}
+
+fn lookup_linetype_dashes(snapshot: &ShadowSnapshot, linetype_name: &str) -> Option<Vec<f64>> {
+    if linetype_name.eq_ignore_ascii_case("Continuous") {
+        return Some(Vec::new());
+    }
+    let lt_scale = snapshot.document().field("LtScale").number(1.0).max(1e-6);
+    for lt in snapshot.document().field("Linetypes").items() {
+        if lt.field("Name").text().eq_ignore_ascii_case(linetype_name) {
+            let mut dashes = Vec::new();
+            for seg in lt.field("Segments").items() {
+                let len = if seg.field("Length").exists() {
+                    seg.field("Length").number(0.0)
+                } else {
+                    seg.number(0.0)
+                };
+                dashes.push(len * lt_scale);
+            }
+            return Some(dashes);
+        }
+    }
+    None
 }

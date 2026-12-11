@@ -107,6 +107,9 @@ namespace netDxf.Entities
         private short? defaultLightingType;
         private double? brightness;
         private double? contrast;
+        private short? majorGridLines;
+        private AciColor ambientLightColor;
+        private string ambientLightColorName;
 
         #endregion
 
@@ -548,6 +551,33 @@ namespace netDxf.Entities
         }
 
         /// <summary>
+        /// Gets or sets the optional frequency of major grid lines compared to minor grid lines (group code 61, R2007+).
+        /// </summary>
+        public short? MajorGridLines
+        {
+            get { return this.majorGridLines; }
+            set { this.majorGridLines = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional ambient light color (group codes 63 and 421, R2007+).
+        /// </summary>
+        public AciColor AmbientLightColor
+        {
+            get { return this.ambientLightColor; }
+            set { this.ambientLightColor = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional ambient light color book name (group code 431, R2007+).
+        /// </summary>
+        public string AmbientLightColorName
+        {
+            get { return this.ambientLightColorName; }
+            set { this.ambientLightColorName = value; }
+        }
+
+        /// <summary>
         /// Entity that serves as the viewport clipping boundary (only present if viewport is non-rectangular).
         /// </summary>
         /// <remarks>
@@ -734,7 +764,10 @@ namespace netDxf.Entities
                 DefaultLightingOn = this.defaultLightingOn,
                 DefaultLightingType = this.defaultLightingType,
                 Brightness = this.brightness,
-                Contrast = this.contrast
+                Contrast = this.contrast,
+                MajorGridLines = this.majorGridLines,
+                AmbientLightColor = (AciColor) this.ambientLightColor?.Clone(),
+                AmbientLightColorName = this.ambientLightColorName
             };
 
             foreach (Layer layer in this.frozenLayers)

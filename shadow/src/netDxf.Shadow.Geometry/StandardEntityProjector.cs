@@ -77,6 +77,13 @@ public sealed partial class StandardEntityProjector : IEntityProjector
                 var knots = entity["Knots"].Items.Select(v => v.Number()).ToImmutableArray();
                 var degree = (int)entity["Degree"].Number(3);
                 var periodic = entity["IsClosedPeriodic"].Boolean();
+                if (controls.IsDefaultOrEmpty)
+                {
+                    var fits = entity["FitPoints"].Items.Select(v => v.Vector()).ToArray();
+                    if (fits.Length < 2) { geometry = CadGeometry.Empty; return true; }
+                    if (fits.Length == 2) { geometry = Curve(new LineCurve(fits[0], fits[1])); return true; }
+                    geometry = Curve(InterpolateCubicSpline(fits, entity["IsClosed"].Boolean())); return true;
+                }
                 if (periodic && !entity["HasExplicitPeriodicControlPoints"].Boolean())
                 {
                     if (controls.Length < degree) throw new ArgumentException("Insufficient periodic spline controls.");
@@ -203,5 +210,133 @@ public sealed partial class StandardEntityProjector : IEntityProjector
         var center = (a + b) / 2 + perpendicular * (length * (1 - bulge * bulge) / (4 * bulge));
         var radius = Vec3.Distance(a, center);
         return new EllipseCurve(center, Vec3.UnitX * radius, Vec3.UnitY * radius, Math.Atan2(a.Y - center.Y, a.X - center.X), 4 * Math.Atan(bulge));
+    }
+
+    /// <summary>Global cubic B-spline interpolation through fit points using chord-length parameterization.</summary>
+    private static Curve3 InterpolateCubicSpline(Vec3[] fitPoints, bool closed)
+    {
+        var pts = closed && fitPoints.Length >= 3 && Vec3.Distance(fitPoints[0], fitPoints[^1]) > 1e-9
+            ? [.. fitPoints, fitPoints[0]]
+            : fitPoints;
+        var n = pts.Length;
+        if (n < 2) return new LineCurve(Vec3.Zero, Vec3.Zero);
+        if (n == 2) return new LineCurve(pts[0], pts[1]);
+
+        var deg = Math.Min(3, n - 1);
+        var t = new double[n];
+        var total = 0.0;
+        for (var i = 1; i < n; i++)
+        {
+            total += Vec3.Distance(pts[i - 1], pts[i]);
+            t[i] = total;
+        }
+        if (total <= 1e-12)
+        {
+            for (var i = 1; i < n; i++) t[i] = (double)i / (n - 1);
+        }
+        else
+        {
+            for (var i = 1; i < n; i++) t[i] /= total;
+            t[n - 1] = 1.0;
+        }
+
+        var knotCount = n + deg + 1;
+        var knots = new double[knotCount];
+        for (var i = 0; i <= deg; i++) knots[i] = 0.0;
+        for (var i = n; i < knotCount; i++) knots[i] = 1.0;
+        for (var j = 1; j < n - deg; j++)
+        {
+            var sum = 0.0;
+            for (var k = j; k < j + deg; k++) sum += t[k];
+            knots[j + deg] = sum / deg;
+        }
+
+        // Build collocation matrix N_{j,deg}(t_i) and solve with Gaussian elimination with partial pivoting.
+        var mat = new double[n, n];
+        for (var row = 0; row < n; row++)
+        {
+            var u = t[row];
+            var span = row == n - 1 ? n - 1 : deg;
+            if (row != n - 1)
+            {
+                for (var s = deg; s < n; s++)
+                {
+                    if (u >= knots[s] && u < knots[s + 1]) { span = s; break; }
+                }
+            }
+            var basis = new double[deg + 1];
+            var left = new double[deg + 1];
+            var right = new double[deg + 1];
+            basis[0] = 1.0;
+            for (var j = 1; j <= deg; j++)
+            {
+                left[j] = u - knots[span + 1 - j];
+                right[j] = knots[span + j] - u;
+                var saved = 0.0;
+                for (var r = 0; r < j; r++)
+                {
+                    var denom = right[r + 1] + left[j - r];
+                    var temp = Math.Abs(denom) > 1e-15 ? basis[r] / denom : 0.0;
+                    basis[r] = saved + right[r + 1] * temp;
+                    saved = left[j - r] * temp;
+                }
+                basis[j] = saved;
+            }
+            for (var j = 0; j <= deg; j++)
+                mat[row, span - deg + j] = basis[j];
+        }
+
+        var rhsX = new double[n];
+        var rhsY = new double[n];
+        var rhsZ = new double[n];
+        for (var i = 0; i < n; i++) { rhsX[i] = pts[i].X; rhsY[i] = pts[i].Y; rhsZ[i] = pts[i].Z; }
+
+        for (var col = 0; col < n; col++)
+        {
+            var pivot = col;
+            var maxAbs = Math.Abs(mat[col, col]);
+            for (var r = col + 1; r < n; r++)
+            {
+                var a = Math.Abs(mat[r, col]);
+                if (a > maxAbs) { maxAbs = a; pivot = r; }
+            }
+            if (maxAbs < 1e-14)
+            {
+                // Singular fallback: use fit points directly as clamped B-spline controls
+                return new NurbsCurve(pts.ToImmutableArray(), Enumerable.Repeat(1.0, n).ToImmutableArray(),
+                    knots.ToImmutableArray(), deg, false);
+            }
+            if (pivot != col)
+            {
+                for (var c = col; c < n; c++) (mat[col, c], mat[pivot, c]) = (mat[pivot, c], mat[col, c]);
+                (rhsX[col], rhsX[pivot]) = (rhsX[pivot], rhsX[col]);
+                (rhsY[col], rhsY[pivot]) = (rhsY[pivot], rhsY[col]);
+                (rhsZ[col], rhsZ[pivot]) = (rhsZ[pivot], rhsZ[col]);
+            }
+            var diag = mat[col, col];
+            for (var r = col + 1; r < n; r++)
+            {
+                var f = mat[r, col] / diag;
+                if (Math.Abs(f) < 1e-15) continue;
+                for (var c = col; c < n; c++) mat[r, c] -= f * mat[col, c];
+                rhsX[r] -= f * rhsX[col];
+                rhsY[r] -= f * rhsY[col];
+                rhsZ[r] -= f * rhsZ[col];
+            }
+        }
+        var cps = new Vec3[n];
+        for (var r = n - 1; r >= 0; r--)
+        {
+            var sx = rhsX[r]; var sy = rhsY[r]; var sz = rhsZ[r];
+            for (var c = r + 1; c < n; c++)
+            {
+                var v = mat[r, c];
+                sx -= v * cps[c].X; sy -= v * cps[c].Y; sz -= v * cps[c].Z;
+            }
+            var d = mat[r, r];
+            cps[r] = new Vec3(sx / d, sy / d, sz / d);
+        }
+        return new NurbsCurve(cps.ToImmutableArray(), Enumerable.Repeat(1.0, n).ToImmutableArray(),
+            knots.ToImmutableArray(), deg, false);
     }
 }

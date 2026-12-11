@@ -18,8 +18,8 @@ use netdxf::tables::{
     DimensionStyleOverrideType, DimensionStyleOverrideValue, DimensionStyleTextDirection,
     DimensionStyleTextHorizontalPlacement, DimensionStyleTextVerticalPlacement,
     DimensionStyleTolerancesDisplayMethod, DimensionStyleTolerancesVerticalPlacement, FontStyle,
-    Layer, Linetype, LinetypeSegment, LinetypeSegmentRotationType, ShapeStyle, TextStyle,
-    UcsOrthographicType, VPort, View, UCS,
+    Layer, Linetype, LinetypeSegment, LinetypeSegmentRotationType, ShapeStyle, TableObject,
+    TextStyle, UcsOrthographicType, VPort, View, UCS,
 };
 use netdxf::units::{
     AngleUnitType, DrawingUnits, FractionFormatType, ImageResolutionUnits, LinearUnitType,
@@ -1934,6 +1934,948 @@ fn round3_entity_table_object_parity_and_encoding() {
     assert_eq!(u_doc.entities.lines().count(), 0);
     assert_eq!(
         u_doc.blocks.get(Block::PAPER_SPACE_NAME).unwrap().entities.len(),
+        1
+    );
+}
+
+#[test]
+fn round4_multi_app_xdata_and_appid_auto_registration_ascii_and_binary() {
+    use netdxf::objects::DxfDatabaseRecord;
+
+    let make_xd = |app: &str, msg: &str| {
+        let mut xd = XData::new(app);
+        xd.x_data_record.push(XDataRecord::new(
+            XDataCode::String,
+            XDataValue::String(msg.to_string()),
+        ));
+        xd
+    };
+
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        // Do NOT manually register APP_A / APP_B / APP_C — writer must auto-register them!
+        let mut line = Line::new(Vector3::ZERO, Vector3::new(5.0, 0.0, 0.0));
+        line.common.object.add_xdata(make_xd("APP_A", "line-a"));
+        line.common.object.add_xdata(make_xd("APP_B", "line-b"));
+        line.common.object.add_xdata(make_xd("APP_C", "line-c"));
+        doc.add_entity(line);
+
+        let mut layer = Layer::new("MULTI_XD_LAYER").unwrap();
+        layer.table.object.add_xdata(make_xd("APP_A", "layer-a"));
+        layer.table.object.add_xdata(make_xd("APP_B", "layer-b"));
+        doc.layers.add(layer);
+
+        let mut blk = Block::new("MULTI_XD_BLK").unwrap();
+        let mut ad = AttributeDefinition::new("TAG1");
+        ad.object.add_xdata(make_xd("APP_A", "attdef-a"));
+        ad.object.add_xdata(make_xd("APP_B", "attdef-b"));
+        blk.attribute_definitions.insert("TAG1".to_string(), ad);
+        doc.blocks.add(blk);
+
+        let mut ins = Insert::new("MULTI_XD_BLK");
+        let mut att = Attribute::new("TAG1", "VAL1");
+        att.object.add_xdata(make_xd("APP_A", "attrib-a"));
+        att.object.add_xdata(make_xd("APP_B", "attrib-b"));
+        ins.attributes.push(att);
+        doc.add_entity(ins);
+
+        let mut dvar = DxfDictionaryVariable {
+            value: "hello".to_string(),
+            ..Default::default()
+        };
+        dvar.object.add_xdata(make_xd("APP_A", "dvar-a"));
+        dvar.object.add_xdata(make_xd("APP_C", "dvar-c"));
+        let dv_h = doc
+            .object_database
+            .register(
+                DxfDatabaseObjectPayload::DictionaryVariable(dvar),
+                Some("C"),
+                Some("700"),
+            )
+            .unwrap();
+        doc.object_database.root_mut().add("TEST_DVAR", &dv_h);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save multi-app xdata");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload multi-app xdata");
+
+        assert!(reloaded.application_registries.contains("APP_A"));
+        assert!(reloaded.application_registries.contains("APP_B"));
+        assert!(reloaded.application_registries.contains("APP_C"));
+
+        let r_line = reloaded.entities.lines().next().expect("line");
+        assert_eq!(r_line.common.object.x_data.len(), 3);
+        assert!(r_line.common.object.x_data.contains_key("APP_A"));
+        assert!(r_line.common.object.x_data.contains_key("APP_B"));
+        assert!(r_line.common.object.x_data.contains_key("APP_C"));
+
+        let r_layer = reloaded.layers.get("MULTI_XD_LAYER").expect("layer");
+        assert!(r_layer.table.object.x_data.contains_key("APP_A"));
+        assert!(r_layer.table.object.x_data.contains_key("APP_B"));
+
+        let r_blk = reloaded.blocks.get("MULTI_XD_BLK").expect("block");
+        let r_ad = r_blk.attribute_definitions.get("TAG1").expect("attdef");
+        assert!(r_ad.object.x_data.contains_key("APP_A"));
+        assert!(r_ad.object.x_data.contains_key("APP_B"));
+
+        let r_ins = reloaded.entities.inserts().next().expect("insert");
+        let r_att = &r_ins.attributes[0];
+        assert!(r_att.object.x_data.contains_key("APP_A"));
+        assert!(r_att.object.x_data.contains_key("APP_B"));
+
+        let r_dv: &DxfDatabaseRecord = reloaded.object_database.get(&dv_h).expect("dvar record");
+        assert!(r_dv.payload.dxf_object().x_data.contains_key("APP_A"));
+        assert!(r_dv.payload.dxf_object().x_data.contains_key("APP_C"));
+    }
+}
+
+#[test]
+fn round4_derived_subclass_isolation_ole_mesh_hatch_and_terminator() {
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        let mut ole2 = Ole2Frame::new(
+            Vector3::new(0.0, 10.0, 0.0),
+            Vector3::new(20.0, 0.0, 0.0),
+            vec![0xAA, 0xBB, 0xCC, 0xDD],
+        );
+        ole2.common.proxy_graphics = Some(vec![0x11, 0x22, 0x33]);
+        doc.add_entity(ole2);
+
+        let mut ole = OleFrame::new(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        ole.common.proxy_graphics = Some(vec![0x44, 0x55]);
+        doc.add_entity(ole);
+
+        let mut mesh = Mesh::new(
+            vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(1.0, 1.0, 0.0),
+            ],
+            vec![vec![0, 1, 2]],
+        );
+        mesh.common.proxy_graphics = Some(vec![0x99, 0x88]);
+        doc.add_entity(mesh);
+
+        // Gradient hatch with PatternFill enum still set: solid_flag == 1 must NOT emit 78 pattern lines
+        let mut grad_hatch = Hatch::new(
+            HatchPattern::new("ANSI31", ""),
+            vec![HatchBoundaryPath::new(vec![
+                HatchBoundaryPathEdge::Polyline {
+                    vertexes: vec![
+                        (Vector2::new(0.0, 0.0), 0.0),
+                        (Vector2::new(10.0, 0.0), 0.0),
+                        (Vector2::new(10.0, 10.0), 0.0),
+                        (Vector2::new(0.0, 10.0), 0.0),
+                    ],
+                    is_closed: true,
+                },
+            ])],
+        );
+        grad_hatch.common.color_name = "ENTITY_COLOR_BOOK".to_string();
+        grad_hatch.gradient = Some(HatchGradientPattern {
+            gradient_type: HatchGradientPatternType::Linear,
+            color1: AciColor::from_rgb(255, 0, 0),
+            color2: AciColor::from_rgb(0, 0, 255),
+            color_name1: "GRAD_COLOR_1".to_string(),
+            color_name2: "GRAD_COLOR_2".to_string(),
+            single_color: false,
+            tint: 0.0,
+            angle: 45.0,
+            centered: true,
+            color_stops: vec![0.0, 1.0],
+        });
+        doc.add_entity(grad_hatch);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save subclass isolation");
+        if !is_binary {
+            let ascii = String::from_utf8(bytes.clone()).unwrap();
+            let entities_sec = &ascii[ascii.find("ENTITIES").unwrap()..ascii.find("OBJECTS").unwrap()];
+            let ole2_sec = &entities_sec[entities_sec.find("AcDbOle2Frame").unwrap()..entities_sec.find("OLEFRAME").unwrap()];
+            assert!(ole2_sec.contains("OLE\n") || ole2_sec.contains("OLE\r\n"));
+            let hatch_sec = &entities_sec[entities_sec.find("AcDbHatch").unwrap()..];
+            assert!(!hatch_sec.contains("\n 78\n") && !hatch_sec.contains("\r\n 78\r\n"));
+        }
+
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload subclass isolation");
+
+        let r_ole2 = reloaded.entities.ole2_frames().next().expect("ole2");
+        assert_eq!(r_ole2.binary_data, vec![0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(r_ole2.common.proxy_graphics, Some(vec![0x11, 0x22, 0x33]));
+
+        let r_ole = reloaded.entities.ole_frames().next().expect("ole");
+        assert_eq!(r_ole.binary_data, vec![0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(r_ole.common.proxy_graphics, Some(vec![0x44, 0x55]));
+
+        let r_mesh = reloaded.entities.meshes().next().expect("mesh");
+        assert_eq!(r_mesh.vertexes.len(), 3);
+        assert_eq!(r_mesh.common.proxy_graphics, Some(vec![0x99, 0x88]));
+
+        let r_hatch = reloaded.entities.hatches().next().expect("hatch");
+        assert_eq!(r_hatch.common.color_name, "ENTITY_COLOR_BOOK");
+        let r_grad = r_hatch.gradient.as_ref().expect("gradient");
+        assert_eq!(r_grad.color_name1, "GRAD_COLOR_1");
+        assert_eq!(r_grad.color_name2, "GRAD_COLOR_2");
+    }
+}
+
+#[test]
+fn round4_mline_and_underlay_ocs_wcs_and_arc_dim_group70() {
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        let mut ml = MLine::new(vec![Vector2::new(2.0, 3.0), Vector2::new(12.0, 3.0)]);
+        ml.common.normal = Vector3::new(0.0, 1.0, 0.0);
+        ml.elevation = 5.0;
+        ml.vertexes[0].direction = Vector2::new(1.0, 0.0);
+        ml.vertexes[0].miter = Vector2::new(0.0, 1.0);
+        ml.vertexes[1].direction = Vector2::new(1.0, 0.0);
+        ml.vertexes[1].miter = Vector2::new(0.0, 1.0);
+        doc.add_entity(ml);
+
+        let mut udef = UnderlayDefinition::new(UnderlayType::PDF, "SHEET1", "sheet1.pdf").unwrap();
+        udef.item_name = "1".to_string();
+        doc.underlay_pdf_definitions.add(udef);
+        let mut underlay = Underlay::new(UnderlayType::PDF, "SHEET1");
+        underlay.common.normal = Vector3::new(0.0, 1.0, 0.0);
+        underlay.position = Vector3::new(10.0, 20.0, 30.0);
+        doc.add_entity(underlay);
+
+        let mut arcd = Dimension::linear(Vector2::ZERO, Vector2::new(5.0, 0.0), 0.0, 0.0);
+        arcd.dimension_type = DimensionType::ArcLength;
+        arcd.measurement = 12.5;
+        doc.add_entity(arcd);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save mline/underlay/arcdim");
+        if !is_binary {
+            let ascii = String::from_utf8(bytes.clone()).unwrap();
+            let entities_sec = &ascii[ascii.find("ENTITIES").unwrap()..ascii.find("OBJECTS").unwrap()];
+            let arc_sec = &entities_sec[entities_sec.find("ARC_DIMENSION").unwrap()..entities_sec.find("AcDbArcDimension").unwrap()];
+            assert!(
+                arc_sec.contains("37\n") || arc_sec.contains("37\r\n"),
+                "ARC_DIMENSION group 70 must be 5 | 32 = 37"
+            );
+        }
+
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload mline/underlay/arcdim");
+
+        let r_ml = reloaded.entities.mlines().next().expect("mline");
+        assert!((r_ml.common.normal - Vector3::new(0.0, 1.0, 0.0)).modulus() < 1e-6);
+        assert!((r_ml.elevation - 5.0).abs() < 1e-6);
+        assert!((r_ml.vertexes[0].position - Vector2::new(2.0, 3.0)).modulus() < 1e-6);
+        assert!((r_ml.vertexes[1].position - Vector2::new(12.0, 3.0)).modulus() < 1e-6);
+        assert!((r_ml.vertexes[0].direction - Vector2::new(1.0, 0.0)).modulus() < 1e-6);
+        assert!((r_ml.vertexes[0].miter - Vector2::new(0.0, 1.0)).modulus() < 1e-6);
+
+        let r_u = reloaded.entities.underlays().next().expect("underlay");
+        assert!((r_u.common.normal - Vector3::new(0.0, 1.0, 0.0)).modulus() < 1e-6);
+        assert!((r_u.position - Vector3::new(10.0, 20.0, 30.0)).modulus() < 1e-6);
+
+        let r_arc = reloaded.entities.dimensions().next().expect("arcdim");
+        assert_eq!(r_arc.dimension_type, DimensionType::ArcLength);
+    }
+}
+
+#[test]
+fn round4_unnamed_shape_style_and_complex_linetype_340() {
+    let raw_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nSTYLE\n70\n2\n",
+        "0\nSTYLE\n5\n20\n100\nAcDbSymbolTableRecord\n100\nAcDbTextStyleTableRecord\n",
+        "2\nStandard\n70\n0\n40\n0.0\n41\n1.0\n50\n0.0\n71\n0\n42\n2.5\n3\ntxt\n4\n\n",
+        "0\nSTYLE\n5\n21\n100\nAcDbSymbolTableRecord\n100\nAcDbTextStyleTableRecord\n",
+        "2\n\n70\n1\n40\n0.0\n41\n1.0\n50\n0.0\n71\n0\n42\n0.0\n3\nltypeshp.shx\n4\n\n",
+        "0\nENDTAB\n",
+        "0\nTABLE\n2\nLTYPE\n70\n1\n",
+        "0\nLTYPE\n5\n30\n100\nAcDbSymbolTableRecord\n100\nAcDbLinetypeTableRecord\n",
+        "2\nBATTING\n70\n0\n3\nBatting\n72\n65\n73\n2\n40\n1.0\n",
+        "49\n0.5\n74\n0\n",
+        "49\n-0.5\n74\n4\n75\n132\n340\n21\n46\n0.1\n50\n0.0\n44\n0.0\n45\n0.0\n",
+        "0\nENDTAB\n0\nENDSEC\n0\nEOF\n",
+    );
+
+    let mut loaded = DxfDocument::load_from_bytes(raw_dxf.as_bytes()).expect("load unnamed shape style");
+    let ss = loaded.shape_styles.iter().next().expect("unnamed shape style loaded");
+    assert!(ss.is_unnamed);
+    assert_eq!(ss.file, "ltypeshp.shx");
+
+    let lt = loaded.linetypes.get("BATTING").expect("BATTING linetype");
+    assert_eq!(lt.segments.len(), 2);
+    match &lt.segments[1] {
+        LinetypeSegment::Shape { style, shape_number, .. } => {
+            assert_eq!(*shape_number, 132);
+            assert!(style.eq_ignore_ascii_case(ss.name()));
+        }
+        other => panic!("expected Shape segment, got {other:?}"),
+    }
+
+    for is_binary in [false, true] {
+        let bytes = loaded.save_to_bytes(is_binary).expect("save unnamed shape style");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload unnamed shape style");
+        let r_ss = reloaded.shape_styles.iter().next().expect("reloaded shape style");
+        assert!(r_ss.is_unnamed);
+        assert_eq!(r_ss.file, "ltypeshp.shx");
+    }
+}
+
+#[test]
+fn round4_eight_database_object_payloads_ascii_and_binary() {
+    use netdxf::objects::{
+        DimAssocOsnapPointRef, DxfDataTable, DxfDataTableCell, DxfDataTableColumn, DxfLayerIndex,
+        DxfLightList, DxfLightListEntry, DxfSectionGeometrySettings, DxfSectionSettings,
+        DxfSectionTypeSettings, DxfSpatialIndex, DxfStoredDimAssoc, DxfStoredSectionManager,
+        DxfVbaProject,
+    };
+
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        let mut si = DxfSpatialIndex::new();
+        si.timestamp = 2459000.25;
+        let mut xd = XData::new("OBJ_XD");
+        xd.x_data_record.push(XDataRecord::new(
+            XDataCode::String,
+            XDataValue::String("si-meta".to_string()),
+        ));
+        si.object.add_xdata(xd);
+        let h_si = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::SpatialIndex(si), Some("C"), Some("801"))
+            .unwrap();
+
+        let li = DxfLayerIndex {
+            timestamp: 2459001.5,
+            entries: vec![("0".to_string(), 12), ("WALLS".to_string(), 7)],
+            ..Default::default()
+        };
+        let h_li = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::LayerIndex(li), Some("C"), Some("802"))
+            .unwrap();
+
+        let mut ll = DxfLightList::new();
+        ll.version = 2;
+        ll.entries = vec![
+            DxfLightListEntry { light_handle: "A10".to_string() },
+            DxfLightListEntry { light_handle: "A11".to_string() },
+        ];
+        let h_ll = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::LightList(ll), Some("C"), Some("803"))
+            .unwrap();
+
+        let mut ss = DxfSectionSettings {
+            current_section_type: 2,
+            ..Default::default()
+        };
+        ss.set_type_settings(vec![DxfSectionTypeSettings {
+            section_type: 2,
+            is_generation_option: true,
+            source_objects: vec!["B10".to_string()],
+            destination_block_handle: Some("B11".to_string()),
+            destination_file_name: "sec.dwg".to_string(),
+            geometry_settings: vec![DxfSectionGeometrySettings {
+                section_type: 2,
+                geometry_type: 1,
+                geometry_value: 1,
+                flags: 1,
+                visible: true,
+                color_code: 63,
+                color_index: 3,
+                layer: "SEC_LAYER".to_string(),
+                layer_name: "SEC_LAYER".to_string(),
+                linetype: "Continuous".to_string(),
+                linetype_name: "Continuous".to_string(),
+                linetype_scale: 1.5,
+                lineweight: 25,
+                plot_style_name: "Normal".to_string(),
+                face_transparency: 20,
+                edge_transparency: 10,
+                hatch_pattern: "ANSI31".to_string(),
+                hatch_pattern_name: "ANSI31".to_string(),
+                hatch_pattern_type: 1,
+                hatch_angle: 45.0,
+                hatch_scale: 2.0,
+                hatch_spacing: 0.5,
+            }],
+            generation_options: 3,
+            repeat_geometry_markers: false,
+        }]);
+        let h_ss = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::SectionSettings(ss), Some("C"), Some("804"))
+            .unwrap();
+
+        let sm = DxfStoredSectionManager {
+            requires_full_update: true,
+            section_handles: vec!["C10".to_string(), "C11".to_string()],
+            ..Default::default()
+        };
+        let h_sm = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::SectionManager(sm), Some("C"), Some("805"))
+            .unwrap();
+
+        let mut dt = DxfDataTable {
+            name: "BOM".to_string(),
+            ..Default::default()
+        };
+        dt.set_columns(vec![
+            DxfDataTableColumn {
+                name: "Item".to_string(),
+                column_type: 3,
+                cells: vec![DxfDataTableCell::String("Bolt".to_string())],
+            },
+            DxfDataTableColumn {
+                name: "Qty".to_string(),
+                column_type: 1,
+                cells: vec![DxfDataTableCell::Int32(42)],
+            },
+            DxfDataTableColumn {
+                name: "Pos".to_string(),
+                column_type: 4,
+                cells: vec![DxfDataTableCell::Point3D(Vector3::new(1.0, 2.0, 3.0))],
+            },
+        ]);
+        let h_dt = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::DataTable(dt), Some("C"), Some("806"))
+            .unwrap();
+
+        let mut vp = DxfVbaProject::new();
+        vp.data = (0u8..200).collect();
+        let h_vp = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::VbaProject(vp), Some("C"), Some("807"))
+            .unwrap();
+
+        let da = DxfStoredDimAssoc {
+            dimension_handle: Some("D10".to_string()),
+            associativity_flags: 3,
+            trans_space: true,
+            rotated_dim_type: 1,
+            point_refs: vec![DimAssocOsnapPointRef {
+                osnap_type: 1,
+                main_entity_handle: Some("D11".to_string()),
+                subentity_type: 2,
+                gs_marker: 5,
+                osnap_point: Vector3::new(4.0, 5.0, 6.0),
+                near_param: 0.5,
+            }],
+            ..Default::default()
+        };
+        let h_da = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::DimAssoc(da), Some("C"), Some("808"))
+            .unwrap();
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save 8 db objects");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload 8 db objects");
+
+        match &reloaded.object_database.get(&h_si).expect("si").payload {
+            DxfDatabaseObjectPayload::SpatialIndex(r) => {
+                assert!((r.timestamp - 2459000.25).abs() < 1e-6);
+                assert!(r.object.x_data.contains_key("OBJ_XD"));
+            }
+            other => panic!("expected SpatialIndex, got {other:?}"),
+        }
+        match &reloaded.object_database.get(&h_li).expect("li").payload {
+            DxfDatabaseObjectPayload::LayerIndex(r) => {
+                assert_eq!(r.entries, vec![("0".to_string(), 12), ("WALLS".to_string(), 7)]);
+            }
+            other => panic!("expected LayerIndex, got {other:?}"),
+        }
+        match &reloaded.object_database.get(&h_ll).expect("ll").payload {
+            DxfDatabaseObjectPayload::LightList(r) => {
+                assert_eq!(r.version, 2);
+                assert_eq!(r.entries.len(), 2);
+                assert_eq!(r.entries[0].light_handle, "A10");
+            }
+            other => panic!("expected LightList, got {other:?}"),
+        }
+        match &reloaded.object_database.get(&h_ss).expect("ss").payload {
+            DxfDatabaseObjectPayload::SectionSettings(r) => {
+                assert_eq!(r.current_section_type, 2);
+                assert_eq!(r.type_settings.len(), 1);
+                assert_eq!(r.type_settings[0].destination_file_name, "sec.dwg");
+                assert_eq!(r.type_settings[0].geometry_settings.len(), 1);
+                assert_eq!(r.type_settings[0].geometry_settings[0].layer, "SEC_LAYER");
+            }
+            other => panic!("expected SectionSettings, got {other:?}"),
+        }
+        match &reloaded.object_database.get(&h_sm).expect("sm").payload {
+            DxfDatabaseObjectPayload::SectionManager(r) => {
+                assert!(r.requires_full_update);
+                assert_eq!(r.section_handles, vec!["C10", "C11"]);
+            }
+            other => panic!("expected SectionManager, got {other:?}"),
+        }
+        match &reloaded.object_database.get(&h_dt).expect("dt").payload {
+            DxfDatabaseObjectPayload::DataTable(r) => {
+                assert_eq!(r.name, "BOM");
+                assert_eq!(r.columns.len(), 3);
+                assert_eq!(r.columns[0].cells[0], DxfDataTableCell::String("Bolt".to_string()));
+                assert_eq!(r.columns[1].cells[0], DxfDataTableCell::Int32(42));
+            }
+            other => panic!("expected DataTable, got {other:?}"),
+        }
+        match &reloaded.object_database.get(&h_vp).expect("vp").payload {
+            DxfDatabaseObjectPayload::VbaProject(r) => {
+                assert_eq!(r.data, (0u8..200).collect::<Vec<u8>>());
+            }
+            other => panic!("expected VbaProject, got {other:?}"),
+        }
+        match &reloaded.object_database.get(&h_da).expect("da").payload {
+            DxfDatabaseObjectPayload::DimAssoc(r) => {
+                assert_eq!(r.dimension_handle.as_deref(), Some("D10"));
+                assert_eq!(r.associativity_flags, 3);
+                assert!(r.trans_space);
+                assert_eq!(r.point_refs.len(), 1);
+                assert_eq!(r.point_refs[0].main_entity_handle.as_deref(), Some("D11"));
+            }
+            other => panic!("expected DimAssoc, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn round4_dynamic_root_and_standard_dictionary_handles() {
+    let raw_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nDICTIONARY\n5\nF00\n330\n0\n100\nAcDbDictionary\n281\n1\n",
+        "3\nACAD_GROUP\n350\nF01\n",
+        "3\nACAD_LAYOUT\n350\nF02\n",
+        "3\nACAD_MLINESTYLE\n350\nF03\n",
+        "0\nDICTIONARY\n5\nF01\n330\nF00\n100\nAcDbDictionary\n281\n1\n",
+        "0\nDICTIONARY\n5\nF02\n330\nF00\n100\nAcDbDictionary\n281\n1\n",
+        "0\nDICTIONARY\n5\nF03\n330\nF00\n100\nAcDbDictionary\n281\n1\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+
+    let mut loaded = DxfDocument::load_from_bytes(raw_dxf.as_bytes()).expect("load dynamic root");
+    assert_eq!(loaded.object_database.root_handle(), "F00");
+    assert_eq!(loaded.object_database.root_entry_handle("ACAD_GROUP"), Some("F01"));
+    assert_eq!(loaded.object_database.root_entry_handle("ACAD_LAYOUT"), Some("F02"));
+    assert_eq!(loaded.object_database.root_entry_handle("ACAD_MLINESTYLE"), Some("F03"));
+
+    for is_binary in [false, true] {
+        let bytes = loaded.save_to_bytes(is_binary).expect("save dynamic root");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload dynamic root");
+        assert_eq!(reloaded.object_database.root_handle(), "F00");
+        assert_eq!(reloaded.object_database.root_entry_handle("ACAD_GROUP"), Some("F01"));
+        assert_eq!(reloaded.object_database.root_entry_handle("ACAD_LAYOUT"), Some("F02"));
+        assert_eq!(reloaded.object_database.root_entry_handle("ACAD_MLINESTYLE"), Some("F03"));
+    }
+}
+
+#[test]
+fn round4_raw_document_code5_string_and_sortents_handle_lookup() {
+    use netdxf::io::DxfRawDocument;
+
+    let raw_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nDIMSTYLE\n70\n1\n",
+        "0\nDIMSTYLE\n105\n27\n100\nAcDbSymbolTableRecord\n100\nAcDbDimStyleTableRecord\n",
+        "2\nStandard\n5\n_DOT\n",
+        "0\nENDTAB\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n5\n999\n100\nAcDbEntity\n8\n0\n100\nAcDbLine\n10\n0\n20\n0\n30\n0\n11\n1\n21\n0\n31\n0\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nSORTENTSTABLE\n5\n500\n330\nC\n100\nAcDbSortentsTable\n330\n1F\n331\n999\n5\n999\n",
+        "0\nXRECORD\n5\n501\n330\nC\n100\nAcDbXrecord\n280\n1\n5\nNOT_A_HEX_HANDLE\n",
+        "0\nCUSTOM_OPAQUE_OBJ\n5\n502\n330\nC\n100\nAcDbCustom\n5\nNONHEX_PAYLOAD\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+
+    let raw = DxfRawDocument::load_from_bytes(raw_dxf.as_bytes()).expect("load raw with non-hex 5");
+    let found = raw.find_record_by_handle("999").expect("find handle 999");
+    assert_eq!(found.name, "LINE");
+    let sortents = raw.find_record_by_handle("500").expect("find SORTENTSTABLE");
+    assert_eq!(sortents.name, "SORTENTSTABLE");
+}
+
+#[test]
+fn round4_stored_table_empty_cells_and_metadata_ascii_and_binary() {
+    use netdxf::objects::DxfTableStyle;
+
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        let mut ts = DxfTableStyle::new("MY_TSTYLE").unwrap();
+        ts.table.object.extension_dictionary_handle = Some("650".to_string());
+        doc.table_styles.add(ts);
+
+        let cell_blk = Block::new("CELL_BLK").unwrap();
+        doc.blocks.add(cell_blk);
+
+        let mut tbl = StoredTable::new(2, 3);
+        tbl.common.normal = Vector3::new(0.0, 1.0, 0.0);
+        tbl.table_style = "MY_TSTYLE".to_string();
+        tbl.backing_content = Some("651".to_string());
+        // Leave (0,0), (0,1), (1,0) empty to verify empty cells do not shift coordinates
+        let long_text = "A".repeat(310);
+        tbl.set_cell_text(0, 2, long_text.clone());
+        if let Some(c) = tbl.get_cell_mut(0, 2) {
+            c.stored_flags = 4;
+            c.field_handle = Some("652".to_string());
+        }
+        if let Some(c) = tbl.get_cell_mut(1, 1) {
+            c.cell_type = 2;
+            c.block_name = Some("CELL_BLK".to_string());
+        }
+        tbl.set_cell_text(1, 2, "BOTTOM_RIGHT");
+        doc.add_entity(tbl);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save table");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload table");
+
+        let r_ts = reloaded.table_styles.get("MY_TSTYLE").expect("table style");
+        assert_eq!(r_ts.table.object.extension_dictionary_handle.as_deref(), Some("650"));
+
+        let r_tbl = reloaded.entities.tables().next().expect("table");
+        assert!((r_tbl.common.normal - Vector3::new(0.0, 1.0, 0.0)).modulus() < 1e-6);
+        assert_eq!(r_tbl.table_style, "MY_TSTYLE");
+        assert_eq!(r_tbl.backing_content.as_deref(), Some("651"));
+        assert_eq!(r_tbl.get_cell(0, 0).unwrap().text, "");
+        assert_eq!(r_tbl.get_cell(0, 2).unwrap().text, long_text);
+        assert_eq!(r_tbl.get_cell(0, 2).unwrap().stored_flags, 4);
+        assert_eq!(r_tbl.get_cell(0, 2).unwrap().field_handle.as_deref(), Some("652"));
+        assert_eq!(r_tbl.get_cell(1, 1).unwrap().cell_type, 2);
+        assert_eq!(r_tbl.get_cell(1, 1).unwrap().block_name.as_deref(), Some("CELL_BLK"));
+        assert_eq!(r_tbl.get_cell(1, 2).unwrap().text, "BOTTOM_RIGHT");
+    }
+}
+
+#[test]
+fn round4_binary_xdata_1004_chunking_and_xrecord_opaque_binary_safety() {
+    use netdxf::io::CodeValue;
+    use netdxf::objects::DxfXRecord;
+
+    let big_bin: Vec<u8> = (0u16..300).map(|i| (i % 251) as u8).collect();
+
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        let mut line = Line::new(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+        let mut xd = XData::new("BIN_APP");
+        xd.x_data_record.push(XDataRecord::new(
+            XDataCode::BinaryData,
+            XDataValue::Binary(big_bin.clone()),
+        ));
+        line.common.object.add_xdata(xd);
+        doc.add_entity(line);
+
+        let mut xr = DxfXRecord::new();
+        xr.cloning_flags = 2;
+        xr.entries.push(DxfTag::new(280, "1"));
+        xr.entries.push(DxfTag::new(310, "DEADBEEF"));
+        let mut xr_xd = XData::new("XR_APP");
+        xr_xd.x_data_record.push(XDataRecord::new(
+            XDataCode::String,
+            XDataValue::String("xr-meta".to_string()),
+        ));
+        xr.object.add_xdata(xr_xd);
+        let xr_h = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::XRecord(xr), Some("C"), Some("850"))
+            .unwrap();
+
+        let opaque = DxfOpaqueObject::new(
+            "TEST_BIN_OPAQUE",
+            vec![
+                IoDxfTag::new(5, CodeValue::String("851".to_string())),
+                IoDxfTag::new(330, CodeValue::String("C".to_string())),
+                IoDxfTag::new(310, CodeValue::String("CAFEBABE".to_string())),
+            ],
+        );
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::Opaque(opaque), Some("C"), Some("851"))
+            .unwrap();
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save binary 1004/xrecord/opaque");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload binary 1004/xrecord/opaque");
+
+        let r_line = reloaded.entities.lines().next().expect("line");
+        let r_xd = r_line.common.object.x_data.get("BIN_APP").expect("BIN_APP");
+        let mut combined = Vec::new();
+        for rec in &r_xd.x_data_record {
+            if let XDataValue::Binary(chunk) = &rec.value {
+                assert!(chunk.len() <= 127);
+                combined.extend_from_slice(chunk);
+            }
+        }
+        assert_eq!(combined, big_bin);
+
+        match &reloaded.object_database.get(&xr_h).expect("xrecord").payload {
+            DxfDatabaseObjectPayload::XRecord(r_xr) => {
+                assert_eq!(r_xr.cloning_flags, 2);
+                assert!(r_xr.entries.iter().any(|t| t.code == 280 && t.value == "1"));
+                assert!(r_xr.object.x_data.contains_key("XR_APP"));
+            }
+            other => panic!("expected XRecord, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn round4_spatial_filter_is_inverted_ascii_and_binary() {
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+        let mut sf = DxfSpatialFilter::new();
+        sf.boundary_points = vec![Vector2::new(0.0, 0.0), Vector2::new(10.0, 10.0)];
+        sf.is_clipping_enabled = true;
+        sf.is_inverted = true;
+        let sf_h = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::SpatialFilter(sf), Some("C"), Some("860"))
+            .unwrap();
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save inverted spatial filter");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload inverted spatial filter");
+        match &reloaded.object_database.get(&sf_h).expect("sf").payload {
+            DxfDatabaseObjectPayload::SpatialFilter(r_sf) => {
+                assert!(r_sf.is_inverted);
+                assert!(r_sf.is_clipping_enabled);
+            }
+            other => panic!("expected SpatialFilter, got {other:?}"),
+        }
+    }
+
+    // Also verify reading external DXF that encodes inversion purely via ACAD_XREC_ROUNDTRIP XData
+    let xclip_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nSPATIAL_FILTER\n5\n861\n330\nC\n100\nAcDbFilter\n100\nAcDbSpatialFilter\n",
+        "70\n2\n10\n0.0\n20\n0.0\n10\n5.0\n20\n5.0\n",
+        "210\n0.0\n220\n0.0\n230\n1.0\n11\n0.0\n21\n0.0\n31\n0.0\n71\n1\n72\n0\n73\n0\n",
+        "1001\nACAD_XREC_ROUNDTRIP\n1070\n1410\n1070\n1\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let doc = DxfDocument::load_from_bytes(xclip_dxf.as_bytes()).expect("load xclip xdata");
+    match &doc.object_database.get("861").expect("sf 861").payload {
+        DxfDatabaseObjectPayload::SpatialFilter(r_sf) => assert!(r_sf.is_inverted),
+        other => panic!("expected SpatialFilter, got {other:?}"),
+    }
+}
+
+#[test]
+fn round4_p1_r12_attribute_mtext_minsert_image_wiring_dstyle_and_guards() {
+    // 1. R12 codec: DIMSTYLE/VIEW/VPORT tables, header vars, ATTDEF/ATTRIB 71 & 67, Polyline3D smooth/ltgen, Dimension OCS
+    let mut r12 = DxfDocument::with_version(DxfVersion::AutoCad12);
+    r12.drawing_variables.angbase = 15.0;
+    r12.drawing_variables.mirr_text = true;
+    r12.drawing_variables.p_line_gen = 1;
+    r12.drawing_variables.ucs_org = Vector3::new(1.0, 2.0, 3.0);
+
+    let mut ds = DimensionStyle::new("R12_DIM").unwrap();
+    ds.text_height = 3.5;
+    r12.dimension_styles.add(ds);
+
+    let mut view = View::new("R12_VIEW").unwrap();
+    view.view_center_dcs = Vector2::new(7.5, 8.5);
+    view.height = 40.0;
+    r12.views.add(view);
+
+    let mut pl3 = Polyline3D::new(
+        vec![Vector3::new(0.0, 0.0, 0.0), Vector3::new(5.0, 5.0, 5.0)],
+        false,
+    );
+    pl3.linetype_generation = true;
+    pl3.smooth_type = PolylineSmoothType::Cubic;
+    r12.add_entity(pl3);
+
+    let mut r12_dim = Dimension::linear(Vector2::ZERO, Vector2::new(10.0, 0.0), 2.0, 0.0);
+    r12_dim.common.normal = Vector3::new(0.0, 1.0, 0.0);
+    r12_dim.text_reference_point = Vector2::new(5.0, 2.0);
+    r12_dim.elevation = 4.0;
+    r12.add_entity(r12_dim);
+
+    let mut r12_blk = Block::new("R12_BLK").unwrap();
+    let mut r12_ad = AttributeDefinition::new("T1");
+    r12_ad.is_backward = true;
+    r12_ad.is_upside_down = true;
+    r12_blk.attribute_definitions.insert("T1".to_string(), r12_ad);
+    r12.blocks.add(r12_blk);
+
+    let mut r12_ins = Insert::new("R12_BLK");
+    let mut r12_att = Attribute::new("T1", "V1");
+    r12_att.is_backward = true;
+    r12_ins.attributes.push(r12_att);
+    r12.add_entity(r12_ins);
+
+    let r12_bytes = r12.save_to_bytes(false).expect("save R12");
+    let r12_reloaded = DxfDocument::load_from_bytes(&r12_bytes).expect("reload R12");
+    assert!((r12_reloaded.drawing_variables.angbase - 15.0).abs() < 1e-6);
+    assert!(r12_reloaded.drawing_variables.mirr_text);
+    assert_eq!(r12_reloaded.drawing_variables.p_line_gen, 1);
+    assert!((r12_reloaded.drawing_variables.ucs_org - Vector3::new(1.0, 2.0, 3.0)).modulus() < 1e-6);
+    assert!(r12_reloaded.dimension_styles.contains("R12_DIM"));
+    let r_view = r12_reloaded.views.get("R12_VIEW").expect("R12_VIEW");
+    assert!((r_view.view_center_dcs - Vector2::new(7.5, 8.5)).modulus() < 1e-6);
+    let r_pl3 = r12_reloaded.entities.polylines3d().next().expect("pl3");
+    assert!(r_pl3.linetype_generation);
+    assert_eq!(r_pl3.smooth_type, PolylineSmoothType::Cubic);
+    let r_dim = r12_reloaded.entities.dimensions().next().expect("r12 dim");
+    assert!((r_dim.text_reference_point - Vector2::new(5.0, 2.0)).modulus() < 1e-6);
+    assert!((r_dim.elevation - 4.0).abs() < 1e-6);
+    let r_r12_ad = r12_reloaded
+        .blocks
+        .get("R12_BLK")
+        .unwrap()
+        .attribute_definitions
+        .get("T1")
+        .unwrap();
+    assert!(r_r12_ad.is_backward && r_r12_ad.is_upside_down);
+    let r_r12_att = &r12_reloaded.entities.inserts().next().unwrap().attributes[0];
+    assert!(r_r12_att.is_backward);
+
+    // 2. R2007+ AttributeMText, AcDbMInsertBlock, Image 3-way wiring, DSTYLE Basic/43/50/90, Layer no dup AcCmTransparency
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        let mut blk = Block::new("ML_ATTR_BLK").unwrap();
+        let mut ad = AttributeDefinition::new("NOTE");
+        ad.value = "Line1".to_string();
+        ad.mtext = Some(AttributeMText::from_stored_fields(
+            "Line1\\PLine2",
+            Vector3::new(1.0, 2.0, 0.0),
+            2.5,
+        ));
+        blk.attribute_definitions.insert("NOTE".to_string(), ad);
+        doc.blocks.add(blk);
+
+        let mut mins = Insert::new("ML_ATTR_BLK");
+        mins.column_count = 2;
+        mins.row_count = 3;
+        let mut att = Attribute::new("NOTE", "Line1");
+        att.mtext = Some(AttributeMText::from_stored_fields(
+            "AttrA\\PAttrB",
+            Vector3::new(3.0, 4.0, 0.0),
+            2.0,
+        ));
+        mins.attributes.push(att);
+        doc.add_entity(mins);
+
+        let idef = ImageDefinition::new("LOGO", "logo.png", 100, 50).unwrap();
+        doc.image_definitions.add(idef);
+        let img = Image::new("LOGO", Vector3::ZERO, 10.0, 5.0);
+        doc.add_entity(img);
+
+        let mut dim = Dimension::linear(Vector2::ZERO, Vector2::new(20.0, 0.0), 3.0, 0.0);
+        dim.style_overrides_list.push(
+            DimensionStyleOverride::new(
+                DimensionStyleOverrideType::TolerancesDisplayMethod,
+                DimensionStyleOverrideValue::TolerancesDisplayMethod(
+                    DimensionStyleTolerancesDisplayMethod::Basic,
+                ),
+            )
+            .unwrap(),
+        );
+        dim.style_overrides_list.push(
+            DimensionStyleOverride::new(
+                DimensionStyleOverrideType::TextOffset,
+                DimensionStyleOverrideValue::Float64(0.25),
+            )
+            .unwrap(),
+        );
+        dim.style_overrides_list.push(
+            DimensionStyleOverride::new(
+                DimensionStyleOverrideType::DimBaselineSpacing,
+                DimensionStyleOverrideValue::Float64(0.5),
+            )
+            .unwrap(),
+        );
+        dim.style_overrides_list.push(
+            DimensionStyleOverride::new(
+                DimensionStyleOverrideType::JogAngle,
+                DimensionStyleOverrideValue::Float64(45.0),
+            )
+            .unwrap(),
+        );
+        dim.style_overrides_list.push(
+            DimensionStyleOverride::new(
+                DimensionStyleOverrideType::ArcLengthSymbol,
+                DimensionStyleOverrideValue::Int16(1),
+            )
+            .unwrap(),
+        );
+        doc.add_entity(dim);
+
+        let mut tr_layer = Layer::new("TRANS_LAYER").unwrap();
+        tr_layer.transparency = Transparency::new(50).unwrap();
+        let mut tr_xd = XData::new("AcCmTransparency");
+        tr_xd.x_data_record.push(XDataRecord::new(
+            XDataCode::Int32,
+            XDataValue::Int32(tr_layer.transparency.to_alpha_value()),
+        ));
+        tr_layer.table.object.add_xdata(tr_xd);
+        doc.layers.add(tr_layer);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save P1 suite");
+        if !is_binary {
+            let ascii = String::from_utf8(bytes.clone()).unwrap();
+            assert!(ascii.contains("AcDbMInsertBlock"));
+            assert!(ascii.contains("IMAGEDEF_REACTOR"));
+            assert_eq!(ascii.matches("AcCmTransparency").count(), 2); // 1 in APPID + 1 in LAYER (no dup!)
+        }
+
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload P1 suite");
+        let r_ad = reloaded
+            .blocks
+            .get("ML_ATTR_BLK")
+            .unwrap()
+            .attribute_definitions
+            .get("NOTE")
+            .unwrap();
+        assert_eq!(r_ad.mtext.as_ref().expect("attdef mtext").value, "Line1\\PLine2");
+        let r_att = &reloaded.entities.inserts().next().unwrap().attributes[0];
+        assert_eq!(r_att.mtext.as_ref().expect("attrib mtext").value, "AttrA\\PAttrB");
+
+        let r_img = reloaded.entities.images().next().expect("image");
+        assert!(r_img.reactor_handle.as_deref().is_some_and(|h| !h.is_empty()));
+
+        let r_dim = reloaded.entities.dimensions().next().expect("dim");
+        assert!(r_dim.style_overrides_list.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::TolerancesDisplayMethod
+                && o.value
+                    == DimensionStyleOverrideValue::TolerancesDisplayMethod(
+                        DimensionStyleTolerancesDisplayMethod::Basic,
+                    )
+        }));
+        assert!(r_dim.style_overrides_list.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::DimBaselineSpacing
+                && matches!(o.value, DimensionStyleOverrideValue::Float64(v) if (v - 0.5).abs() < 1e-6)
+        }));
+        assert!(r_dim.style_overrides_list.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::JogAngle
+                && matches!(o.value, DimensionStyleOverrideValue::Float64(v) if (v - 45.0).abs() < 1e-6)
+        }));
+        assert!(r_dim.style_overrides_list.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::ArcLengthSymbol
+                && o.value == DimensionStyleOverrideValue::Int16(1)
+        }));
+    }
+
+    // 3. Malformed empty header variable guard + ENTITIES before BLOCKS preserving paper-space entities
+    let malformed_and_unordered = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$EMPTY_VAR\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nLINE\n5\nE9\n67\n1\n8\n0\n10\n0\n20\n0\n30\n0\n11\n5\n21\n0\n31\n0\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nBLOCKS\n",
+        "0\nBLOCK\n5\nB9\n8\n0\n2\n*Paper_Space\n70\n0\n10\n0\n20\n0\n30\n0\n3\n*Paper_Space\n",
+        "0\nENDBLK\n5\nBA\n8\n0\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let m_doc = DxfDocument::load_from_bytes(malformed_and_unordered.as_bytes())
+        .expect("load malformed header + unordered sections");
+    assert_eq!(m_doc.drawing_variables.acad_ver, DxfVersion::AutoCad2007);
+    assert_eq!(
+        m_doc.blocks.get(Block::PAPER_SPACE_NAME).unwrap().entities.len(),
         1
     );
 }

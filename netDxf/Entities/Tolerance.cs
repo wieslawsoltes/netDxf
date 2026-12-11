@@ -508,8 +508,7 @@ namespace netDxf.Entities
             DatumReferenceValue d2 = null;
             DatumReferenceValue d3 = null;
 
-            // the values array should contain up to 6 elements 
-            Debug.Assert(values.Length <= 6, "The tolerance string representation is not well formatted");
+            // the values array should contain up to 6 elements; ignore extra segments gracefully
 
             if (!string.IsNullOrEmpty(values[0]))
             {
@@ -574,17 +573,13 @@ namespace netDxf.Entities
                             {
                                 return s;
                             }
-                            Debug.Assert(false, "The tolerance string representation is not well formatted");
                             return '\0';
                         }
-                        Debug.Assert(false, "The tolerance string representation is not well formatted");
                         return '\0';
                     }
-                    Debug.Assert(false, "The tolerance string representation is not well formatted");
                     return '\0';
                 }
             }
-            Debug.Assert(false, "The tolerance string representation is not well formatted");
             return '\0';
         }
 

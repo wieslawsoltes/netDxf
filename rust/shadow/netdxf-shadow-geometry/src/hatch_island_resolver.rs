@@ -85,6 +85,85 @@ impl HatchIslandResolver {
         topology.select(style)
     }
 
+    /// Classifies contour nesting depth in OCS using AABB fast-reject (`Curve3::bounds`) and
+    /// exact 2D point-in-polygon tests, returning the indices selected by `style`.
+    pub fn select_contours(
+        contours: &[CadContour],
+        style: CadHatchIslandStyle,
+        options: &HatchIslandOptions,
+    ) -> Vec<usize> {
+        let n = contours.len().min(options.maximum_boundaries.max(1));
+        if n <= 1 || style == CadHatchIslandStyle::Normal {
+            return (0..n).collect();
+        }
+        let sample_opts = SamplingOptions {
+            tolerance: options.boundary_tolerance.max(0.01),
+            ..Default::default()
+        };
+        let mut bounds_list = Vec::with_capacity(n);
+        let mut polys: Vec<Vec<Vec3>> = Vec::with_capacity(n);
+        for c in contours.iter().take(n) {
+            let mut b = Bounds2::EMPTY;
+            let mut pts = Vec::new();
+            for cv in &c.curves {
+                b = b.union(cv.bounds());
+                for (i, p) in CurveSampler::sample(cv, &sample_opts).into_iter().enumerate() {
+                    if i == 0 && !pts.is_empty() {
+                        continue;
+                    }
+                    pts.push(p);
+                }
+            }
+            bounds_list.push(b);
+            polys.push(pts);
+        }
+
+        let max_depth = match style {
+            CadHatchIslandStyle::Normal => usize::MAX,
+            CadHatchIslandStyle::Outer => 1,
+            CadHatchIslandStyle::Ignore => 0,
+        };
+        let mut selected = Vec::with_capacity(n);
+        for i in 0..n {
+            let Some(&probe) = polys[i].first() else {
+                continue;
+            };
+            let bi = bounds_list[i];
+            let mut depth = 0usize;
+            for j in 0..n {
+                if i == j {
+                    continue;
+                }
+                let bj = bounds_list[j];
+                if bj.is_empty()
+                    || probe.x < bj.min_x - options.contact_tolerance
+                    || probe.x > bj.max_x + options.contact_tolerance
+                    || probe.y < bj.min_y - options.contact_tolerance
+                    || probe.y > bj.max_y + options.contact_tolerance
+                {
+                    continue;
+                }
+                // If AABBs are identical, break ties cleanly without self-nesting.
+                if !bi.is_empty()
+                    && (bj.width() * bj.height() < bi.width() * bi.height() - 1e-12)
+                {
+                    continue;
+                }
+                if point_in_polygon_2d(probe, &polys[j]) {
+                    depth += 1;
+                }
+            }
+            if depth <= max_depth {
+                selected.push(i);
+            }
+        }
+        if selected.is_empty() {
+            (0..n).collect()
+        } else {
+            selected
+        }
+    }
+
     pub fn resolve(bounds_list: &[Bounds2], _options: &HatchIslandOptions) -> HatchBoundaryTopology {
         let mut boundaries = Vec::with_capacity(bounds_list.len());
         for (i, &b) in bounds_list.iter().enumerate() {
@@ -127,5 +206,24 @@ impl HatchIslandResolver {
             ..Default::default()
         }
     }
+}
+
+fn point_in_polygon_2d(pt: Vec3, poly: &[Vec3]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let pi = poly[i];
+        let pj = poly[j];
+        if ((pi.y > pt.y) != (pj.y > pt.y))
+            && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x)
+        {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 

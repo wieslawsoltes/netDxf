@@ -42,17 +42,48 @@ namespace netDxf.IO
             }
         }
 
+        private void ObserveSyntheticHandle(string handle)
+        {
+            if (string.IsNullOrEmpty(handle))
+            {
+                return;
+            }
+            if (long.TryParse(handle, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long value) &&
+                value >= this.doc.NumHandles && value < long.MaxValue)
+            {
+                this.doc.NumHandles = value + 1;
+            }
+        }
+
         private void AdvanceSyntheticHandleSeed()
         {
             this.EnsureSyntheticHandleSeed();
 
             foreach (string existing in this.doc.AddedObjects.Keys)
             {
-                if (long.TryParse(existing, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long value) &&
-                    value >= this.doc.NumHandles && value < long.MaxValue)
+                this.ObserveSyntheticHandle(existing);
+            }
+            if (this.dictionaries != null)
+            {
+                foreach (string existing in this.dictionaries.Keys)
                 {
-                    this.doc.NumHandles = value + 1;
+                    this.ObserveSyntheticHandle(existing);
                 }
+            }
+            if (this.xRecords != null)
+            {
+                foreach (string existing in this.xRecords.Keys)
+                {
+                    this.ObserveSyntheticHandle(existing);
+                }
+            }
+            foreach (string existing in this.entityDatabaseMetadata.Keys)
+            {
+                this.ObserveSyntheticHandle(existing);
+            }
+            for (int i = 0; i < this.databaseRecords.Count; i++)
+            {
+                this.ObserveSyntheticHandle(this.databaseRecords[i].Object?.Handle);
             }
         }
 

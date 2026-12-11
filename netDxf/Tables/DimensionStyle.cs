@@ -1311,6 +1311,10 @@ namespace netDxf.Tables
                 FitTextInside = this.dimtix,
                 FitTextMove = this.dimtmove,
                 UserPositionedText = this.UserPositionedText,
+                JogAngle = this.JogAngle,
+                ArcLengthSymbol = this.ArcLengthSymbol,
+                StoredDimUnit = this.StoredDimUnit,
+                StoredDimFit = this.StoredDimFit,
 
                 // primary units
                 AngularPrecision = this.dimadec,

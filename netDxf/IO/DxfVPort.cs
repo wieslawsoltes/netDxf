@@ -36,7 +36,12 @@ namespace netDxf.IO
                 if (code == 1001)
                 {
                     string appId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
-                    xdata.Add(this.ReadXDataRecord(new ApplicationRegistry(appId)));
+                    xdata.Add(this.ReadXDataRecord(TableObject.IsValidName(appId) ? new ApplicationRegistry(appId) : ApplicationRegistry.Default));
+                    continue;
+                }
+                if (!sunContext.IsPublic)
+                {
+                    this.chunk.Next();
                     continue;
                 }
                 bool known = code == 2 || code == 10 || code == 20 || code == 11 || code == 21 || code == 12 || code == 22 ||
@@ -44,14 +49,16 @@ namespace netDxf.IO
                     code == 26 || code == 36 || code == 17 || code == 27 || code == 37 || code == 110 || code == 120 ||
                     code == 130 || code == 111 || code == 121 || code == 131 || code == 112 || code == 122 || code == 132 ||
                     code == 40 || code == 41 || code == 42 || code == 43 || code == 44 || code == 50 || code == 51 ||
-                    code == 70 || code == 71 || code == 72 || code == 73 || code == 74 || code == 75 || code == 76 ||
-                    code == 77 || code == 78 || code == 281 || code == 65 || code == 79 || code == 146 || code == 345 || code == 346;
+                    code == 60 || code == 61 || code == 63 || code == 70 || code == 71 || code == 72 || code == 73 ||
+                    code == 74 || code == 75 || code == 76 || code == 77 || code == 78 || code == 281 || code == 65 ||
+                    code == 79 || code == 141 || code == 142 || code == 146 || code == 282 || code == 292 ||
+                    code == 332 || code == 333 || code == 345 || code == 346 || code == 348 || code == 421 || code == 431;
                 if (known && !seen.Add(code)) throw new InvalidDataException("Duplicate VPORT group " + code + ".");
                 try
                 {
                     switch (code)
                     {
-                        case 361: if (sunContext.IsPublic) this.AddSunReference(vport, this.chunk.ReadHex()); break;
+                        case 361: this.AddSunReference(vport, this.chunk.ReadHex()); break;
                         case 2: name = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString()); break;
                         case 10: lowerLeftCorner.X = this.chunk.ReadDouble(); break;
                         case 20: lowerLeftCorner.Y = this.chunk.ReadDouble(); break;
@@ -87,6 +94,13 @@ namespace netDxf.IO
                         case 44: vport.BackClippingPlane = this.chunk.ReadDouble(); break;
                         case 50: vport.SnapRotation = this.chunk.ReadDouble(); break;
                         case 51: vport.ViewTwist = this.chunk.ReadDouble(); break;
+                        case 60: vport.GridBehavior = this.chunk.ReadShort(); break;
+                        case 61: vport.MajorGridLines = this.chunk.ReadShort(); break;
+                        case 63:
+                            short ambientIndex = this.chunk.ReadShort();
+                            if (vport.AmbientLightColor == null || !vport.AmbientLightColor.UseTrueColor)
+                                vport.AmbientLightColor = AciColor.FromCadIndex(ambientIndex);
+                            break;
                         case 70: vport.Flags = (VPortFlags)this.chunk.ReadShort(); break;
                         case 71: vport.ViewMode = (ViewModeFlags)this.chunk.ReadShort(); break;
                         case 72: vport.CircleSides = this.chunk.ReadShort(); break;
@@ -99,9 +113,18 @@ namespace netDxf.IO
                         case 281: vport.RenderMode = (ViewRenderMode)this.chunk.ReadShort(); break;
                         case 65: vport.UcsPerViewport = this.ReadVPortBoolean(); break;
                         case 79: vport.UcsOrthographicType = this.chunk.ReadShort(); break;
+                        case 141: vport.Brightness = this.chunk.ReadDouble(); break;
+                        case 142: vport.Contrast = this.chunk.ReadDouble(); break;
                         case 146: vport.UcsElevation = this.chunk.ReadDouble(); break;
+                        case 282: vport.DefaultLightingType = this.chunk.ReadShort(); break;
+                        case 292: vport.DefaultLightingOn = this.chunk.ReadBool(); break;
+                        case 332: vport.BackgroundHandle = this.chunk.ReadHex(); break;
+                        case 333: vport.ShadePlotHandle = this.chunk.ReadHex(); break;
                         case 345:
                         case 346: this.AddUcsReference(vport, code, this.chunk.ReadHex()); break;
+                        case 348: vport.VisualStyleHandle = this.chunk.ReadHex(); break;
+                        case 421: vport.AmbientLightColor = AciColor.FromTrueColor(this.chunk.ReadInt()); break;
+                        case 431: vport.AmbientLightColorName = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString()); break;
                         default:
                             if (code >= 1000 && code <= 1071)
                                 throw new InvalidDataException("VPORT XData must start with an application registry.");
@@ -214,6 +237,24 @@ namespace netDxf.IO
             this.chunk.Write(146, vp.UcsElevation);
             if (vp.NamedUcs != null) this.chunk.Write(345, vp.NamedUcs.Handle);
             if (vp.BaseUcs != null) this.chunk.Write(346, vp.BaseUcs.Handle);
+            if (this.doc.DrawingVariables.AcadVer >= Header.DxfVersion.AutoCad2007)
+            {
+                if (vp.GridBehavior.HasValue) this.chunk.Write(60, vp.GridBehavior.Value);
+                if (vp.MajorGridLines.HasValue) this.chunk.Write(61, vp.MajorGridLines.Value);
+                if (!string.IsNullOrEmpty(vp.BackgroundHandle)) this.chunk.Write(332, vp.BackgroundHandle);
+                if (!string.IsNullOrEmpty(vp.ShadePlotHandle)) this.chunk.Write(333, vp.ShadePlotHandle);
+                if (!string.IsNullOrEmpty(vp.VisualStyleHandle)) this.chunk.Write(348, vp.VisualStyleHandle);
+                if (vp.DefaultLightingOn.HasValue) this.chunk.Write(292, vp.DefaultLightingOn.Value);
+                if (vp.DefaultLightingType.HasValue) this.chunk.Write(282, vp.DefaultLightingType.Value);
+                if (vp.Brightness.HasValue) this.chunk.Write(141, vp.Brightness.Value);
+                if (vp.Contrast.HasValue) this.chunk.Write(142, vp.Contrast.Value);
+                if (vp.AmbientLightColor != null)
+                {
+                    this.chunk.Write(63, vp.AmbientLightColor.Index);
+                    if (vp.AmbientLightColor.UseTrueColor) this.chunk.Write(421, AciColor.ToTrueColor(vp.AmbientLightColor));
+                }
+                if (!string.IsNullOrEmpty(vp.AmbientLightColorName)) this.chunk.Write(431, this.EncodeNonAsciiCharacters(vp.AmbientLightColorName));
+            }
             this.WriteSunReference(vp);
             this.WriteXData(vp.XData);
         }

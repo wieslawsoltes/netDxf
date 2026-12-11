@@ -154,11 +154,13 @@ namespace netDxf.Collections
         /// </returns>
         public bool HasReferences(string name)
         {
+            if (name == null) return false;
             if (this.list.TryGetValue(name, out T stateItem) && stateItem is netDxf.Objects.LayerState state)
                 return this.Owner.LayerStateReferences(state).Count != 0;
             if (this.list.TryGetValue(name, out T appItem) && appItem is netDxf.Tables.ApplicationRegistry registry)
                 return this.Owner.ApplicationRegistryReferences(registry).Count != 0;
-            return !this.references[name].IsEmpty() || (this.list.TryGetValue(name, out T target) && this.Owner.MLeaderReferences(target).Count > 0)
+            bool hasDirect = this.references.TryGetValue(name, out DxfObjectReferences directRefs) && !directRefs.IsEmpty();
+            return hasDirect || (this.list.TryGetValue(name, out T target) && this.Owner.MLeaderReferences(target).Count > 0)
                 || (this.list.TryGetValue(name, out T savedTarget) && this.Owner.LayerStateResourceReferences(savedTarget).Count > 0)
                 || (this.list.TryGetValue(name, out T viewportTarget) && this.Owner.ViewportLayerReferences(viewportTarget).Count > 0);
         }
@@ -172,9 +174,11 @@ namespace netDxf.Collections
         /// </returns>
         public bool HasReferences(T item)
         {
+            if (item == null) return false;
             if (item is netDxf.Objects.LayerState state) return this.Owner.LayerStateReferences(state).Count != 0;
             if (item is netDxf.Tables.ApplicationRegistry registry) return this.Owner.ApplicationRegistryReferences(registry).Count != 0;
-            return !this.references[item.Name].IsEmpty() || this.Owner.MLeaderReferences(item).Count > 0
+            bool hasDirect = this.references.TryGetValue(item.Name, out DxfObjectReferences directRefs) && !directRefs.IsEmpty();
+            return hasDirect || this.Owner.MLeaderReferences(item).Count > 0
                 || this.Owner.LayerStateResourceReferences(item).Count > 0
                 || this.Owner.ViewportLayerReferences(item).Count > 0;
         }
@@ -190,11 +194,14 @@ namespace netDxf.Collections
         /// </remarks>
         public List<DxfObjectReference> GetReferences(string name)
         {
+            if (name == null) return new List<DxfObjectReference>();
             if (this.list.TryGetValue(name, out T stateItem) && stateItem is netDxf.Objects.LayerState state)
                 return this.Owner.LayerStateReferences(state);
             if (this.list.TryGetValue(name, out T appItem) && appItem is netDxf.Tables.ApplicationRegistry registry)
                 return this.Owner.ApplicationRegistryReferences(registry);
-            List<DxfObjectReference> result = this.references[name].ToList();
+            List<DxfObjectReference> result = this.references.TryGetValue(name, out DxfObjectReferences directRefs)
+                ? directRefs.ToList()
+                : new List<DxfObjectReference>();
             if (this.list.TryGetValue(name, out T target)) this.MergeMLeaderReferences(result, target);
             return result;
         }
@@ -210,9 +217,12 @@ namespace netDxf.Collections
         /// </remarks>
         public List<DxfObjectReference> GetReferences(T item)
         {
+            if (item == null) return new List<DxfObjectReference>();
             if (item is netDxf.Objects.LayerState state) return this.Owner.LayerStateReferences(state);
             if (item is netDxf.Tables.ApplicationRegistry registry) return this.Owner.ApplicationRegistryReferences(registry);
-            List<DxfObjectReference> result = this.references[item.Name].ToList();
+            List<DxfObjectReference> result = this.references.TryGetValue(item.Name, out DxfObjectReferences directRefs)
+                ? directRefs.ToList()
+                : new List<DxfObjectReference>();
             this.MergeMLeaderReferences(result, item);
             return result;
         }

@@ -296,3 +296,229 @@ fn round3_clip_polygon_into_matches_allocating_version() {
     assert!(ok);
     assert_eq!(a, expected);
 }
+
+#[test]
+fn round4_progpu_screen_space_stroke_width_inverted_clip_and_text_raster() {
+    use netdxf_shadow_geometry::CadText;
+    use netdxf_shadow_rendering::RenderClip;
+
+    // 1. Stroke width is screen-space mm-to-px, NOT multiplied by viewport zoom!
+    let mut item = RenderItem {
+        key: "stroke-zoom".to_string(),
+        entity: ObjectId::new("sz1"),
+        paint: RenderPaint {
+            argb: 0xFFFF_0000,
+            lineweight: 0.35,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        ..RenderItem::default()
+    };
+    item.contours.push(RenderContour {
+        points: vec![Vec3::xy(0.0, 50.0), Vec3::xy(100.0, 50.0)],
+        closed: false,
+    });
+    let scene = RenderScene {
+        document_id: "lw-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+    };
+    let mut frame_lo = sample_frame(&scene);
+    frame_lo.viewport.zoom = 1.0;
+    let mut frame_hi = sample_frame(&scene);
+    frame_hi.viewport.zoom = 50.0;
+
+    let progpu = ProGpuRenderBackend::new();
+    let b_lo = progpu.compile_batches(&scene, &frame_lo);
+    let b_hi = progpu.compile_batches(&scene, &frame_hi);
+    assert_eq!(b_lo.strokes.len(), 1);
+    assert_eq!(b_hi.strokes.len(), 1);
+    let expected_px = ((0.35_f64 * 96.0 / 25.4).clamp(1.0, 6.0) * 10.0).round() * 0.1;
+    assert!((b_lo.strokes[0].stroke_width - expected_px).abs() < 1e-6);
+    assert!(
+        (b_hi.strokes[0].stroke_width - expected_px).abs() < 1e-6,
+        "stroke width must stay invariant under zoom"
+    );
+
+    // 2. Inverted polygonal clip cuts out the interior while drawing outside it in both ProGPU & Skia
+    let mut clipped_fill = RenderItem {
+        key: "inv-clip".to_string(),
+        entity: ObjectId::new("ic1"),
+        paint: RenderPaint {
+            argb: 0xFF22_C55E,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        ..RenderItem::default()
+    };
+    clipped_fill.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(0.0, 0.0),
+                Vec3::xy(100.0, 0.0),
+                Vec3::xy(100.0, 100.0),
+                Vec3::xy(0.0, 100.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: Some(0xFF22_C55E),
+        gradient: None,
+        is_background_mask: false,
+    });
+    clipped_fill.clips.push(RenderClip {
+        bounds: Bounds2::new(30.0, 30.0, 70.0, 70.0),
+        polygon: vec![
+            Vec3::xy(30.0, 30.0),
+            Vec3::xy(70.0, 30.0),
+            Vec3::xy(70.0, 70.0),
+            Vec3::xy(30.0, 70.0),
+        ],
+        inverted: true,
+    });
+    let inv_scene = RenderScene {
+        document_id: "inv-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![clipped_fill],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+    };
+    let inv_frame = sample_frame(&inv_scene);
+    let p_img = progpu.render(&inv_scene, &inv_frame).expect("progpu inv");
+    let s_img = SkiaRenderBackend::new()
+        .render(&inv_scene, &inv_frame)
+        .expect("skia inv");
+
+    // Center (50, 50) is inside the inverted hole -> must remain background
+    let cx = (inv_frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).x as u32)
+        .min(p_img.width - 1);
+    let cy = (inv_frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).y as u32)
+        .min(p_img.height - 1);
+    let cidx = ((cy * p_img.width + cx) * 4) as usize;
+    assert_eq!(&p_img.bytes[cidx..cidx + 3], &[0x20, 0x27, 0x2F]);
+    assert_eq!(&s_img.bytes[cidx..cidx + 3], &[0x20, 0x27, 0x2F]);
+
+    // Outer corner (10, 10) is outside the inverted hole -> must be filled green
+    let ox = (inv_frame.viewport.world_to_screen(Vec3::xy(10.0, 10.0)).x as u32)
+        .min(p_img.width - 1);
+    let oy = (inv_frame.viewport.world_to_screen(Vec3::xy(10.0, 10.0)).y as u32)
+        .min(p_img.height - 1);
+    let oidx = ((oy * p_img.width + ox) * 4) as usize;
+    assert_eq!(&p_img.bytes[oidx..oidx + 3], &[0x22, 0xC5, 0x5E]);
+    assert_eq!(&s_img.bytes[oidx..oidx + 3], &[0x22, 0xC5, 0x5E]);
+
+    // 3. ProGPU vector text rasterizer draws pixels for text_runs
+    let text_item = RenderItem {
+        key: "txt-1".to_string(),
+        entity: ObjectId::new("t1"),
+        paint: RenderPaint {
+            argb: 0xFFFF_FFFF,
+            lineweight: 0.25,
+            ..RenderPaint::default()
+        },
+        text: Some("ABC123".to_string()),
+        cad_text: Some(CadText {
+            content: "ABC123".to_string(),
+            origin: Vec3::xy(10.0, 40.0),
+            x_axis: Vec3::UNIT_X,
+            y_axis: Vec3::UNIT_Y,
+            height: 15.0,
+            width_factor: 1.0,
+            ..CadText::default()
+        }),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+        ..RenderItem::default()
+    };
+    let text_scene = RenderScene {
+        document_id: "txt-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![text_item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+    };
+    let text_frame = sample_frame(&text_scene);
+    let t_img = progpu.render(&text_scene, &text_frame).expect("progpu text");
+    let lit = t_img
+        .bytes
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0x20 || px[1] != 0x27 || px[2] != 0x2F)
+        .count();
+    assert!(lit > 20, "ProGPU text fallback must draw glyph strokes, got {lit} px");
+}
+
+#[test]
+fn round4_skia_renders_cad_image_quad_with_clip_outside_and_filter() {
+    use netdxf_shadow_geometry::CadImage;
+
+    let img_item = RenderItem {
+        key: "img-1".to_string(),
+        entity: ObjectId::new("img1"),
+        paint: RenderPaint {
+            argb: 0xFFAA_BBCC,
+            lineweight: 0.25,
+            ..RenderPaint::default()
+        },
+        cad_image: Some(CadImage {
+            file_name: "plan.png".to_string(),
+            corners: vec![
+                Vec3::xy(10.0, 10.0),
+                Vec3::xy(90.0, 10.0),
+                Vec3::xy(90.0, 70.0),
+                Vec3::xy(10.0, 70.0),
+            ],
+            clip_polygon: vec![
+                Vec3::xy(35.0, 25.0),
+                Vec3::xy(65.0, 25.0),
+                Vec3::xy(65.0, 55.0),
+                Vec3::xy(35.0, 55.0),
+            ],
+            clip_outside: true,
+            brightness: 65,
+            contrast: 60,
+            fade: 10,
+            visible: true,
+        }),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+        ..RenderItem::default()
+    };
+    let scene = RenderScene {
+        document_id: "img-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![img_item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+    };
+    struct StaticImgResolver;
+    impl netdxf_shadow_rendering_skia::ISkiaImageResolver for StaticImgResolver {
+        fn resolve_rgba(&self, file_name: &str) -> Option<(u32, u32, Vec<u8>)> {
+            if file_name == "plan.png" {
+                let mut rgba = Vec::with_capacity(4 * 4 * 4);
+                for _ in 0..16 {
+                    rgba.extend_from_slice(&[0xEE, 0x66, 0x22, 0xFF]);
+                }
+                Some((4, 4, rgba))
+            } else {
+                None
+            }
+        }
+    }
+
+    let frame = sample_frame(&scene);
+    let out = SkiaRenderBackend::new()
+        .with_image_resolver(Box::new(StaticImgResolver))
+        .render(&scene, &frame)
+        .expect("skia cad_image render");
+    let non_bg = out
+        .bytes
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0x20 || px[1] != 0x27 || px[2] != 0x2F)
+        .count();
+    assert!(non_bg > 100, "Skia backend should draw cad_image quad, got {non_bg} px");
+}

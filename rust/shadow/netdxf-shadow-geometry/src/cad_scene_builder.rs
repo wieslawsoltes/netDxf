@@ -4,11 +4,58 @@ use crate::*;
 use netdxf_shadow::{Affine3, Bounds2, ObjectId, ShadowReader, ShadowSnapshot, Vec3};
 #[allow(unused_imports)]
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 #[allow(unused_imports)]
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 /// Neutral ACI index 7 dark-background color matching C# `CadStyle.Default.Argb`.
 const DEFAULT_NEUTRAL_ARGB: u32 = 0xFFE4_E8EF;
+
+#[derive(Clone)]
+struct CachedLayerInfo {
+    visible: bool,
+    argb: u32,
+    transparency: i16,
+    is_locked: bool,
+    lineweight: i16,
+    linetype: String,
+}
+
+#[derive(Clone)]
+struct CachedLinetypeInfo {
+    base_dashes: Vec<f64>,
+    elements: Vec<CadLinetypeElement>,
+    has_decorations: bool,
+}
+
+#[derive(Default)]
+struct BuildCaches {
+    layers: HashMap<String, Option<CachedLayerInfo>>,
+    linetypes: HashMap<String, CachedLinetypeInfo>,
+    block_geometries: HashMap<ObjectId, Option<Arc<CadGeometry>>>,
+}
+
+fn parse_matrix4x3(reader: &ShadowReader<'_>) -> Option<Affine3> {
+    let items = reader.items();
+    if items.len() < 12 {
+        return None;
+    }
+    let mut m = [0.0f64; 12];
+    for (i, item) in items.iter().take(12).enumerate() {
+        let v = item.number(f64::NAN);
+        if !v.is_finite() {
+            return None;
+        }
+        m[i] = v;
+    }
+    Some(Affine3::new(
+        Vec3::new(m[0], m[4], m[8]),
+        Vec3::new(m[1], m[5], m[9]),
+        Vec3::new(m[2], m[6], m[10]),
+        Vec3::new(m[3], m[7], m[11]),
+    ))
+}
 
 /// Builds a [`CadScene`] from a [`ShadowSnapshot`].
 pub struct CadSceneBuilder {
@@ -233,17 +280,173 @@ impl CadSceneBuilder {
         Some(0xFF00_0000 | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF))
     }
 
-    fn resolve_style(
+    fn resolve_layer_cached<'snap>(
+        snapshot: &'snap ShadowSnapshot,
+        effective_layer: &str,
+        fallback_ref: &ShadowReader<'snap>,
+        caches: &mut BuildCaches,
+    ) -> Option<CachedLayerInfo> {
+        if let Some(cached) = caches.layers.get(effective_layer) {
+            return cached.clone();
+        }
+        let direct = snapshot.read(ObjectId::new(format!("O:Layer:{effective_layer}")));
+        let layer_obj = if direct.exists() {
+            direct
+        } else {
+            fallback_ref.clone()
+        };
+        let info = if layer_obj.exists() {
+            let visible =
+                layer_obj.field("IsVisible").boolean(true) && !layer_obj.field("IsFrozen").boolean(false);
+            let raw_argb = layer_obj.field("ColorArgb").number(DEFAULT_NEUTRAL_ARGB as f64) as u32;
+            let fallback_argb = if (raw_argb & 0x00FF_FFFF) == 0x00FF_FFFF {
+                DEFAULT_NEUTRAL_ARGB
+            } else {
+                raw_argb
+            };
+            let argb = Self::resolve_color_from_struct(&layer_obj.field("Color"), raw_argb)
+                .unwrap_or(fallback_argb);
+            let transparency = layer_obj.field("Transparency").number(0.0) as i16;
+            let is_locked = layer_obj.field("IsLocked").boolean(false);
+            let lineweight = layer_obj.field("Lineweight").number(-3.0) as i16;
+            let linetype = layer_obj.field("Linetype").text().to_string();
+            Some(CachedLayerInfo {
+                visible,
+                argb,
+                transparency,
+                is_locked,
+                lineweight,
+                linetype,
+            })
+        } else {
+            None
+        };
+        caches
+            .layers
+            .insert(effective_layer.to_string(), info.clone());
+        info
+    }
+
+    fn resolve_linetype_cached(
         snapshot: &ShadowSnapshot,
-        reader: &ShadowReader<'_>,
+        lt_name: &str,
+        caches: &mut BuildCaches,
+    ) -> CachedLinetypeInfo {
+        if let Some(cached) = caches.linetypes.get(lt_name) {
+            return cached.clone();
+        }
+        let lt_obj = snapshot.read(ObjectId::new(format!("O:Linetype:{lt_name}")));
+        let info = if lt_obj.exists() {
+            let segs = lt_obj.field("Segments").items();
+            let mut base_dashes = Vec::with_capacity(segs.len());
+            let mut elements = Vec::with_capacity(segs.len());
+            let mut has_decorations = false;
+            for seg in segs {
+                let length = if seg.field("Length").exists() {
+                    seg.field("Length").number(0.0)
+                } else {
+                    seg.number(0.0)
+                };
+                base_dashes.push(length);
+                let decoration = match seg.type_name() {
+                    "LinetypeTextSegment" => {
+                        has_decorations = true;
+                        let style = seg.field("Style");
+                        let rot_field = seg.field("RotationType");
+                        let rot_text = rot_field.text();
+                        let rotation = if rot_text.eq_ignore_ascii_case("Absolute") {
+                            CadLinetypeRotation::Absolute
+                        } else if rot_text.eq_ignore_ascii_case("Relative") {
+                            CadLinetypeRotation::Relative
+                        } else {
+                            CadLinetypeRotation::Upright
+                        };
+                        Some(CadLinetypeDecoration {
+                            kind: CadLinetypeDecorationKind::Text,
+                            content: seg.field("Text").text().to_string(),
+                            resource: style.field("FontFile").text().to_string(),
+                            big_font: style.field("BigFont").text().to_string(),
+                            font_family: style.field("FontFamilyName").text().to_string(),
+                            shape_number: 0,
+                            rotation,
+                            angle: seg.field("Rotation").number(0.0),
+                            scale: seg.field("Scale").number(1.0),
+                            offset: seg.field("Offset").vector(Vec3::ZERO),
+                            style_height: style.field("Height").number(0.0),
+                            width_factor: style.field("WidthFactor").number(1.0),
+                            oblique_angle: style.field("ObliqueAngle").number(0.0),
+                            is_backward: style.field("IsBackward").boolean(false),
+                            is_upside_down: style.field("IsUpsideDown").boolean(false),
+                            is_vertical: style.field("IsVertical").boolean(false),
+                        })
+                    }
+                    "LinetypeShapeSegment" => {
+                        has_decorations = true;
+                        let style = seg.field("Style");
+                        let rot_field = seg.field("RotationType");
+                        let rot_text = rot_field.text();
+                        let rotation = if rot_text.eq_ignore_ascii_case("Absolute") {
+                            CadLinetypeRotation::Absolute
+                        } else if rot_text.eq_ignore_ascii_case("Upright") {
+                            CadLinetypeRotation::Upright
+                        } else {
+                            CadLinetypeRotation::Relative
+                        };
+                        Some(CadLinetypeDecoration {
+                            kind: CadLinetypeDecorationKind::Shape,
+                            content: seg.field("Name").text().to_string(),
+                            resource: style.field("File").text().to_string(),
+                            big_font: String::new(),
+                            font_family: String::new(),
+                            shape_number: seg.field("ShapeNumber").number(0.0) as i16,
+                            rotation,
+                            angle: seg.field("Rotation").number(0.0),
+                            scale: seg.field("Scale").number(1.0),
+                            offset: seg.field("Offset").vector(Vec3::ZERO),
+                            style_height: 0.0,
+                            width_factor: 1.0,
+                            oblique_angle: 0.0,
+                            is_backward: false,
+                            is_upside_down: false,
+                            is_vertical: false,
+                        })
+                    }
+                    _ => None,
+                };
+                elements.push(CadLinetypeElement { length, decoration });
+            }
+            CachedLinetypeInfo {
+                base_dashes,
+                elements,
+                has_decorations,
+            }
+        } else {
+            CachedLinetypeInfo {
+                base_dashes: Vec::new(),
+                elements: Vec::new(),
+                has_decorations: false,
+            }
+        };
+        caches.linetypes.insert(lt_name.to_string(), info.clone());
+        info
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_style<'snap>(
+        snapshot: &'snap ShadowSnapshot,
+        reader: &ShadowReader<'snap>,
         parent: Option<&CadStyle>,
         doc_lt_scale: f64,
+        att_mode: i32,
+        doc_plinegen: bool,
+        default_alignment: CadLinetypeAlignment,
+        caches: &mut BuildCaches,
     ) -> CadStyle {
         let mut layer_name = reader.field("Layer").text().to_string();
         if layer_name.is_empty() {
             layer_name = "0".to_string();
         }
-        // AutoCAD rule: entities on layer "0" inside a Block inherit the Insert's layer!
+        // CAD rule: entities on layer "0" inside a Block inherit the Insert's layer.
         let effective_layer = if layer_name == "0" {
             if let Some(p) = parent {
                 p.layer.clone()
@@ -254,21 +457,24 @@ impl CadSceneBuilder {
             layer_name
         };
 
-        let layer_obj = {
-            let direct = snapshot.read(ObjectId::new(format!("O:Layer:{effective_layer}")));
-            if direct.exists() {
-                direct
-            } else {
-                reader.field("LayerRef")
-            }
-        };
+        let layer_info = Self::resolve_layer_cached(
+            snapshot,
+            &effective_layer,
+            &reader.field("LayerRef"),
+            caches,
+        );
 
-        let entity_visible = reader.field("IsVisible").boolean(true);
-        let layer_visible = if layer_obj.exists() {
-            layer_obj.field("IsVisible").boolean(true) && !layer_obj.field("IsFrozen").boolean(false)
+        let ty = reader.type_name();
+        let entity_visible = if ty == "Attribute" {
+            match att_mode {
+                0 => false, // $ATTMODE = 0 (None): hide all attributes
+                2 => true,  // $ATTMODE = 2 (All): show all attributes including hidden
+                _ => reader.field("IsVisible").boolean(true) && !reader.field("IsHidden").boolean(false),
+            }
         } else {
-            true
+            reader.field("IsVisible").boolean(true)
         };
+        let layer_visible = layer_info.as_ref().map_or(true, |li| li.visible);
         let parent_visible = parent.map_or(true, |p| p.visible);
         let visible = entity_visible && layer_visible && parent_visible;
 
@@ -280,19 +486,8 @@ impl CadSceneBuilder {
         let mut argb = if is_by_block {
             parent.map_or(DEFAULT_NEUTRAL_ARGB, |p| p.argb)
         } else if is_by_layer {
-            if layer_obj.exists() {
-                Self::resolve_color_from_struct(
-                    &layer_obj.field("Color"),
-                    layer_obj.field("ColorArgb").number(DEFAULT_NEUTRAL_ARGB as f64) as u32,
-                )
-                .unwrap_or_else(|| {
-                    let raw = layer_obj.field("ColorArgb").number(DEFAULT_NEUTRAL_ARGB as f64) as u32;
-                    if (raw & 0x00FF_FFFF) == 0x00FF_FFFF {
-                        DEFAULT_NEUTRAL_ARGB
-                    } else {
-                        raw
-                    }
-                })
+            if let Some(ref li) = layer_info {
+                li.argb
             } else {
                 let raw = reader.field("ColorArgb").number(DEFAULT_NEUTRAL_ARGB as f64) as u32;
                 if (raw & 0x00FF_FFFF) == 0x00FF_FFFF {
@@ -316,11 +511,7 @@ impl CadSceneBuilder {
             let pa = ((parent.map_or(0xFF, |p| (p.argb >> 24) & 0xFF)) as f64) / 255.0;
             ((1.0 - pa) * 100.0).round() as i16
         } else if ent_trans < 0 {
-            if layer_obj.exists() {
-                layer_obj.field("Transparency").number(0.0) as i16
-            } else {
-                0
-            }
+            layer_info.as_ref().map_or(0, |li| li.transparency)
         } else {
             ent_trans
         };
@@ -330,7 +521,7 @@ impl CadSceneBuilder {
             argb = (alpha << 24) | (argb & 0x00FF_FFFF);
         }
         // Locked-layer fade: attenuate alpha by 50% (matching CAD standard LAYLOCKFADECTL=50)
-        if layer_obj.exists() && layer_obj.field("IsLocked").boolean(false) {
+        if layer_info.as_ref().is_some_and(|li| li.is_locked) {
             let cur_a = ((argb >> 24) & 0xFF).max(1);
             let faded_a = cur_a.div_ceil(2).max(64);
             argb = (faded_a << 24) | (argb & 0x00FF_FFFF);
@@ -341,11 +532,7 @@ impl CadSceneBuilder {
         let lineweight = if ent_lw == -2 {
             parent.map_or(0.25, |p| p.lineweight)
         } else if ent_lw == -1 {
-            let llw = if layer_obj.exists() {
-                layer_obj.field("Lineweight").number(-3.0) as i16
-            } else {
-                -3
-            };
+            let llw = layer_info.as_ref().map_or(-3, |li| li.lineweight);
             if llw >= 0 {
                 (llw as f64) / 100.0
             } else {
@@ -357,40 +544,69 @@ impl CadSceneBuilder {
             0.25
         };
 
-        // Linetype resolution (ByLayer / ByBlock / named)
+        // Linetype resolution (ByLayer / ByBlock / named, including complex text/shape segments)
         let ent_lt_field = reader.field("Linetype");
         let ent_lt = ent_lt_field.text();
         let ent_lt_scale = reader.field("LinetypeScale").number(1.0).abs().max(1e-6);
         let eff_scale = ent_lt_scale * doc_lt_scale.abs().max(1e-6);
-        let dashes = if ent_lt.eq_ignore_ascii_case("ByBlock") {
-            parent.map_or_else(Vec::new, |p| {
+        let raw_n = reader.field("Normal").vector(Vec3::UNIT_Z);
+        let ent_normal = if raw_n.length() > 1e-12 {
+            raw_n.normalized()
+        } else {
+            Vec3::UNIT_Z
+        };
+        let (dashes, linetype) = if ent_lt.eq_ignore_ascii_case("ByBlock") {
+            let d = parent.map_or_else(Vec::new, |p| {
                 p.dashes.iter().map(|&d| d * ent_lt_scale).collect()
-            })
+            });
+            let lt = parent
+                .and_then(|p| p.linetype.as_ref())
+                .map(|lt| lt.multiply_scale(ent_lt_scale));
+            (d, lt)
         } else {
             let lt_name = if ent_lt.is_empty() || ent_lt.eq_ignore_ascii_case("ByLayer") {
-                if layer_obj.exists() {
-                    layer_obj.field("Linetype").text().to_string()
-                } else {
-                    String::new()
-                }
+                layer_info
+                    .as_ref()
+                    .map(|li| li.linetype.clone())
+                    .unwrap_or_default()
             } else {
                 ent_lt.to_string()
             };
             if lt_name.is_empty() || lt_name.eq_ignore_ascii_case("Continuous") {
-                Vec::new()
+                (Vec::new(), None)
             } else {
-                let lt_obj = snapshot.read(ObjectId::new(format!("O:Linetype:{lt_name}")));
-                if lt_obj.exists() {
-                    lt_obj
-                        .field("Segments")
-                        .items()
-                        .iter()
-                        .map(|s| s.number(0.0) * eff_scale)
-                        .collect()
+                let lt_info = Self::resolve_linetype_cached(snapshot, &lt_name, caches);
+                let scaled_dashes: Vec<f64> = lt_info
+                    .base_dashes
+                    .iter()
+                    .map(|&d| d * eff_scale)
+                    .collect();
+                let cad_lt = if lt_info.has_decorations || !lt_info.elements.is_empty() {
+                    Some(CadLinetype {
+                        elements: lt_info.elements,
+                        scale: eff_scale,
+                        normal: ent_normal,
+                    })
                 } else {
-                    Vec::new()
-                }
+                    None
+                };
+                (scaled_dashes, cad_lt)
             }
+        };
+
+        let alignment = if ty == "Polyline2D" || ty == "Polyline3D" {
+            let lt_gen = if reader.field("LinetypeGeneration").exists() {
+                reader.field("LinetypeGeneration").boolean(doc_plinegen)
+            } else {
+                doc_plinegen
+            };
+            if lt_gen {
+                CadLinetypeAlignment::Continuous
+            } else {
+                CadLinetypeAlignment::PerSegment
+            }
+        } else {
+            default_alignment
         };
 
         CadStyle {
@@ -399,24 +615,30 @@ impl CadSceneBuilder {
             dashes,
             layer: effective_layer,
             visible,
-            ..Default::default()
+            linetype,
+            alignment,
         }
     }
 
     pub fn build(&mut self, snapshot: &ShadowSnapshot, options: &SceneOptions) -> CadScene {
         let mut occurrences = Vec::new();
         let mut scene_bounds = Bounds2::EMPTY;
-        let doc_lt_scale = snapshot.document().field("LtScale").number(1.0)
+        let doc = snapshot.document();
+        let doc_lt_scale = doc.field("LtScale").number(1.0)
             * if options.linetype_scale.is_finite() && options.linetype_scale > 0.0 {
                 options.linetype_scale
             } else {
                 1.0
             };
-        let doc_units = snapshot.document().field("InsUnits").number(0.0).round() as i32;
-        let mirr_text_field = snapshot.document().field("MirrText");
+        let doc_units = doc.field("InsUnits").number(0.0).round() as i32;
+        let mirr_text_field = doc.field("MirrText");
         let mirr_text = mirr_text_field.boolean(false) || mirr_text_field.number(0.0) != 0.0;
+        let att_mode = doc.field("AttMode").number(1.0).round() as i32;
+        let plinegen_field = doc.field("PLineGen");
+        let doc_plinegen = plinegen_field.boolean(false) || plinegen_field.number(0.0) != 0.0;
         let root_ids = Self::resolve_root_entities(snapshot, options);
         let mut active_blocks = Vec::new();
+        let mut caches = BuildCaches::default();
 
         for entity_id in &root_ids {
             if occurrences.len() >= options.maximum_occurrences {
@@ -436,7 +658,10 @@ impl CadSceneBuilder {
                 doc_lt_scale,
                 doc_units,
                 mirr_text,
+                att_mode,
+                doc_plinegen,
                 options,
+                &mut caches,
                 &mut occurrences,
                 &mut scene_bounds,
             );
@@ -537,32 +762,25 @@ impl CadSceneBuilder {
 
     fn compute_geometry_bounds(geom: &CadGeometry) -> Bounds2 {
         let mut bounds = Bounds2::EMPTY;
-        let opts = SamplingOptions::default();
         for pt in &geom.points {
             bounds = bounds.include(*pt);
         }
         for c in &geom.contours {
             for curve in &c.curves {
-                for p in CurveSampler::sample(curve, &opts) {
-                    bounds = bounds.include(p);
-                }
+                bounds = bounds.union(curve.bounds());
             }
         }
         for region in &geom.regions {
             for c in &region.contours {
                 for curve in &c.curves {
-                    for p in CurveSampler::sample(curve, &opts) {
-                        bounds = bounds.include(p);
-                    }
+                    bounds = bounds.union(curve.bounds());
                 }
             }
         }
         for grp in &geom.stroke_groups {
             for c in &grp.contours {
                 for curve in &c.curves {
-                    for p in CurveSampler::sample(curve, &opts) {
-                        bounds = bounds.include(p);
-                    }
+                    bounds = bounds.union(curve.bounds());
                 }
             }
         }
@@ -597,7 +815,10 @@ impl CadSceneBuilder {
         doc_lt_scale: f64,
         parent_units: i32,
         mirr_text: bool,
+        att_mode: i32,
+        doc_plinegen: bool,
         options: &SceneOptions,
+        caches: &mut BuildCaches,
         occurrences: &mut Vec<CadOccurrence>,
         scene_bounds: &mut Bounds2,
     ) {
@@ -608,7 +829,16 @@ impl CadSceneBuilder {
         if !reader.exists() {
             return;
         }
-        let style = Self::resolve_style(snapshot, &reader, parent_style, doc_lt_scale);
+        let style = Self::resolve_style(
+            snapshot,
+            &reader,
+            parent_style,
+            doc_lt_scale,
+            att_mode,
+            doc_plinegen,
+            options.linetype_alignment,
+            caches,
+        );
         if !style.visible && !options.include_invisible {
             return;
         }
@@ -644,31 +874,54 @@ impl CadSceneBuilder {
             let mut next_path = insert_path.to_vec();
             next_path.push(entity_id.clone());
 
-            // Read optional Insert XCLIP / SPATIAL_FILTER clip boundary polygon (including Inverted flag)
+            // Read optional Insert XCLIP / SPATIAL_FILTER clip boundary polygon (including
+            // Origin, Normal, ClipBoundaryTransform, InverseInsertTransform, and Inverted flag)
             let mut insert_clip_local: Option<(Vec<Vec3>, bool)> = None;
             let sf = reader.field("SpatialFilter");
-            if sf.exists() && sf.field("Enabled").boolean(true) {
-                let inverted = sf.field("Inverted").boolean(false);
+            if sf.exists() && sf.field("Enabled").boolean(sf.field("IsClippingEnabled").boolean(true)) {
+                let inverted = sf
+                    .field("Inverted")
+                    .boolean(sf.field("IsInverted").boolean(false));
+                let sf_origin = sf.field("Origin").vector(Vec3::ZERO);
+                let sf_raw_n = sf.field("Normal").vector(Vec3::UNIT_Z);
+                let sf_normal = if sf_raw_n.length() > 1e-12 {
+                    sf_raw_n.normalized()
+                } else {
+                    Vec3::UNIT_Z
+                };
+                let sf_frame = Affine3::move_by(sf_origin) * Affine3::object_coordinates(sf_normal);
+                let clip_xf = parse_matrix4x3(&sf.field("ClipBoundaryTransform"))
+                    .or_else(|| parse_matrix4x3(&sf.field("BlockTransform")))
+                    .unwrap_or(Affine3::IDENTITY);
+                let inv_ins_xf = parse_matrix4x3(&sf.field("InverseInsertTransform"))
+                    .unwrap_or(Affine3::IDENTITY);
+                let clip_to_block = inv_ins_xf * clip_xf * sf_frame;
                 let raw_pts: Vec<Vec3> = sf
                     .field("Boundary")
                     .items()
                     .iter()
                     .map(|p| p.vector(Vec3::ZERO))
                     .collect();
-                if raw_pts.len() == 2 {
+                let expanded_pts = if raw_pts.len() == 2 {
                     let a = raw_pts[0];
                     let b = raw_pts[1];
-                    insert_clip_local = Some((
-                        vec![
-                            Vec3::xy(a.x, a.y),
-                            Vec3::xy(b.x, a.y),
-                            Vec3::xy(b.x, b.y),
-                            Vec3::xy(a.x, b.y),
-                        ],
-                        inverted,
-                    ));
+                    vec![
+                        Vec3::xy(a.x, a.y),
+                        Vec3::xy(b.x, a.y),
+                        Vec3::xy(b.x, b.y),
+                        Vec3::xy(a.x, b.y),
+                    ]
                 } else if raw_pts.len() >= 3 {
-                    insert_clip_local = Some((raw_pts, inverted));
+                    raw_pts
+                } else {
+                    Vec::new()
+                };
+                if expanded_pts.len() >= 3 {
+                    let local_pts: Vec<Vec3> = expanded_pts
+                        .into_iter()
+                        .map(|p| clip_to_block.point(Vec3::xy(p.x, p.y)))
+                        .collect();
+                    insert_clip_local = Some((local_pts, inverted));
                 }
             }
 
@@ -724,7 +977,10 @@ impl CadSceneBuilder {
                                         doc_lt_scale,
                                         child_units,
                                         mirr_text,
+                                        att_mode,
+                                        doc_plinegen,
                                         options,
+                                        caches,
                                         occurrences,
                                         scene_bounds,
                                     );
@@ -751,7 +1007,10 @@ impl CadSceneBuilder {
                                         doc_lt_scale,
                                         parent_units,
                                         mirr_text,
+                                        att_mode,
+                                        doc_plinegen,
                                         options,
+                                        caches,
                                         occurrences,
                                         scene_bounds,
                                     );
@@ -786,7 +1045,10 @@ impl CadSceneBuilder {
                         doc_lt_scale,
                         parent_units,
                         mirr_text,
+                        att_mode,
+                        doc_plinegen,
                         options,
+                        caches,
                         occurrences,
                         scene_bounds,
                     );
@@ -826,7 +1088,10 @@ impl CadSceneBuilder {
                                     doc_lt_scale,
                                     parent_units,
                                     mirr_text,
+                                    att_mode,
+                                    doc_plinegen,
                                     options,
+                                    caches,
                                     occurrences,
                                     scene_bounds,
                                 );
@@ -839,57 +1104,151 @@ impl CadSceneBuilder {
             }
         }
 
-        // 3. Standard / custom projector pipeline (prioritize styled `geom.components` when present
-        // so projectors like DimensionEntityProjector preserve per-component colors/lineweights)
-        for projector in self.projectors.iter().rev() {
-            if let Some(mut geom) = projector.project(snapshot, entity_id) {
-                Self::transform_geometry(&mut geom, transform, mirr_text);
-                let has_primary = !geom.contours.is_empty()
-                    || !geom.regions.is_empty()
-                    || !geom.stroke_groups.is_empty()
-                    || !geom.texts.is_empty()
-                    || !geom.images.is_empty()
-                    || !geom.points.is_empty();
-                let key = if key_prefix.is_empty() {
-                    entity_id.as_str().to_string()
-                } else {
-                    format!("{key_prefix}{}", entity_id.as_str())
-                };
-                if !geom.components.is_empty() {
-                    let comps = std::mem::take(&mut geom.components);
-                    Self::emit_components(
-                        comps,
-                        entity_id,
-                        insert_path,
-                        transform,
-                        &style,
-                        &key,
-                        clip_polygons,
-                        clip_inversions,
-                        options,
-                        occurrences,
-                        scene_bounds,
-                    );
-                } else if has_primary {
-                    let bounds = Self::compute_geometry_bounds(&geom);
-                    *scene_bounds = scene_bounds.union(bounds);
-                    occurrences.push(CadOccurrence {
-                        key: key.clone(),
-                        entity: entity_id.clone(),
-                        insert_path: insert_path.to_vec(),
-                        transform,
-                        style: style.clone(),
-                        geometry: geom,
-                        bounds,
-                        components: Vec::new(),
-                        clip_polygons: clip_polygons.to_vec(),
-                        clip_inversions: clip_inversions.to_vec(),
-                    });
+        // 2b. MultiLeader block content expansion (in addition to leader lines projected below)
+        if ty == "MultiLeader"
+            && reader
+                .field("ContentType")
+                .text()
+                .eq_ignore_ascii_case("Block")
+        {
+            let block_reader = reader.field("Block");
+            if let Some(block_id) = block_reader.id() {
+                if !active_blocks.contains(block_id) {
+                    let children = block_reader.field("Entities").items();
+                    if !children.is_empty() {
+                        active_blocks.push(block_id.clone());
+                        let mut next_path = insert_path.to_vec();
+                        next_path.push(entity_id.clone());
+                        let blk_loc = reader.field("BlockLocation").vector(Vec3::ZERO);
+                        let blk_scale = reader
+                            .field("BlockScale")
+                            .vector(Vec3::new(1.0, 1.0, 1.0));
+                        let blk_rot = reader.field("BlockRotation").number(0.0);
+                        let raw_n = reader.field("Normal").vector(Vec3::UNIT_Z);
+                        let normal = if raw_n.length() > 1e-12 {
+                            raw_n.normalized()
+                        } else {
+                            Vec3::UNIT_Z
+                        };
+                        let blk_origin = block_reader.field("Origin").vector(Vec3::ZERO);
+                        let local = Affine3::move_by(blk_loc)
+                            * Affine3::object_coordinates(normal)
+                            * Affine3::rotate_z(blk_rot)
+                            * Affine3::scale(blk_scale)
+                            * Affine3::move_by(-blk_origin);
+                        let combined = transform * local;
+                        let ml_prefix = if key_prefix.is_empty() {
+                            format!("{}/block/", entity_id.as_str())
+                        } else {
+                            format!("{key_prefix}{}/block/", entity_id.as_str())
+                        };
+                        for child in &children {
+                            if let Some(child_id) = child.id() {
+                                self.emit_entity(
+                                    snapshot,
+                                    child_id,
+                                    combined,
+                                    Some(&style),
+                                    &next_path,
+                                    &ml_prefix,
+                                    clip_polygons,
+                                    clip_inversions,
+                                    active_blocks,
+                                    depth + 1,
+                                    doc_lt_scale,
+                                    parent_units,
+                                    mirr_text,
+                                    att_mode,
+                                    doc_plinegen,
+                                    options,
+                                    caches,
+                                    occurrences,
+                                    scene_bounds,
+                                );
+                            }
+                        }
+                        active_blocks.pop();
+                    }
                 }
-                self.cache_stats.projections += 1;
-                self.build_stats.roots_projected += 1;
-                break;
             }
+        }
+
+        // 3. Standard / custom projector pipeline (with per-build local Arc<CadGeometry> cache
+        // for entities inside blocks/Insert/MInsert, eliminating redundant projections across instances)
+        let projected: Option<CadGeometry> = if depth > 0 {
+            if let Some(cached) = caches.block_geometries.get(entity_id) {
+                self.cache_stats.projection_hits += 1;
+                cached.as_ref().map(|arc| (**arc).clone())
+            } else {
+                let mut found = None;
+                for projector in self.projectors.iter().rev() {
+                    if let Some(geom) = projector.project(snapshot, entity_id) {
+                        found = Some(Arc::new(geom));
+                        break;
+                    }
+                }
+                let result = found.as_ref().map(|arc| (**arc).clone());
+                caches.block_geometries.insert(entity_id.clone(), found);
+                self.cache_stats.projections += 1;
+                result
+            }
+        } else {
+            let mut found = None;
+            for projector in self.projectors.iter().rev() {
+                if let Some(geom) = projector.project(snapshot, entity_id) {
+                    found = Some(geom);
+                    self.cache_stats.projections += 1;
+                    break;
+                }
+            }
+            found
+        };
+
+        if let Some(mut geom) = projected {
+            Self::transform_geometry(&mut geom, transform, mirr_text);
+            let has_primary = !geom.contours.is_empty()
+                || !geom.regions.is_empty()
+                || !geom.stroke_groups.is_empty()
+                || !geom.texts.is_empty()
+                || !geom.images.is_empty()
+                || !geom.points.is_empty();
+            let key = if key_prefix.is_empty() {
+                entity_id.as_str().to_string()
+            } else {
+                format!("{key_prefix}{}", entity_id.as_str())
+            };
+            if !geom.components.is_empty() {
+                let comps = std::mem::take(&mut geom.components);
+                Self::emit_components(
+                    comps,
+                    entity_id,
+                    insert_path,
+                    transform,
+                    &style,
+                    &key,
+                    clip_polygons,
+                    clip_inversions,
+                    options,
+                    occurrences,
+                    scene_bounds,
+                );
+            } else if has_primary {
+                let bounds = Self::compute_geometry_bounds(&geom);
+                *scene_bounds = scene_bounds.union(bounds);
+                occurrences.push(CadOccurrence {
+                    key: key.clone(),
+                    entity: entity_id.clone(),
+                    insert_path: insert_path.to_vec(),
+                    transform,
+                    style: style.clone(),
+                    geometry: geom,
+                    bounds,
+                    components: Vec::new(),
+                    clip_polygons: clip_polygons.to_vec(),
+                    clip_inversions: clip_inversions.to_vec(),
+                });
+            }
+            self.build_stats.roots_projected += 1;
         }
     }
 

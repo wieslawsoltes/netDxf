@@ -38,6 +38,7 @@ impl IEntityProjector for ViewportEntityProjector {
             contours: vec![CadContour {
                 curves,
                 closed: true,
+                restart_linetype_at_curves: false,
             }],
             ..Default::default()
         })

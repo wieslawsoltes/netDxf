@@ -254,10 +254,21 @@ impl InputElementImpl for CadViewportControl {
         if focus_props {
             state.sync_dock_active_palette();
         }
+        let pure_pan = btn == CadMouseButton::Middle
+            || (btn == CadMouseButton::Left
+                && state
+                    .controller
+                    .try_borrow()
+                    .map(|c| c.active_tool == ActiveTool::Pan)
+                    .unwrap_or(false));
         e.set_handled(true);
         this.sync_os_cursor();
         state.update_cursor_hud();
-        state.refresh();
+        if pure_pan && open_modal.is_none() && !focus_props && next_osnap_menu != Some(Some((pos.x, pos.y))) {
+            this.invalidate_visual();
+        } else {
+            state.refresh();
+        }
     }
 
     fn on_pointer_moved(this: &Self, e: &PointerEventArgs) {
@@ -292,12 +303,23 @@ impl InputElementImpl for CadViewportControl {
             _ => CadMouseButton::Left,
         };
         let shift = e.key_modifiers().contains(KeyModifiers::SHIFT);
+        let pure_pan = btn == CadMouseButton::Middle
+            || (btn == CadMouseButton::Left
+                && state
+                    .controller
+                    .try_borrow()
+                    .map(|c| c.active_tool == ActiveTool::Pan)
+                    .unwrap_or(false));
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
             ctrl.pointer_up_with_mods(pos.x, pos.y, btn, shift);
         }
         e.set_handled(true);
         this.sync_os_cursor();
-        state.refresh();
+        if pure_pan {
+            this.invalidate_visual();
+        } else {
+            state.refresh();
+        }
     }
 
     fn on_pointer_capture_lost(

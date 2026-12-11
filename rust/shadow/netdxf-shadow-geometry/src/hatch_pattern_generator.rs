@@ -202,8 +202,16 @@ impl HatchPatternGenerator {
         let normal = Vec3::xy(-sin_a, cos_a);
         let origin = Vec3::xy(pattern.origin.x, pattern.origin.y);
 
-        // Transform all boundary edges into pattern-aligned (u, v) space
-        let mut edges_uv: Vec<((f64, f64), (f64, f64))> = Vec::new();
+        // Transform all non-horizontal boundary edges into pattern-aligned (u, v) space
+        // and sort by v_min for active-edge sweep-line scanline intersection.
+        #[derive(Clone, Copy)]
+        struct SweepEdge {
+            v_min: f64,
+            v_max: f64,
+            u_at_min: f64,
+            inv_slope: f64,
+        }
+        let mut edges_uv: Vec<SweepEdge> = Vec::new();
         let mut v_min = f64::INFINITY;
         let mut v_max = f64::NEG_INFINITY;
         for lp in loops {
@@ -222,14 +230,26 @@ impl HatchPatternGenerator {
                 let vb = -rb.x * sin_a + rb.y * cos_a;
                 v_min = v_min.min(va).min(vb);
                 v_max = v_max.max(va).max(vb);
-                if (va - vb).abs() > 1e-12 {
-                    edges_uv.push(((ua, va), (ub, vb)));
+                let dv = vb - va;
+                if dv.abs() > 1e-12 {
+                    let (e_v_min, e_v_max, u_at_min, u_at_max) = if va < vb {
+                        (va, vb, ua, ub)
+                    } else {
+                        (vb, va, ub, ua)
+                    };
+                    edges_uv.push(SweepEdge {
+                        v_min: e_v_min,
+                        v_max: e_v_max,
+                        u_at_min,
+                        inv_slope: (u_at_max - u_at_min) / (e_v_max - e_v_min),
+                    });
                 }
             }
         }
         if edges_uv.is_empty() || !v_min.is_finite() || !v_max.is_finite() {
             return Vec::new();
         }
+        edges_uv.sort_by(|a, b| a.v_min.total_cmp(&b.v_min));
 
         let row_start = (v_min / spacing).floor() as i64;
         let row_end = (v_max / spacing).ceil() as i64;
@@ -243,18 +263,25 @@ impl HatchPatternGenerator {
 
         let mut out = Vec::new();
         let mut crossings: Vec<f64> = Vec::new();
+        let mut active: Vec<SweepEdge> = Vec::new();
+        let mut next_edge = 0usize;
         let mut row_idx = row_start;
         while row_idx <= row_end {
             if out.len() >= options.maximum_segments {
                 break;
             }
             let v = row_idx as f64 * spacing;
-            crossings.clear();
-            for &((u0, v0), (u1, v1)) in &edges_uv {
-                if (v0 <= v && v1 > v) || (v1 <= v && v0 > v) {
-                    let t = (v - v0) / (v1 - v0);
-                    crossings.push(u0 + t * (u1 - u0));
+            while next_edge < edges_uv.len() && edges_uv[next_edge].v_min <= v {
+                let e = edges_uv[next_edge];
+                next_edge += 1;
+                if v < e.v_max {
+                    active.push(e);
                 }
+            }
+            active.retain(|e| v < e.v_max);
+            crossings.clear();
+            for e in &active {
+                crossings.push(e.u_at_min + (v - e.v_min) * e.inv_slope);
             }
             if crossings.len() >= 2 {
                 crossings.sort_by(|a, b| a.total_cmp(b));

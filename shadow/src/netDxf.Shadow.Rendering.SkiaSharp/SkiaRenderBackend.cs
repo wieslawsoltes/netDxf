@@ -22,6 +22,7 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
     private SKPaint? imagePaint = CreateImagePaint();
     private SKPath? scratchPath = new();
     private SKPath? batchPath = new();
+    private RetainedWorldScene? retainedWorldScene;
     private SKSurface? cachedSurface;
     private int cachedSurfaceWidth, cachedSurfaceHeight;
     private static SKPaint CreateItemPaint() => new()
@@ -192,6 +193,7 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
             foreach (var filter in imageFilters.Values) filter.Dispose(); imageFilters.Clear();
             foreach (var shader in gradientShaders.Values) shader.Dispose(); gradientShaders.Clear();
             cachedSurface?.Dispose(); cachedSurface = null;
+            retainedWorldScene?.Dispose(); retainedWorldScene = null;
             scratchPath?.Dispose(); scratchPath = null;
             batchPath?.Dispose(); batchPath = null;
             itemPaint?.Dispose(); itemPaint = null;

@@ -374,6 +374,10 @@ namespace netDxf.IO
 
         public void WriteDouble(double value)
         {
+            if (double.IsNaN(value) || double.IsInfinity(value))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "DXF floating-point values must be finite.");
+            }
             this.writer.Write(value);
         }
 

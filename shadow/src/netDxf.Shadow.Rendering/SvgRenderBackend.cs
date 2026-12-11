@@ -83,7 +83,7 @@ public sealed partial class SvgRenderBackend : IRenderBackend
                     xml.WriteStartElement("defs"); xml.WriteStartElement("clipPath");
                     xml.WriteAttributeString("id", id); xml.WriteAttributeString("clipPathUnits", "userSpaceOnUse");
                     xml.WriteAttributeString("clip-rule", "evenodd");
-                    writer.Path(clip.Contours, "#000000", null, CadFillRule.EvenOdd, 0xff000000, 0);
+                    writer.ClipPath(clip);
                     xml.WriteEndElement(); xml.WriteEndElement();
                 }
                 xml.WriteStartElement("g"); xml.WriteAttributeString("clip-path", "url(#" + id + ")");

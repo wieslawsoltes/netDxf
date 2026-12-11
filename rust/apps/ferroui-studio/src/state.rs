@@ -537,30 +537,36 @@ impl StudioAppState {
     }
 
     pub fn update_cursor_hud(&self) {
-        let mode = self.coords_mode.get_untracked();
-        if mode == 2 {
-            self.cursor_text.set("Coords: OFF".to_string());
+        if !self.status_show_coords.get_untracked() {
             return;
         }
-        let units_fmt = self.units_format.get_untracked();
-        let prec = self.units_precision.get_untracked();
-        let (w, last_pt) = {
-            let c = self.controller.borrow();
-            (c.cursor_world, c.tool_points.last().copied())
-        };
-        if mode == 1
-            && let Some(anchor) = last_pt
-        {
-            let d = w - anchor;
-            let dist = (d.x * d.x + d.y * d.y).sqrt();
-            let ang = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
-            let dist_str = format_linear_units(dist, &units_fmt, prec.min(3));
-            self.cursor_text.set(format!("@{dist_str} < {ang:.1}°"));
+        let mode = self.coords_mode.get_untracked();
+        let next = if mode == 2 {
+            "Coords: OFF".to_string()
         } else {
-            let xs = format_linear_units(w.x, &units_fmt, prec);
-            let ys = format_linear_units(w.y, &units_fmt, prec);
-            let zs = format_linear_units(w.z, &units_fmt, prec);
-            self.cursor_text.set(format!("{xs}, {ys}, {zs}"));
+            let units_fmt = self.units_format.get_untracked();
+            let prec = self.units_precision.get_untracked();
+            let (w, last_pt) = {
+                let c = self.controller.borrow();
+                (c.cursor_world, c.tool_points.last().copied())
+            };
+            if mode == 1
+                && let Some(anchor) = last_pt
+            {
+                let d = w - anchor;
+                let dist = (d.x * d.x + d.y * d.y).sqrt();
+                let ang = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+                let dist_str = format_linear_units(dist, &units_fmt, prec.min(3));
+                format!("@{dist_str} < {ang:.1}°")
+            } else {
+                let xs = format_linear_units(w.x, &units_fmt, prec);
+                let ys = format_linear_units(w.y, &units_fmt, prec);
+                let zs = format_linear_units(w.z, &units_fmt, prec);
+                format!("{xs}, {ys}, {zs}")
+            }
+        };
+        if self.cursor_text.get_untracked() != next {
+            self.cursor_text.set(next);
         }
     }
 

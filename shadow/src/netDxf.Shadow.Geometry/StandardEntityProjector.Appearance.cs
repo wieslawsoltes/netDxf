@@ -200,9 +200,27 @@ public sealed partial class StandardEntityProjector
             }
             if (points.Length >= 3) clip = points.Select(p => origin + u * (p.X / width) + v * (p.Y / height)).ToImmutableArray();
         }
-        return new([], Image: new(entity["Definition"]["File"].Text, corners)
+        var clipOutside = entity["ClipOutside"].Boolean(entity["ClipModeInverted"].Boolean(false));
+        var showFrame = true;
+        if (entity.Snapshot is { } snap)
         {
-            ClipPolygon = clip, Visible = !entity["DisplayOptions"].Exists || Flag("ShowImage"),
+            var doc = entity.Resolve(snap.Root);
+            if (doc.Exists)
+            {
+                var rv = doc["RasterVariables"];
+                if (rv.Exists && rv["DisplayFrame"].Exists)
+                    showFrame = rv["DisplayFrame"].Boolean(true) || rv["DisplayFrame"].Number(1) != 0;
+                else if (doc["ImageFrame"].Exists)
+                    showFrame = doc["ImageFrame"].Boolean(true) || doc["ImageFrame"].Number(1) != 0;
+            }
+        }
+        var framePts = !clipOutside && !clip.IsDefaultOrEmpty ? clip : corners;
+        var frameContours = showFrame && framePts.Length >= 3 ? Polyline(framePts, true).Contours : ImmutableArray<CadContour>.Empty;
+        return new(frameContours, Image: new(entity["Definition"]["File"].Text, corners)
+        {
+            ClipPolygon = clip,
+            ClipOutside = clipOutside,
+            Visible = !entity["DisplayOptions"].Exists || Flag("ShowImage"),
             Brightness = entity["Brightness"].Number(50) / 100,
             Contrast = entity["Contrast"].Number(50) / 100,
             Fade = entity["Fade"].Number() / 100

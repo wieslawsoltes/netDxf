@@ -116,7 +116,11 @@ impl CadLinetype {
         let segments = r.field("Segments").items();
         let mut elements = Vec::with_capacity(segments.len());
         for seg in segments {
-            let length = seg.field("Length").number(0.0);
+            let length = if seg.field("Length").exists() {
+                seg.field("Length").number(0.0)
+            } else {
+                seg.number(0.0)
+            };
             let decoration = match seg.type_name() {
                 "LinetypeTextSegment" => {
                     let style = seg.field("Style");
@@ -149,6 +153,14 @@ impl CadLinetype {
                 }
                 "LinetypeShapeSegment" => {
                     let style = seg.field("Style");
+                    let rot_text = seg.field("RotationType").text().to_string();
+                    let rotation = if rot_text.eq_ignore_ascii_case("Absolute") {
+                        CadLinetypeRotation::Absolute
+                    } else if rot_text.eq_ignore_ascii_case("Upright") {
+                        CadLinetypeRotation::Upright
+                    } else {
+                        CadLinetypeRotation::Relative
+                    };
                     Some(CadLinetypeDecoration {
                         kind: CadLinetypeDecorationKind::Shape,
                         content: seg.field("Name").text().to_string(),
@@ -156,7 +168,7 @@ impl CadLinetype {
                         big_font: String::new(),
                         font_family: String::new(),
                         shape_number: seg.field("ShapeNumber").number(0.0) as i16,
-                        rotation: CadLinetypeRotation::Relative,
+                        rotation,
                         angle: seg.field("Rotation").number(0.0),
                         scale: seg.field("Scale").number(1.0),
                         offset: seg.field("Offset").vector(Vec3::ZERO),

@@ -25,18 +25,20 @@
 //!   `FormattedText` caches, cached grid `StreamGeometry` (`reopen()`), and reusable overlay
 //!   `StreamGeometry` scratch buffers.
 
+use ferroui_base::media::imaging::Bitmap;
 use ferroui_base::media::immutable::{
     ImmutableDashStyle, ImmutableGradientStop, ImmutableLinearGradientBrush, ImmutablePen,
     ImmutableRadialGradientBrush, ImmutableSolidColorBrush, ImmutableTransform,
 };
-use ferroui_base::media::text_formatting::{TextShaper, TextShaperOptions};
+use ferroui_base::media::text_formatting::{GlyphInfo, TextShaper, TextShaperOptions};
 use ferroui_base::media::{
-    Color, DrawingContext, FillRule, FontManager, FontStretch, FontStyle, FontWeight, Geometry,
-    GlyphInfoList, GlyphRun, GlyphTypeface, GradientSpreadMethod, IBrush, IImmutableBrush, IPen,
-    PenLineCap, PenLineJoin, StreamGeometry, Typeface,
+    Color, DrawingContext, EdgeMode, FillRule, FontFamily, FontManager, FontStretch, FontStyle,
+    FontWeight, Geometry, GlyphInfoList, GlyphRun, GlyphTypeface, GradientSpreadMethod, IBrush,
+    IImmutableBrush, IPen, PenLineCap, PenLineJoin, RenderOptions, StreamGeometry, Typeface,
 };
 use ferroui_base::platform::IGeometryContext;
-use ferroui_base::{Matrix, Point, Rect, Ref, RelativePoint, RelativeScalar, RelativeUnit};
+use ferroui_base::utilities::ReadOnlyMemory;
+use ferroui_base::{Matrix, Point, Rect, Ref, RelativePoint, RelativeScalar, RelativeUnit, Vector};
 use ferroui_cad_controls::theme;
 use netdxf_shadow::{Bounds2, ObjectId, Vec3};
 use netdxf_shadow_geometry::{CadFillRule, CadGradient};
@@ -46,6 +48,7 @@ use netdxf_shadow_rendering::{
 use netdxf_shadow_rendering_progpu::{clip_polygon_to_rect_into, PROGPU_MAX_PATH_RASTER_EXTENT};
 use netdxf_shadow_studio_ui::{ViewportFrameData, ViewportRenderStats};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Cursor;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -53,9 +56,22 @@ const MAX_BRUSH_CACHE: usize = 512;
 const MAX_PEN_CACHE: usize = 1024;
 const MAX_TEXT_BUCKETS: usize = 512;
 const MAX_TEXT_ENTRIES_TOTAL: usize = 2048;
+const MAX_IMAGE_CACHE: usize = 64;
 const SPATIAL_GRID_THRESHOLD: usize = 512;
 const WHOLE_SCENE_VISIBILITY_THRESHOLD: f64 = 0.40;
 const CANONICAL_AFFINE_EM: f64 = 16.0;
+/// Maximum logical screen area (px²) for a merged overview fill batch before falling back to
+/// tight spatial `fill_tiles`. Keeps ProGPU's 4096×4096 path-atlas cache from thrashing/clearing
+/// on sparse fills spread across a large drawing!
+const MAX_WHOLE_FILL_SCREEN_AREA: f64 = 262_144.0;
+/// Maximum density ratio (`union_area / sum(tile_areas)`) allowed to merge fills into a single
+/// whole-scene overview path.
+const MAX_WHOLE_FILL_SPARSITY_RATIO: f64 = 2.5;
+/// Logical pixel height below which CAD text is culled completely.
+const TEXT_SKIP_PX: f64 = 1.2;
+/// Logical pixel height below which upright CAD text draws a fast analytic greeking bar instead
+/// of rasterizing tiny unreadable sub-pixel glyphs.
+const TEXT_GREEK_PX: f64 = 2.5;
 
 /// Built-in overlay dash pattern identifiers for pooled dashed pens.
 pub const DASH_OTRACK: u8 = 1;
@@ -197,6 +213,37 @@ struct StaticAnalyticRect {
     argb: u32,
 }
 
+/// Rotated 4-vertex orthogonal solid rectangle drawn via `push_transform + fill_rectangle`,
+/// bypassing ProGPU's 8×8 compute path-atlas rasterizer for rotated filled bars/rectangles.
+struct StaticOrientedRect {
+    local_rect: Rect,
+    local_transform: Matrix,
+    world_bounds: Bounds2,
+    argb: u32,
+}
+
+/// Retained CAD raster image (`IMAGE` or `OLE2FRAME` raster preview) with affine quad mapping
+/// in origin-centered local world space, optional clip geometry, and fade opacity.
+struct StaticImageItem {
+    file_name: String,
+    /// Maps unit image space `[0..1] × [0..1]` (top-left origin) to local world coordinates.
+    unit_to_local: Matrix,
+    clip_geometry: Option<Ref<StreamGeometry>>,
+    world_bounds: Bounds2,
+    opacity: f64,
+}
+
+/// Retained CAD text rule (underline, overline, strikethrough, or stacked fraction bar) drawn
+/// AFTER background masks alongside CAD text with its true rule thickness.
+struct StaticTextRule {
+    local_p0: Point,
+    local_p1: Point,
+    argb: u32,
+    thickness_world: f64,
+    world_bounds: Bounds2,
+    entity: ObjectId,
+}
+
 struct StaticGradientFill {
     item_index: usize,
     region_index: usize,
@@ -211,14 +258,35 @@ struct StaticDot {
     radius: f64,
 }
 
-/// Pre-shaped upright CAD text run in uniform `text_unit_scale` world space (drawn under ONE
-/// shared `world_text_matrix` with zero per-run transform push/pop and zero per-frame shaping!).
+/// Pre-shaped upright CAD text run in uniform `text_unit_scale` world space (kept for highlight
+/// fallback and analytic greeking bars when zoomed far out).
 struct StaticUprightTextRun {
     glyph_run: Rc<GlyphRun>,
+    /// Text bounding box in `world_text_matrix` space for fast analytic greeking bars.
+    text_local_rect: Rect,
     argb: u32,
     world_bounds: Bounds2,
     world_height: f64,
     entity: ObjectId,
+}
+
+/// Coalesced batch of upright CAD text runs sharing `(argb, typeface, quantized_em_bucket)`,
+/// merged into ONE `Rc<GlyphRun>` via `GlyphInfoList::List` so Skia locks `text_blob_cache`
+/// once per batch and ProGPU submits all matching glyphs in a single draw call!
+struct StaticMergedUprightTextBatch {
+    glyph_run: Rc<GlyphRun>,
+    argb: u32,
+    world_bounds: Bounds2,
+    world_height: f64,
+}
+
+type MergedUprightKey = (u32, String, u8, i32);
+struct MergedUprightBuilder {
+    glyph_typeface: Rc<GlyphTypeface>,
+    em_local: f64,
+    world_height: f64,
+    world_bounds: Bounds2,
+    glyphs: Vec<GlyphInfo>,
 }
 
 /// Pre-shaped rotated/oblique/stretched CAD text run shaped once at `CANONICAL_AFFINE_EM`.
@@ -238,26 +306,31 @@ struct StaticAffineTextRun {
 enum CachedClip {
     Rect {
         local_rect: Rect,
-        world_bounds: Bounds2,
     },
     Polygon {
         geometry: Ref<StreamGeometry>,
-        world_bounds: Bounds2,
     },
 }
+
+type OversizedFillEntry = (StaticFillRegionRef, Option<Rc<dyn IBrush>>, Option<usize>);
 
 struct StaticClipGroup {
     clips: Vec<CachedClip>,
     world_bounds: Bounds2,
+    images: Vec<StaticImageItem>,
     analytic_rects: Vec<StaticAnalyticRect>,
+    oriented_rects: Vec<StaticOrientedRect>,
     gradient_fills: Vec<StaticGradientFill>,
     fill_tiles: Vec<StaticFillTile>,
     stroke_batches: Vec<StaticStrokeBatch>,
     dashed_batches: Vec<StaticDashedBatch>,
     mask_rects: Vec<StaticAnalyticRect>,
+    mask_oriented_rects: Vec<StaticOrientedRect>,
     mask_tiles: Vec<StaticFillTile>,
     dots: Vec<StaticDot>,
+    text_rules: Vec<StaticTextRule>,
     upright_texts: Vec<StaticUprightTextRun>,
+    merged_upright_batches: Vec<StaticMergedUprightTextBatch>,
     affine_texts: Vec<StaticAffineTextRun>,
     item_count: usize,
 }
@@ -268,7 +341,9 @@ struct StaticSceneCache {
     scene_bounds: Bounds2,
     grid_enabled: bool,
     text_unit_scale: f64,
+    images: Vec<StaticImageItem>,
     analytic_rects: Vec<StaticAnalyticRect>,
+    oriented_rects: Vec<StaticOrientedRect>,
     gradient_fills: Vec<StaticGradientFill>,
     fill_tiles: Vec<StaticFillTile>,
     whole_fill_batches: Vec<StaticFillTile>,
@@ -277,9 +352,12 @@ struct StaticSceneCache {
     dashed_batches: Vec<StaticDashedBatch>,
     whole_dashed_batches: Vec<StaticDashedBatch>,
     mask_rects: Vec<StaticAnalyticRect>,
+    mask_oriented_rects: Vec<StaticOrientedRect>,
     mask_tiles: Vec<StaticFillTile>,
     dots: Vec<StaticDot>,
+    text_rules: Vec<StaticTextRule>,
     upright_texts: Vec<StaticUprightTextRun>,
+    merged_upright_batches: Vec<StaticMergedUprightTextBatch>,
     affine_texts: Vec<StaticAffineTextRun>,
     clip_groups: Vec<StaticClipGroup>,
     entity_index: HashMap<ObjectId, Vec<usize>>,
@@ -287,7 +365,9 @@ struct StaticSceneCache {
 
 type FillTileBuildEntry = (Vec<(Vec<Point>, bool)>, Bounds2, Vec<StaticFillRegionRef>);
 struct FinalizedLayerBuckets {
+    images: Vec<StaticImageItem>,
     analytic_rects: Vec<StaticAnalyticRect>,
+    oriented_rects: Vec<StaticOrientedRect>,
     gradient_fills: Vec<StaticGradientFill>,
     fill_tiles: Vec<StaticFillTile>,
     whole_fill_batches: Vec<StaticFillTile>,
@@ -296,37 +376,52 @@ struct FinalizedLayerBuckets {
     dashed_batches: Vec<StaticDashedBatch>,
     whole_dashed_batches: Vec<StaticDashedBatch>,
     mask_rects: Vec<StaticAnalyticRect>,
+    mask_oriented_rects: Vec<StaticOrientedRect>,
     mask_tiles: Vec<StaticFillTile>,
     dots: Vec<StaticDot>,
+    text_rules: Vec<StaticTextRule>,
     upright_texts: Vec<StaticUprightTextRun>,
+    merged_upright_batches: Vec<StaticMergedUprightTextBatch>,
     affine_texts: Vec<StaticAffineTextRun>,
     item_count: usize,
 }
 
 #[derive(Default)]
 struct LayerBucketAccumulator {
+    images: Vec<StaticImageItem>,
     analytic_rects: Vec<StaticAnalyticRect>,
+    oriented_rects: Vec<StaticOrientedRect>,
     gradient_fills: Vec<StaticGradientFill>,
     fill_tile_builders: HashMap<FillTileKey, FillTileBuildEntry>,
     stroke_builders: WorldStrokeBucketMap,
     dashed_builders: DashedBucketMap,
     mask_rects: Vec<StaticAnalyticRect>,
+    mask_oriented_rects: Vec<StaticOrientedRect>,
     mask_tile_builders: HashMap<FillTileKey, FillTileBuildEntry>,
     dots: Vec<StaticDot>,
+    text_rules: Vec<StaticTextRule>,
     upright_texts: Vec<StaticUprightTextRun>,
+    merged_upright_builders: HashMap<MergedUprightKey, MergedUprightBuilder>,
     affine_texts: Vec<StaticAffineTextRun>,
     item_count: usize,
 }
 
 impl LayerBucketAccumulator {
-    fn finalize(mut self, build_whole_lod: bool) -> FinalizedLayerBuckets {
-        // Sort analytic rects, masks, dots, and upright text by ARGB for ProGPU batch locality.
+    fn finalize(mut self, build_whole_lod: bool, overview_decimate_eps: f64) -> FinalizedLayerBuckets {
+        // Sort analytic rects, oriented rects, masks, dots, text rules, and upright text by ARGB for batch locality.
         self.analytic_rects.sort_by_key(|r| r.argb);
+        self.oriented_rects.sort_by_key(|r| r.argb);
         self.mask_rects.sort_by_key(|r| r.argb);
+        self.mask_oriented_rects.sort_by_key(|r| r.argb);
         self.dots.sort_by_key(|d| d.argb);
+        self.text_rules.sort_by_key(|r| r.argb);
         self.upright_texts.sort_by_key(|t| t.argb);
 
-        let mut whole_fill_builders: HashMap<(u32, u8), FillTileBuildEntry> = HashMap::new();
+        // Track tile area sums per (argb, rule_tag) so sparse fills spread across a large drawing
+        // stay in tight spatial `fill_tiles` instead of creating a huge mostly-empty union AABB
+        // that thrashes ProGPU's 4096×4096 path-atlas cache!
+        type WholeFillAcc = (Vec<(Vec<Point>, bool)>, Bounds2, Vec<StaticFillRegionRef>, f64, usize);
+        let mut whole_fill_builders: HashMap<(u32, u8), WholeFillAcc> = HashMap::new();
         let mut fill_tiles = Vec::with_capacity(self.fill_tile_builders.len());
         for ((_, _, argb, rule_tag), (figures, world_bounds, regions)) in self.fill_tile_builders {
             let fill_rule = if rule_tag == 1 {
@@ -337,7 +432,7 @@ impl LayerBucketAccumulator {
             if build_whole_lod {
                 let wf = whole_fill_builders
                     .entry((argb, rule_tag))
-                    .or_insert_with(|| (Vec::new(), Bounds2::EMPTY, Vec::new()));
+                    .or_insert_with(|| (Vec::new(), Bounds2::EMPTY, Vec::new(), 0.0, 0));
                 wf.0.extend(figures.iter().cloned());
                 wf.1 = if wf.1.is_empty() {
                     world_bounds
@@ -345,6 +440,8 @@ impl LayerBucketAccumulator {
                     wf.1.union(world_bounds)
                 };
                 wf.2.extend(regions.iter().copied());
+                wf.3 += world_bounds.width().max(0.0) * world_bounds.height().max(0.0);
+                wf.4 += 1;
             }
             if let Some(geometry) = build_fill_geometry(&figures, fill_rule) {
                 fill_tiles.push(StaticFillTile {
@@ -357,23 +454,34 @@ impl LayerBucketAccumulator {
         }
         fill_tiles.sort_by_key(|t| t.argb);
 
-        let mut whole_fill_batches = Vec::with_capacity(whole_fill_builders.len());
-        for ((argb, rule_tag), (figures, world_bounds, regions)) in whole_fill_builders {
-            let fill_rule = if rule_tag == 1 {
-                FillRule::NonZero
-            } else {
-                FillRule::EvenOdd
-            };
-            if let Some(geometry) = build_fill_geometry(&figures, fill_rule) {
-                whole_fill_batches.push(StaticFillTile {
-                    argb,
-                    world_bounds,
-                    geometry,
-                    regions,
-                });
+        let all_whole_fills_dense = !whole_fill_builders.is_empty()
+            && whole_fill_builders.values().all(|(_, wb, _, tile_area_sum, count)| {
+                if *count <= 1 {
+                    return true;
+                }
+                let union_area = wb.width().max(0.0) * wb.height().max(0.0);
+                union_area <= tile_area_sum.max(1e-9) * MAX_WHOLE_FILL_SPARSITY_RATIO
+            });
+        let mut whole_fill_batches = Vec::new();
+        if all_whole_fills_dense {
+            whole_fill_batches.reserve(whole_fill_builders.len());
+            for ((argb, rule_tag), (figures, world_bounds, regions, _, _)) in whole_fill_builders {
+                let fill_rule = if rule_tag == 1 {
+                    FillRule::NonZero
+                } else {
+                    FillRule::EvenOdd
+                };
+                if let Some(geometry) = build_fill_geometry(&figures, fill_rule) {
+                    whole_fill_batches.push(StaticFillTile {
+                        argb,
+                        world_bounds,
+                        geometry,
+                        regions,
+                    });
+                }
             }
+            whole_fill_batches.sort_by_key(|t| t.argb);
         }
-        whole_fill_batches.sort_by_key(|t| t.argb);
 
         let mut mask_tiles = Vec::with_capacity(self.mask_tile_builders.len());
         for ((_, _, argb, rule_tag), (figures, world_bounds, regions)) in self.mask_tile_builders {
@@ -400,7 +508,11 @@ impl LayerBucketAccumulator {
                 let ws = whole_stroke_builders
                     .entry((argb, w_key))
                     .or_insert_with(|| (Vec::new(), Bounds2::EMPTY, 0));
-                ws.0.extend(figures.iter().cloned());
+                if overview_decimate_eps > 0.0 {
+                    decimate_overview_figures_into(&figures, overview_decimate_eps, &mut ws.0);
+                } else {
+                    ws.0.extend(figures.iter().cloned());
+                }
                 ws.1 = if ws.1.is_empty() {
                     bounds
                 } else {
@@ -445,8 +557,13 @@ impl LayerBucketAccumulator {
                 let wd = whole_dashed_builders
                     .entry((argb, w_key, p_bucket))
                     .or_insert_with(|| (Vec::new(), Vec::new(), f64::INFINITY, Bounds2::EMPTY, 0));
-                wd.0.extend(dashed_figs.iter().cloned());
-                wd.1.extend(solid_figs.iter().cloned());
+                if overview_decimate_eps > 0.0 {
+                    decimate_overview_figures_into(&dashed_figs, overview_decimate_eps, &mut wd.0);
+                    decimate_overview_figures_into(&solid_figs, overview_decimate_eps, &mut wd.1);
+                } else {
+                    wd.0.extend(dashed_figs.iter().cloned());
+                    wd.1.extend(solid_figs.iter().cloned());
+                }
                 wd.2 = wd.2.min(min_period_world);
                 wd.3 = if wd.3.is_empty() {
                     bounds
@@ -493,8 +610,32 @@ impl LayerBucketAccumulator {
             }
         }
 
+        let mut merged_upright_batches = Vec::with_capacity(self.merged_upright_builders.len());
+        for ((argb, _, _, _), b) in self.merged_upright_builders {
+            if b.glyphs.is_empty() {
+                continue;
+            }
+            let glyph_run = GlyphRun::new(
+                b.glyph_typeface,
+                b.em_local,
+                ReadOnlyMemory::empty(),
+                GlyphInfoList::from(b.glyphs),
+                Some(Point::new(0.0, 0.0)),
+                0,
+            );
+            merged_upright_batches.push(StaticMergedUprightTextBatch {
+                glyph_run,
+                argb,
+                world_bounds: b.world_bounds,
+                world_height: b.world_height,
+            });
+        }
+        merged_upright_batches.sort_by_key(|b| b.argb);
+
         FinalizedLayerBuckets {
+            images: self.images,
             analytic_rects: self.analytic_rects,
+            oriented_rects: self.oriented_rects,
             gradient_fills: self.gradient_fills,
             fill_tiles,
             whole_fill_batches,
@@ -503,9 +644,12 @@ impl LayerBucketAccumulator {
             dashed_batches,
             whole_dashed_batches,
             mask_rects: self.mask_rects,
+            mask_oriented_rects: self.mask_oriented_rects,
             mask_tiles,
             dots: self.dots,
+            text_rules: self.text_rules,
             upright_texts: self.upright_texts,
+            merged_upright_batches,
             affine_texts: self.affine_texts,
             item_count: self.item_count,
         }
@@ -513,7 +657,7 @@ impl LayerBucketAccumulator {
 }
 
 /// Persistent per-viewport renderer state holding cached GPU-ready geometries, brushes, pens,
-/// pre-shaped `GlyphRun`s, reusable overlay scratch geometries, and live frame telemetry.
+/// pre-shaped `GlyphRun`s, decoded raster bitmaps, reusable overlay scratch buffers, and telemetry.
 pub struct ViewportRendererState {
     brushes: HashMap<u32, Rc<dyn IBrush>>,
     imm_brushes: HashMap<u32, Rc<dyn IImmutableBrush>>,
@@ -526,13 +670,19 @@ pub struct ViewportRendererState {
     mono_typeface: Typeface,
     ui_glyph_typefaces: [Option<Rc<GlyphTypeface>>; 4],
     mono_glyph_typeface: Option<Rc<GlyphTypeface>>,
+    font_glyph_typefaces: HashMap<(String, u8), Option<Rc<GlyphTypeface>>>,
     glyph_typefaces_resolved: bool,
+    image_cache: HashMap<String, Option<Rc<Bitmap>>>,
     static_cache: Option<StaticSceneCache>,
-    // Reusable scratch StreamGeometries for per-frame overlays
+    // Reusable scratch StreamGeometries & grid coordinate buffers for zero per-frame allocations
     scratch_overlay_geom: Ref<StreamGeometry>,
     scratch_overlay_geom2: Ref<StreamGeometry>,
     scratch_clip_buf_a: Vec<(f64, f64)>,
     scratch_clip_buf_b: Vec<(f64, f64)>,
+    scratch_grid_minor_x: Vec<f64>,
+    scratch_grid_minor_y: Vec<f64>,
+    scratch_grid_major_x: Vec<f64>,
+    scratch_grid_major_y: Vec<f64>,
     stats: ViewportRenderStats,
 }
 
@@ -563,12 +713,18 @@ impl ViewportRendererState {
             mono_typeface: theme::mono_typeface(),
             ui_glyph_typefaces: [None, None, None, None],
             mono_glyph_typeface: None,
+            font_glyph_typefaces: HashMap::new(),
             glyph_typefaces_resolved: false,
+            image_cache: HashMap::new(),
             static_cache: None,
             scratch_overlay_geom: StreamGeometry::new(),
             scratch_overlay_geom2: StreamGeometry::new(),
             scratch_clip_buf_a: Vec::new(),
             scratch_clip_buf_b: Vec::new(),
+            scratch_grid_minor_x: Vec::new(),
+            scratch_grid_minor_y: Vec::new(),
+            scratch_grid_major_x: Vec::new(),
+            scratch_grid_major_y: Vec::new(),
             stats: ViewportRenderStats::default(),
         }
     }
@@ -585,6 +741,18 @@ impl ViewportRendererState {
         self.glyph_typefaces_resolved = true;
     }
 
+    fn resolve_image_bitmap(&mut self, file_name: &str) -> Option<Rc<Bitmap>> {
+        if let Some(cached) = self.image_cache.get(file_name) {
+            return cached.clone();
+        }
+        if self.image_cache.len() >= MAX_IMAGE_CACHE {
+            self.image_cache.clear();
+        }
+        let loaded = load_cad_bitmap(file_name).map(Rc::new);
+        self.image_cache.insert(file_name.to_string(), loaded.clone());
+        loaded
+    }
+
     pub fn stats(&self) -> ViewportRenderStats {
         self.stats
     }
@@ -593,6 +761,8 @@ impl ViewportRendererState {
         self.static_cache = None;
         self.glyph_cache.clear();
         self.glyph_cache_entries = 0;
+        self.font_glyph_typefaces.clear();
+        self.image_cache.clear();
         self.pens.clear();
         self.brushes.clear();
         self.imm_brushes.clear();
@@ -874,64 +1044,66 @@ impl ViewportRendererState {
         let has_x = fx0.is_finite() && fx1.is_finite() && (fx1 - fx0) >= 0.0 && (fx1 - fx0) < 400.0;
         let has_y = fy0.is_finite() && fy1.is_finite() && (fy1 - fy0) >= 0.0 && (fy1 - fy0) < 400.0;
 
+        // Collect minor & major grid line coordinates in a SINGLE pass into reusable scratch Vecs
+        self.scratch_grid_minor_x.clear();
+        self.scratch_grid_major_x.clear();
+        self.scratch_grid_minor_y.clear();
+        self.scratch_grid_major_y.clear();
+
+        if has_x {
+            let ix0 = fx0 as i64;
+            let ix1 = fx1 as i64;
+            if ix0 <= ix1 && ix1.saturating_sub(ix0) < 400 {
+                let mut sx = vp.world_to_screen(Vec3::xy((ix0 as f64) * step, 0.0)).x;
+                for ix in ix0..=ix1 {
+                    let snapped = sx.floor();
+                    if ix % 5 == 0 {
+                        self.scratch_grid_major_x.push(snapped);
+                    } else {
+                        self.scratch_grid_minor_x.push(snapped);
+                    }
+                    sx += step_px;
+                }
+            }
+        }
+        if has_y {
+            let iy0 = fy0 as i64;
+            let iy1 = fy1 as i64;
+            if iy0 <= iy1 && iy1.saturating_sub(iy0) < 400 {
+                let mut sy = vp.world_to_screen(Vec3::xy(0.0, (iy0 as f64) * step)).y;
+                for iy in iy0..=iy1 {
+                    let snapped = sy.floor();
+                    if iy % 5 == 0 {
+                        self.scratch_grid_major_y.push(snapped);
+                    } else {
+                        self.scratch_grid_minor_y.push(snapped);
+                    }
+                    sy -= step_px;
+                }
+            }
+        }
+
         let minor_brush = self.brush(0xFF29_313B);
         let major_brush = self.brush(0xFF33_3E49);
 
-        // Pass 1: Minor grid lines (all 1px analytic rects -> single ProGPU quad batch)
-        if has_x {
-            let ix0 = fx0 as i64;
-            let ix1 = fx1 as i64;
-            if ix0 <= ix1 && ix1.saturating_sub(ix0) < 400 {
-                let mut sx = vp.world_to_screen(Vec3::xy((ix0 as f64) * step, 0.0)).x;
-                for ix in ix0..=ix1 {
-                    if ix % 5 != 0 {
-                        context.fill_rectangle(&minor_brush, Rect::new(sx.floor(), 0.0, 1.0, h), 0.0);
-                    }
-                    sx += step_px;
-                }
-            }
+        // Aliased edge mode for integer-aligned 1px grid lines -> Skia hits fast aliased blitter!
+        let pushed_aliased = context.push_render_options(RenderOptions {
+            edge_mode: EdgeMode::Aliased,
+            ..RenderOptions::default()
+        });
+        for &sx in &self.scratch_grid_minor_x {
+            context.fill_rectangle(&minor_brush, Rect::new(sx, 0.0, 1.0, h), 0.0);
         }
-        if has_y {
-            let iy0 = fy0 as i64;
-            let iy1 = fy1 as i64;
-            if iy0 <= iy1 && iy1.saturating_sub(iy0) < 400 {
-                let mut sy = vp.world_to_screen(Vec3::xy(0.0, (iy0 as f64) * step)).y;
-                for iy in iy0..=iy1 {
-                    if iy % 5 != 0 {
-                        context.fill_rectangle(&minor_brush, Rect::new(0.0, sy.floor(), w, 1.0), 0.0);
-                    }
-                    sy -= step_px;
-                }
-            }
+        for &sy in &self.scratch_grid_minor_y {
+            context.fill_rectangle(&minor_brush, Rect::new(0.0, sy, w, 1.0), 0.0);
         }
-
-        // Pass 2: Major grid lines (every 5th line)
-        if has_x {
-            let ix0 = fx0 as i64;
-            let ix1 = fx1 as i64;
-            if ix0 <= ix1 && ix1.saturating_sub(ix0) < 400 {
-                let mut sx = vp.world_to_screen(Vec3::xy((ix0 as f64) * step, 0.0)).x;
-                for ix in ix0..=ix1 {
-                    if ix % 5 == 0 {
-                        context.fill_rectangle(&major_brush, Rect::new(sx.floor(), 0.0, 1.0, h), 0.0);
-                    }
-                    sx += step_px;
-                }
-            }
+        for &sx in &self.scratch_grid_major_x {
+            context.fill_rectangle(&major_brush, Rect::new(sx, 0.0, 1.0, h), 0.0);
         }
-        if has_y {
-            let iy0 = fy0 as i64;
-            let iy1 = fy1 as i64;
-            if iy0 <= iy1 && iy1.saturating_sub(iy0) < 400 {
-                let mut sy = vp.world_to_screen(Vec3::xy(0.0, (iy0 as f64) * step)).y;
-                for iy in iy0..=iy1 {
-                    if iy % 5 == 0 {
-                        context.fill_rectangle(&major_brush, Rect::new(0.0, sy.floor(), w, 1.0), 0.0);
-                    }
-                    sy -= step_px;
-                }
-            }
+        for &sy in &self.scratch_grid_major_y {
+            context.fill_rectangle(&major_brush, Rect::new(0.0, sy, w, 1.0), 0.0);
         }
+        context.pop(pushed_aliased);
 
         // Pass 3: World origin X (`#72404B`) and Y (`#386356`) axes as crisp 1.25px analytic bars
         let origin = vp.world_to_screen(Vec3::ZERO);
@@ -1042,6 +1214,7 @@ impl ViewportRendererState {
                 scene,
                 show_lwt,
                 &self.ui_glyph_typefaces,
+                &mut self.font_glyph_typefaces,
             ));
             self.stats.cache_rebuilds = self.stats.cache_rebuilds.saturating_add(1);
         }
@@ -1063,11 +1236,19 @@ impl ViewportRendererState {
         let use_whole_lod = !cache.grid_enabled
             || scene_visibility_ratio(cache.scene_bounds, visible_world)
                 >= WHOLE_SCENE_VISIBILITY_THRESHOLD;
+        let has_highlights = !frame.selection.is_empty()
+            || frame.hover_highlight_id.is_some()
+            || !frame.diff_added.is_empty()
+            || !frame.diff_changed.is_empty()
+            || !frame.diff_removed.is_empty();
 
         // 1. Retained World-Space Unclipped Pass (single Matrix transform — ZERO vertex projection!)
         if vp.zoom.is_finite() && vp.zoom > 1e-9 {
             let world_matrix = world_local_to_screen_matrix(vp, cache.origin);
             let pushed_world = context.push_transform(world_matrix);
+
+            // 1a0. Raster images (`IMAGE` / `OLE2FRAME` previews) drawn behind vectors
+            draw_static_images(self, context, &cache.images, visible_world, &mut visible_items_est);
 
             // 1a. Analytic solid rectangle fills (ProGPU coalesces 4,096 quads/draw call, no 4092px cap!)
             let mut last_rect_argb: Option<u32> = None;
@@ -1086,9 +1267,25 @@ impl ViewportRendererState {
                     visible_items_est += 1;
                 }
             }
+            for or in &cache.oriented_rects {
+                if !bounds_intersects(or.world_bounds, visible_world) {
+                    continue;
+                }
+                if last_rect_argb != Some(or.argb) {
+                    last_rect_brush = Some(self.brush(or.argb));
+                    last_rect_argb = Some(or.argb);
+                }
+                if let Some(ref brush) = last_rect_brush {
+                    let pushed = context.push_transform(or.local_transform);
+                    context.fill_rectangle(brush, or.local_rect, 0.0);
+                    context.pop(pushed);
+                    fill_batches_drawn += 1;
+                    visible_items_est += 1;
+                }
+            }
 
             // 1b. Gradient fills (oversized > 3600px collected for viewport-clipped fallback)
-            let mut oversized_fills: Vec<(StaticFillRegionRef, Option<Rc<dyn IBrush>>)> = Vec::new();
+            let mut oversized_fills: Vec<OversizedFillEntry> = Vec::new();
             for gf in &cache.gradient_fills {
                 if !bounds_intersects(gf.world_bounds, visible_world) {
                     continue;
@@ -1104,6 +1301,7 @@ impl ViewportRendererState {
                             world_bounds: gf.world_bounds,
                         },
                         Some(Rc::clone(&gf.brush)),
+                        None,
                     ));
                     continue;
                 }
@@ -1113,11 +1311,16 @@ impl ViewportRendererState {
                 visible_items_est += 1;
             }
 
-            // 1c. Dual-LOD filled regions: merged overview batches when zoomed out, spatial tiles when zoomed in!
+            // 1c. Dual-LOD filled regions: dense merged overview batches when zoomed out AND
+            //     compact on screen (`sw * sh <= MAX_WHOLE_FILL_SCREEN_AREA`), otherwise tight
+            //     spatial `fill_tiles` so ProGPU's 4096×4096 path-atlas cache never thrashes!
             let active_fill_tiles = if use_whole_lod && !cache.whole_fill_batches.is_empty() {
                 let all_fit = cache.whole_fill_batches.iter().all(|t| {
-                    t.world_bounds.width() * vp.zoom <= PROGPU_MAX_PATH_RASTER_EXTENT
-                        && t.world_bounds.height() * vp.zoom <= PROGPU_MAX_PATH_RASTER_EXTENT
+                    let sw = t.world_bounds.width() * vp.zoom;
+                    let sh = t.world_bounds.height() * vp.zoom;
+                    sw <= PROGPU_MAX_PATH_RASTER_EXTENT
+                        && sh <= PROGPU_MAX_PATH_RASTER_EXTENT
+                        && (sw * sh) <= MAX_WHOLE_FILL_SCREEN_AREA
                 });
                 if all_fit {
                     &cache.whole_fill_batches
@@ -1142,13 +1345,13 @@ impl ViewportRendererState {
                 } else {
                     for &rref in &tile.regions {
                         if bounds_intersects(rref.world_bounds, visible_world) {
-                            oversized_fills.push((rref, None));
+                            oversized_fills.push((rref, None, None));
                         }
                     }
                 }
             }
 
-            // 1d. Dual-LOD static stroke batches (merged whole-scene at overview zoom, tiled when zoomed in!)
+            // 1d. Dual-LOD static stroke batches (decimated overview when zoomed out, full-res tiles when zoomed in!)
             let active_strokes = if use_whole_lod && !cache.whole_stroke_batches.is_empty() {
                 &cache.whole_stroke_batches
             } else {
@@ -1190,7 +1393,7 @@ impl ViewportRendererState {
             }
 
             // 1e2. Background masks (Wipeout / MText masks) drawn AFTER strokes so they properly
-            // occlude underlying geometry while staying behind CAD text!
+            // occlude underlying geometry while staying behind CAD text & text rules!
             let mut last_mask_argb: Option<u32> = None;
             let mut last_mask_brush: Option<Rc<dyn IBrush>> = None;
             for mr in &cache.mask_rects {
@@ -1203,6 +1406,21 @@ impl ViewportRendererState {
                 }
                 if let Some(ref brush) = last_mask_brush {
                     context.fill_rectangle(brush, mr.local_rect, 0.0);
+                    fill_batches_drawn += 1;
+                }
+            }
+            for mor in &cache.mask_oriented_rects {
+                if !bounds_intersects(mor.world_bounds, visible_world) {
+                    continue;
+                }
+                if last_mask_argb != Some(mor.argb) {
+                    last_mask_brush = Some(self.brush(mor.argb));
+                    last_mask_argb = Some(mor.argb);
+                }
+                if let Some(ref brush) = last_mask_brush {
+                    let pushed = context.push_transform(mor.local_transform);
+                    context.fill_rectangle(brush, mor.local_rect, 0.0);
+                    context.pop(pushed);
                     fill_batches_drawn += 1;
                 }
             }
@@ -1220,14 +1438,28 @@ impl ViewportRendererState {
                 } else {
                     for &rref in &tile.regions {
                         if bounds_intersects(rref.world_bounds, visible_world) {
-                            oversized_fills.push((rref, None));
+                            oversized_fills.push((rref, None, None));
                         }
                     }
                 }
             }
 
+            // 1e3. Unclipped CAD text rules (underline/overline/fraction bar) drawn AFTER masks
+            // so MText background masks never cover their own text decorations!
+            if !cache.text_rules.is_empty() {
+                draw_static_text_rules(
+                    self,
+                    context,
+                    &cache.text_rules,
+                    frame,
+                    vp,
+                    visible_world,
+                    has_highlights,
+                );
+            }
+
             // 1f. Retained Paper-Space / XCLIP Viewport Groups (each clip pushed ONCE per group!)
-            for group in &cache.clip_groups {
+            for (g_idx, group) in cache.clip_groups.iter().enumerate() {
                 if !bounds_intersects(group.world_bounds, visible_world) {
                     continue;
                 }
@@ -1244,6 +1476,8 @@ impl ViewportRendererState {
                     }
                 }
 
+                draw_static_images(self, context, &group.images, visible_world, &mut visible_items_est);
+
                 for ar in &group.analytic_rects {
                     if !bounds_intersects(ar.world_bounds, visible_world) {
                         continue;
@@ -1252,8 +1486,33 @@ impl ViewportRendererState {
                     context.fill_rectangle(&brush, ar.local_rect, 0.0);
                     fill_batches_drawn += 1;
                 }
+                for or in &group.oriented_rects {
+                    if !bounds_intersects(or.world_bounds, visible_world) {
+                        continue;
+                    }
+                    let brush = self.brush(or.argb);
+                    let pushed = context.push_transform(or.local_transform);
+                    context.fill_rectangle(&brush, or.local_rect, 0.0);
+                    context.pop(pushed);
+                    fill_batches_drawn += 1;
+                }
                 for gf in &group.gradient_fills {
                     if !bounds_intersects(gf.world_bounds, visible_world) {
+                        continue;
+                    }
+                    let sw = gf.world_bounds.width() * vp.zoom;
+                    let sh = gf.world_bounds.height() * vp.zoom;
+                    if sw > PROGPU_MAX_PATH_RASTER_EXTENT || sh > PROGPU_MAX_PATH_RASTER_EXTENT {
+                        oversized_fills.push((
+                            StaticFillRegionRef {
+                                item_index: gf.item_index,
+                                region_index: Some(gf.region_index),
+                                argb: 0,
+                                world_bounds: gf.world_bounds,
+                            },
+                            Some(Rc::clone(&gf.brush)),
+                            Some(g_idx),
+                        ));
                         continue;
                     }
                     let base: &Ref<Geometry> = gf.geometry.upcast_ref();
@@ -1274,7 +1533,7 @@ impl ViewportRendererState {
                     } else {
                         for &rref in &tile.regions {
                             if bounds_intersects(rref.world_bounds, visible_world) {
-                                oversized_fills.push((rref, None));
+                                oversized_fills.push((rref, None, Some(g_idx)));
                             }
                         }
                     }
@@ -1318,14 +1577,45 @@ impl ViewportRendererState {
                     context.fill_rectangle(&brush, mr.local_rect, 0.0);
                     fill_batches_drawn += 1;
                 }
+                for mor in &group.mask_oriented_rects {
+                    if !bounds_intersects(mor.world_bounds, visible_world) {
+                        continue;
+                    }
+                    let brush = self.brush(mor.argb);
+                    let pushed = context.push_transform(mor.local_transform);
+                    context.fill_rectangle(&brush, mor.local_rect, 0.0);
+                    context.pop(pushed);
+                    fill_batches_drawn += 1;
+                }
                 for tile in &group.mask_tiles {
                     if !bounds_intersects(tile.world_bounds, visible_world) {
                         continue;
                     }
-                    let brush = self.brush(tile.argb);
-                    let base: &Ref<Geometry> = tile.geometry.upcast_ref();
-                    context.draw_geometry(Some(&brush), None, base);
-                    fill_batches_drawn += 1;
+                    let sw = tile.world_bounds.width() * vp.zoom;
+                    let sh = tile.world_bounds.height() * vp.zoom;
+                    if sw <= PROGPU_MAX_PATH_RASTER_EXTENT && sh <= PROGPU_MAX_PATH_RASTER_EXTENT {
+                        let brush = self.brush(tile.argb);
+                        let base: &Ref<Geometry> = tile.geometry.upcast_ref();
+                        context.draw_geometry(Some(&brush), None, base);
+                        fill_batches_drawn += 1;
+                    } else {
+                        for &rref in &tile.regions {
+                            if bounds_intersects(rref.world_bounds, visible_world) {
+                                oversized_fills.push((rref, None, Some(g_idx)));
+                            }
+                        }
+                    }
+                }
+                if !group.text_rules.is_empty() {
+                    draw_static_text_rules(
+                        self,
+                        context,
+                        &group.text_rules,
+                        frame,
+                        vp,
+                        visible_world,
+                        false,
+                    );
                 }
                 visible_items_est += group.item_count;
 
@@ -1336,8 +1626,29 @@ impl ViewportRendererState {
 
             context.pop(pushed_world);
 
-            // 1g. Oversized fills (> 3600px on screen) clipped cleanly in screen space (zero alloc!)
-            for (rref, grad_brush) in oversized_fills {
+            // 1g. Oversized fills (> 3600px on screen) clipped cleanly in screen space (zero alloc!),
+            //     preserving any enclosing paper-space / XCLIP clip chain!
+            let world_matrix_inv = world_local_to_screen_matrix_inv(world_matrix);
+            for (rref, grad_brush, clip_group_idx) in oversized_fills {
+                let mut clip_tokens = Vec::new();
+                if let Some(g_idx) = clip_group_idx
+                    && let Some(group) = cache.clip_groups.get(g_idx)
+                {
+                    clip_tokens.push(context.push_transform(world_matrix));
+                    for clip in &group.clips {
+                        match clip {
+                            CachedClip::Rect { local_rect, .. } => {
+                                clip_tokens.push(context.push_clip(*local_rect));
+                            }
+                            CachedClip::Polygon { geometry, .. } => {
+                                let base: &Ref<Geometry> = geometry.upcast_ref();
+                                clip_tokens.push(context.push_geometry_clip(base));
+                            }
+                        }
+                    }
+                    clip_tokens.push(context.push_transform(world_matrix_inv));
+                }
+
                 if let Some(item) = scene.items.get(rref.item_index) {
                     let drawn = if let Some(r_idx) = rref.region_index {
                         item.regions.get(r_idx).is_some_and(|region| {
@@ -1370,79 +1681,79 @@ impl ViewportRendererState {
                         visible_items_est += 1;
                     }
                 }
-            }
-        }
 
-        // 2. Clipped-group screen dots & pre-shaped GlyphRun text (inside clip rects)
-        for group in &cache.clip_groups {
-            if !bounds_intersects(group.world_bounds, visible_world) {
-                continue;
-            }
-            if group.dots.is_empty()
-                && group.upright_texts.is_empty()
-                && group.affine_texts.is_empty()
-            {
-                continue;
-            }
-            let mut pushed_clips = Vec::with_capacity(group.clips.len());
-            if vp.zoom.is_finite() && vp.zoom > 1e-9 {
-                for clip in &group.clips {
-                    let wb = match clip {
-                        CachedClip::Rect { world_bounds, .. }
-                        | CachedClip::Polygon { world_bounds, .. } => *world_bounds,
-                    };
-                    let c0 = vp.world_to_screen(Vec3::xy(wb.min_x, wb.min_y));
-                    let c1 = vp.world_to_screen(Vec3::xy(wb.max_x, wb.max_y));
-                    let rx = c0.x.min(c1.x);
-                    let ry = c0.y.min(c1.y);
-                    let rw = (c0.x - c1.x).abs().max(1.0);
-                    let rh = (c0.y - c1.y).abs().max(1.0);
-                    pushed_clips.push(context.push_clip(Rect::new(rx, ry, rw, rh)));
+                for tok in clip_tokens.into_iter().rev() {
+                    context.pop(tok);
                 }
             }
-            for dot in &group.dots {
-                let s = vp.world_to_screen(dot.world_pos);
-                if s.x < -8.0 || s.x > w + 8.0 || s.y < -8.0 || s.y > h + 8.0 {
+
+            // 2. Clipped-group screen dots & pre-shaped GlyphRun text under exact world clip chain
+            //    (supports rectangular, polygonal, AND inverted EvenOdd clips!)
+            for group in &cache.clip_groups {
+                if !bounds_intersects(group.world_bounds, visible_world) {
                     continue;
                 }
-                let brush = self.brush(dot.argb);
-                context.draw_ellipse(
-                    Some(&brush),
-                    None,
-                    Rect::new(
-                        s.x - dot.radius,
-                        s.y - dot.radius,
-                        dot.radius * 2.0,
-                        dot.radius * 2.0,
-                    ),
+                if group.dots.is_empty()
+                    && group.upright_texts.is_empty()
+                    && group.affine_texts.is_empty()
+                {
+                    continue;
+                }
+                let mut pushed_tokens = Vec::with_capacity(group.clips.len() + 2);
+                pushed_tokens.push(context.push_transform(world_matrix));
+                for clip in &group.clips {
+                    match clip {
+                        CachedClip::Rect { local_rect, .. } => {
+                            pushed_tokens.push(context.push_clip(*local_rect));
+                        }
+                        CachedClip::Polygon { geometry, .. } => {
+                            let base: &Ref<Geometry> = geometry.upcast_ref();
+                            pushed_tokens.push(context.push_geometry_clip(base));
+                        }
+                    }
+                }
+                pushed_tokens.push(context.push_transform(world_matrix_inv));
+
+                for dot in &group.dots {
+                    let s = vp.world_to_screen(dot.world_pos);
+                    if s.x < -8.0 || s.x > w + 8.0 || s.y < -8.0 || s.y > h + 8.0 {
+                        continue;
+                    }
+                    let brush = self.brush(dot.argb);
+                    context.draw_ellipse(
+                        Some(&brush),
+                        None,
+                        Rect::new(
+                            s.x - dot.radius,
+                            s.y - dot.radius,
+                            dot.radius * 2.0,
+                            dot.radius * 2.0,
+                        ),
+                    );
+                    dot_instances_drawn += 1;
+                }
+                text_runs_drawn += draw_preshaped_text_group(
+                    self,
+                    context,
+                    &group.upright_texts,
+                    &group.merged_upright_batches,
+                    &group.affine_texts,
+                    cache.origin,
+                    cache.text_unit_scale,
+                    frame,
+                    vp,
+                    visible_world,
+                    false,
                 );
-                dot_instances_drawn += 1;
-            }
-            text_runs_drawn += draw_preshaped_text_group(
-                self,
-                context,
-                &group.upright_texts,
-                &group.affine_texts,
-                cache.origin,
-                cache.text_unit_scale,
-                frame,
-                vp,
-                visible_world,
-                false,
-            );
-            for tok in pushed_clips.into_iter().rev() {
-                context.pop(tok);
+                for tok in pushed_tokens.into_iter().rev() {
+                    context.pop(tok);
+                }
             }
         }
 
         // 3. Selection / Hover / Diff Highlight Overlay Pass (keeps StaticSceneCache 100% warm,
         //    uses HashSet + reused scratch_overlay_geom -> zero StreamGeometry::new() churn!)
         let mut screen_dots: Vec<(f64, f64, f64, u32)> = Vec::new();
-        let has_highlights = !frame.selection.is_empty()
-            || frame.hover_highlight_id.is_some()
-            || !frame.diff_added.is_empty()
-            || !frame.diff_changed.is_empty()
-            || !frame.diff_removed.is_empty();
         if has_highlights {
             let mut hi_buckets: StrokeBucketMap = BTreeMap::new();
             let mut visited: HashSet<usize> = HashSet::new();
@@ -1545,13 +1856,14 @@ impl ViewportRendererState {
         }
 
         // 5. Unclipped Pre-Shaped World-Space CAD Text Pass:
-        //    - Upright text drawn under ONE `world_text_matrix` -> 1 ProGPU glyph-run batch +
-        //      0 HarfBuzz shaping on pan/zoom + 100% Skia SKTextBlob cache hits!
+        //    - Coalesced upright text batches drawn under ONE `world_text_matrix` -> ~4 draw calls
+        //      instead of ~100, 0 HarfBuzz shaping on pan/zoom, and 100% Skia SKTextBlob cache hits!
         //    - Affine text drawn from pre-shaped canonical `Rc<GlyphRun>` -> 0 shaping on pan/zoom!
         let unclipped_runs = draw_preshaped_text_group(
             self,
             context,
             &cache.upright_texts,
+            &cache.merged_upright_batches,
             &cache.affine_texts,
             cache.origin,
             cache.text_unit_scale,
@@ -1606,11 +1918,50 @@ fn compute_scene_text_unit_scale(scene: &RenderScene) -> f64 {
     (16.0 / median).clamp(1e-5, 1e5)
 }
 
+fn resolve_cad_glyph_typeface(
+    font_family: &str,
+    bold: bool,
+    italic: bool,
+    ui_glyph_typefaces: &[Option<Rc<GlyphTypeface>>; 4],
+    font_cache: &mut HashMap<(String, u8), Option<Rc<GlyphTypeface>>>,
+) -> Option<(Rc<GlyphTypeface>, String, u8)> {
+    let style_idx = (((bold as usize) << 1) | (italic as usize)).min(3);
+    let style_u8 = style_idx as u8;
+    let trimmed = font_family.trim();
+    if !trimmed.is_empty() {
+        let lower = trimmed.to_ascii_lowercase();
+        let key = (lower.clone(), style_u8);
+        if let Some(cached) = font_cache.get(&key) {
+            if let Some(gt) = cached {
+                return Some((Rc::clone(gt), lower, style_u8));
+            }
+        } else {
+            let weight = if bold { FontWeight::Bold } else { FontWeight::Normal };
+            let style = if italic { FontStyle::Italic } else { FontStyle::Normal };
+            let tf = Typeface::with_style(
+                FontFamily::new(trimmed),
+                style,
+                weight,
+                FontStretch::Normal,
+            );
+            let resolved = FontManager::current().try_get_glyph_typeface(&tf);
+            font_cache.insert(key, resolved.clone());
+            if let Some(gt) = resolved {
+                return Some((gt, lower, style_u8));
+            }
+        }
+    }
+    ui_glyph_typefaces[style_idx]
+        .as_ref()
+        .map(|gt| (Rc::clone(gt), String::new(), style_u8))
+}
+
 fn build_static_scene_cache(
     key: StaticSceneKey,
     scene: &RenderScene,
     show_lwt: bool,
     ui_glyph_typefaces: &[Option<Rc<GlyphTypeface>>; 4],
+    font_cache: &mut HashMap<(String, u8), Option<Rc<GlyphTypeface>>>,
 ) -> StaticSceneCache {
     let origin = if scene.bounds.is_empty() {
         Vec3::ZERO
@@ -1619,6 +1970,16 @@ fn build_static_scene_cache(
     };
     let grid = SpatialGrid::from_scene(scene);
     let text_unit_scale = compute_scene_text_unit_scale(scene);
+    let scene_diag = if scene.bounds.is_empty() {
+        0.0
+    } else {
+        scene.bounds.width().hypot(scene.bounds.height())
+    };
+    let overview_decimate_eps = if grid.enabled && scene_diag.is_finite() && scene_diag > 1e-6 {
+        scene_diag / 2400.0
+    } else {
+        0.0
+    };
 
     let mut unclipped = LayerBucketAccumulator::default();
     let mut clip_group_map: HashMap<u64, (Vec<RenderClip>, LayerBucketAccumulator)> = HashMap::new();
@@ -1640,6 +2001,7 @@ fn build_static_scene_cache(
                 origin,
                 text_unit_scale,
                 ui_glyph_typefaces,
+                font_cache,
                 &grid,
                 show_lwt,
                 acc,
@@ -1651,6 +2013,7 @@ fn build_static_scene_cache(
                 origin,
                 text_unit_scale,
                 ui_glyph_typefaces,
+                font_cache,
                 &grid,
                 show_lwt,
                 &mut unclipped,
@@ -1658,22 +2021,27 @@ fn build_static_scene_cache(
         }
     }
 
-    let fin = unclipped.finalize(grid.enabled);
+    let fin = unclipped.finalize(grid.enabled, overview_decimate_eps);
+    let outer_pad = scene_diag.max(1000.0) * 8.0;
 
     let mut clip_groups = Vec::with_capacity(clip_group_map.len());
     for (_, (raw_clips, acc)) in clip_group_map {
         let mut group_bounds = Bounds2::EMPTY;
         let mut cached_clips = Vec::with_capacity(raw_clips.len());
+        let mut has_inverted = false;
         for c in raw_clips {
             if c.bounds.is_empty() {
                 continue;
+            }
+            if c.inverted {
+                has_inverted = true;
             }
             group_bounds = if group_bounds.is_empty() {
                 c.bounds
             } else {
                 group_bounds.union(c.bounds)
             };
-            if is_rectangular_clip(&c) {
+            if !c.inverted && is_rectangular_clip(&c) {
                 cached_clips.push(CachedClip::Rect {
                     local_rect: Rect::new(
                         c.bounds.min_x - origin.x,
@@ -1681,40 +2049,75 @@ fn build_static_scene_cache(
                         c.bounds.width(),
                         c.bounds.height(),
                     ),
-                    world_bounds: c.bounds,
                 });
             } else {
                 let geom = StreamGeometry::new();
                 {
                     let mut gctx = geom.open();
                     gctx.set_fill_rule(FillRule::EvenOdd);
-                    let p0 = c.polygon[0];
-                    gctx.begin_figure(Point::new(p0.x - origin.x, p0.y - origin.y), true);
-                    for &pt in &c.polygon[1..] {
-                        gctx.line_to(Point::new(pt.x - origin.x, pt.y - origin.y), true);
+                    if c.inverted {
+                        let ox0 = (scene.bounds.min_x.min(c.bounds.min_x) - origin.x) - outer_pad;
+                        let oy0 = (scene.bounds.min_y.min(c.bounds.min_y) - origin.y) - outer_pad;
+                        let ox1 = (scene.bounds.max_x.max(c.bounds.max_x) - origin.x) + outer_pad;
+                        let oy1 = (scene.bounds.max_y.max(c.bounds.max_y) - origin.y) + outer_pad;
+                        gctx.begin_figure(Point::new(ox0, oy0), true);
+                        gctx.lines_to(
+                            &[
+                                Point::new(ox1, oy0),
+                                Point::new(ox1, oy1),
+                                Point::new(ox0, oy1),
+                            ],
+                            true,
+                        );
+                        gctx.end_figure(true);
                     }
-                    gctx.end_figure(true);
+                    if c.polygon.len() >= 3 {
+                        let pts: Vec<Point> = c
+                            .polygon
+                            .iter()
+                            .map(|&pt| Point::new(pt.x - origin.x, pt.y - origin.y))
+                            .collect();
+                        gctx.begin_figure(pts[0], true);
+                        gctx.lines_to(&pts[1..], true);
+                        gctx.end_figure(true);
+                    } else {
+                        let x0 = c.bounds.min_x - origin.x;
+                        let y0 = c.bounds.min_y - origin.y;
+                        let x1 = c.bounds.max_x - origin.x;
+                        let y1 = c.bounds.max_y - origin.y;
+                        gctx.begin_figure(Point::new(x0, y0), true);
+                        gctx.lines_to(
+                            &[Point::new(x1, y0), Point::new(x1, y1), Point::new(x0, y1)],
+                            true,
+                        );
+                        gctx.end_figure(true);
+                    }
                 }
-                cached_clips.push(CachedClip::Polygon {
-                    geometry: geom,
-                    world_bounds: c.bounds,
-                });
+                cached_clips.push(CachedClip::Polygon { geometry: geom });
             }
         }
-        let g = acc.finalize(false);
+        let g = acc.finalize(false, 0.0);
+        if has_inverted && !scene.bounds.is_empty() {
+            group_bounds = scene.bounds;
+        }
         if !cached_clips.is_empty() {
             clip_groups.push(StaticClipGroup {
                 clips: cached_clips,
                 world_bounds: group_bounds,
+                images: g.images,
                 analytic_rects: g.analytic_rects,
+                oriented_rects: g.oriented_rects,
                 gradient_fills: g.gradient_fills,
                 fill_tiles: g.fill_tiles,
                 stroke_batches: g.stroke_batches,
                 dashed_batches: g.dashed_batches,
                 mask_rects: g.mask_rects,
+                mask_oriented_rects: g.mask_oriented_rects,
                 mask_tiles: g.mask_tiles,
                 dots: g.dots,
+                text_rules: g.text_rules,
                 upright_texts: g.upright_texts,
+                merged_upright_batches: g.merged_upright_batches,
                 affine_texts: g.affine_texts,
                 item_count: g.item_count,
             });
@@ -1727,7 +2130,9 @@ fn build_static_scene_cache(
         scene_bounds: scene.bounds,
         grid_enabled: grid.enabled,
         text_unit_scale,
+        images: fin.images,
         analytic_rects: fin.analytic_rects,
+        oriented_rects: fin.oriented_rects,
         gradient_fills: fin.gradient_fills,
         fill_tiles: fin.fill_tiles,
         whole_fill_batches: fin.whole_fill_batches,
@@ -1736,9 +2141,12 @@ fn build_static_scene_cache(
         dashed_batches: fin.dashed_batches,
         whole_dashed_batches: fin.whole_dashed_batches,
         mask_rects: fin.mask_rects,
+        mask_oriented_rects: fin.mask_oriented_rects,
         mask_tiles: fin.mask_tiles,
         dots: fin.dots,
+        text_rules: fin.text_rules,
         upright_texts: fin.upright_texts,
+        merged_upright_batches: fin.merged_upright_batches,
         affine_texts: fin.affine_texts,
         clip_groups,
         entity_index,
@@ -1752,6 +2160,7 @@ fn ingest_item_into_accumulator(
     origin: Vec3,
     text_unit_scale: f64,
     ui_glyph_typefaces: &[Option<Rc<GlyphTypeface>>; 4],
+    font_cache: &mut HashMap<(String, u8), Option<Rc<GlyphTypeface>>>,
     grid: &SpatialGrid,
     show_lwt: bool,
     acc: &mut LayerBucketAccumulator,
@@ -1764,7 +2173,72 @@ fn ingest_item_into_accumulator(
     let dot_r = (base_width * 0.75).max(1.0);
     let tile = grid.tile_for_bounds(item.bounds);
 
-    // 1. Filled regions (analytic rects, gradients, tiled fills, or background masks)
+    // 0. Raster images (`IMAGE` / `OLE2FRAME` previews)
+    if let Some(ref ci) = item.cad_image
+        && ci.visible
+        && !ci.file_name.is_empty()
+        && ci.corners.len() >= 4
+    {
+        // DXF corners are [bl, br, tr, tl]
+        let bl = ci.corners[0];
+        let tr = ci.corners[2];
+        let tl = ci.corners[3];
+        let u = tr - tl; // image +X axis (left -> right)
+        let v = bl - tl; // image +Y axis (top -> bottom)
+        let det = u.x * v.y - u.y * v.x;
+        if det.is_finite() && det.abs() > 1e-12 {
+            let mut img_bounds = Bounds2::EMPTY;
+            for &c in &ci.corners {
+                img_bounds = img_bounds.include(c);
+            }
+            let clip_geometry = if ci.clip_polygon.len() >= 3 {
+                let geom = StreamGeometry::new();
+                {
+                    let mut gctx = geom.open();
+                    gctx.set_fill_rule(FillRule::EvenOdd);
+                    if ci.clip_outside {
+                        let pad = img_bounds.width().hypot(img_bounds.height()).max(10.0) * 4.0;
+                        let ox0 = img_bounds.min_x - origin.x - pad;
+                        let oy0 = img_bounds.min_y - origin.y - pad;
+                        let ox1 = img_bounds.max_x - origin.x + pad;
+                        let oy1 = img_bounds.max_y - origin.y + pad;
+                        gctx.begin_figure(Point::new(ox0, oy0), true);
+                        gctx.lines_to(
+                            &[
+                                Point::new(ox1, oy0),
+                                Point::new(ox1, oy1),
+                                Point::new(ox0, oy1),
+                            ],
+                            true,
+                        );
+                        gctx.end_figure(true);
+                    }
+                    let pts: Vec<Point> = ci
+                        .clip_polygon
+                        .iter()
+                        .map(|&p| Point::new(p.x - origin.x, p.y - origin.y))
+                        .collect();
+                    gctx.begin_figure(pts[0], true);
+                    gctx.lines_to(&pts[1..], true);
+                    gctx.end_figure(true);
+                }
+                Some(geom)
+            } else {
+                None
+            };
+            let fade_opacity = (f64::from(100 - ci.fade.clamp(0, 100)) / 100.0).clamp(0.0, 1.0);
+            let alpha_opacity = f64::from(inherited_alpha) / 255.0;
+            acc.images.push(StaticImageItem {
+                file_name: ci.file_name.clone(),
+                unit_to_local: Matrix::new(u.x, u.y, v.x, v.y, tl.x - origin.x, tl.y - origin.y),
+                clip_geometry,
+                world_bounds: img_bounds,
+                opacity: (fade_opacity * alpha_opacity).clamp(0.0, 1.0),
+            });
+        }
+    }
+
+    // 1. Filled regions (analytic rects, oriented rects, gradients, tiled fills, or background masks)
     for (r_idx, region) in item.regions.iter().enumerate() {
         if region.contours.is_empty() {
             continue;
@@ -1792,6 +2266,20 @@ fn ingest_item_into_accumulator(
                 acc.mask_rects.push(rect_entry);
             } else {
                 acc.analytic_rects.push(rect_entry);
+            }
+            continue;
+        }
+        if let Some((local_rect, local_transform)) = try_oriented_rect(&region.contours, origin) {
+            let rect_entry = StaticOrientedRect {
+                local_rect,
+                local_transform,
+                world_bounds: r_bounds,
+                argb: fill_argb,
+            };
+            if region.is_background_mask {
+                acc.mask_oriented_rects.push(rect_entry);
+            } else {
+                acc.oriented_rects.push(rect_entry);
             }
             continue;
         }
@@ -1839,6 +2327,15 @@ fn ingest_item_into_accumulator(
             if let Some(local_rect) = try_axis_aligned_rect(&item.contours, origin) {
                 acc.analytic_rects.push(StaticAnalyticRect {
                     local_rect,
+                    world_bounds: f_bounds,
+                    argb: base_argb,
+                });
+            } else if let Some((local_rect, local_transform)) =
+                try_oriented_rect(&item.contours, origin)
+            {
+                acc.oriented_rects.push(StaticOrientedRect {
+                    local_rect,
+                    local_transform,
                     world_bounds: f_bounds,
                     argb: base_argb,
                 });
@@ -1956,10 +2453,9 @@ fn ingest_item_into_accumulator(
         }
     }
 
-    // 5. Pre-shape CAD text runs into retained world-space `Rc<GlyphRun>`s + fold static rules
-    //    into world stroke batches (ZERO per-frame HarfBuzz shaping on pan & zoom!).
+    // 5. Pre-shape CAD text runs into retained world-space `Rc<GlyphRun>`s (and coalesced upright
+    //    `GlyphRun` batches) + record post-mask `StaticTextRule`s with true rule thickness!
     if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
-        // World-space pre-shaped text runs already recorded in upright_texts/affine_texts.
         let x_len = ct.x_axis.length().max(1e-6);
         let y_len = ct.y_axis.length().max(1e-6);
         let ux_x = ct.x_axis.x / x_len;
@@ -1982,8 +2478,13 @@ fn ingest_item_into_accumulator(
             if !world_h.is_finite() || world_h <= 1e-9 {
                 continue;
             }
-            let style_idx = (((run.style.bold as usize) << 1) | (run.style.italic as usize)).min(3);
-            let Some(ref gt) = ui_glyph_typefaces[style_idx] else {
+            let Some((gt, font_key, style_u8)) = resolve_cad_glyph_typeface(
+                &run.style.font_family,
+                run.style.bold,
+                run.style.italic,
+                ui_glyph_typefaces,
+                font_cache,
+            ) else {
                 continue;
             };
             let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
@@ -2019,7 +2520,7 @@ fn ingest_item_into_accumulator(
                     ),
                 );
                 let glyph_run = GlyphRun::new(
-                    gt.clone(),
+                    gt,
                     CANONICAL_AFFINE_EM,
                     shaped.text().clone(),
                     GlyphInfoList::ShapedBuffer(shaped),
@@ -2042,7 +2543,11 @@ fn ingest_item_into_accumulator(
                     entity: item.entity.clone(),
                 });
             } else {
-                let em_local = (world_h * text_unit_scale).clamp(0.25, 1024.0);
+                let raw_em = (world_h * text_unit_scale).clamp(0.25, 1024.0);
+                // Quantize into 5% geometric buckets so runs of nearly-equal height coalesce into
+                // a single `GlyphRun` while remaining visually indistinguishable (<2.5% diff).
+                let em_bucket = (raw_em.ln() / 1.05_f64.ln()).round() as i32;
+                let em_local = 1.05_f64.powi(em_bucket).clamp(0.25, 1024.0);
                 let baseline_local = Point::new(
                     (world_base.x - origin.x) * text_unit_scale,
                     -(world_base.y - origin.y) * text_unit_scale,
@@ -2051,8 +2556,49 @@ fn ingest_item_into_accumulator(
                     &run.text,
                     &TextShaperOptions::with_all(gt.clone(), em_local, 0, None, 0.0, 0.0, None),
                 );
+                // Accumulate glyphs into coalesced upright batch (baseline_origin = (0, 0))
+                let total_advance = {
+                    let infos = shaped.glyph_infos();
+                    let batch = acc
+                        .merged_upright_builders
+                        .entry((run_argb, font_key, style_u8, em_bucket))
+                        .or_insert_with(|| MergedUprightBuilder {
+                            glyph_typeface: gt.clone(),
+                            em_local,
+                            world_height: world_h,
+                            world_bounds: Bounds2::EMPTY,
+                            glyphs: Vec::new(),
+                        });
+                    batch.world_height = batch.world_height.max(world_h);
+                    batch.world_bounds = if batch.world_bounds.is_empty() {
+                        run_bounds
+                    } else {
+                        batch.world_bounds.union(run_bounds)
+                    };
+                    let mut pen_x = 0.0f64;
+                    for info in infos.iter() {
+                        batch.glyphs.push(GlyphInfo::with_offset(
+                            info.glyph_index,
+                            0,
+                            0.0,
+                            Vector::new(
+                                baseline_local.x + pen_x + info.glyph_offset.x,
+                                baseline_local.y + info.glyph_offset.y,
+                            ),
+                        ));
+                        pen_x += info.glyph_advance;
+                    }
+                    pen_x
+                };
+                let greek_w = total_advance.max(em_local * 0.6);
+                let text_local_rect = Rect::new(
+                    baseline_local.x,
+                    baseline_local.y - em_local * 0.78,
+                    greek_w,
+                    em_local * 0.72,
+                );
                 let glyph_run = GlyphRun::new(
-                    gt.clone(),
+                    gt,
                     em_local,
                     shaped.text().clone(),
                     GlyphInfoList::ShapedBuffer(shaped),
@@ -2061,6 +2607,7 @@ fn ingest_item_into_accumulator(
                 );
                 acc.upright_texts.push(StaticUprightTextRun {
                     glyph_run,
+                    text_local_rect,
                     argb: run_argb,
                     world_bounds: run_bounds,
                     world_height: world_h,
@@ -2072,61 +2619,102 @@ fn ingest_item_into_accumulator(
             let p0 = ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1;
             let p1 = ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2;
             let r_argb = resolve_argb(rule.color, base_argb);
-            let contour = RenderContour {
-                points: vec![p0, p1],
-                closed: false,
-            };
-            append_world_contour(
-                &contour,
-                origin,
-                tile,
-                r_argb,
-                width_key,
-                dot_r,
-                &mut acc.stroke_builders,
-                &mut acc.dots,
-            );
-        }
-    } else if let Some(ref text) = item.text
-        && !text.trim().is_empty()
-    {
-        // World-space pre-shaped text runs already recorded in upright_texts/affine_texts.
-        if let Some(ref gt) = ui_glyph_typefaces[0] {
-            let world_base = if !item.bounds.is_empty() {
-                Vec3::xy(item.bounds.min_x, item.bounds.min_y)
+            let rule_bounds = Bounds2::EMPTY.include(p0).include(p1);
+            let thickness_world = if rule.thickness.is_finite() && rule.thickness > 1e-9 {
+                rule.thickness * y_len
             } else {
-                item.source_to_world.point(Vec3::ZERO)
+                0.0
             };
-            let world_h = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
-                item.bounds.height()
-            } else {
-                2.5
-            };
-            let em_local = (world_h * text_unit_scale).clamp(0.25, 1024.0);
-            let baseline_local = Point::new(
-                (world_base.x - origin.x) * text_unit_scale,
-                -(world_base.y - origin.y) * text_unit_scale,
-            );
-            let shaped = TextShaper::current().shape_str(
-                text,
-                &TextShaperOptions::with_all(gt.clone(), em_local, 0, None, 0.0, 0.0, None),
-            );
-            let glyph_run = GlyphRun::new(
-                gt.clone(),
-                em_local,
-                shaped.text().clone(),
-                GlyphInfoList::ShapedBuffer(shaped),
-                Some(baseline_local),
-                0,
-            );
-            acc.upright_texts.push(StaticUprightTextRun {
-                glyph_run,
-                argb: base_argb,
-                world_bounds: item.bounds,
-                world_height: world_h,
+            acc.text_rules.push(StaticTextRule {
+                local_p0: Point::new(p0.x - origin.x, p0.y - origin.y),
+                local_p1: Point::new(p1.x - origin.x, p1.y - origin.y),
+                argb: r_argb,
+                thickness_world,
+                world_bounds: rule_bounds,
                 entity: item.entity.clone(),
             });
         }
+    } else if let Some(ref text) = item.text
+        && !text.trim().is_empty()
+        && let Some(ref gt) = ui_glyph_typefaces[0]
+    {
+        let world_base = if !item.bounds.is_empty() {
+            Vec3::xy(item.bounds.min_x, item.bounds.min_y)
+        } else {
+            item.source_to_world.point(Vec3::ZERO)
+        };
+        let world_h = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
+            item.bounds.height()
+        } else {
+            2.5
+        };
+        let raw_em = (world_h * text_unit_scale).clamp(0.25, 1024.0);
+        let em_bucket = (raw_em.ln() / 1.05_f64.ln()).round() as i32;
+        let em_local = 1.05_f64.powi(em_bucket).clamp(0.25, 1024.0);
+        let baseline_local = Point::new(
+            (world_base.x - origin.x) * text_unit_scale,
+            -(world_base.y - origin.y) * text_unit_scale,
+        );
+        let shaped = TextShaper::current().shape_str(
+            text,
+            &TextShaperOptions::with_all(gt.clone(), em_local, 0, None, 0.0, 0.0, None),
+        );
+        let total_advance = {
+            let infos = shaped.glyph_infos();
+            let batch = acc
+                .merged_upright_builders
+                .entry((base_argb, String::new(), 0, em_bucket))
+                .or_insert_with(|| MergedUprightBuilder {
+                    glyph_typeface: gt.clone(),
+                    em_local,
+                    world_height: world_h,
+                    world_bounds: Bounds2::EMPTY,
+                    glyphs: Vec::new(),
+                });
+            batch.world_height = batch.world_height.max(world_h);
+            batch.world_bounds = if batch.world_bounds.is_empty() {
+                item.bounds
+            } else {
+                batch.world_bounds.union(item.bounds)
+            };
+            let mut pen_x = 0.0f64;
+            for info in infos.iter() {
+                batch.glyphs.push(GlyphInfo::with_offset(
+                    info.glyph_index,
+                    0,
+                    0.0,
+                    Vector::new(
+                        baseline_local.x + pen_x + info.glyph_offset.x,
+                        baseline_local.y + info.glyph_offset.y,
+                    ),
+                ));
+                pen_x += info.glyph_advance;
+            }
+            pen_x
+        };
+        let greek_w = total_advance.max(em_local * 0.6);
+        let text_local_rect = Rect::new(
+            baseline_local.x,
+            baseline_local.y - em_local * 0.78,
+            greek_w,
+            em_local * 0.72,
+        );
+        let glyph_run = GlyphRun::new(
+            gt.clone(),
+            em_local,
+            shaped.text().clone(),
+            GlyphInfoList::ShapedBuffer(shaped),
+            Some(baseline_local),
+            0,
+        );
+        acc.upright_texts.push(StaticUprightTextRun {
+            glyph_run,
+            text_local_rect,
+            argb: base_argb,
+            world_bounds: item.bounds,
+            world_height: world_h,
+            entity: item.entity.clone(),
+        });
     }
 }
 
@@ -2279,6 +2867,106 @@ fn try_axis_aligned_rect(contours: &[RenderContour], origin: Vec3) -> Option<Rec
     Some(Rect::new(min_x - origin.x, min_y - origin.y, w, h))
 }
 
+/// Detects a 4-vertex rotated orthogonal solid rectangle and returns `(local_rect, local_transform)`
+/// so it draws via `push_transform + fill_rectangle` instead of rasterizing through ProGPU's
+/// 8×8 compute path atlas.
+fn try_oriented_rect(contours: &[RenderContour], origin: Vec3) -> Option<(Rect, Matrix)> {
+    if contours.len() != 1 {
+        return None;
+    }
+    let pts = &contours[0].points;
+    let unique = if pts.len() == 4
+        || (pts.len() == 5 && Vec3::distance(pts[0], pts[4]) <= 1e-6)
+    {
+        &pts[..4]
+    } else {
+        return None;
+    };
+    let p0 = unique[0];
+    let p1 = unique[1];
+    let p2 = unique[2];
+    let p3 = unique[3];
+    let e0x = p1.x - p0.x;
+    let e0y = p1.y - p0.y;
+    let e1x = p3.x - p0.x;
+    let e1y = p3.y - p0.y;
+    let w = e0x.hypot(e0y);
+    let h = e1x.hypot(e1y);
+    if !(w.is_finite() && h.is_finite()) || w <= 1e-9 || h <= 1e-9 {
+        return None;
+    }
+    let eps = w.max(h) * 1e-4 + 1e-6;
+    // Parallelogram check: p2 == p0 + e0 + e1
+    if (p2.x - (p0.x + e0x + e1x)).abs() > eps || (p2.y - (p0.y + e0y + e1y)).abs() > eps {
+        return None;
+    }
+    // Orthogonality check: |dot(e0, e1)| <= eps * min(w, h)
+    let dot = (e0x * e1x + e0y * e1y).abs();
+    if dot > (w * h) * 1e-4 + 1e-7 {
+        return None;
+    }
+    let ux = e0x / w;
+    let uy = e0y / w;
+    let vx = e1x / h;
+    let vy = e1y / h;
+    let local_rect = Rect::new(0.0, 0.0, w, h);
+    let local_transform = Matrix::new(ux, uy, vx, vy, p0.x - origin.x, p0.y - origin.y);
+    Some((local_rect, local_transform))
+}
+
+/// Decimates overview stroke polylines by dropping interior vertices whose chord length from the
+/// last kept vertex is below `eps` AND whose perpendicular deviation from the local chord is
+/// below `eps * 0.5`. Always preserves 2-point lines and polyline endpoints so full-viewport
+/// overview strokes remain visually identical while cutting vertex count & CPU stroke widening.
+fn decimate_overview_figures_into(
+    figures: &[StrokeFigure],
+    eps: f64,
+    out: &mut Vec<StrokeFigure>,
+) {
+    let eps_sq = eps * eps;
+    let perp_tol = eps * 0.5;
+    out.reserve(figures.len());
+    for (pts, closed) in figures {
+        let n = pts.len();
+        if n <= 3 {
+            out.push((pts.clone(), *closed));
+            continue;
+        }
+        let mut kept = Vec::with_capacity(n);
+        kept.push(pts[0]);
+        let mut anchor = pts[0];
+        let mut i = 1usize;
+        while i + 1 < n {
+            let cur = pts[i];
+            let dx = cur.x - anchor.x;
+            let dy = cur.y - anchor.y;
+            let d2 = dx * dx + dy * dy;
+            if d2 >= eps_sq {
+                kept.push(cur);
+                anchor = cur;
+            } else {
+                // Check perpendicular deviation against chord anchor -> next
+                let next = pts[i + 1];
+                let cx = next.x - anchor.x;
+                let cy = next.y - anchor.y;
+                let clen = cx.hypot(cy);
+                let perp = if clen > 1e-12 {
+                    ((cur.x - anchor.x) * cy - (cur.y - anchor.y) * cx).abs() / clen
+                } else {
+                    d2.sqrt()
+                };
+                if perp > perp_tol {
+                    kept.push(cur);
+                    anchor = cur;
+                }
+            }
+            i += 1;
+        }
+        kept.push(pts[n - 1]);
+        out.push((kept, *closed));
+    }
+}
+
 fn contours_bounds(contours: &[RenderContour]) -> Bounds2 {
     let mut b = Bounds2::EMPTY;
     for c in contours {
@@ -2310,6 +2998,7 @@ fn hash_clip_chain(clips: &[RenderClip]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     clips.len().hash(&mut h);
     for c in clips {
+        c.inverted.hash(&mut h);
         c.bounds.min_x.to_bits().hash(&mut h);
         c.bounds.min_y.to_bits().hash(&mut h);
         c.bounds.max_x.to_bits().hash(&mut h);
@@ -2324,6 +3013,9 @@ fn hash_clip_chain(clips: &[RenderClip]) -> u64 {
 }
 
 fn is_rectangular_clip(clip: &RenderClip) -> bool {
+    if clip.inverted {
+        return false;
+    }
     if clip.polygon.len() < 3 {
         return true;
     }
@@ -2356,9 +3048,7 @@ fn build_stroke_geometry(figures: &[(Vec<Point>, bool)]) -> Option<Ref<StreamGeo
                 continue;
             }
             gctx.begin_figure(pts[0], false);
-            for &pt in &pts[1..] {
-                gctx.line_to(pt, true);
-            }
+            gctx.lines_to(&pts[1..], true);
             gctx.end_figure(*closed);
             has_any = true;
         }
@@ -2383,9 +3073,7 @@ fn build_fill_geometry(
                 continue;
             }
             gctx.begin_figure(pts[0], true);
-            for &pt in &pts[1..] {
-                gctx.line_to(pt, true);
-            }
+            gctx.lines_to(&pts[1..], true);
             gctx.end_figure(true);
             has_any = true;
         }
@@ -2511,9 +3199,7 @@ fn write_figures_into_geom(geom: &Ref<StreamGeometry>, figures: &[(Vec<Point>, b
                 continue;
             }
             gctx.begin_figure(pts[0], false);
-            for &pt in &pts[1..] {
-                gctx.line_to(pt, true);
-            }
+            gctx.lines_to(&pts[1..], true);
             gctx.end_figure(*closed);
             has_any = true;
         }
@@ -2629,14 +3315,93 @@ fn entity_highlight_argb(entity: &ObjectId, frame: &ViewportFrameData) -> Option
     }
 }
 
+fn draw_static_images(
+    state: &mut ViewportRendererState,
+    context: &mut DrawingContext,
+    images: &[StaticImageItem],
+    visible_world: Bounds2,
+    visible_items_est: &mut usize,
+) {
+    if images.is_empty() {
+        return;
+    }
+    for img in images {
+        if !bounds_intersects(img.world_bounds, visible_world) || img.opacity <= 1e-4 {
+            continue;
+        }
+        let Some(bmp) = state.resolve_image_bitmap(&img.file_name) else {
+            continue;
+        };
+        let pushed_clip = img.clip_geometry.as_ref().map(|g| {
+            let base: &Ref<Geometry> = g.upcast_ref();
+            context.push_geometry_clip(base)
+        });
+        let pushed_opacity = if img.opacity < 0.999 {
+            Some(context.push_opacity(img.opacity))
+        } else {
+            None
+        };
+        let pushed_xform = context.push_transform(img.unit_to_local);
+        context.draw_image(bmp.as_ref(), Rect::new(0.0, 0.0, 1.0, 1.0));
+        context.pop(pushed_xform);
+        if let Some(tok) = pushed_opacity {
+            context.pop(tok);
+        }
+        if let Some(tok) = pushed_clip {
+            context.pop(tok);
+        }
+        *visible_items_est += 1;
+    }
+}
+
+fn draw_static_text_rules(
+    state: &mut ViewportRendererState,
+    context: &mut DrawingContext,
+    rules: &[StaticTextRule],
+    frame: &ViewportFrameData,
+    vp: Viewport,
+    visible_world: Bounds2,
+    check_highlights: bool,
+) {
+    if rules.is_empty() || !vp.zoom.is_finite() || vp.zoom <= 1e-9 {
+        return;
+    }
+    for rule in rules {
+        if !bounds_intersects(rule.world_bounds, visible_world) {
+            continue;
+        }
+        let screen_len = (rule.local_p1.x - rule.local_p0.x)
+            .hypot(rule.local_p1.y - rule.local_p0.y)
+            * vp.zoom;
+        if screen_len < 1.2 {
+            continue;
+        }
+        let argb = if check_highlights {
+            entity_highlight_argb(&rule.entity, frame).unwrap_or(rule.argb)
+        } else {
+            rule.argb
+        };
+        let screen_w = if rule.thickness_world > 0.0 {
+            (rule.thickness_world * vp.zoom).clamp(0.75, 8.0)
+        } else {
+            1.0
+        };
+        let pen = state.cad_world_pen(argb, screen_w, screen_w / vp.zoom);
+        context.draw_line(&pen, rule.local_p0, rule.local_p1);
+    }
+}
+
 /// Draws pre-shaped world-space CAD text runs with ZERO HarfBuzz shaping on pan & zoom!
-/// Upright runs share ONE `world_text_matrix` push/pop so ProGPU coalesces up to 16,384 glyphs
-/// into a single `draw_compact_glyph_run` batch while Skia hits its `SKTextBlob` cache 100%.
+/// - Normal frames draw `merged_upright_batches` (~4 `draw_glyph_run` calls total instead of ~100!)
+///   under ONE snapped `world_text_matrix` with analytic greeking bars for tiny 1.2–2.5px labels.
+/// - Highlighted frames fall back to individual `upright_runs` when any upright text is highlighted.
+/// - Affine text draws from pre-shaped canonical `Rc<GlyphRun>`s.
 #[allow(clippy::too_many_arguments)]
 fn draw_preshaped_text_group(
     state: &mut ViewportRendererState,
     context: &mut DrawingContext,
     upright_runs: &[StaticUprightTextRun],
+    merged_upright_batches: &[StaticMergedUprightTextBatch],
     affine_runs: &[StaticAffineTextRun],
     origin: Vec3,
     text_unit_scale: f64,
@@ -2652,32 +3417,97 @@ fn draw_preshaped_text_group(
 
     if !upright_runs.is_empty() && text_unit_scale > 1e-12 {
         let s = vp.zoom / text_unit_scale;
-        let tx = (origin.x - vp.center.x) * vp.zoom + vp.width * 0.5;
-        let ty = vp.height * 0.5 - (origin.y - vp.center.y) * vp.zoom;
+        let tx = (((origin.x - vp.center.x) * vp.zoom + vp.width * 0.5) * 2.0).round() * 0.5;
+        let ty = ((vp.height * 0.5 - (origin.y - vp.center.y) * vp.zoom) * 2.0).round() * 0.5;
         let world_text_matrix = Matrix::new(s, 0.0, 0.0, s, tx, ty);
         let pushed = context.push_transform(world_text_matrix);
 
+        let any_upright_highlighted = check_highlights
+            && upright_runs
+                .iter()
+                .any(|r| entity_highlight_argb(&r.entity, frame).is_some());
+
         let mut last_argb: Option<u32> = None;
         let mut last_brush: Option<Rc<dyn IBrush>> = None;
-        for run in upright_runs {
-            if run.world_height * vp.zoom < 1.4 {
-                continue;
+
+        if !any_upright_highlighted && !merged_upright_batches.is_empty() {
+            let mut has_greekable_batch = false;
+            for batch in merged_upright_batches {
+                let px_h = batch.world_height * vp.zoom;
+                if px_h < TEXT_SKIP_PX {
+                    continue;
+                }
+                if !bounds_intersects(batch.world_bounds, visible_world) {
+                    continue;
+                }
+                if px_h < TEXT_GREEK_PX {
+                    has_greekable_batch = true;
+                    continue;
+                }
+                if last_argb != Some(batch.argb) {
+                    last_brush = Some(state.brush(batch.argb));
+                    last_argb = Some(batch.argb);
+                }
+                if let Some(ref brush) = last_brush {
+                    context.draw_glyph_run(Some(brush), &batch.glyph_run);
+                    runs_drawn += 1;
+                }
             }
-            if !bounds_intersects(run.world_bounds, visible_world) {
-                continue;
+            // Analytic greeking bars for tiny 1.2..2.5px upright labels (1 ProGPU quad batch)
+            if has_greekable_batch {
+                for run in upright_runs {
+                    let px_h = run.world_height * vp.zoom;
+                    if !(TEXT_SKIP_PX..TEXT_GREEK_PX).contains(&px_h) {
+                        continue;
+                    }
+                    if !bounds_intersects(run.world_bounds, visible_world) {
+                        continue;
+                    }
+                    let greek_argb = (run.argb & 0x00FF_FFFF) | 0x8800_0000;
+                    if last_argb != Some(greek_argb) {
+                        last_brush = Some(state.brush(greek_argb));
+                        last_argb = Some(greek_argb);
+                    }
+                    if let Some(ref brush) = last_brush {
+                        context.fill_rectangle(brush, run.text_local_rect, 0.0);
+                        runs_drawn += 1;
+                    }
+                }
             }
-            let argb = if check_highlights {
-                entity_highlight_argb(&run.entity, frame).unwrap_or(run.argb)
-            } else {
-                run.argb
-            };
-            if last_argb != Some(argb) {
-                last_brush = Some(state.brush(argb));
-                last_argb = Some(argb);
-            }
-            if let Some(ref brush) = last_brush {
-                context.draw_glyph_run(Some(brush), &run.glyph_run);
-                runs_drawn += 1;
+        } else {
+            for run in upright_runs {
+                let px_h = run.world_height * vp.zoom;
+                if px_h < TEXT_SKIP_PX {
+                    continue;
+                }
+                if !bounds_intersects(run.world_bounds, visible_world) {
+                    continue;
+                }
+                let argb = if check_highlights {
+                    entity_highlight_argb(&run.entity, frame).unwrap_or(run.argb)
+                } else {
+                    run.argb
+                };
+                if px_h < TEXT_GREEK_PX {
+                    let greek_argb = (argb & 0x00FF_FFFF) | 0x8800_0000;
+                    if last_argb != Some(greek_argb) {
+                        last_brush = Some(state.brush(greek_argb));
+                        last_argb = Some(greek_argb);
+                    }
+                    if let Some(ref brush) = last_brush {
+                        context.fill_rectangle(brush, run.text_local_rect, 0.0);
+                        runs_drawn += 1;
+                    }
+                    continue;
+                }
+                if last_argb != Some(argb) {
+                    last_brush = Some(state.brush(argb));
+                    last_argb = Some(argb);
+                }
+                if let Some(ref brush) = last_brush {
+                    context.draw_glyph_run(Some(brush), &run.glyph_run);
+                    runs_drawn += 1;
+                }
             }
         }
         context.pop(pushed);
@@ -2686,7 +3516,7 @@ fn draw_preshaped_text_group(
     if !affine_runs.is_empty() {
         let z = vp.zoom;
         for run in affine_runs {
-            if run.world_height * z < 1.4 {
+            if run.world_height * z < TEXT_SKIP_PX {
                 continue;
             }
             if !bounds_intersects(run.world_bounds, visible_world) {
@@ -2717,6 +3547,48 @@ fn draw_preshaped_text_group(
     runs_drawn
 }
 
+fn load_cad_bitmap(file_name: &str) -> Option<Bitmap> {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (header, payload) = rest.split_once(',')?;
+        if !header.contains(";base64") {
+            return None;
+        }
+        let bytes = decode_base64(payload)?;
+        let mut cursor = Cursor::new(bytes);
+        return Bitmap::from_stream(&mut cursor).ok();
+    }
+    Bitmap::from_file(trimmed).ok()
+}
+
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in input.as_bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
 #[inline]
 fn scene_visibility_ratio(scene_bounds: Bounds2, visible_world: Bounds2) -> f64 {
     if scene_bounds.is_empty() || visible_world.is_empty() {
@@ -2736,9 +3608,17 @@ fn scene_visibility_ratio(scene_bounds: Bounds2, visible_world: Bounds2) -> f64 
 #[inline]
 fn world_local_to_screen_matrix(vp: Viewport, origin: Vec3) -> Matrix {
     let z = vp.zoom;
-    let tx = (origin.x - vp.center.x) * z + vp.width * 0.5;
-    let ty = vp.height * 0.5 - (origin.y - vp.center.y) * z;
+    // Snap translation to 0.5 logical px (= exact integer physical pixel on 2x Retina) so
+    // ProGPU's `path_atlas_cache` always lands on `(subpixel_x=0, subpixel_y=0)` during pan!
+    let tx = (((origin.x - vp.center.x) * z + vp.width * 0.5) * 2.0).round() * 0.5;
+    let ty = ((vp.height * 0.5 - (origin.y - vp.center.y) * z) * 2.0).round() * 0.5;
     Matrix::new(z, 0.0, 0.0, -z, tx, ty)
+}
+
+#[inline]
+fn world_local_to_screen_matrix_inv(m: Matrix) -> Matrix {
+    let inv_z = 1.0 / m.m11;
+    Matrix::new(inv_z, 0.0, 0.0, -inv_z, -m.m31 * inv_z, m.m32 * inv_z)
 }
 
 #[inline]

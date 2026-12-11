@@ -133,12 +133,12 @@ namespace netDxf.IO
                         {
                             throw new FormatException("Unexpected control record in the DXF HEADER section.");
                         }
-                        if (IsProbeTag(reader, 9, headerVariable))
+                        if (reader.Code == 9 && string.Equals(reader.Value as string, headerVariable, StringComparison.OrdinalIgnoreCase))
                         {
                             NextProbeTag(reader);
                             if (reader.Code == 0 || reader.Code == 9 ||
-                                (headerVariable == HeaderVariableCode.AcadVer && reader.Code != 1) ||
-                                (headerVariable == HeaderVariableCode.DwgCodePage && reader.Code != 3))
+                                (string.Equals(headerVariable, HeaderVariableCode.AcadVer, StringComparison.OrdinalIgnoreCase) && reader.Code != 1) ||
+                                (string.Equals(headerVariable, HeaderVariableCode.DwgCodePage, StringComparison.OrdinalIgnoreCase) && reader.Code != 3))
                             {
                                 throw new FormatException("The requested DXF header variable has a missing or incorrectly typed value.");
                             }

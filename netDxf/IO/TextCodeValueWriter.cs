@@ -338,14 +338,17 @@ namespace netDxf.IO
 
         public void WriteDouble(double value)
         {
+            if (double.IsNaN(value) || double.IsInfinity(value))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "DXF floating-point values must be finite.");
+            }
             // G17 preserves all significant binary64 digits on every target, including
             // .NET Framework where the R format has known round-trip limitations.
             // Keep signed zero explicit even on runtimes whose formatter normalizes it.
             string text = value == 0.0
                 ? (BitConverter.DoubleToInt64Bits(value) < 0 ? "-0.0" : "0.0")
                 : value.ToString("G17", CultureInfo.InvariantCulture);
-            if (text.IndexOf('.') < 0 && text.IndexOf('E') < 0 &&
-                !double.IsNaN(value) && !double.IsInfinity(value)) text += ".0";
+            if (text.IndexOf('.') < 0 && text.IndexOf('E') < 0) text += ".0";
             this.writer.WriteLine(text);
         }
 

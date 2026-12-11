@@ -86,15 +86,28 @@ impl SvgRenderBackend {
     }
 
     pub fn render_svg_string(&self, scene: &RenderScene, frame: &RenderFrame) -> String {
+        self.render_svg_string_with_resolver(scene, frame, None)
+    }
+
+    pub fn render_svg_string_with_resolver(
+        &self,
+        scene: &RenderScene,
+        frame: &RenderFrame,
+        image_resolver: Option<&dyn ISvgImageResolver>,
+    ) -> String {
         let mut svg = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
             frame.viewport.width, frame.viewport.height, frame.viewport.width, frame.viewport.height
         );
         let bg = frame.background_argb & 0x00FF_FFFF;
+        let bg_r = (((frame.background_argb >> 16) & 0xFF) as f64) / 255.0;
+        let bg_g = (((frame.background_argb >> 8) & 0xFF) as f64) / 255.0;
+        let bg_b = ((frame.background_argb & 0xFF) as f64) / 255.0;
         let mut defs = String::new();
         let mut body = String::new();
         let mut clip_idx = 0usize;
         let mut grad_idx = 0usize;
+        let mut filter_idx = 0usize;
         for item in &scene.items {
             let rgb = item.paint.argb & 0x00FF_FFFF;
             let alpha = ((item.paint.argb >> 24) & 0xFF) as f64 / 255.0;
@@ -164,11 +177,13 @@ impl SvgRenderBackend {
             }
             body.push_str(&format!("  <g data-layer=\"{layer_escaped}\">\n"));
 
-            // Raster image / OLE preview quad with affine matrix transform and optional clip boundary
+            // Raster image / OLE preview quad with affine matrix transform, optional inverted clip,
+            // <feColorMatrix> brightness/contrast/fade filter, and optional ISvgImageResolver data URI
             if let Some(ref img) = item.cad_image {
                 if img.visible && img.corners.len() >= 4 && !img.file_name.is_empty() {
                     let s0 = frame.viewport.world_to_screen(img.corners[0]);
                     let s1 = frame.viewport.world_to_screen(img.corners[1]);
+                    let s2 = frame.viewport.world_to_screen(img.corners[2]);
                     let s3 = frame.viewport.world_to_screen(img.corners[3]);
                     // Map unit image rect (0,0)-(1,1) where (0,0) = top-left (corner[3]),
                     // +X = corner[1]-corner[0], +Y = corner[0]-corner[3].
@@ -178,32 +193,72 @@ impl SvgRenderBackend {
                     let m22 = s0.y - s3.y;
                     let tx = s3.x;
                     let ty = s3.y;
-                    let fade_op = if img.fade > 0 {
-                        let op = (1.0 - (img.fade.clamp(0, 100) as f64) / 100.0).clamp(0.05, 1.0);
-                        format!(" opacity=\"{op:.3}\"")
+
+                    let resolved_href = image_resolver
+                        .and_then(|r| r.resolve(&img.file_name))
+                        .filter(|d| !d.bytes.is_empty() && !d.mime_type.is_empty())
+                        .map(|d| format!("data:{};base64,{}", d.mime_type, encode_base64(&d.bytes)));
+                    let href_str = resolved_href.as_deref().unwrap_or(&img.file_name);
+
+                    let filter_attr = if img.brightness != 50 || img.contrast != 50 || img.fade != 0
+                    {
+                        filter_idx += 1;
+                        let fid = format!("imgflt{filter_idx}");
+                        let contrast = (f64::from(img.contrast.clamp(0, 100)) / 50.0).clamp(0.0, 2.0);
+                        let fade = f64::from(img.fade.clamp(0, 100)) / 100.0;
+                        let bright = (f64::from(img.brightness.clamp(0, 100)) - 50.0) / 100.0;
+                        let gain = contrast * (1.0 - fade);
+                        let offset = (0.5 * (1.0 - contrast) + bright) * (1.0 - fade);
+                        let mr = offset + fade * bg_r;
+                        let mg = offset + fade * bg_g;
+                        let mb = offset + fade * bg_b;
+                        defs.push_str(&format!(
+                            "    <filter id=\"{fid}\" color-interpolation-filters=\"sRGB\"><feColorMatrix type=\"matrix\" values=\"{gain:.4} 0 0 0 {mr:.4} 0 {gain:.4} 0 0 {mg:.4} 0 0 {gain:.4} 0 {mb:.4} 0 0 0 1 0\"/></filter>\n"
+                        ));
+                        format!(" filter=\"url(#{fid})\"")
                     } else {
                         String::new()
                     };
+
                     let img_clip_attr = if img.clip_polygon.len() >= 3 {
                         clip_idx += 1;
-                        let mut pts = String::new();
-                        for (i, &p) in img.clip_polygon.iter().enumerate() {
-                            let s = frame.viewport.world_to_screen(p);
-                            if i > 0 {
-                                pts.push(' ');
+                        if img.clip_outside {
+                            let mut d = format!(
+                                "M{:.2},{:.2} L{:.2},{:.2} L{:.2},{:.2} L{:.2},{:.2} Z ",
+                                s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, s3.x, s3.y
+                            );
+                            for (i, &p) in img.clip_polygon.iter().enumerate() {
+                                let sp = frame.viewport.world_to_screen(p);
+                                if i == 0 {
+                                    d.push_str(&format!("M{:.2},{:.2}", sp.x, sp.y));
+                                } else {
+                                    d.push_str(&format!(" L{:.2},{:.2}", sp.x, sp.y));
+                                }
                             }
-                            pts.push_str(&format!("{:.2},{:.2}", s.x, s.y));
+                            d.push_str(" Z");
+                            defs.push_str(&format!(
+                                "    <clipPath id=\"imgclip{clip_idx}\"><path d=\"{d}\" clip-rule=\"evenodd\"/></clipPath>\n"
+                            ));
+                        } else {
+                            let mut pts = String::new();
+                            for (i, &p) in img.clip_polygon.iter().enumerate() {
+                                let sp = frame.viewport.world_to_screen(p);
+                                if i > 0 {
+                                    pts.push(' ');
+                                }
+                                pts.push_str(&format!("{:.2},{:.2}", sp.x, sp.y));
+                            }
+                            defs.push_str(&format!(
+                                "    <clipPath id=\"imgclip{clip_idx}\"><polygon points=\"{pts}\"/></clipPath>\n"
+                            ));
                         }
-                        defs.push_str(&format!(
-                            "    <clipPath id=\"imgclip{clip_idx}\"><polygon points=\"{pts}\"/></clipPath>\n"
-                        ));
                         format!(" clip-path=\"url(#imgclip{clip_idx})\"")
                     } else {
                         String::new()
                     };
                     body.push_str(&format!(
-                        "  <g{img_clip_attr}><image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" {} transform=\"matrix({m11:.4} {m12:.4} {m21:.4} {m22:.4} {tx:.2} {ty:.2})\"{fade_op}/></g>\n",
-                        Self::attribute("href", &img.file_name)
+                        "  <g{img_clip_attr}><image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" {} transform=\"matrix({m11:.4} {m12:.4} {m21:.4} {m22:.4} {tx:.2} {ty:.2})\"{filter_attr}/></g>\n",
+                        Self::attribute("href", href_str)
                     ));
                 }
             }
@@ -501,5 +556,56 @@ impl IRenderBackend for SvgRenderBackend {
             bytes: svg.into_bytes(),
         })
     }
+}
+
+/// SVG render backend bound to an [`ISvgImageResolver`] for embedding raster images as data URIs.
+pub struct ResolvedSvgRenderBackend {
+    resolver: std::sync::Arc<dyn ISvgImageResolver>,
+}
+
+impl ResolvedSvgRenderBackend {
+    pub fn new(resolver: std::sync::Arc<dyn ISvgImageResolver>) -> Self {
+        Self { resolver }
+    }
+
+    pub fn render_svg_string(&self, scene: &RenderScene, frame: &RenderFrame) -> String {
+        SvgRenderBackend.render_svg_string_with_resolver(scene, frame, Some(self.resolver.as_ref()))
+    }
+}
+
+impl IRenderBackend for ResolvedSvgRenderBackend {
+    fn render(&self, scene: &RenderScene, frame: &RenderFrame) -> Result<RenderImage, String> {
+        let svg = self.render_svg_string(scene, frame);
+        Ok(RenderImage {
+            width: frame.viewport.width.max(1.0) as u32,
+            height: frame.viewport.height.max(1.0) as u32,
+            format: "image/svg+xml".into(),
+            bytes: svg.into_bytes(),
+        })
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 

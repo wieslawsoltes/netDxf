@@ -374,6 +374,7 @@ namespace netDxf.Entities
                 TextReferencePoint = this.TextReferencePoint,
                 TextPositionManuallySet = this.TextPositionManuallySet,
                 TextRotation = this.TextRotation,
+                HorizontalDirection = this.HorizontalDirection,
                 AttachmentPoint = this.AttachmentPoint,
                 LineSpacingStyle = this.LineSpacingStyle,
                 LineSpacingFactor = this.LineSpacingFactor,

@@ -614,60 +614,138 @@ public sealed partial class StandardEntityProjector
     private static CadGeometry ProjectStoredTable(ShadowReader entity, Affine3 basis)
     {
         var grid = entity["Grid"];
-        if (!grid.Exists) return CadGeometry.Empty;
-        var rowHeights = grid["RowHeights"].Items.Select(r => Math.Max(0.5, r.Number(5.0))).ToArray();
-        var colWidths = grid["ColumnWidths"].Items.Select(c => Math.Max(1.0, c.Number(20.0))).ToArray();
+        var rowHeightsSrc = grid.Exists && grid["RowHeights"].Exists ? grid["RowHeights"] : entity["RowHeights"];
+        var colWidthsSrc = grid.Exists && grid["ColumnWidths"].Exists ? grid["ColumnWidths"] : entity["ColumnWidths"];
+        var rowHeights = rowHeightsSrc.Items.Select(r => Math.Max(0.5, r.Number(5.0))).ToArray();
+        var colWidths = colWidthsSrc.Items.Select(c => Math.Max(1.0, c.Number(20.0))).ToArray();
         if (rowHeights.Length == 0 || colWidths.Length == 0) return CadGeometry.Empty;
 
-        var pos = entity["Position"].Vector();
-        var xDir = basis.X;
-        var yDir = basis.Y;
-        var totalW = colWidths.Sum();
-        var totalH = rowHeights.Sum();
-        var contours = ImmutableArray.CreateBuilder<CadContour>();
-        var y = 0.0;
-        for (var r = 0; r < rowHeights.Length; r++)
-        {
-            contours.Add(new([new LineCurve(pos - yDir * y, pos + xDir * totalW - yDir * y)], false));
-            y += rowHeights[r];
-        }
-        contours.Add(new([new LineCurve(pos - yDir * totalH, pos + xDir * totalW - yDir * totalH)], false));
-        var x = 0.0;
-        for (var c = 0; c < colWidths.Length; c++)
-        {
-            contours.Add(new([new LineCurve(pos + xDir * x, pos + xDir * x - yDir * totalH)], false));
-            x += colWidths[c];
-        }
-        contours.Add(new([new LineCurve(pos + xDir * totalW, pos + xDir * totalW - yDir * totalH)], false));
-
-        var components = ImmutableArray.CreateBuilder<CadComponent>();
-        components.Add(new("grid", new(contours.ToImmutable())));
-        var cells = grid["Cells"].Items.ToImmutableArray();
+        var nRows = rowHeights.Length;
         var nCols = colWidths.Length;
-        var yAcc = 0.0;
-        var cellIdx = 0;
-        for (var r = 0; r < rowHeights.Length; r++)
+        var pos = entity["Position"].Vector();
+        var hDirRaw = entity["HorizontalDirection"].Vector();
+        var xDir = hDirRaw.Length > 1e-9 ? hDirRaw / hDirRaw.Length : basis.X;
+        var yRaw = Vec3.Cross(basis.Z, xDir);
+        var yDir = yRaw.Length > 1e-9 ? yRaw / yRaw.Length : basis.Y;
+
+        var rowOffsets = new double[nRows + 1];
+        for (var r = 0; r < nRows; r++) rowOffsets[r + 1] = rowOffsets[r] + rowHeights[r];
+        var colOffsets = new double[nCols + 1];
+        for (var c = 0; c < nCols; c++) colOffsets[c + 1] = colOffsets[c] + colWidths[c];
+
+        // Index cells by (row, col), supporting both sparse cells with explicit Row/Column and dense row-major cells.
+        var cellsArr = (grid.Exists && grid["Cells"].Exists ? grid["Cells"] : entity["Cells"]).Items.ToImmutableArray();
+        var cellMap = new Dictionary<(int Row, int Col), ShadowReader>(cellsArr.Length);
+        for (var i = 0; i < cellsArr.Length; i++)
         {
-            var xAcc = 0.0;
+            var cell = cellsArr[i];
+            var hasExplicit = cell["Row"].Exists && cell["Column"].Exists;
+            var r = hasExplicit ? (int)Math.Round(cell["Row"].Number(0)) : i / nCols;
+            var c = hasExplicit ? (int)Math.Round(cell["Column"].Number(0)) : i % nCols;
+            if (r >= 0 && r < nRows && c >= 0 && c < nCols)
+                cellMap[(r, c)] = cell;
+        }
+
+        // Track merged regions so interior borders and covered cells are skipped.
+        var covered = new bool[nRows, nCols];
+        var spans = new Dictionary<(int Row, int Col), (int RowSpan, int ColSpan)>();
+        foreach (var kv in cellMap)
+        {
+            var (r, c) = kv.Key;
+            var cell = kv.Value;
+            var rs = Math.Clamp((int)Math.Round(cell["RowSpan"].Number(1)), 1, nRows - r);
+            var cs = Math.Clamp((int)Math.Round(cell["ColumnSpan"].Number(1)), 1, nCols - c);
+            if (rs > 1 || cs > 1)
+            {
+                spans[(r, c)] = (rs, cs);
+                for (var dr = 0; dr < rs; dr++)
+                    for (var dc = 0; dc < cs; dc++)
+                        if (dr > 0 || dc > 0) covered[r + dr, c + dc] = true;
+            }
+        }
+
+        var contours = ImmutableArray.CreateBuilder<CadContour>();
+        var bgRegions = ImmutableArray.CreateBuilder<CadRegion>();
+        var components = ImmutableArray.CreateBuilder<CadComponent>();
+        var cellIdx = 0;
+
+        for (var r = 0; r < nRows; r++)
+        {
             for (var c = 0; c < nCols; c++)
             {
-                var i = r * nCols + c;
-                if (i < cells.Length)
+                if (covered[r, c]) continue;
+                var (rs, cs) = spans.TryGetValue((r, c), out var sp) ? sp : (1, 1);
+                var x0 = colOffsets[c];
+                var x1 = colOffsets[c + cs];
+                var y0 = rowOffsets[r];
+                var y1 = rowOffsets[r + rs];
+                var tl = pos + xDir * x0 - yDir * y0;
+                var tr = pos + xDir * x1 - yDir * y0;
+                var br = pos + xDir * x1 - yDir * y1;
+                var bl = pos + xDir * x0 - yDir * y1;
+
+                var hasCell = cellMap.TryGetValue((r, c), out var cell);
+                var bTop = !hasCell || cell["BorderTop"].Boolean(true);
+                var bRight = !hasCell || cell["BorderRight"].Boolean(true);
+                var bBottom = !hasCell || cell["BorderBottom"].Boolean(true);
+                var bLeft = !hasCell || cell["BorderLeft"].Boolean(true);
+                if (bTop) contours.Add(new([new LineCurve(tl, tr)], false));
+                if (bRight) contours.Add(new([new LineCurve(tr, br)], false));
+                if (bBottom) contours.Add(new([new LineCurve(br, bl)], false));
+                if (bLeft) contours.Add(new([new LineCurve(bl, tl)], false));
+
+                if (hasCell && cell["BackgroundColorArgb"].Exists)
                 {
-                    var lit = cells[i]["LiteralValue"].Text;
+                    var bgArgb = (uint)cell["BackgroundColorArgb"].Number(0);
+                    if (bgArgb != 0)
+                    {
+                        bgRegions.Add(new([new([
+                            new LineCurve(tl, tr), new LineCurve(tr, br),
+                            new LineCurve(br, bl), new LineCurve(bl, tl)
+                        ], true)], CadFillRule.EvenOdd) { Argb = bgArgb });
+                    }
+                }
+
+                if (hasCell)
+                {
+                    var lit = cell["LiteralValue"].Exists ? cell["LiteralValue"].Text : cell["Text"].Text;
                     if (!string.IsNullOrWhiteSpace(lit))
                     {
-                        var th = Math.Clamp(rowHeights[r] * 0.45, 0.25, rowHeights[r] * 0.8);
-                        var origin = pos + xDir * (xAcc + colWidths[c] * 0.5) - yDir * (yAcc + rowHeights[r] * 0.5);
-                        var ct = new CadText(lit, origin, xDir, yDir, th, "sans-serif", "MiddleCenter", true, colWidths[c] * 0.9);
+                        var cellW = x1 - x0;
+                        var cellH = y1 - y0;
+                        var th = Math.Clamp(cellH * 0.45, 0.25, cellH * 0.8);
+                        var pad = Math.Min(cellW, cellH) * 0.1;
+                        var (alignStr, ox, oy) = ResolveTableCellAlignment(cell["Alignment"], x0, x1, y0, y1, pad);
+                        var origin = pos + xDir * ox - yDir * oy;
+                        var ct = new CadText(lit, origin, xDir, yDir, th, "sans-serif", alignStr, true, Math.Max(0.1, cellW - 2 * pad));
                         components.Add(new($"cell-{cellIdx++}", new([], Text: ct)));
                     }
                 }
-                xAcc += colWidths[c];
             }
-            yAcc += rowHeights[r];
         }
+        components.Insert(0, new("grid", new(contours.ToImmutable()) { Regions = bgRegions.ToImmutable() }));
         return components.Count == 1 ? components[0].Geometry : new([]) { Components = components.ToImmutable() };
+    }
+
+    private static (string Alignment, double X, double Y) ResolveTableCellAlignment(
+        ShadowReader alignField, double x0, double x1, double y0, double y1, double pad)
+    {
+        var cx = (x0 + x1) * 0.5;
+        var cy = (y0 + y1) * 0.5;
+        if (!alignField.Exists) return ("MiddleCenter", cx, cy);
+        var code = (int)Math.Round(alignField.Number(5));
+        return code switch
+        {
+            1 => ("TopLeft", x0 + pad, y0 + pad),
+            2 => ("TopCenter", cx, y0 + pad),
+            3 => ("TopRight", x1 - pad, y0 + pad),
+            4 => ("MiddleLeft", x0 + pad, cy),
+            6 => ("MiddleRight", x1 - pad, cy),
+            7 => ("BottomLeft", x0 + pad, y1 - pad),
+            8 => ("BottomCenter", cx, y1 - pad),
+            9 => ("BottomRight", x1 - pad, y1 - pad),
+            _ => ("MiddleCenter", cx, cy),
+        };
     }
 
     private static (ImmutableArray<CadRegion> Regions, ImmutableArray<CadContour> FrameContours) BuildMTextBackgroundAndFrame(
@@ -763,12 +841,43 @@ public sealed partial class StandardEntityProjector
         return sb.ToString();
     }
 
-    private static uint ResolveBasicAciArgb(int index) => index switch
-    {
-        1 => 0xffff0000u, 2 => 0xffffff00u, 3 => 0xff00ff00u, 4 => 0xff00ffffu,
-        5 => 0xff0000ffu, 6 => 0xffff00ffu, 7 => 0xffffffffu, 8 => 0xff808080u,
-        9 => 0xffc0c0c0u, 250 => 0xff333333u, 251 => 0xff505050u, 252 => 0xff696969u,
-        253 => 0xff828282u, 254 => 0xffbebebeu, 255 => 0xffffffffu,
-        _ => 0xff28303au
-    };
+    /// <summary>Full 255-color ACI RGB lookup table (indices 0..255).</summary>
+    private static readonly uint[] AciPaletteArgb =
+    [
+        0xffffffffu, 0xffff0000u, 0xffffff00u, 0xff00ff00u, 0xff00ffffu, 0xff0000ffu, 0xffff00ffu, 0xffffffffu,
+        0xff808080u, 0xffc0c0c0u, 0xffff0000u, 0xffff7f7fu, 0xffa50000u, 0xffa55252u, 0xff7f0000u, 0xff7f3f3fu,
+        0xff4c0000u, 0xff4c2626u, 0xff260000u, 0xff261313u, 0xffff3f00u, 0xffff9f7fu, 0xffa52900u, 0xffa56752u,
+        0xff7f1f00u, 0xff7f4f3fu, 0xff4c1300u, 0xff4c2f26u, 0xff260900u, 0xff261c13u, 0xffff7f00u, 0xffffbf7fu,
+        0xffa55200u, 0xffa57c52u, 0xff7f3f00u, 0xff7f5f3fu, 0xff4c2600u, 0xff4c3926u, 0xff261300u, 0xff261c13u,
+        0xffffbf00u, 0xffffdf7fu, 0xffa57c00u, 0xffa59152u, 0xff7f5f00u, 0xff7f6f3fu, 0xff4c3900u, 0xff4c4226u,
+        0xff261c00u, 0xff262113u, 0xffffff00u, 0xffffff7fu, 0xffa5a500u, 0xffa5a552u, 0xff7f7f00u, 0xff7f7f3fu,
+        0xff4c4c00u, 0xff4c4c26u, 0xff262600u, 0xff262613u, 0xffbfff00u, 0xffdfff7fu, 0xff7ca500u, 0xff91a552u,
+        0xff5f7f00u, 0xff6f7f3fu, 0xff394c00u, 0xff424c26u, 0xff1c2600u, 0xff212613u, 0xff7fff00u, 0xffbfff7fu,
+        0xff52a500u, 0xff7ca552u, 0xff3f7f00u, 0xff5f7f3fu, 0xff264c00u, 0xff394c26u, 0xff132600u, 0xff1c2613u,
+        0xff3fff00u, 0xff9fff7fu, 0xff29a500u, 0xff67a552u, 0xff1f7f00u, 0xff4f7f3fu, 0xff134c00u, 0xff2f4c26u,
+        0xff092600u, 0xff172613u, 0xff00ff00u, 0xff7dff7fu, 0xff00a500u, 0xff52a552u, 0xff007f00u, 0xff3f7f3fu,
+        0xff004c00u, 0xff264c26u, 0xff002600u, 0xff132613u, 0xff00ff3fu, 0xff7fff9fu, 0xff00a529u, 0xff52a567u,
+        0xff007f1fu, 0xff3f7f4fu, 0xff004c13u, 0xff264c2fu, 0xff002609u, 0xff135817u, 0xff00ff7fu, 0xff7fffbfu,
+        0xff00a552u, 0xff52a57cu, 0xff007f3fu, 0xff3f7f5fu, 0xff004c26u, 0xff264c39u, 0xff002613u, 0xff13581cu,
+        0xff00ffbfu, 0xff7fffdfu, 0xff00a57cu, 0xff52a591u, 0xff007f5fu, 0xff3f7f6fu, 0xff004c39u, 0xff264c42u,
+        0xff00261cu, 0xff135858u, 0xff00ffffu, 0xff7fffffu, 0xff00a5a5u, 0xff52a5a5u, 0xff007f7fu, 0xff3f7f7fu,
+        0xff004c4cu, 0xff264c4cu, 0xff002626u, 0xff135858u, 0xff00bfffu, 0xff7fdfffu, 0xff007ca5u, 0xff5291a5u,
+        0xff005f7fu, 0xff3f6fd9u, 0xff00394cu, 0xff26427eu, 0xff001c26u, 0xff135858u, 0xff007fffu, 0xff7fbfffu,
+        0xff0052a5u, 0xff527ca5u, 0xff003f7fu, 0xff3f5f7fu, 0xff00264cu, 0xff26397eu, 0xff001326u, 0xff131c58u,
+        0xff003fffu, 0xff7f9fffu, 0xff0029a5u, 0xff5267a5u, 0xff001f7fu, 0xff3f4f7fu, 0xff00134cu, 0xff262f7eu,
+        0xff000926u, 0xff131758u, 0xff0000ffu, 0xff7f7fffu, 0xff0000a5u, 0xff5252a5u, 0xff00007fu, 0xff3f3f7fu,
+        0xff00004cu, 0xff26267eu, 0xff000026u, 0xff131358u, 0xff3f00ffu, 0xff9f7fffu, 0xff2900a5u, 0xff6752a5u,
+        0xff1f007fu, 0xff4f3f7fu, 0xff13004cu, 0xff2f267eu, 0xff090026u, 0xff171358u, 0xff7f00ffu, 0xffbf7fffu,
+        0xffa50052u, 0xff7c52a5u, 0xff3f007fu, 0xff5f3f7fu, 0xff26004cu, 0xff39267eu, 0xff130026u, 0xff1c1358u,
+        0xffbf00ffu, 0xffdf7fffu, 0xff7c00a5u, 0xff8e52a5u, 0xff5f007fu, 0xff6f3f7fu, 0xff39004cu, 0xff42264cu,
+        0xff1c0026u, 0xff581358u, 0xffff00ffu, 0xffff7fffu, 0xffa500a5u, 0xffa552a5u, 0xff7f007fu, 0xff7f3f7fu,
+        0xff4c004cu, 0xff4c264cu, 0xff260026u, 0xff581358u, 0xffff00bfu, 0xffff7fdfu, 0xffa5007cu, 0xffa55291u,
+        0xff7f005fu, 0xff7f3f6fu, 0xff4c0039u, 0xff4c2642u, 0xff26001cu, 0xff581358u, 0xffff007fu, 0xffff7fbfu,
+        0xffa50052u, 0xffa5527cu, 0xff7f003fu, 0xff7f3f5fu, 0xff4c0026u, 0xff4c2639u, 0xff260013u, 0xff58131cu,
+        0xffff003fu, 0xffff7f9fu, 0xffa50029u, 0xffa55267u, 0xff7f001fu, 0xff7f3f4fu, 0xff4c0013u, 0xff4c262fu,
+        0xff260009u, 0xff581317u, 0xff000000u, 0xff656565u, 0xff666666u, 0xff999999u, 0xffccccccu, 0xffffffffu,
+    ];
+
+    private static uint ResolveBasicAciArgb(int index) =>
+        index is >= 1 and <= 255 ? AciPaletteArgb[index] : 0xff28303au;
 }

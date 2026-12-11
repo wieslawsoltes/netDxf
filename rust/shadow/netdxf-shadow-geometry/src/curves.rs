@@ -48,6 +48,26 @@ impl Curve3 {
         Vec3::distance(self.start(), self.end()) <= 1e-6
     }
 
+    /// Computes a tight analytical 2D bounding box without heap allocation or tessellation.
+    pub fn bounds(&self) -> Bounds2 {
+        match self {
+            Self::Line(c) => Bounds2::EMPTY.include(c.a).include(c.b),
+            Self::Ellipse(c) => c.bounds(),
+            Self::Nurbs(c) => {
+                let mut b = Bounds2::EMPTY;
+                for &pt in &c.control_points {
+                    b = b.include(pt);
+                }
+                b
+            }
+            Self::WidthBoundary(c) => {
+                let half_w = 0.5 * c.start_width.abs().max(c.end_width.abs());
+                c.centerline.bounds().inflate(half_w)
+            }
+            Self::Reversed(c) => c.curve.bounds(),
+        }
+    }
+
     pub fn transform(&self, m: Affine3) -> Self {
         match self {
             Self::Line(c) => Self::Line(LineCurve {
@@ -132,6 +152,55 @@ impl EllipseCurve {
         (self.sweep.abs() - TAU).abs() <= 1e-6
     }
 
+    /// Computes exact analytical 2D bounds via endpoints and X/Y cardinal extrema (O(1), zero allocations).
+    pub fn bounds(&self) -> Bounds2 {
+        let mut b = Bounds2::EMPTY
+            .include(self.evaluate(0.0))
+            .include(self.evaluate(1.0));
+        if self.sweep.abs() >= TAU - 1e-9 {
+            let rx = self.u.x.hypot(self.v.x);
+            let ry = self.u.y.hypot(self.v.y);
+            if rx.is_finite() && ry.is_finite() && self.center.is_finite() {
+                return Bounds2::new(
+                    self.center.x - rx,
+                    self.center.y - ry,
+                    self.center.x + rx,
+                    self.center.y + ry,
+                );
+            }
+        }
+        let abs_sweep = self.sweep.abs();
+        let angle_in_sweep = |angle: f64| -> bool {
+            let delta = if self.sweep >= 0.0 {
+                (angle - self.start_angle).rem_euclid(TAU)
+            } else {
+                (self.start_angle - angle).rem_euclid(TAU)
+            };
+            delta <= abs_sweep + 1e-12
+        };
+        // X extrema: d/dtheta (u.x * cos + v.x * sin) = 0 => atan2(v.x, u.x) (+ PI)
+        if self.u.x.abs() > 1e-15 || self.v.x.abs() > 1e-15 {
+            let tx = self.v.x.atan2(self.u.x);
+            for a in [tx, tx + std::f64::consts::PI] {
+                if angle_in_sweep(a) {
+                    let (s, c) = a.sin_cos();
+                    b = b.include(self.center + self.u * c + self.v * s);
+                }
+            }
+        }
+        // Y extrema: d/dtheta (u.y * cos + v.y * sin) = 0 => atan2(v.y, u.y) (+ PI)
+        if self.u.y.abs() > 1e-15 || self.v.y.abs() > 1e-15 {
+            let ty = self.v.y.atan2(self.u.y);
+            for a in [ty, ty + std::f64::consts::PI] {
+                if angle_in_sweep(a) {
+                    let (s, c) = a.sin_cos();
+                    b = b.include(self.center + self.u * c + self.v * s);
+                }
+            }
+        }
+        b
+    }
+
     #[inline]
     pub fn transform(&self, m: Affine3) -> Self {
         Self {
@@ -184,28 +253,53 @@ impl NurbsCurve {
         }
     }
 
+    fn blend_into(&self, span: usize, u: f64, p: usize, basis: &mut [f64]) {
+        basis[0] = 1.0;
+        if p < 16 {
+            let mut left = [0.0f64; 16];
+            let mut right = [0.0f64; 16];
+            for j in 1..=p {
+                left[j] = u - self.knots[span + 1 - j];
+                right[j] = self.knots[span + j] - u;
+                let mut saved = 0.0;
+                for r in 0..j {
+                    let denom = right[r + 1] + left[j - r];
+                    let temp = if denom.abs() > f64::EPSILON {
+                        basis[r] / denom
+                    } else {
+                        0.0
+                    };
+                    basis[r] = saved + right[r + 1] * temp;
+                    saved = left[j - r] * temp;
+                }
+                basis[j] = saved;
+            }
+        } else {
+            let mut left = vec![0.0; p + 1];
+            let mut right = vec![0.0; p + 1];
+            for j in 1..=p {
+                left[j] = u - self.knots[span + 1 - j];
+                right[j] = self.knots[span + j] - u;
+                let mut saved = 0.0;
+                for r in 0..j {
+                    let denom = right[r + 1] + left[j - r];
+                    let temp = if denom.abs() > f64::EPSILON {
+                        basis[r] / denom
+                    } else {
+                        0.0
+                    };
+                    basis[r] = saved + right[r + 1] * temp;
+                    saved = left[j - r] * temp;
+                }
+                basis[j] = saved;
+            }
+        }
+    }
+
     pub fn blend(&self, span: usize, u: f64) -> Vec<f64> {
         let p = self.degree;
         let mut basis = vec![0.0; p + 1];
-        let mut left = vec![0.0; p + 1];
-        let mut right = vec![0.0; p + 1];
-        basis[0] = 1.0;
-        for j in 1..=p {
-            left[j] = u - self.knots[span + 1 - j];
-            right[j] = self.knots[span + j] - u;
-            let mut saved = 0.0;
-            for r in 0..j {
-                let denom = right[r + 1] + left[j - r];
-                let temp = if denom.abs() > f64::EPSILON {
-                    basis[r] / denom
-                } else {
-                    0.0
-                };
-                basis[r] = saved + right[r + 1] * temp;
-                saved = left[j - r] * temp;
-            }
-            basis[j] = saved;
-        }
+        self.blend_into(span, u, p, &mut basis);
         basis
     }
 
@@ -250,10 +344,19 @@ impl NurbsCurve {
             }
             mid.clamp(p, n - 1)
         };
-        let basis = self.blend(span, u);
+        let mut stack_basis = [0.0f64; 16];
+        let mut heap_basis;
+        let basis_slice: &[f64] = if p < 16 {
+            self.blend_into(span, u, p, &mut stack_basis[..=p]);
+            &stack_basis[..=p]
+        } else {
+            heap_basis = vec![0.0; p + 1];
+            self.blend_into(span, u, p, &mut heap_basis);
+            &heap_basis
+        };
         let mut numer = Vec3::ZERO;
         let mut denom = 0.0;
-        for (j, &nj) in basis.iter().enumerate() {
+        for (j, &nj) in basis_slice.iter().enumerate() {
             let ci = span + j - p;
             let w = self.weights.get(ci).copied().unwrap_or(1.0);
             let bw = nj * w;

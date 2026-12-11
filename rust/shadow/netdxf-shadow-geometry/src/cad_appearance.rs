@@ -33,6 +33,7 @@ impl CadStrokeGroup {
                 .map(|c| CadContour {
                     curves: c.curves.iter().map(|cv| cv.transform(m)).collect(),
                     closed: c.closed,
+                    restart_linetype_at_curves: c.restart_linetype_at_curves,
                 })
                 .collect(),
             argb: self.argb,
@@ -66,6 +67,7 @@ impl CadRegion {
                 .map(|c| CadContour {
                     curves: c.curves.iter().map(|cv| cv.transform(m)).collect(),
                     closed: c.closed,
+                    restart_linetype_at_curves: c.restart_linetype_at_curves,
                 })
                 .collect(),
             fill_rule: self.fill_rule,

@@ -3,11 +3,16 @@ use crate::*;
 #[allow(unused_imports)]
 use netdxf_shadow::{Affine3, Bounds2, ObjectId, Vec3};
 #[allow(unused_imports)]
-use netdxf_shadow_geometry::{CadFillRule, CadGradient, CadScene, CurveSampler, SamplingOptions};
+use netdxf_shadow_geometry::{
+    CadContour, CadFillRule, CadGeometry, CadGradient, CadOccurrence, CadScene, Curve3,
+    CurveSampler, SamplingOptions,
+};
 #[allow(unused_imports)]
 use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RenderCompilerStatistics {
@@ -17,15 +22,47 @@ pub struct RenderCompilerStatistics {
     pub item_hits: usize,
 }
 
-/// Compiles a [`CadScene`] into a flat backend-agnostic [`RenderScene`].
-#[derive(Debug, Default)]
+/// Compiles a [`CadScene`] into a flat backend-agnostic [`RenderScene`] with entity-level
+/// compiled item caching across calls.
+#[derive(Default)]
 pub struct RenderCompiler {
     pub statistics: RenderCompilerStatistics,
+    item_cache: HashMap<String, (u64, Vec<RenderItem>)>,
+    decoration_provider: Option<Arc<dyn ILinetypeDecorationProvider>>,
+}
+
+impl fmt::Debug for RenderCompiler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderCompiler")
+            .field("statistics", &self.statistics)
+            .field("cached_entries", &self.item_cache.len())
+            .field("has_decoration_provider", &self.decoration_provider.is_some())
+            .finish()
+    }
 }
 
 impl RenderCompiler {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_decoration_provider(
+        mut self,
+        provider: Arc<dyn ILinetypeDecorationProvider>,
+    ) -> Self {
+        self.decoration_provider = Some(provider);
+        self
+    }
+
+    pub fn set_decoration_provider(
+        &mut self,
+        provider: Option<Arc<dyn ILinetypeDecorationProvider>>,
+    ) {
+        self.decoration_provider = provider;
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.item_cache.clear();
     }
 
     #[inline]
@@ -51,12 +88,45 @@ impl RenderCompiler {
             tolerance: options.curve_tolerance,
             ..Default::default()
         };
+        let provider_ref = self.decoration_provider.as_deref();
+        let provider_rev = provider_ref.map_or(0, |p| p.revision());
+        let lt_plan_opts = LinetypePlanOptions::default();
+
         let mut items = Vec::with_capacity(scene.occurrences.len().min(options.maximum_items));
         let mut scene_bounds = Bounds2::EMPTY;
+        let mut live_keys = if self.item_cache.len() > scene.occurrences.len().saturating_mul(2).max(4096) {
+            Some(HashSet::with_capacity(scene.occurrences.len()))
+        } else {
+            None
+        };
+
         for occ in scene.occurrences.iter().take(options.maximum_items) {
             if items.len() >= options.maximum_items {
                 break;
             }
+            if let Some(ref mut lk) = live_keys {
+                lk.insert(occ.key.clone());
+            }
+            let fp = fingerprint_occurrence(
+                occ,
+                options.curve_tolerance,
+                options.background_argb,
+                provider_rev,
+            );
+            if let Some((cached_fp, cached_items)) = self.item_cache.get(&occ.key) {
+                if *cached_fp == fp {
+                    self.statistics.item_hits += 1;
+                    let remaining = options.maximum_items.saturating_sub(items.len());
+                    let take_count = cached_items.len().min(remaining);
+                    for ci in cached_items.iter().take(take_count) {
+                        scene_bounds = scene_bounds.union(ci.bounds);
+                        items.push(ci.clone());
+                    }
+                    self.statistics.items_reused += take_count;
+                    continue;
+                }
+            }
+
             let mut compiled =
                 RenderGeometryCompiler::compile(&occ.geometry, &sample_opts, text_engine);
             // Substitute background-mask sentinel (Wipeout / MText UseBackgroundColor) with active canvas background
@@ -74,8 +144,8 @@ impl RenderCompiler {
                 .position(|t| !t.content.is_empty());
             let cad_text = first_text_idx.map(|i| occ.geometry.texts[i].clone());
             let first_layout = first_text_idx
-                .and_then(|i| compiled.text_layouts.get(i).and_then(|l| l.clone()))
-                .or_else(|| compiled.text_layout.clone());
+                .and_then(|i| compiled.text_layouts.get_mut(i).and_then(Option::take))
+                .or_else(|| compiled.text_layout.take());
             let text = cad_text.as_ref().map(|t| t.content.clone());
             let cad_image = occ
                 .geometry
@@ -110,7 +180,6 @@ impl RenderCompiler {
             } else {
                 occ.bounds
             };
-            scene_bounds = scene_bounds.union(item_bounds);
             let base_paint = RenderPaint {
                 argb: occ.style.argb,
                 lineweight: occ.style.lineweight,
@@ -120,7 +189,30 @@ impl RenderCompiler {
                 }),
                 gradient: None,
             };
-            items.push(RenderItem {
+
+            let mut produced: Vec<RenderItem> = Vec::with_capacity(1);
+
+            // Expand complex linetype text/shape decorations along contours before moving `compiled.contours`
+            let remaining_after_primary = options.maximum_items.saturating_sub(items.len() + 1);
+            let lt_decorations = if remaining_after_primary > 0
+                && occ.style.linetype.is_some()
+                && !compiled.contours.is_empty()
+            {
+                LinetypeRenderCompiler::expand_items(
+                    occ,
+                    &compiled.contours,
+                    &base_paint,
+                    &clips,
+                    &lt_plan_opts,
+                    text_engine,
+                    provider_ref,
+                    remaining_after_primary,
+                )
+            } else {
+                Vec::new()
+            };
+
+            produced.push(RenderItem {
                 key: occ.key.clone(),
                 entity: occ.entity.clone(),
                 layer: occ.style.layer.clone(),
@@ -141,7 +233,6 @@ impl RenderCompiler {
                 clips: clips.clone(),
                 ..Default::default()
             });
-            self.statistics.items_compiled += 1;
 
             // Emit sibling RenderItems for multi-text geometries (Tolerance cells, StoredTable cells, etc.)
             if let Some(first_idx) = first_text_idx {
@@ -149,13 +240,13 @@ impl RenderCompiler {
                     if t_idx == first_idx || extra_text.content.is_empty() {
                         continue;
                     }
-                    if items.len() >= options.maximum_items {
+                    if items.len() + produced.len() >= options.maximum_items {
                         break;
                     }
                     let extra_layout = compiled
                         .text_layouts
-                        .get(t_idx)
-                        .and_then(|l| l.clone());
+                        .get_mut(t_idx)
+                        .and_then(Option::take);
                     let mut tb = Bounds2::EMPTY;
                     if let Some(ref lay) = extra_layout {
                         if !lay.bounds.is_empty() {
@@ -163,7 +254,9 @@ impl RenderCompiler {
                             for x in [b.min_x, b.max_x] {
                                 for y in [b.min_y, b.max_y] {
                                     tb = tb.include(
-                                        extra_text.origin + extra_text.x_axis * x + extra_text.y_axis * y,
+                                        extra_text.origin
+                                            + extra_text.x_axis * x
+                                            + extra_text.y_axis * y,
                                     );
                                 }
                             }
@@ -172,8 +265,7 @@ impl RenderCompiler {
                     if tb.is_empty() {
                         tb = Bounds2::EMPTY.include(extra_text.origin);
                     }
-                    scene_bounds = scene_bounds.union(tb);
-                    items.push(RenderItem {
+                    produced.push(RenderItem {
                         key: format!("{}/text/{t_idx}", occ.key),
                         entity: occ.entity.clone(),
                         layer: occ.style.layer.clone(),
@@ -193,9 +285,29 @@ impl RenderCompiler {
                         clips: clips.clone(),
                         ..Default::default()
                     });
-                    self.statistics.items_compiled += 1;
                 }
             }
+
+            // Append complex linetype decoration items
+            for dec_item in lt_decorations {
+                if items.len() + produced.len() >= options.maximum_items {
+                    break;
+                }
+                produced.push(dec_item);
+            }
+
+            for item in &produced {
+                scene_bounds = scene_bounds.union(item.bounds);
+            }
+            self.statistics.items_compiled += produced.len();
+            if self.item_cache.len() < 250_000 {
+                self.item_cache.insert(occ.key.clone(), (fp, produced.clone()));
+            }
+            items.extend(produced);
+        }
+
+        if let Some(lk) = live_keys {
+            self.item_cache.retain(|k, _| lk.contains(k));
         }
 
         RenderScene {
@@ -212,4 +324,216 @@ impl RenderCompiler {
         }
     }
 }
+
+struct FnvHasher(u64);
+
+impl FnvHasher {
+    #[inline]
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 ^= v;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+
+    #[inline]
+    fn write_f64(&mut self, v: f64) {
+        self.write_u64(if v == 0.0 { 0 } else { v.to_bits() });
+    }
+
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        for &b in s.as_bytes() {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    #[inline]
+    fn write_vec3(&mut self, v: Vec3) {
+        self.write_f64(v.x);
+        self.write_f64(v.y);
+        self.write_f64(v.z);
+    }
+
+    fn write_curve(&mut self, c: &Curve3) {
+        match c {
+            Curve3::Line(l) => {
+                self.write_u64(1);
+                self.write_vec3(l.a);
+                self.write_vec3(l.b);
+            }
+            Curve3::Ellipse(e) => {
+                self.write_u64(2);
+                self.write_vec3(e.center);
+                self.write_vec3(e.u);
+                self.write_vec3(e.v);
+                self.write_f64(e.start_angle);
+                self.write_f64(e.sweep);
+            }
+            Curve3::Nurbs(n) => {
+                self.write_u64(3);
+                self.write_u64(n.degree as u64);
+                self.write_u64(n.control_points.len() as u64);
+                for &p in &n.control_points {
+                    self.write_vec3(p);
+                }
+                for &w in &n.weights {
+                    self.write_f64(w);
+                }
+                for &k in &n.knots {
+                    self.write_f64(k);
+                }
+            }
+            Curve3::WidthBoundary(w) => {
+                self.write_u64(4);
+                self.write_curve(&w.centerline);
+                self.write_f64(w.start_width);
+                self.write_f64(w.end_width);
+                self.write_f64(w.side);
+            }
+            Curve3::Reversed(r) => {
+                self.write_u64(5);
+                self.write_curve(&r.curve);
+            }
+        }
+    }
+
+    fn write_contours(&mut self, contours: &[CadContour]) {
+        self.write_u64(contours.len() as u64);
+        for c in contours {
+            self.write_u64(c.closed as u64);
+            self.write_u64(c.restart_linetype_at_curves() as u64);
+            self.write_u64(c.curves.len() as u64);
+            for curve in &c.curves {
+                self.write_curve(curve);
+            }
+        }
+    }
+
+    fn write_geometry(&mut self, g: &CadGeometry) {
+        self.write_u64(g.filled as u64);
+        self.write_contours(&g.contours);
+        self.write_u64(g.regions.len() as u64);
+        for r in &g.regions {
+            self.write_contours(&r.contours);
+            self.write_u64(r.argb.unwrap_or(0) as u64);
+            self.write_u64(r.argb.is_some() as u64);
+            self.write_u64(r.fill_rule as u64);
+            if let Some(ref grad) = r.gradient {
+                self.write_str(&grad.kind);
+                self.write_u64(grad.color1 as u64);
+                self.write_u64(grad.color2 as u64);
+                self.write_vec3(grad.frame.x);
+                self.write_vec3(grad.frame.y);
+                self.write_vec3(grad.frame.z);
+                self.write_vec3(grad.frame.translation);
+                self.write_f64(grad.shift);
+            }
+        }
+        self.write_u64(g.stroke_groups.len() as u64);
+        for sg in &g.stroke_groups {
+            self.write_contours(&sg.contours);
+            self.write_u64(sg.argb.unwrap_or(0) as u64);
+            self.write_u64(sg.argb.is_some() as u64);
+        }
+        self.write_u64(g.texts.len() as u64);
+        for t in &g.texts {
+            self.write_str(&t.content);
+            self.write_vec3(t.origin);
+            self.write_vec3(t.x_axis);
+            self.write_vec3(t.y_axis);
+            self.write_f64(t.height);
+            self.write_f64(t.width);
+            self.write_f64(t.width_factor);
+            self.write_f64(t.oblique_angle);
+            self.write_str(&t.font);
+            self.write_str(&t.font_family);
+            self.write_str(&t.alignment);
+            self.write_u64(t.multiline as u64);
+            self.write_f64(t.line_spacing.factor);
+            self.write_u64(t.line_spacing.exact as u64);
+        }
+        self.write_u64(g.images.len() as u64);
+        for img in &g.images {
+            self.write_str(&img.file_name);
+            self.write_u64(img.visible as u64);
+            self.write_u64(img.clip_outside as u64);
+            self.write_u64(img.brightness as u64);
+            self.write_u64(img.contrast as u64);
+            self.write_u64(img.fade as u64);
+            for &c in &img.corners {
+                self.write_vec3(c);
+            }
+            for &p in &img.clip_polygon {
+                self.write_vec3(p);
+            }
+        }
+        self.write_u64(g.points.len() as u64);
+        for &p in &g.points {
+            self.write_vec3(p);
+        }
+    }
+}
+
+fn fingerprint_occurrence(
+    occ: &CadOccurrence,
+    curve_tolerance: f64,
+    background_argb: u32,
+    provider_rev: i64,
+) -> u64 {
+    let mut h = FnvHasher::new();
+    h.write_f64(curve_tolerance);
+    h.write_u64(background_argb as u64);
+    h.write_u64(provider_rev as u64);
+    h.write_str(occ.entity.as_str());
+    h.write_str(&occ.style.layer);
+    h.write_u64(occ.style.argb as u64);
+    h.write_f64(occ.style.lineweight);
+    h.write_u64(occ.style.visible as u64);
+    h.write_u64(occ.style.alignment as u64);
+    h.write_u64(occ.style.dashes.len() as u64);
+    for &d in &occ.style.dashes {
+        h.write_f64(d);
+    }
+    if let Some(ref lt) = occ.style.linetype {
+        h.write_f64(lt.scale);
+        h.write_vec3(lt.normal);
+        h.write_u64(lt.elements.len() as u64);
+        for el in &lt.elements {
+            h.write_f64(el.length);
+            if let Some(ref dec) = el.decoration {
+                h.write_u64(dec.kind as u64);
+                h.write_str(&dec.content);
+                h.write_str(&dec.resource);
+                h.write_u64(dec.shape_number as u64);
+                h.write_u64(dec.rotation as u64);
+                h.write_f64(dec.angle);
+                h.write_f64(dec.scale);
+                h.write_vec3(dec.offset);
+            }
+        }
+    }
+    h.write_vec3(occ.transform.x);
+    h.write_vec3(occ.transform.y);
+    h.write_vec3(occ.transform.z);
+    h.write_vec3(occ.transform.translation);
+    h.write_u64(occ.clip_polygons.len() as u64);
+    for poly in &occ.clip_polygons {
+        h.write_u64(poly.len() as u64);
+        for &p in poly {
+            h.write_vec3(p);
+        }
+    }
+    for &inv in &occ.clip_inversions {
+        h.write_u64(inv as u64);
+    }
+    h.write_geometry(&occ.geometry);
+    h.0
+}
+
 

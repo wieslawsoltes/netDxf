@@ -49,7 +49,7 @@ impl RenderGeometryCompiler {
             });
         }
 
-        let mut text_layout = None;
+        let text_layout = None;
         let mut text_layouts = Vec::with_capacity(geometry.texts.len());
         for text in &geometry.texts {
             if text.height > 0.0 && !text.content.is_empty() {
@@ -91,9 +91,6 @@ impl RenderGeometryCompiler {
                         }
                     }
                 }
-                if text_layout.is_none() {
-                    text_layout = Some(layout.clone());
-                }
                 text_layouts.push(Some(layout));
             } else {
                 text_layouts.push(None);
@@ -131,48 +128,22 @@ fn compile_contours(
 ) -> Vec<RenderContour> {
     let mut result = Vec::with_capacity(source.len());
     for contour in source {
-        let mut vertices: Vec<Vec3> = Vec::with_capacity(contour.curves.len().min(1023) + 1);
-        for curve in &contour.curves {
-            match curve {
-                Curve3::Line(line) => {
-                    let skip_first = vertices
-                        .last()
-                        .copied()
-                        .is_some_and(|last| Vec3::distance(last, line.a) < 1e-12);
-                    if !skip_first && *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS
-                    {
-                        *total_points += 1;
-                        vertices.push(line.a);
-                        *bounds = bounds.include(line.a);
-                    }
-                    if *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
-                        *total_points += 1;
-                        vertices.push(line.b);
-                        *bounds = bounds.include(line.b);
-                    }
-                }
-                other => {
-                    let sampled = CurveSampler::sample(other, sampling);
-                    let start_idx = if !sampled.is_empty()
-                        && vertices
-                            .last()
-                            .copied()
-                            .is_some_and(|last| Vec3::distance(last, sampled[0]) < 1e-12)
-                    {
-                        1
-                    } else {
-                        0
-                    };
-                    for &pt in sampled.iter().skip(start_idx) {
-                        if *total_points >= RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
-                            break;
-                        }
-                        *total_points += 1;
-                        vertices.push(pt);
-                        *bounds = bounds.include(pt);
-                    }
+        if contour.restart_linetype_at_curves() && contour.curves.len() > 1 {
+            for curve in &contour.curves {
+                let mut vertices: Vec<Vec3> = Vec::with_capacity(4);
+                append_curve_points(curve, sampling, bounds, total_points, &mut vertices);
+                if !vertices.is_empty() {
+                    result.push(RenderContour {
+                        points: vertices,
+                        closed: false,
+                    });
                 }
             }
+            continue;
+        }
+        let mut vertices: Vec<Vec3> = Vec::with_capacity(contour.curves.len().min(1023) + 1);
+        for curve in &contour.curves {
+            append_curve_points(curve, sampling, bounds, total_points, &mut vertices);
         }
         result.push(RenderContour {
             points: vertices,
@@ -180,4 +151,52 @@ fn compile_contours(
         });
     }
     result
+}
+
+fn append_curve_points(
+    curve: &Curve3,
+    sampling: &SamplingOptions,
+    bounds: &mut Bounds2,
+    total_points: &mut usize,
+    vertices: &mut Vec<Vec3>,
+) {
+    match curve {
+        Curve3::Line(line) => {
+            let skip_first = vertices
+                .last()
+                .copied()
+                .is_some_and(|last| Vec3::distance(last, line.a) < 1e-12);
+            if !skip_first && *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
+                *total_points += 1;
+                vertices.push(line.a);
+                *bounds = bounds.include(line.a);
+            }
+            if *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
+                *total_points += 1;
+                vertices.push(line.b);
+                *bounds = bounds.include(line.b);
+            }
+        }
+        other => {
+            let sampled = CurveSampler::sample(other, sampling);
+            let start_idx = if !sampled.is_empty()
+                && vertices
+                    .last()
+                    .copied()
+                    .is_some_and(|last| Vec3::distance(last, sampled[0]) < 1e-12)
+            {
+                1
+            } else {
+                0
+            };
+            for &pt in sampled.iter().skip(start_idx) {
+                if *total_points >= RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
+                    break;
+                }
+                *total_points += 1;
+                vertices.push(pt);
+                *bounds = bounds.include(pt);
+            }
+        }
+    }
 }

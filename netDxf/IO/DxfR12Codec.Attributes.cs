@@ -31,7 +31,8 @@ namespace netDxf.IO
 
         private static void AttributeCommonFields(CommonEntityData data)
         {
-            if (data.ColorName != null || data.ShadowMode.HasValue || data.ProxyGraphics != null)
+            if (data.ColorName != null || data.ShadowMode.HasValue || data.ProxyGraphics != null
+                || data.MaterialHandle != null || data.PlotStyleNameType.HasValue || data.PlotStyleNameHandle != null)
                 throw new NotSupportedException("Stored modern attribute common fields require a different interchange profile.");
         }
 
@@ -41,7 +42,8 @@ namespace netDxf.IO
             return new Text(value.Value, value.Position, value.Height, value.Style)
             {
                 Normal = value.Normal, Width = value.Width, WidthFactor = value.WidthFactor,
-                ObliqueAngle = value.ObliqueAngle, Rotation = value.Rotation, Alignment = value.Alignment,
+                ObliqueAngle = value.ObliqueAngle, Rotation = value.Rotation, Thickness = value.Thickness,
+                Alignment = value.Alignment,
                 IsBackward = value.IsBackward, IsUpsideDown = value.IsUpsideDown,
                 Color = value.Color, Layer = value.Layer, Linetype = value.Linetype,
                 Lineweight = value.Lineweight, Transparency = value.Transparency,
@@ -55,7 +57,8 @@ namespace netDxf.IO
             return new Text(value.Value, value.Position, value.Height, value.Style)
             {
                 Normal = value.Normal, Width = value.Width, WidthFactor = value.WidthFactor,
-                ObliqueAngle = value.ObliqueAngle, Rotation = value.Rotation, Alignment = value.Alignment,
+                ObliqueAngle = value.ObliqueAngle, Rotation = value.Rotation, Thickness = value.Thickness,
+                Alignment = value.Alignment,
                 IsBackward = value.IsBackward, IsUpsideDown = value.IsUpsideDown,
                 Color = value.Color, Layer = value.Layer, Linetype = value.Linetype,
                 Lineweight = value.Lineweight, Transparency = value.Transparency,
@@ -69,6 +72,7 @@ namespace netDxf.IO
             {
                 Metadata(source); Metadata(text.Linetype);
                 if (text.Color.UseTrueColor || text.ColorName != null || text.ShadowMode.HasValue
+                    || text.MaterialHandle != null || text.PlotStyleNameType.HasValue || text.PlotStyleNameHandle != null
                     || text.CommonData.ProxyGraphics != null || !text.IsVisible
                     || text.Lineweight != Lineweight.ByLayer || text.LinetypeScale != 1
                     || !text.Transparency.IsByLayer || text.Transparency.StoredAlphaValue.HasValue)

@@ -1072,11 +1072,8 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
     let s_coord = Rc::clone(&state);
     let coord_host = border()
         .vertical_alignment(VerticalAlignment::Center)
+        .is_visible(state.status_show_coords)
         .child(dynamic(move || -> Element {
-            if !s_coord.status_show_coords.get() {
-                return border().width(0.0).into();
-            }
-            let text = s_coord.cursor_text.get();
             let mode = s_coord.coords_mode.get();
             let mode_tip = match mode {
                 1 => "Coordinates: Relative Polar (click to turn Off)",
@@ -1099,7 +1096,7 @@ pub fn build_status_bar(state: Rc<StudioAppState>) -> Element {
                 })
                 .child(
                     text_block()
-                        .text(text)
+                        .text(s_coord.cursor_text)
                         .font_size(10.5)
                         .foreground(Some(if mode == 2 {
                             brush_text_muted()

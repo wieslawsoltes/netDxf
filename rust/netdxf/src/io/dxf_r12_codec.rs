@@ -2,11 +2,12 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 
 use crate::aci_color::AciColor;
 use crate::blocks::{Block, BlockTypeFlags};
+use crate::coordinate_system::CoordinateSystem;
 use crate::dxf_document::DxfDocument;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::*;
 use crate::error::Result;
-use crate::header::DxfVersion;
+use crate::header::{AttMode, DxfVersion, PointShape};
 use crate::io::binary_code_value_reader::{BinaryCodeValueReader, BINARY_DXF_SENTINEL};
 use crate::io::binary_code_value_writer::BinaryCodeValueWriter;
 use crate::io::code_value_reader::ICodeValueReader;
@@ -16,6 +17,7 @@ use crate::io::text_code_value_reader::TextCodeValueReader;
 use crate::io::text_code_value_writer::TextCodeValueWriter;
 use crate::math_helper::MathHelper;
 use crate::tables::*;
+use crate::units::{AngleDirection, AngleUnitType, LinearUnitType};
 use crate::vector2::Vector2;
 use crate::vector3::Vector3;
 
@@ -168,6 +170,50 @@ impl DxfR12Codec {
         w.write_i16(70, hv.pd_mode as i16)?;
         w.write_str(9, "$PDSIZE")?;
         w.write_f64(40, hv.pd_size)?;
+        w.write_str(9, "$ANGBASE")?;
+        w.write_f64(50, hv.angbase)?;
+        w.write_str(9, "$ANGDIR")?;
+        w.write_i16(70, hv.angdir as i16)?;
+        w.write_str(9, "$ATTMODE")?;
+        w.write_i16(70, hv.att_mode as i16)?;
+        w.write_str(9, "$AUNITS")?;
+        w.write_i16(70, hv.a_units as i16)?;
+        w.write_str(9, "$AUPREC")?;
+        w.write_i16(70, hv.a_uprec)?;
+        w.write_str(9, "$LUNITS")?;
+        w.write_i16(70, hv.l_units as i16)?;
+        w.write_str(9, "$LUPREC")?;
+        w.write_i16(70, hv.l_uprec)?;
+        w.write_str(9, "$MIRRTEXT")?;
+        w.write_i16(70, i16::from(hv.mirr_text))?;
+        w.write_str(9, "$PLINEGEN")?;
+        w.write_i16(70, hv.p_line_gen)?;
+        w.write_str(9, "$PSLTSCALE")?;
+        w.write_i16(70, hv.ps_lt_scale)?;
+        w.write_str(9, "$SPLINESEGS")?;
+        w.write_i16(70, hv.spline_segs)?;
+        w.write_str(9, "$SURFU")?;
+        w.write_i16(70, hv.surf_u)?;
+        w.write_str(9, "$SURFV")?;
+        w.write_i16(70, hv.surf_v)?;
+        w.write_str(9, "$TEXTSIZE")?;
+        w.write_f64(40, hv.text_size)?;
+        w.write_str(9, "$UCSORG")?;
+        w.write_f64(10, hv.ucs_org.x)?;
+        w.write_f64(20, hv.ucs_org.y)?;
+        w.write_f64(30, hv.ucs_org.z)?;
+        w.write_str(9, "$UCSXDIR")?;
+        w.write_f64(10, hv.ucs_x_dir.x)?;
+        w.write_f64(20, hv.ucs_x_dir.y)?;
+        w.write_f64(30, hv.ucs_x_dir.z)?;
+        w.write_str(9, "$UCSYDIR")?;
+        w.write_f64(10, hv.ucs_y_dir.x)?;
+        w.write_f64(20, hv.ucs_y_dir.y)?;
+        w.write_f64(30, hv.ucs_y_dir.z)?;
+        if !hv.handle_seed.is_empty() {
+            w.write_str(9, "$HANDSEED")?;
+            w.write_str(5, &hv.handle_seed)?;
+        }
         w.write_str(0, DxfObjectCode::END_SECTION)?;
 
         // TABLES (VPORT, LTYPE, LAYER, STYLE, VIEW, UCS, APPID, DIMSTYLE)
@@ -281,8 +327,8 @@ impl DxfR12Codec {
             w.write_str(2, v.name())?;
             w.write_i16(70, v.flags)?;
             w.write_f64(40, v.height)?;
-            w.write_f64(10, v.target.x)?;
-            w.write_f64(20, v.target.y)?;
+            w.write_f64(10, v.view_center_dcs.x)?;
+            w.write_f64(20, v.view_center_dcs.y)?;
             w.write_f64(41, v.width)?;
             w.write_f64(11, v.camera.x)?;
             w.write_f64(21, v.camera.y)?;
@@ -294,6 +340,7 @@ impl DxfR12Codec {
             w.write_f64(43, v.front_clipping_plane)?;
             w.write_f64(44, v.back_clipping_plane)?;
             w.write_f64(50, v.rotation)?;
+            w.write_i16(71, v.view_mode_flags)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
@@ -435,6 +482,9 @@ impl DxfR12Codec {
 
     fn write_r12_attdef(attdef: &AttributeDefinition, w: &mut dyn ICodeValueWriter) -> Result<()> {
         w.write_str(0, DxfObjectCode::ATTRIBUTE_DEFINITION)?;
+        if attdef.is_paper_space {
+            w.write_i16(67, 1)?;
+        }
         w.write_str(8, &attdef.layer)?;
         if !attdef.linetype.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) && !attdef.linetype.is_empty() {
             w.write_str(6, &attdef.linetype)?;
@@ -461,6 +511,16 @@ impl DxfR12Codec {
             w.write_f64(51, attdef.oblique_angle)?;
         }
         w.write_str(7, &attdef.style)?;
+        let mut gen = 0i16;
+        if attdef.is_backward {
+            gen |= 2;
+        }
+        if attdef.is_upside_down {
+            gen |= 4;
+        }
+        if gen != 0 {
+            w.write_i16(71, gen)?;
+        }
         let (h_align, v_align) = attdef.alignment.to_dxf_codes();
         if h_align != 0 || v_align != 0 {
             let align2 = attdef.second_alignment_point.unwrap_or(ocs);
@@ -474,8 +534,15 @@ impl DxfR12Codec {
         Ok(())
     }
 
-    fn write_r12_attrib(attrib: &Attribute, w: &mut dyn ICodeValueWriter) -> Result<()> {
+    fn write_r12_attrib(
+        attrib: &Attribute,
+        force_paper_space: bool,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
         w.write_str(0, DxfObjectCode::ATTRIBUTE)?;
+        if force_paper_space || attrib.is_paper_space {
+            w.write_i16(67, 1)?;
+        }
         w.write_str(8, &attrib.layer)?;
         if !attrib.linetype.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) && !attrib.linetype.is_empty() {
             w.write_str(6, &attrib.linetype)?;
@@ -501,6 +568,16 @@ impl DxfR12Codec {
             w.write_f64(51, attrib.oblique_angle)?;
         }
         w.write_str(7, &attrib.style)?;
+        let mut gen = 0i16;
+        if attrib.is_backward {
+            gen |= 2;
+        }
+        if attrib.is_upside_down {
+            gen |= 4;
+        }
+        if gen != 0 {
+            w.write_i16(71, gen)?;
+        }
         let (h_align, v_align) = attrib.alignment.to_dxf_codes();
         if h_align != 0 || v_align != 0 {
             let align2 = attrib.second_alignment_point.unwrap_or(ocs);
@@ -736,9 +813,25 @@ impl DxfR12Codec {
                 w.write_str(0, DxfObjectCode::POLYLINE)?;
                 Self::write_r12_common(&pl.common, w)?;
                 w.write_i16(66, 1)?;
-                w.write_i16(70, 8 | if pl.is_closed { 1 } else { 0 })?;
+                let mut flags = 8i16;
+                if pl.is_closed {
+                    flags |= 1;
+                }
+                if pl.smooth_type != PolylineSmoothType::NoSmooth {
+                    flags |= 4;
+                }
+                if pl.linetype_generation {
+                    flags |= 128;
+                }
+                w.write_i16(70, flags)?;
+                if pl.smooth_type != PolylineSmoothType::NoSmooth {
+                    w.write_i16(75, pl.smooth_type as i16)?;
+                }
                 for v in &pl.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
+                    if pl.common.is_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
                     w.write_str(8, &pl.common.layer)?;
                     w.write_f64(10, v.x)?;
                     w.write_f64(20, v.y)?;
@@ -746,6 +839,9 @@ impl DxfR12Codec {
                     w.write_i16(70, 32)?;
                 }
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
+                if pl.common.is_paper_space {
+                    w.write_i16(67, 1)?;
+                }
                 w.write_str(8, &pl.common.layer)?;
             }
             EntityObject::PolyfaceMesh(pf) => {
@@ -835,9 +931,12 @@ impl DxfR12Codec {
                 Self::write_r12_normal(ins.common.normal, w)?;
                 if !ins.attributes.is_empty() {
                     for attr in &ins.attributes {
-                        Self::write_r12_attrib(attr, w)?;
+                        Self::write_r12_attrib(attr, ins.common.is_paper_space, w)?;
                     }
                     w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
+                    if ins.common.is_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
                     w.write_str(8, &ins.common.layer)?;
                 }
             }
@@ -850,9 +949,27 @@ impl DxfR12Codec {
                 w.write_f64(10, d.definition_point.x)?;
                 w.write_f64(20, d.definition_point.y)?;
                 w.write_f64(30, d.definition_point.z)?;
-                w.write_f64(11, d.text_reference_point.x)?;
-                w.write_f64(21, d.text_reference_point.y)?;
-                w.write_f64(31, d.elevation)?;
+                let mid_ocs = if d.common.normal != Vector3::UNIT_Z {
+                    MathHelper::transform_3d(
+                        Vector3::new(
+                            d.text_reference_point.x,
+                            d.text_reference_point.y,
+                            d.elevation,
+                        ),
+                        d.common.normal,
+                        CoordinateSystem::World,
+                        CoordinateSystem::Object,
+                    )
+                } else {
+                    Vector3::new(
+                        d.text_reference_point.x,
+                        d.text_reference_point.y,
+                        d.elevation,
+                    )
+                };
+                w.write_f64(11, mid_ocs.x)?;
+                w.write_f64(21, mid_ocs.y)?;
+                w.write_f64(31, mid_ocs.z)?;
                 let mut dim_type_code = (d.dimension_type as i16) & 0x0F;
                 if dim_type_code == 8 {
                     dim_type_code = 1; // R12 fallback
@@ -891,9 +1008,19 @@ impl DxfR12Codec {
                         w.write_f64(15, d.arc_definition_point.x)?;
                         w.write_f64(25, d.arc_definition_point.y)?;
                         w.write_f64(35, d.arc_definition_point.z)?;
-                        w.write_f64(16, d.second_arc_definition_point.x)?;
-                        w.write_f64(26, d.second_arc_definition_point.y)?;
-                        w.write_f64(36, d.second_arc_definition_point.z)?;
+                        let arc2_ocs = if d.common.normal != Vector3::UNIT_Z {
+                            MathHelper::transform_3d(
+                                d.second_arc_definition_point,
+                                d.common.normal,
+                                CoordinateSystem::World,
+                                CoordinateSystem::Object,
+                            )
+                        } else {
+                            d.second_arc_definition_point
+                        };
+                        w.write_f64(16, arc2_ocs.x)?;
+                        w.write_f64(26, arc2_ocs.y)?;
+                        w.write_f64(36, arc2_ocs.z)?;
                     }
                     DimensionType::Angular3Point => {
                         w.write_f64(15, d.arc_definition_point.x)?;
@@ -1079,43 +1206,86 @@ impl DxfR12Codec {
                 }
             } else if section == DxfObjectCode::HEADER_SECTION && reader.code() == 9 {
                 let var = reader.value().as_str().to_ascii_uppercase();
+                if !reader.next()? {
+                    break;
+                }
+                if reader.code() == 0 || reader.code() == 9 {
+                    continue;
+                }
+                let hv = &mut doc.drawing_variables;
                 match var.as_str() {
                     "$DWGCODEPAGE" => {
-                        if reader.next()? && reader.code() == 3 {
-                            doc.drawing_variables.dwg_code_page =
-                                reader.value().as_str().to_string();
+                        if reader.code() == 3 {
+                            hv.dwg_code_page = reader.value().as_str().to_string();
                         }
                     }
-                    "$INSBASE" => {
-                        while reader.next()? && reader.code() != 9 && reader.code() != 0 {
+                    "$INSBASE" | "$UCSORG" | "$UCSXDIR" | "$UCSYDIR" => {
+                        let mut v = Vector3::ZERO;
+                        while matches!(reader.code(), 10 | 20 | 30) {
                             match reader.code() {
-                                10 => doc.drawing_variables.ins_base.x = reader.value().as_f64(),
-                                20 => doc.drawing_variables.ins_base.y = reader.value().as_f64(),
-                                30 => doc.drawing_variables.ins_base.z = reader.value().as_f64(),
+                                10 => v.x = reader.value().as_f64(),
+                                20 => v.y = reader.value().as_f64(),
+                                30 => v.z = reader.value().as_f64(),
                                 _ => {}
                             }
+                            if !reader.next()? {
+                                break;
+                            }
+                        }
+                        match var.as_str() {
+                            "$INSBASE" => hv.ins_base = v,
+                            "$UCSORG" => hv.ucs_org = v,
+                            "$UCSXDIR" => hv.ucs_x_dir = v,
+                            "$UCSYDIR" => hv.ucs_y_dir = v,
+                            _ => {}
                         }
                         continue;
                     }
-                    "$LTSCALE" => {
-                        if reader.next()? && reader.code() == 40 {
-                            doc.drawing_variables.lt_scale = reader.value().as_f64();
+                    "$LTSCALE" => hv.lt_scale = reader.value().as_f64(),
+                    "$CLAYER" => hv.c_layer = reader.value().as_str().to_string(),
+                    "$CELTYPE" => hv.ce_ltype = reader.value().as_str().to_string(),
+                    "$CECOLOR" => {
+                        hv.ce_color = AciColor::from_cad_index(reader.value().as_i16());
+                    }
+                    "$TEXTSTYLE" => hv.text_style = reader.value().as_str().to_string(),
+                    "$DIMSTYLE" => hv.dim_style = reader.value().as_str().to_string(),
+                    "$PDMODE" => {
+                        if let Some(p) = PointShape::from_i16(reader.value().as_i16()) {
+                            hv.pd_mode = p;
                         }
                     }
-                    "$CLAYER" => {
-                        if reader.next()? && reader.code() == 8 {
-                            doc.drawing_variables.c_layer = reader.value().as_str().to_string();
+                    "$PDSIZE" => hv.pd_size = reader.value().as_f64(),
+                    "$ANGBASE" => hv.angbase = reader.value().as_f64(),
+                    "$ANGDIR" => {
+                        if let Some(d) = AngleDirection::from_i16(reader.value().as_i16()) {
+                            hv.angdir = d;
                         }
                     }
-                    "$CELTYPE" => {
-                        if reader.next()? && reader.code() == 6 {
-                            doc.drawing_variables.ce_ltype = reader.value().as_str().to_string();
+                    "$ATTMODE" => {
+                        if let Some(m) = AttMode::from_i16(reader.value().as_i16()) {
+                            hv.att_mode = m;
                         }
                     }
-                    "$CECOLOR" if reader.next()? && reader.code() == 62 => {
-                        doc.drawing_variables.ce_color =
-                            AciColor::from_cad_index(reader.value().as_i16());
+                    "$AUNITS" => {
+                        if let Some(u) = AngleUnitType::from_i16(reader.value().as_i16()) {
+                            hv.a_units = u;
+                        }
                     }
+                    "$AUPREC" => hv.a_uprec = reader.value().as_i16(),
+                    "$LUNITS" => {
+                        if let Some(u) = LinearUnitType::from_i16(reader.value().as_i16()) {
+                            hv.l_units = u;
+                        }
+                    }
+                    "$LUPREC" => hv.l_uprec = reader.value().as_i16(),
+                    "$MIRRTEXT" => hv.mirr_text = reader.value().as_bool(),
+                    "$PLINEGEN" => hv.p_line_gen = reader.value().as_i16(),
+                    "$PSLTSCALE" => hv.ps_lt_scale = reader.value().as_i16(),
+                    "$SPLINESEGS" => hv.spline_segs = reader.value().as_i16(),
+                    "$SURFU" => hv.surf_u = reader.value().as_i16(),
+                    "$SURFV" => hv.surf_v = reader.value().as_i16(),
+                    "$TEXTSIZE" => hv.text_size = reader.value().as_f64(),
+                    "$HANDSEED" => hv.handle_seed = reader.value().as_str().to_string(),
                     _ => {}
                 }
             }
@@ -1165,7 +1335,7 @@ impl DxfR12Codec {
                             lf.contains(LayerFlags::FROZEN_IN_NEW_VIEWPORTS);
                         layer.is_locked = lf.contains(LayerFlags::LOCKED);
                         layer.linetype = lt;
-                        doc.layers.add(layer);
+                        doc.layers.insert(layer);
                     }
                     continue;
                 }
@@ -1186,7 +1356,7 @@ impl DxfR12Codec {
                     if let Ok(mut lt) = Linetype::new(name) {
                         lt.description = desc;
                         lt.segments = segs;
-                        doc.linetypes.add(lt);
+                        doc.linetypes.insert(lt);
                     }
                     continue;
                 }
@@ -1215,7 +1385,8 @@ impl DxfR12Codec {
                         }
                     }
                     if (flags & 1) != 0 {
-                        let style_name = if name.is_empty() {
+                        let is_unnamed = name.trim().is_empty();
+                        let style_name = if is_unnamed {
                             std::path::Path::new(&font)
                                 .file_stem()
                                 .and_then(|s| s.to_str())
@@ -1231,6 +1402,7 @@ impl DxfR12Codec {
                             ss.last_height = last_h;
                             ss.flags = flags;
                             ss.text_generation = gen;
+                            ss.is_unnamed = is_unnamed;
                             doc.shape_styles.insert(ss);
                         }
                     } else if let Ok(mut ts) = TextStyle::new(name, font) {
@@ -1243,7 +1415,7 @@ impl DxfR12Codec {
                         ts.is_vertical = ts.flags.contains(TextStyleFlags::VERTICAL);
                         ts.is_backward = (gen & 2) != 0;
                         ts.is_upside_down = (gen & 4) != 0;
-                        doc.text_styles.add(ts);
+                        doc.text_styles.insert(ts);
                     }
                     continue;
                 }
@@ -1268,7 +1440,7 @@ impl DxfR12Codec {
                         }
                     }
                     if let Ok(u) = UCS::from_origin_axes(name, origin, x, y) {
-                        doc.ucss.add(u);
+                        doc.ucss.insert(u);
                     }
                     continue;
                 }
@@ -1280,7 +1452,190 @@ impl DxfR12Codec {
                         }
                     }
                     if let Ok(app) = ApplicationRegistry::new(name) {
-                        doc.application_registries.add(app);
+                        doc.application_registries.insert(app);
+                    }
+                    continue;
+                }
+                DxfObjectCode::DIMENSION_STYLE_TABLE if rec == DxfObjectCode::DIM_STYLE => {
+                    let mut name = String::new();
+                    let mut ds = DimensionStyle::default_style();
+                    reader.set_code5_is_string(true);
+                    while reader.next()? && reader.code() != 0 {
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            3 => {
+                                let raw = reader.value().as_str();
+                                if let Some(idx) = raw.find("<>") {
+                                    ds.dim_prefix = raw[..idx].to_string();
+                                    ds.dim_suffix = raw[idx + 2..].to_string();
+                                } else {
+                                    ds.dim_prefix.clear();
+                                    ds.dim_suffix = raw.to_string();
+                                }
+                            }
+                            4 => {
+                                let raw = reader.value().as_str();
+                                if let Some(idx) = raw.find("[]") {
+                                    ds.alternate_units.prefix = raw[..idx].to_string();
+                                    ds.alternate_units.suffix = raw[idx + 2..].to_string();
+                                } else {
+                                    ds.alternate_units.prefix.clear();
+                                    ds.alternate_units.suffix = raw.to_string();
+                                }
+                            }
+                            5 => {
+                                let s = reader.value().as_str().trim();
+                                if !s.is_empty() {
+                                    ds.dim_arrow1 = Some(s.to_string());
+                                    ds.dim_arrow2 = Some(s.to_string());
+                                }
+                            }
+                            6 => {
+                                let s = reader.value().as_str().trim();
+                                if !s.is_empty() {
+                                    ds.dim_arrow1 = Some(s.to_string());
+                                }
+                            }
+                            7 => {
+                                let s = reader.value().as_str().trim();
+                                if !s.is_empty() {
+                                    ds.dim_arrow2 = Some(s.to_string());
+                                }
+                            }
+                            40 => ds.dim_scale_overall = reader.value().as_f64(),
+                            41 => ds.arrow_size = reader.value().as_f64(),
+                            42 => ds.ext_line_offset = reader.value().as_f64(),
+                            43 => ds.dim_baseline_spacing = reader.value().as_f64(),
+                            44 => ds.ext_line_extend = reader.value().as_f64(),
+                            45 => ds.dim_roundoff = reader.value().as_f64(),
+                            46 => ds.dim_line_extend = reader.value().as_f64(),
+                            47 => ds.tolerances.upper_limit = reader.value().as_f64(),
+                            48 => ds.tolerances.lower_limit = reader.value().as_f64(),
+                            140 => ds.text_height = reader.value().as_f64(),
+                            141 => ds.center_mark_size = reader.value().as_f64(),
+                            142 => ds.tick_size_value = reader.value().as_f64(),
+                            143 => ds.alternate_units.multiplier = reader.value().as_f64(),
+                            144 => ds.dim_scale_linear = reader.value().as_f64(),
+                            145 => ds.dim_tvp = reader.value().as_f64(),
+                            146 => ds.text_fraction_height_scale = reader.value().as_f64(),
+                            147 => ds.text_offset = reader.value().as_f64(),
+                            176 => ds.dim_line_color = AciColor::from_cad_index(reader.value().as_i16()),
+                            177 => ds.ext_line_color = AciColor::from_cad_index(reader.value().as_i16()),
+                            178 => ds.text_color = AciColor::from_cad_index(reader.value().as_i16()),
+                            _ => {}
+                        }
+                    }
+                    reader.set_code5_is_string(false);
+                    if !name.trim().is_empty() {
+                        ds.table.is_reserved =
+                            name.eq_ignore_ascii_case(DimensionStyle::DEFAULT_NAME);
+                        ds.table.name = name;
+                        doc.dimension_styles.insert(ds);
+                    }
+                    continue;
+                }
+                DxfObjectCode::VIEW_TABLE if rec == DxfObjectCode::VIEW => {
+                    let mut name = String::new();
+                    let mut flags = 0i16;
+                    let mut height = 1.0;
+                    let mut width = 1.0;
+                    let mut center = Vector2::ZERO;
+                    let mut camera = Vector3::UNIT_Z;
+                    let mut target = Vector3::ZERO;
+                    let mut lens_length = 50.0;
+                    let mut front_clip = 0.0;
+                    let mut back_clip = 0.0;
+                    let mut rotation = 0.0;
+                    let mut view_mode = 0i16;
+                    while reader.next()? && reader.code() != 0 {
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            70 => flags = reader.value().as_i16(),
+                            40 => height = reader.value().as_f64(),
+                            41 => width = reader.value().as_f64(),
+                            10 => center.x = reader.value().as_f64(),
+                            20 => center.y = reader.value().as_f64(),
+                            11 => camera.x = reader.value().as_f64(),
+                            21 => camera.y = reader.value().as_f64(),
+                            31 => camera.z = reader.value().as_f64(),
+                            12 => target.x = reader.value().as_f64(),
+                            22 => target.y = reader.value().as_f64(),
+                            32 => target.z = reader.value().as_f64(),
+                            42 => lens_length = reader.value().as_f64(),
+                            43 => front_clip = reader.value().as_f64(),
+                            44 => back_clip = reader.value().as_f64(),
+                            50 => rotation = reader.value().as_f64(),
+                            71 => view_mode = reader.value().as_i16(),
+                            _ => {}
+                        }
+                    }
+                    if let Ok(mut v) = View::new(name) {
+                        v.flags = flags;
+                        v.is_paper_space = (flags & 1) != 0;
+                        v.height = height;
+                        v.width = width;
+                        v.view_center_dcs = center;
+                        v.camera = camera;
+                        v.target = target;
+                        v.lens_length = lens_length;
+                        v.front_clipping_plane = front_clip;
+                        v.back_clipping_plane = back_clip;
+                        v.rotation = rotation;
+                        v.view_mode_flags = view_mode;
+                        doc.views.insert(v);
+                    }
+                    continue;
+                }
+                DxfObjectCode::VPORT_TABLE if rec == DxfObjectCode::VPORT => {
+                    let mut name = String::new();
+                    let mut vp = VPort::active();
+                    while reader.next()? && reader.code() != 0 {
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            70 => vp.flags = reader.value().as_i16(),
+                            10 => vp.lower_left_corner.x = reader.value().as_f64(),
+                            20 => vp.lower_left_corner.y = reader.value().as_f64(),
+                            11 => vp.upper_right_corner.x = reader.value().as_f64(),
+                            21 => vp.upper_right_corner.y = reader.value().as_f64(),
+                            12 => vp.view_center.x = reader.value().as_f64(),
+                            22 => vp.view_center.y = reader.value().as_f64(),
+                            13 => vp.snap_base_point.x = reader.value().as_f64(),
+                            23 => vp.snap_base_point.y = reader.value().as_f64(),
+                            14 => vp.snap_spacing.x = reader.value().as_f64(),
+                            24 => vp.snap_spacing.y = reader.value().as_f64(),
+                            15 => vp.grid_spacing.x = reader.value().as_f64(),
+                            25 => vp.grid_spacing.y = reader.value().as_f64(),
+                            16 => vp.direction.x = reader.value().as_f64(),
+                            26 => vp.direction.y = reader.value().as_f64(),
+                            36 => vp.direction.z = reader.value().as_f64(),
+                            17 => vp.target.x = reader.value().as_f64(),
+                            27 => vp.target.y = reader.value().as_f64(),
+                            37 => vp.target.z = reader.value().as_f64(),
+                            40 => vp.view_height = reader.value().as_f64(),
+                            41 => vp.view_aspect_ratio = reader.value().as_f64(),
+                            42 => vp.lens_length = reader.value().as_f64(),
+                            43 => vp.front_clipping_plane = reader.value().as_f64(),
+                            44 => vp.back_clipping_plane = reader.value().as_f64(),
+                            50 => vp.snap_rotation_angle = reader.value().as_f64(),
+                            51 => vp.view_twist_angle = reader.value().as_f64(),
+                            72 => vp.circle_sides = reader.value().as_i16(),
+                            73 => vp.fast_zoom = reader.value().as_i16() != 0,
+                            74 => vp.ucs_icon = reader.value().as_i16(),
+                            75 => vp.snap_mode = reader.value().as_i16() != 0,
+                            76 => vp.show_grid = reader.value().as_i16() != 0,
+                            78 => vp.snap_isopair = reader.value().as_i16(),
+                            _ => {}
+                        }
+                    }
+                    if !name.trim().is_empty() {
+                        if name.eq_ignore_ascii_case(VPort::DEFAULT_NAME) {
+                            vp.table.name = VPort::DEFAULT_NAME.to_string();
+                            vp.table.is_reserved = true;
+                        } else {
+                            vp.table.name = name;
+                            vp.table.is_reserved = false;
+                        }
+                        doc.vports.insert(vp);
                     }
                     continue;
                 }
@@ -1339,7 +1694,7 @@ impl DxfR12Codec {
                 break;
             }
         }
-        doc.blocks.add(blk);
+        doc.blocks.insert(blk);
         Ok(())
     }
 
@@ -1393,6 +1748,7 @@ impl DxfR12Codec {
                 8 => attdef.layer = reader.value().as_str().to_string(),
                 6 => attdef.linetype = reader.value().as_str().to_string(),
                 62 => attdef.color = AciColor::from_cad_index(reader.value().as_i16()),
+                67 => attdef.is_paper_space = reader.value().as_i16() != 0,
                 1 => attdef.value = reader.value().as_str().to_string(),
                 2 => attdef.tag = reader.value().as_str().to_string(),
                 3 => attdef.prompt = reader.value().as_str().to_string(),
@@ -1417,6 +1773,11 @@ impl DxfR12Codec {
                 50 => attdef.rotation = reader.value().as_f64(),
                 51 => attdef.oblique_angle = reader.value().as_f64(),
                 70 => attdef.flags = AttributeFlags::from_bits_truncate(reader.value().as_i16()),
+                71 => {
+                    let gen = reader.value().as_i16();
+                    attdef.is_backward = (gen & 2) != 0;
+                    attdef.is_upside_down = (gen & 4) != 0;
+                }
                 72 => h_align = reader.value().as_i16(),
                 74 => v_align = reader.value().as_i16(),
                 210 => attdef.normal.x = reader.value().as_f64(),
@@ -1455,6 +1816,7 @@ impl DxfR12Codec {
                 8 => attr.layer = reader.value().as_str().to_string(),
                 6 => attr.linetype = reader.value().as_str().to_string(),
                 62 => attr.color = AciColor::from_cad_index(reader.value().as_i16()),
+                67 => attr.is_paper_space = reader.value().as_i16() != 0,
                 1 => attr.value = reader.value().as_str().to_string(),
                 2 => attr.tag = reader.value().as_str().to_string(),
                 7 => attr.style = reader.value().as_str().to_string(),
@@ -1478,6 +1840,11 @@ impl DxfR12Codec {
                 50 => attr.rotation = reader.value().as_f64(),
                 51 => attr.oblique_angle = reader.value().as_f64(),
                 70 => attr.flags = AttributeFlags::from_bits_truncate(reader.value().as_i16()),
+                71 => {
+                    let gen = reader.value().as_i16();
+                    attr.is_backward = (gen & 2) != 0;
+                    attr.is_upside_down = (gen & 4) != 0;
+                }
                 72 => h_align = reader.value().as_i16(),
                 74 => v_align = reader.value().as_i16(),
                 210 => attr.normal.x = reader.value().as_f64(),
@@ -1966,6 +2333,13 @@ impl DxfR12Codec {
                     let mut pl = Polyline3D::new(verts_3d, is_closed);
                     common.entity_type = EntityType::Polyline3D;
                     pl.common = common;
+                    pl.linetype_generation = (flags & 128) != 0;
+                    pl.smooth_type = match smooth_type {
+                        5 => PolylineSmoothType::Quadratic,
+                        6 => PolylineSmoothType::Cubic,
+                        8 => PolylineSmoothType::Bezier,
+                        _ => PolylineSmoothType::NoSmooth,
+                    };
                     Ok(Some(pl.into()))
                 } else {
                     let mut pl = Polyline2D::new(verts_2d, is_closed);
@@ -1978,8 +2352,12 @@ impl DxfR12Codec {
             }
             DxfObjectCode::DIMENSION => {
                 let mut d = Dimension::linear(Vector2::ZERO, Vector2::ZERO, 0.0, 0.0);
+                let mut mid_raw = Vector3::ZERO;
+                let mut has_mid = false;
                 let mut pt15 = Vector3::ZERO;
                 let mut has_pt15 = false;
+                let mut pt16 = Vector3::ZERO;
+                let mut has_pt16 = false;
                 let mut raw_type = 0i16;
                 while reader.next()? && reader.code() != 0 {
                     let code = reader.code();
@@ -1998,9 +2376,18 @@ impl DxfR12Codec {
                         10 => d.definition_point.x = reader.value().as_f64(),
                         20 => d.definition_point.y = reader.value().as_f64(),
                         30 => d.definition_point.z = reader.value().as_f64(),
-                        11 => d.text_reference_point.x = reader.value().as_f64(),
-                        21 => d.text_reference_point.y = reader.value().as_f64(),
-                        31 => d.elevation = reader.value().as_f64(),
+                        11 => {
+                            mid_raw.x = reader.value().as_f64();
+                            has_mid = true;
+                        }
+                        21 => {
+                            mid_raw.y = reader.value().as_f64();
+                            has_mid = true;
+                        }
+                        31 => {
+                            mid_raw.z = reader.value().as_f64();
+                            has_mid = true;
+                        }
                         13 => d.first_reference_point.x = reader.value().as_f64(),
                         23 => d.first_reference_point.y = reader.value().as_f64(),
                         33 => d.first_reference_point.z = reader.value().as_f64(),
@@ -2019,9 +2406,18 @@ impl DxfR12Codec {
                             pt15.z = reader.value().as_f64();
                             has_pt15 = true;
                         }
-                        16 => d.second_arc_definition_point.x = reader.value().as_f64(),
-                        26 => d.second_arc_definition_point.y = reader.value().as_f64(),
-                        36 => d.second_arc_definition_point.z = reader.value().as_f64(),
+                        16 => {
+                            pt16.x = reader.value().as_f64();
+                            has_pt16 = true;
+                        }
+                        26 => {
+                            pt16.y = reader.value().as_f64();
+                            has_pt16 = true;
+                        }
+                        36 => {
+                            pt16.z = reader.value().as_f64();
+                            has_pt16 = true;
+                        }
                         40 => d.leader_length = reader.value().as_f64(),
                         50 => d.rotation = reader.value().as_f64(),
                         52 => d.oblique_angle = reader.value().as_f64(),
@@ -2043,6 +2439,20 @@ impl DxfR12Codec {
                         OrdinateDimensionAxis::Y
                     };
                 }
+                if has_mid {
+                    let mid_wcs = if d.common.normal != Vector3::UNIT_Z {
+                        MathHelper::transform_3d(
+                            mid_raw,
+                            d.common.normal,
+                            CoordinateSystem::Object,
+                            CoordinateSystem::World,
+                        )
+                    } else {
+                        mid_raw
+                    };
+                    d.text_reference_point = Vector2::new(mid_wcs.x, mid_wcs.y);
+                    d.elevation = mid_wcs.z;
+                }
                 if has_pt15 {
                     match d.dimension_type {
                         DimensionType::Radius | DimensionType::Diameter => {
@@ -2052,6 +2462,18 @@ impl DxfR12Codec {
                             d.arc_definition_point = pt15;
                         }
                     }
+                }
+                if has_pt16 {
+                    d.second_arc_definition_point = if d.common.normal != Vector3::UNIT_Z {
+                        MathHelper::transform_3d(
+                            pt16,
+                            d.common.normal,
+                            CoordinateSystem::Object,
+                            CoordinateSystem::World,
+                        )
+                    } else {
+                        pt16
+                    };
                 }
                 Ok(Some(d.into()))
             }

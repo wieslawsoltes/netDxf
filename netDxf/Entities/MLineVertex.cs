@@ -38,17 +38,35 @@ namespace netDxf.Entities
         private readonly Vector2 direction;
         private readonly Vector2 miter;
         private readonly List<double>[] distances;
+        private readonly List<double>[] areaFillParameters;
 
         #endregion
 
         #region constructors
 
         internal MLineVertex(Vector2 location, Vector2 direction, Vector2 miter, List<double>[] distances)
+            : this(location, direction, miter, distances, null)
+        {
+        }
+
+        internal MLineVertex(Vector2 location, Vector2 direction, Vector2 miter, List<double>[] distances, List<double>[] areaFillParameters)
         {
             this.position = location;
             this.direction = direction;
             this.miter = miter;
             this.distances = distances;
+            if (areaFillParameters != null)
+            {
+                this.areaFillParameters = areaFillParameters;
+            }
+            else if (distances != null)
+            {
+                this.areaFillParameters = new List<double>[distances.Length];
+                for (int i = 0; i < distances.Length; i++)
+                {
+                    this.areaFillParameters[i] = new List<double>();
+                }
+            }
         }
 
         #endregion
@@ -104,6 +122,14 @@ namespace netDxf.Entities
             get { return this.distances; }
         }
 
+        /// <summary>
+        /// Gets the <see cref="MLine">multiline</see> vertex area fill parameters lists (group codes 75 and 42).
+        /// </summary>
+        public List<double>[] AreaFillParameters
+        {
+            get { return this.areaFillParameters; }
+        }
+
         #endregion
 
         #region overrides
@@ -123,13 +149,28 @@ namespace netDxf.Entities
         /// <returns>A new MLineVertex that is a copy of this instance.</returns>
         public object Clone()
         {
-            List<double>[] copyDistances = new List<double>[this.distances.Length];
-            for (int i = 0; i < this.distances.Length; i++)
+            List<double>[] copyDistances = this.distances == null ? null : new List<double>[this.distances.Length];
+            if (copyDistances != null)
             {
-                copyDistances[i] = new List<double>();
-                copyDistances[i].AddRange(this.distances[i]);
+                for (int i = 0; i < this.distances.Length; i++)
+                {
+                    copyDistances[i] = new List<double>();
+                    copyDistances[i].AddRange(this.distances[i]);
+                }
             }
-            return new MLineVertex(this.position, this.direction, this.miter, copyDistances);
+            List<double>[] copyFill = this.areaFillParameters == null ? null : new List<double>[this.areaFillParameters.Length];
+            if (copyFill != null)
+            {
+                for (int i = 0; i < this.areaFillParameters.Length; i++)
+                {
+                    copyFill[i] = new List<double>();
+                    if (this.areaFillParameters[i] != null)
+                    {
+                        copyFill[i].AddRange(this.areaFillParameters[i]);
+                    }
+                }
+            }
+            return new MLineVertex(this.position, this.direction, this.miter, copyDistances, copyFill);
         }
 
         #endregion

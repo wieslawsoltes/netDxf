@@ -324,6 +324,94 @@ namespace netDxf.Tables
             set { this.ucsElevation = Finite(value, nameof(value)); }
         }
 
+        private short? gridBehavior;
+        /// <summary>Gets or sets the optional grid behavior bit flags (group code 60, R2007+).</summary>
+        public short? GridBehavior
+        {
+            get { return this.gridBehavior; }
+            set { this.gridBehavior = value; }
+        }
+
+        private short? majorGridLines;
+        /// <summary>Gets or sets the optional frequency of major grid lines compared to minor grid lines (group code 61, R2007+).</summary>
+        public short? MajorGridLines
+        {
+            get { return this.majorGridLines; }
+            set { this.majorGridLines = value; }
+        }
+
+        private string backgroundHandle;
+        /// <summary>Gets or sets the optional background object handle (group code 332, R2007+).</summary>
+        public string BackgroundHandle
+        {
+            get { return this.backgroundHandle; }
+            set { this.backgroundHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        private string shadePlotHandle;
+        /// <summary>Gets or sets the optional shade plot object handle (group code 333, R2007+).</summary>
+        public string ShadePlotHandle
+        {
+            get { return this.shadePlotHandle; }
+            set { this.shadePlotHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        private string visualStyleHandle;
+        /// <summary>Gets or sets the optional visual style object handle (group code 348, R2007+).</summary>
+        public string VisualStyleHandle
+        {
+            get { return this.visualStyleHandle; }
+            set { this.visualStyleHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        private bool? defaultLightingOn;
+        /// <summary>Gets or sets the optional default lighting enabled flag (group code 292, R2007+).</summary>
+        public bool? DefaultLightingOn
+        {
+            get { return this.defaultLightingOn; }
+            set { this.defaultLightingOn = value; }
+        }
+
+        private short? defaultLightingType;
+        /// <summary>Gets or sets the optional default lighting type (group code 282, R2007+).</summary>
+        public short? DefaultLightingType
+        {
+            get { return this.defaultLightingType; }
+            set { this.defaultLightingType = value; }
+        }
+
+        private double? brightness;
+        /// <summary>Gets or sets the optional viewport brightness (group code 141, R2007+).</summary>
+        public double? Brightness
+        {
+            get { return this.brightness; }
+            set { this.brightness = value.HasValue ? (double?)Finite(value.Value, nameof(value)) : null; }
+        }
+
+        private double? contrast;
+        /// <summary>Gets or sets the optional viewport contrast (group code 142, R2007+).</summary>
+        public double? Contrast
+        {
+            get { return this.contrast; }
+            set { this.contrast = value.HasValue ? (double?)Finite(value.Value, nameof(value)) : null; }
+        }
+
+        private AciColor ambientLightColor;
+        /// <summary>Gets or sets the optional ambient light color (group codes 63 and 421, R2007+).</summary>
+        public AciColor AmbientLightColor
+        {
+            get { return this.ambientLightColor; }
+            set { this.ambientLightColor = value; }
+        }
+
+        private string ambientLightColorName;
+        /// <summary>Gets or sets the optional ambient light color book name (group code 431, R2007+).</summary>
+        public string AmbientLightColorName
+        {
+            get { return this.ambientLightColorName; }
+            set { this.ambientLightColorName = value; }
+        }
+
         /// <summary>The owning viewport configuration table, or null when detached.</summary>
         public new VPorts Owner
         {
@@ -379,7 +467,18 @@ namespace netDxf.Tables
                 UcsOrthographicType = this.UcsOrthographicType,
                 UcsElevation = this.UcsElevation,
                 NamedUcs = this.NamedUcs,
-                BaseUcs = this.BaseUcs
+                BaseUcs = this.BaseUcs,
+                GridBehavior = this.gridBehavior,
+                MajorGridLines = this.majorGridLines,
+                BackgroundHandle = this.backgroundHandle,
+                ShadePlotHandle = this.shadePlotHandle,
+                VisualStyleHandle = this.visualStyleHandle,
+                DefaultLightingOn = this.defaultLightingOn,
+                DefaultLightingType = this.defaultLightingType,
+                Brightness = this.brightness,
+                Contrast = this.contrast,
+                AmbientLightColor = (AciColor)this.ambientLightColor?.Clone(),
+                AmbientLightColorName = this.ambientLightColorName
             };
             foreach (XData data in this.XData.Values) copy.XData.Add((XData)data.Clone());
             copy.SunHandlePresent = this.SunHandlePresent;

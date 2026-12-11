@@ -91,15 +91,76 @@ impl DxfRawDocument {
 
     fn read_all_tags(reader: &mut dyn ICodeValueReader) -> Result<Vec<DxfTag>> {
         let mut tags = Vec::new();
+        let mut expect_section_name = false;
+        let mut in_objects_section = false;
         while reader.next()? {
             let code = reader.code();
             let value = reader.value().clone();
+            if expect_section_name && code != 999 {
+                expect_section_name = false;
+                in_objects_section = code == 2
+                    && value
+                        .as_str()
+                        .eq_ignore_ascii_case(DxfObjectCode::OBJECTS_SECTION);
+            }
+            if code == 0 {
+                let s = value.as_str();
+                if s.eq_ignore_ascii_case(DxfObjectCode::BEGIN_SECTION) {
+                    expect_section_name = true;
+                    reader.set_code5_is_string(false);
+                } else if s.eq_ignore_ascii_case(DxfObjectCode::END_SECTION) {
+                    in_objects_section = false;
+                    reader.set_code5_is_string(false);
+                } else if s.eq_ignore_ascii_case(DxfObjectCode::DIM_STYLE) {
+                    reader.set_code5_is_string(true);
+                } else if in_objects_section {
+                    let is_known_handle5_object = s.eq_ignore_ascii_case("DICTIONARY")
+                        || s.eq_ignore_ascii_case("ACDBDICTIONARYWDFLT")
+                        || s.eq_ignore_ascii_case("DICTIONARYVAR")
+                        || s.eq_ignore_ascii_case("XRECORD")
+                        || s.eq_ignore_ascii_case("IDBUFFER")
+                        || s.eq_ignore_ascii_case("ACDBPLACEHOLDER")
+                        || s.eq_ignore_ascii_case("SORTENTSTABLE")
+                        || s.eq_ignore_ascii_case("SPATIAL_FILTER")
+                        || s.eq_ignore_ascii_case("SPATIAL_INDEX")
+                        || s.eq_ignore_ascii_case("LAYER_INDEX")
+                        || s.eq_ignore_ascii_case("LIGHTLIST")
+                        || s.eq_ignore_ascii_case("PLOTSETTINGS")
+                        || s.eq_ignore_ascii_case("SECTIONSETTINGS")
+                        || s.eq_ignore_ascii_case("SECTIONMANAGER")
+                        || s.eq_ignore_ascii_case("DATATABLE")
+                        || s.eq_ignore_ascii_case("VBA_PROJECT")
+                        || s.eq_ignore_ascii_case("WIPEOUTVARIABLES")
+                        || s.eq_ignore_ascii_case("TABLESTYLE")
+                        || s.eq_ignore_ascii_case("MLEADERSTYLE")
+                        || s.eq_ignore_ascii_case("GEODATA")
+                        || s.eq_ignore_ascii_case("SUN")
+                        || s.eq_ignore_ascii_case("SUNSTUDY")
+                        || s.eq_ignore_ascii_case("FIELD")
+                        || s.eq_ignore_ascii_case("DIMASSOC")
+                        || s.eq_ignore_ascii_case("GROUP")
+                        || s.eq_ignore_ascii_case("LAYOUT")
+                        || s.eq_ignore_ascii_case("MLINESTYLE")
+                        || s.eq_ignore_ascii_case("IMAGEDEF")
+                        || s.eq_ignore_ascii_case("IMAGEDEF_REACTOR")
+                        || s.eq_ignore_ascii_case("RASTERVARIABLES")
+                        || s.eq_ignore_ascii_case("DGNDEFINITION")
+                        || s.eq_ignore_ascii_case("DWFDEFINITION")
+                        || s.eq_ignore_ascii_case("PDFDEFINITION");
+                    reader.set_code5_is_string(!is_known_handle5_object);
+                } else {
+                    reader.set_code5_is_string(false);
+                }
+            } else if code == 100 && value.as_str().eq_ignore_ascii_case("AcDbXrecord") {
+                reader.set_code5_is_string(true);
+            }
             let is_eof = code == 0 && value.as_str().eq_ignore_ascii_case(DxfObjectCode::END_OF_FILE);
             tags.push(DxfTag::new(code, value));
             if is_eof {
                 break;
             }
         }
+        reader.set_code5_is_string(false);
         if tags.is_empty() {
             return Err(DxfError::UnexpectedEof);
         }
@@ -233,16 +294,21 @@ impl DxfRawDocument {
             .find(|s| s.name.eq_ignore_ascii_case(name))
     }
 
-    /// Finds a record across all sections by its DXF handle (group code 5 or 105).
+    /// Finds a record across all sections by its DXF handle (first group code 5 or 105 before any subclass marker 100).
     pub fn find_record_by_handle(&self, handle: &str) -> Option<&DxfRawRecord> {
         let target = handle.trim();
         for section in &self.sections {
             for rec in &section.records {
-                if rec.tags.iter().any(|t| {
-                    (t.code == 5 || t.code == 105)
-                        && t.value.as_str().trim().eq_ignore_ascii_case(target)
-                }) {
-                    return Some(rec);
+                for t in &rec.tags {
+                    if t.code == 100 {
+                        break;
+                    }
+                    if t.code == 5 || t.code == 105 {
+                        if t.value.as_str().trim().eq_ignore_ascii_case(target) {
+                            return Some(rec);
+                        }
+                        break;
+                    }
                 }
             }
         }
