@@ -7963,7 +7963,11 @@ namespace netDxf.IO
                 entity.KnotParameterization = SplineKnotParameterization.FitCustom;
             }
 
-            if ((stopAtHelix || hasNormal) && !Vector3.IsZero(normal)) entity.Normal = normal;
+            if ((stopAtHelix || hasNormal) && !Vector3.IsZero(normal))
+            {
+                entity.Normal = normal;
+                if (!stopAtHelix && hasNormal) entity.HasPlanarNormal = true;
+            }
             entity.XData.AddRange(xData);
 
             return entity;

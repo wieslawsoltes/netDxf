@@ -2457,7 +2457,7 @@ namespace netDxf.IO
         {
             this.chunk.Write(100, SubclassMarker.Spline);
 
-            if (!(spline is Helix) && !Vector3.Equals(spline.Normal, Vector3.UnitZ))
+            if (!(spline is Helix) && spline.HasPlanarNormal && !Vector3.Equals(spline.Normal, Vector3.UnitZ))
             {
                 this.chunk.Write(210, spline.Normal.X);
                 this.chunk.Write(220, spline.Normal.Y);
@@ -2467,6 +2467,7 @@ namespace netDxf.IO
             // CreationMethod is an ordinal API enum, not a DXF bit mask.
             // Compose flags with OR so closure cannot carry into periodicity.
             SplineTypeFlags flags = SplineTypeFlags.Rational;
+            if (spline.HasPlanarNormal) flags |= SplineTypeFlags.Planar;
             if (spline.IsClosed || spline.IsClosedPeriodic) flags |= SplineTypeFlags.Closed;
             if (spline.IsClosedPeriodic) flags |= SplineTypeFlags.Periodic | SplineTypeFlags.ClosedPeriodicSpline;
             if (spline.CreationMethod == SplineCreationMethod.FitPoints) flags |= SplineTypeFlags.FitPointCreationMethod;

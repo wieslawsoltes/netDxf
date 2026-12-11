@@ -50,6 +50,7 @@ namespace netDxf.Entities
         private readonly short degree;
         private bool isClosedPeriodic;
         private bool hasExplicitPeriodicControlPoints;
+        internal bool HasPlanarNormal { get; set; }
 
         private SplineKnotParameterization knotParameterization = SplineKnotParameterization.FitChord;
         private double knotTolerance = 0.0000001;
