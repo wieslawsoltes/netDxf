@@ -37,6 +37,7 @@ namespace netDxf.IO
         #region private fields
 
         private readonly TextWriter writer;
+        private readonly bool rejectNonFiniteDoubles;
         private long currentPosition;
         private short dxfCode;
         private object dxfValue;
@@ -46,8 +47,14 @@ namespace netDxf.IO
         #region constructors
 
         public TextCodeValueWriter(TextWriter writer)
+            : this(writer, false)
+        {
+        }
+
+        internal TextCodeValueWriter(TextWriter writer, bool rejectNonFiniteDoubles)
         {
             this.writer = writer;
+            this.rejectNonFiniteDoubles = rejectNonFiniteDoubles;
             this.currentPosition = 0;
             this.dxfCode = 0;
             this.dxfValue = null;
@@ -338,7 +345,7 @@ namespace netDxf.IO
 
         public void WriteDouble(double value)
         {
-            if (double.IsNaN(value) || double.IsInfinity(value))
+            if (this.rejectNonFiniteDoubles && (double.IsNaN(value) || double.IsInfinity(value)))
             {
                 throw new ArgumentOutOfRangeException(nameof(value), value, "DXF floating-point values must be finite.");
             }

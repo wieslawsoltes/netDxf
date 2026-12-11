@@ -36,6 +36,7 @@ namespace netDxf.IO
 
         private readonly BinaryWriter writer;
         private readonly bool legacyGroupCodes;
+        private readonly bool rejectNonFiniteDoubles;
         private short dxfCode;
         private object dxfValue;
 
@@ -44,14 +45,20 @@ namespace netDxf.IO
         #region constructors
 
         public BinaryCodeValueWriter(BinaryWriter writer)
-            : this(writer, false)
+            : this(writer, false, false)
         {
         }
 
         public BinaryCodeValueWriter(BinaryWriter writer, bool legacyGroupCodes)
+            : this(writer, legacyGroupCodes, false)
+        {
+        }
+
+        internal BinaryCodeValueWriter(BinaryWriter writer, bool legacyGroupCodes, bool rejectNonFiniteDoubles)
         {
             this.writer = writer;
             this.legacyGroupCodes = legacyGroupCodes;
+            this.rejectNonFiniteDoubles = rejectNonFiniteDoubles;
 
             // binary DXF file begins with a 22-byte sentinel consisting of the following
             // AutoCAD Binary DXF<CR><LF><SUB><NULL>
@@ -374,7 +381,7 @@ namespace netDxf.IO
 
         public void WriteDouble(double value)
         {
-            if (double.IsNaN(value) || double.IsInfinity(value))
+            if (this.rejectNonFiniteDoubles && (double.IsNaN(value) || double.IsInfinity(value)))
             {
                 throw new ArgumentOutOfRangeException(nameof(value), value, "DXF floating-point values must be finite.");
             }

@@ -1792,14 +1792,19 @@ internal static partial class Program
             Check(reloaded.Layers.StateManager.Contains("ABSENT_STATE"), "LayerState with fallback 8/6 reloaded without throwing");
         }
 
-        // 5. TextCodeValueWriter & BinaryCodeValueWriter reject NaN and Infinity in WriteDouble.
+        // 5. DxfWriter (ASCII & Binary) rejects NaN and Infinity floating-point coordinates via WriteDouble.
         foreach (bool binary in new[] { false, true })
         {
             foreach (double bad in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
             {
+                var badDoc = new DxfDocument(DxfVersion.AutoCad2018);
+                badDoc.Entities.Add(new Line(new Vector3(bad, 0.0, 0.0), Vector3.UnitX));
                 using var ms = new MemoryStream();
-                object writer = NewCodeWriter(ms, binary);
-                Throws<ArgumentOutOfRangeException>(() => Invoke(writer, "WriteDouble", bad));
+#if DEBUG
+                Throws<ArgumentOutOfRangeException>(() => badDoc.Save(ms, binary));
+#else
+                Check(!badDoc.Save(ms, binary), "DxfDocument.Save accepted non-finite double value.");
+#endif
             }
         }
 

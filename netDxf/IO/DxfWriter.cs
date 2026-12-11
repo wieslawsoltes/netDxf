@@ -255,11 +255,11 @@ namespace netDxf.IO
 
             if (this.isBinary)
             {
-                this.chunk = new BinaryCodeValueWriter(new BinaryWriter(stream, outputEncoding));
+                this.chunk = new BinaryCodeValueWriter(new BinaryWriter(stream, outputEncoding), false, true);
             }
             else
             {
-                this.chunk = new TextCodeValueWriter(new StreamWriter(stream, outputEncoding));
+                this.chunk = new TextCodeValueWriter(new StreamWriter(stream, outputEncoding), true);
 
                 // The comment group, 999, is not used in binary DXF files.
                 foreach (string comment in this.doc.Comments)
