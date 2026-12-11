@@ -10619,6 +10619,10 @@ namespace netDxf.IO
                     return null;
                 }
             }
+            else
+            {
+                return null;
+            }
 
             // IMAGEDEF is named by an object-dictionary key, not a symbol-table
             // entry. ImageDefinition deliberately permits punctuation that table
@@ -10896,6 +10900,10 @@ namespace netDxf.IO
                 {
                     return null;
                 }
+            }
+            else
+            {
+                return null;
             }
 
             // we need to keep track of the group names generated
@@ -11266,6 +11274,10 @@ namespace netDxf.IO
                 {
                     return null;
                 }
+            }
+            else
+            {
+                return null;
             }
 
             Debug.Assert(TableObject.IsValidName(name), "Table object name is not valid.");
