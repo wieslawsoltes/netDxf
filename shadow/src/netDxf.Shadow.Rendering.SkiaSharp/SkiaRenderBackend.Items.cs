@@ -29,20 +29,9 @@ public sealed partial class SkiaRenderBackend
         && item.Style.Dashes.IsDefaultOrEmpty
         && !item.Contours.IsDefaultOrEmpty;
 
-    private void DrawVisibleItemsBatched(SKCanvas target, RenderFrame frame, CancellationToken cancellationToken)
+    private void DrawVisibleItemsBatched(SKCanvas target, RenderFrame frame, List<int> indices, CancellationToken cancellationToken)
     {
         var items = frame.Scene.Items;
-        DrawSequenceBatched(target, frame, visibleIndices.Count, i => items[visibleIndices[i]], cancellationToken);
-    }
-
-    private void DrawAllItemsBatched(SKCanvas target, RenderFrame frame, CancellationToken cancellationToken)
-    {
-        var items = frame.Scene.Items;
-        DrawSequenceBatched(target, frame, items.Length, i => items[i], cancellationToken);
-    }
-
-    private void DrawSequenceBatched(SKCanvas target, RenderFrame frame, int count, Func<int, RenderItem> getItem, CancellationToken cancellationToken)
-    {
         var batch = batchPath ?? new SKPath(); batchPath = null;
         var paint = itemPaint ?? CreateItemPaint(); itemPaint = null;
         var hasBatch = false;
@@ -52,39 +41,42 @@ public sealed partial class SkiaRenderBackend
         {
             batch.Rewind();
             batch.FillType = SKPathFillType.EvenOdd;
-            for (var i = 0; i < count; i++)
+            for (var i = 0; i < indices.Count; i++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var item = getItem(i);
+                var item = items[indices[i]];
                 if (!item.Style.Visible) continue;
                 if (IsBatchableSimpleStroke(item))
                 {
                     var color = item.Style.Argb;
-                    var width = (float)Math.Max(1, item.Style.Lineweight * 96 / 25.4);
-                    var hasDots = false;
-                    foreach (var c in item.Contours)
+                    // Only batch fully opaque strokes so semi-transparent crossing strokes preserve per-item alpha overdraw!
+                    if ((color >> 24) == 0xFF)
                     {
-                        if (c.Points.Length == 2 && c.Points[0] == c.Points[1]) { hasDots = true; break; }
-                    }
-                    if (!hasDots)
-                    {
-                        if (hasBatch && (color != batchColor || Math.Abs(width - batchWidth) > 1e-4f))
+                        var width = (float)Math.Max(1, item.Style.Lineweight * 96 / 25.4);
+                        var hasDots = false;
+                        foreach (var c in item.Contours)
                         {
-                            FlushBatch();
+                            if (c.Points.Length == 2 && c.Points[0] == c.Points[1]) { hasDots = true; break; }
                         }
-                        if (!hasBatch)
+                        if (!hasDots)
                         {
-                            batch.Rewind();
-                            batchColor = color;
-                            batchWidth = width;
-                            hasBatch = true;
+                            if (hasBatch && (color != batchColor || Math.Abs(width - batchWidth) > 1e-4f))
+                            {
+                                FlushBatch();
+                            }
+                            if (!hasBatch)
+                            {
+                                batch.Rewind();
+                                batchColor = color;
+                                batchWidth = width;
+                                hasBatch = true;
+                            }
+                            AppendContours(batch, item.Contours, frame.Viewport);
+                            continue;
                         }
-                        AppendContours(batch, item.Contours, frame.Viewport);
-                        continue;
                     }
                 }
                 if (hasBatch) FlushBatch();
-                // Restore paint temporarily if DrawItem needs to re-lease it cleanly
                 if (itemPaint is null) { itemPaint = paint; paint = null!; }
                 DrawItem(target, item, frame, item.Style.Argb, false);
                 paint = itemPaint ?? CreateItemPaint(); itemPaint = null;

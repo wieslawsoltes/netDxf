@@ -14,10 +14,9 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
 {
     private readonly object gate = new();
     private readonly Dictionary<(RenderScene, Viewport, long ImageRevision, long FontRevision, uint Background), SKPicture> pictures = new();
-    private readonly Dictionary<(RenderScene, double PixelsPerUnit, long ImageRevision, long FontRevision, uint Background), (SKPicture Picture, Vec3 Origin)> panPictures = new();
     private readonly Dictionary<(RenderClip, Viewport), SKPath> clipPaths = new();
     private readonly Dictionary<(double Brightness, double Contrast, double Fade, uint Background), SKColorFilter> imageFilters = new();
-    private readonly List<int> visibleIndices = new();
+    private List<int>? pooledVisibleIndices = new();
     private SKPaint? itemPaint = CreateItemPaint();
     private SKPaint? imagePaint = CreateImagePaint();
     private SKPath? scratchPath = new();
@@ -40,16 +39,29 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
         this.images = images; textEngine = textLayout ?? new(); ownsTextEngine = textLayout is null;
     }
 
-    private SKSurface GetOrCreateSurface(int width, int height)
+    private SKSurface LeaseSurface(int width, int height)
     {
-        if (cachedSurface is not null && cachedSurfaceWidth == width && cachedSurfaceHeight == height)
-            return cachedSurface;
-        cachedSurface?.Dispose();
-        cachedSurface = SKSurface.Create(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul))
+        var surface = cachedSurface;
+        cachedSurface = null;
+        if (surface is not null && cachedSurfaceWidth == width && cachedSurfaceHeight == height)
+            return surface;
+        surface?.Dispose();
+        return SKSurface.Create(new SKImageInfo(width, height, SKColorType.Rgba8888, SKAlphaType.Premul))
             ?? throw new InvalidOperationException("Skia could not allocate the render surface.");
-        cachedSurfaceWidth = width;
-        cachedSurfaceHeight = height;
-        return cachedSurface;
+    }
+
+    private void ReturnSurface(SKSurface surface, int width, int height)
+    {
+        if (cachedSurface is null && !disposed)
+        {
+            cachedSurface = surface;
+            cachedSurfaceWidth = width;
+            cachedSurfaceHeight = height;
+        }
+        else
+        {
+            surface.Dispose();
+        }
     }
 
     public RenderImage Render(RenderFrame frame, CancellationToken cancellationToken = default)
@@ -58,10 +70,16 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            var surface = GetOrCreateSurface(frame.Viewport.Width, frame.Viewport.Height);
-            Draw(surface.Canvas, frame, cancellationToken);
-            using var image = surface.Snapshot(); using var encoded = image.Encode(SKEncodedImageFormat.Png, 100);
-            return new(encoded.ToArray(), "image/png");
+            var w = frame.Viewport.Width;
+            var h = frame.Viewport.Height;
+            var surface = LeaseSurface(w, h);
+            try
+            {
+                Draw(surface.Canvas, frame, cancellationToken);
+                using var image = surface.Snapshot(); using var encoded = image.Encode(SKEncodedImageFormat.Png, 100);
+                return new(encoded.ToArray(), "image/png");
+            }
+            finally { ReturnSurface(surface, w, h); }
         }
     }
 
@@ -71,19 +89,25 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
         lock (gate)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
-            var surface = GetOrCreateSurface(frame.Viewport.Width, frame.Viewport.Height);
-            Draw(surface.Canvas, frame, cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            var info = new SKImageInfo(frame.Viewport.Width, frame.Viewport.Height, SKColorType.Rgba8888, SKAlphaType.Unpremul);
-            var bytes = GC.AllocateUninitializedArray<byte>(checked(info.Width * info.Height * 4));
-            var pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+            var w = frame.Viewport.Width;
+            var h = frame.Viewport.Height;
+            var surface = LeaseSurface(w, h);
             try
             {
-                if (!surface.ReadPixels(info, pinned.AddrOfPinnedObject(), checked(info.Width * 4), 0, 0))
-                    throw new InvalidOperationException("Skia could not read the render pixels.");
+                Draw(surface.Canvas, frame, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
+                var info = new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Unpremul);
+                var bytes = GC.AllocateUninitializedArray<byte>(checked(info.Width * info.Height * 4));
+                var pinned = GCHandle.Alloc(bytes, GCHandleType.Pinned);
+                try
+                {
+                    if (!surface.ReadPixels(info, pinned.AddrOfPinnedObject(), checked(info.Width * 4), 0, 0))
+                        throw new InvalidOperationException("Skia could not read the render pixels.");
+                }
+                finally { pinned.Free(); }
+                return new(bytes, "application/x-shadow-rgba");
             }
-            finally { pinned.Free(); }
-            return new(bytes, "application/x-shadow-rgba");
+            finally { ReturnSurface(surface, w, h); }
         }
     }
 
@@ -94,6 +118,8 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
         {
             ObjectDisposedException.ThrowIf(disposed, this); cancellationToken.ThrowIfCancellationRequested();
             var hasSelection = frame.Selection is { Count: > 0 };
+            var indices = pooledVisibleIndices ?? new List<int>();
+            pooledVisibleIndices = null;
             var filledIndices = false;
             canvas.Save();
             try
@@ -102,37 +128,7 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
                 if (images is not null && images is not IVersionedSkiaImageResolver)
                 {
                     EnsureVisibleIndices();
-                    DrawVisibleItemsBatched(canvas, frame, cancellationToken);
-                }
-                else if (CanUsePanInvariantPicture(frame.Scene, frame.Viewport))
-                {
-                    var imgRev = (images as IVersionedSkiaImageResolver)?.Revision ?? 0;
-                    var pKey = (frame.Scene, frame.Viewport.PixelsPerUnit, imgRev, textEngine.Revision, frame.Background);
-                    if (!panPictures.TryGetValue(pKey, out var cached))
-                    {
-                        var origin = frame.Scene.Bounds.Center;
-                        var scale = frame.Viewport.PixelsPerUnit;
-                        var halfW = frame.Scene.Bounds.Width * scale * 0.5 + 1024;
-                        var halfH = frame.Scene.Bounds.Height * scale * 0.5 + 1024;
-                        var recordViewport = new Viewport(origin, scale, 0, 0);
-                        var recordFrame = frame with { Viewport = recordViewport, Selection = null };
-                        using var recorder = new SKPictureRecorder();
-                        var recording = recorder.BeginRecording(new SKRect(F(-halfW), F(-halfH), F(halfW), F(halfH)));
-                        DrawAllItemsBatched(recording, recordFrame, cancellationToken);
-                        var pic = recorder.EndRecording();
-                        if (panPictures.Count >= 4) { foreach (var old in panPictures.Values) old.Picture.Dispose(); panPictures.Clear(); }
-                        cached = (pic, origin);
-                        panPictures[pKey] = cached;
-                    }
-                    var dx = (cached.Origin.X - frame.Viewport.Center.X) * frame.Viewport.PixelsPerUnit + frame.Viewport.Width / 2.0;
-                    var dy = (frame.Viewport.Center.Y - cached.Origin.Y) * frame.Viewport.PixelsPerUnit + frame.Viewport.Height / 2.0;
-                    canvas.Save();
-                    try
-                    {
-                        canvas.Translate(F(dx), F(dy));
-                        canvas.DrawPicture(cached.Picture);
-                    }
-                    finally { canvas.Restore(); }
+                    DrawVisibleItemsBatched(canvas, frame, indices, cancellationToken);
                 }
                 else
                 {
@@ -142,7 +138,7 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
                         EnsureVisibleIndices();
                         using var recorder = new SKPictureRecorder();
                         var recording = recorder.BeginRecording(new SKRect(0, 0, frame.Viewport.Width, frame.Viewport.Height));
-                        DrawVisibleItemsBatched(recording, frame, cancellationToken);
+                        DrawVisibleItemsBatched(recording, frame, indices, cancellationToken);
                         picture = recorder.EndRecording();
                         if (pictures.Count >= 4) { foreach (var old in pictures.Values) old.Dispose(); pictures.Clear(); }
                         pictures[key] = picture;
@@ -154,7 +150,7 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
                     EnsureVisibleIndices();
                     var items = frame.Scene.Items;
                     var selection = frame.Selection!;
-                    foreach (var idx in visibleIndices)
+                    foreach (var idx in indices)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
                         var item = items[idx];
@@ -163,23 +159,20 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
                     }
                 }
             }
-            finally { canvas.Restore(); }
+            finally
+            {
+                canvas.Restore();
+                indices.Clear();
+                if (pooledVisibleIndices is null && !disposed) pooledVisibleIndices = indices;
+            }
 
             void EnsureVisibleIndices()
             {
                 if (filledIndices) return;
-                frame.FillVisibleItemIndices(visibleIndices);
+                frame.FillVisibleItemIndices(indices);
                 filledIndices = true;
             }
         }
-    }
-
-    private static bool CanUsePanInvariantPicture(RenderScene scene, Viewport viewport)
-    {
-        if (scene.Bounds.IsEmpty || scene.Items.Length > 20_000) return false;
-        var sw = scene.Bounds.Width * viewport.PixelsPerUnit;
-        var sh = scene.Bounds.Height * viewport.PixelsPerUnit;
-        return double.IsFinite(sw) && double.IsFinite(sh) && sw <= 1_000_000 && sh <= 1_000_000;
     }
 
     private static float F(double value)
@@ -194,7 +187,6 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
             if (disposed) return;
             disposed = true;
             foreach (var picture in pictures.Values) picture.Dispose(); pictures.Clear();
-            foreach (var entry in panPictures.Values) entry.Picture.Dispose(); panPictures.Clear();
             foreach (var path in clipPaths.Values) path.Dispose(); clipPaths.Clear();
             foreach (var filter in imageFilters.Values) filter.Dispose(); imageFilters.Clear();
             cachedSurface?.Dispose(); cachedSurface = null;
@@ -202,6 +194,7 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
             batchPath?.Dispose(); batchPath = null;
             itemPaint?.Dispose(); itemPaint = null;
             imagePaint?.Dispose(); imagePaint = null;
+            pooledVisibleIndices = null;
             if (ownsTextEngine) textEngine.Dispose();
         }
     }
