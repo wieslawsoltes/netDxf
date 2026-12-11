@@ -34,7 +34,14 @@ internal static partial class Program
         Check(!report.Diagnostics.Any(item => item.Code == "LWPOLYLINE_VERTEX_ID_PROFILE"), "Legacy group 91 was misclassified as a lightweight identifier");
         int omittedCounts = target == DxfVersion.AutoCad2000
             ? document.Classes.Count(definition => definition.InstanceCount.HasValue) : 0;
-        Equal(diagnostics.Length + omittedCounts, report.Diagnostics.Count, "Exact source-profile and CLASS omission inventory");
+        int omittedMaterials = target < DxfVersion.AutoCad2007
+            ? document.Layers.Count(layer => !string.IsNullOrEmpty(layer.MaterialHandle))
+              + parents.Count(parent => !string.IsNullOrEmpty(parent.MaterialHandle))
+            : 0;
+        Equal(omittedMaterials, report.Diagnostics.Count(item =>
+            item.Code is "LAYER_MATERIAL_HANDLE_OMITTED" or "ENTITY_MATERIAL_HANDLE_OMITTED"),
+            "Exact pre-R2007 material-handle omission inventory");
+        Equal(diagnostics.Length + omittedCounts + omittedMaterials, report.Diagnostics.Count, "Exact source-profile and CLASS omission inventory");
         foreach (var diagnostic in diagnostics)
         {
             Equal("STORED_SOURCE_PROFILE", diagnostic.Code, "Stable profile diagnostic code");
