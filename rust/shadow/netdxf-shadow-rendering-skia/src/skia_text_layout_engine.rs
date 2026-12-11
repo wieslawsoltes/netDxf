@@ -145,15 +145,17 @@ fn measure_run_impl(text: &str, style: &RichTextStyle) -> TextRunMetrics {
     use std::cell::RefCell;
 
     thread_local! {
-        static TYPEFACE_CACHE: RefCell<HashMap<(String, u8), Option<skia_safe::Typeface>>> =
+        static TYPEFACE_CACHE: RefCell<HashMap<u8, HashMap<String, Option<skia_safe::Typeface>>>> =
             RefCell::new(HashMap::new());
     }
 
     let flags = ((style.bold as u8) << 1) | (style.italic as u8);
     let tf = TYPEFACE_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        if let Some(existing) = cache.get(&(style.font.clone(), flags)) {
-            return existing.clone();
+        if let Some(by_font) = cache.get(&flags) {
+            if let Some(existing) = by_font.get(style.font.as_str()) {
+                return existing.clone();
+            }
         }
         let weight = if style.bold {
             Weight::BOLD
@@ -167,10 +169,11 @@ fn measure_run_impl(text: &str, style: &RichTextStyle) -> TextRunMetrics {
         };
         let font_style = FontStyle::new(weight, Width::NORMAL, slant);
         let matched = FontMgr::default().match_family_style(&style.font, font_style);
-        if cache.len() >= 256 {
-            cache.clear();
+        let bucket = cache.entry(flags).or_default();
+        if bucket.len() >= 128 {
+            bucket.clear();
         }
-        cache.insert((style.font.clone(), flags), matched.clone());
+        bucket.insert(style.font.clone(), matched.clone());
         matched
     });
 
@@ -194,8 +197,18 @@ fn measure_run_impl(text: &str, style: &RichTextStyle) -> TextRunMetrics {
 #[cfg(not(feature = "skia-native"))]
 fn measure_run_impl(text: &str, style: &RichTextStyle) -> TextRunMetrics {
     let width_scale = if style.bold { 0.64 } else { 0.58 };
+    let wf = if style.width_factor.is_finite() && style.width_factor > 0.05 {
+        style.width_factor
+    } else {
+        1.0
+    };
+    let tr = if style.tracking.is_finite() && style.tracking > 0.1 {
+        style.tracking
+    } else {
+        1.0
+    };
     TextRunMetrics {
-        width: text.chars().count() as f64 * style.height * width_scale,
+        width: text.chars().count() as f64 * style.height * width_scale * wf * tr,
         ascent: style.height * 0.82,
         descent: style.height * 0.18,
     }

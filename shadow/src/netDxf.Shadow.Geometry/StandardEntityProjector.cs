@@ -90,13 +90,17 @@ public sealed partial class StandardEntityProjector : IEntityProjector
             case "Attribute":
             case "AttributeDefinition":
                 var source = CadTextProjection.ReadDisplay(entity);
-                var bgRegions = source.HasBackground ? BuildMTextBackgroundRegions(entity, source.Text) : [];
-                geometry = new([], Text: source.Text) { Regions = bgRegions };
+                var (bgRegions, frameContours) = BuildMTextBackgroundAndFrame(entity, source.Text, source.HasBackground);
+                geometry = new(frameContours, Text: source.Text) { Regions = bgRegions };
                 var issues = new List<string>();
                 if (source.Style["FontFile"].Text.EndsWith(".shx", StringComparison.OrdinalIgnoreCase)) issues.Add("SHX text requires an external font projector; the default backend substitutes a system font.");
                 if (source.DrawingDirection == 3 || source.DrawingDirection == 5 && source.Style["IsVertical"].Boolean()) issues.Add("Vertical text requires an external vertical-font projector.");
                 diagnostic = issues.Count == 0 ? null : string.Join(" ", issues);
                 return true;
+            case "Light":
+                geometry = ProjectLight(entity); return true;
+            case "Section":
+                geometry = ProjectSection(entity); return !geometry.Contours.IsDefaultOrEmpty;
             case "Face3D":
             {
                 var face3d = new[] { entity["FirstVertex"].Vector(), entity["SecondVertex"].Vector(), entity["ThirdVertex"].Vector(), entity["FourthVertex"].Vector() };

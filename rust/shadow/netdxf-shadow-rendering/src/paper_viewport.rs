@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 pub struct RenderClip {
     pub bounds: Bounds2,
     pub polygon: Vec<Vec3>,
+    #[serde(default)]
+    pub inverted: bool,
 }
 
 impl RenderClip {

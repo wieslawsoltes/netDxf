@@ -23,6 +23,7 @@
 // 
 #endregion
 
+using System;
 using System.Collections.Generic;
 
 namespace netDxf.Objects
@@ -45,7 +46,7 @@ namespace netDxf.Objects
         {
             this.isHardOwner = true;
             this.cloning = DictionaryCloningFlags.KeepExisting;
-            this.entries = new Dictionary<string, string>();
+            this.entries = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             this.Owner = owner;
         }
 

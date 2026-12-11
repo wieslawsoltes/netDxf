@@ -42,6 +42,7 @@ namespace netDxf.Entities
         private Vector2 secondRefPoint;
         private double offset;
         private double rotation;
+        private double obliqueAngle;
 
         #endregion
 
@@ -204,6 +205,15 @@ namespace netDxf.Entities
         {
             get { return this.offset; }
             set { this.offset = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the extension line oblique angle in degrees (group code 52, default 0.0).
+        /// </summary>
+        public double ObliqueAngle
+        {
+            get { return this.obliqueAngle; }
+            set { this.obliqueAngle = value; }
         }
 
         /// <summary>
@@ -428,6 +438,7 @@ namespace netDxf.Entities
                 SecondReferencePoint = this.secondRefPoint,
                 Rotation = this.rotation,
                 Offset = this.offset,
+                ObliqueAngle = this.obliqueAngle,
                 Elevation = this.Elevation
             };
 

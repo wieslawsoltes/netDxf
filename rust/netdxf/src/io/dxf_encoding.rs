@@ -40,6 +40,13 @@ const CP850_HIGH: [char; 128] = [
     '\u{00B0}', '\u{00A8}', '\u{00B7}', '\u{00B9}', '\u{00B3}', '\u{00B2}', '\u{25A0}', '\u{00A0}',
 ];
 
+/// DOS CP858 high-byte (0x80..=0xFF) to Unicode mapping table (CP850 with Euro sign at 0xD5).
+const CP858_HIGH: [char; 128] = {
+    let mut t = CP850_HIGH;
+    t[0xD5 - 0x80] = '\u{20AC}';
+    t
+};
+
 /// DOS CP852 high-byte (0x80..=0xFF) to Unicode mapping table.
 const CP852_HIGH: [char; 128] = [
     '\u{00C7}', '\u{00FC}', '\u{00E9}', '\u{00E2}', '\u{00E4}', '\u{016F}', '\u{0107}', '\u{00E7}',
@@ -117,7 +124,8 @@ pub fn decode_with_code_page(bytes: &[u8], code_page: &str) -> String {
     let norm = code_page.trim().to_ascii_uppercase().replace('_', "-");
     let oem_table = match norm.as_str() {
         "DOS437" | "CP437" => Some(&CP437_HIGH),
-        "DOS850" | "CP850" | "DOS858" => Some(&CP850_HIGH),
+        "DOS850" | "CP850" => Some(&CP850_HIGH),
+        "DOS858" | "CP858" => Some(&CP858_HIGH),
         "DOS852" | "CP852" => Some(&CP852_HIGH),
         _ => None,
     };
@@ -188,7 +196,8 @@ pub fn encode_with_code_page(input: &str, code_page: &str, use_utf8: bool) -> Ve
     let norm = code_page.trim().to_ascii_uppercase().replace('_', "-");
     let oem_table = match norm.as_str() {
         "DOS437" | "CP437" => Some(&CP437_HIGH),
-        "DOS850" | "CP850" | "DOS858" => Some(&CP850_HIGH),
+        "DOS850" | "CP850" => Some(&CP850_HIGH),
+        "DOS858" | "CP858" => Some(&CP858_HIGH),
         "DOS852" | "CP852" => Some(&CP852_HIGH),
         _ => None,
     };
@@ -263,11 +272,14 @@ pub fn decode_dxf_escapes(input: &str) -> String {
                 }
             }
             // \M+nXXXX (CJK MIF: n in '1'..='5')
+            // 1 = Japanese (Shift-JIS), 2 = Traditional Chinese (Big5),
+            // 3 = Korean (Wansung/CP949), 4 = Korean (Johab -> EUC-KR fallback),
+            // 5 = Simplified Chinese (GBK)
             if (tag == b'M' || tag == b'm') && bytes[i + 2] == b'+' && i + 8 <= len {
                 let mif_enc = match bytes[i + 3] {
                     b'1' => Some(SHIFT_JIS),
-                    b'2' | b'4' => Some(BIG5),
-                    b'3' => Some(EUC_KR),
+                    b'2' => Some(BIG5),
+                    b'3' | b'4' => Some(EUC_KR),
                     b'5' => Some(GBK),
                     _ => None,
                 };

@@ -230,6 +230,11 @@ pub struct DimensionStyle {
     pub dim_roundoff: f64,
     pub tick_size_value: f64,
     pub user_positioned_text_flag: bool,
+    pub dim_tvp: f64,
+    pub jog_angle: f64,
+    pub arc_length_symbol: i16,
+    pub dim_unit_legacy: Option<i16>,
+    pub dim_fit_legacy: Option<i16>,
     pub alternate_units: DimensionStyleAlternateUnits,
     pub tolerances: DimensionStyleTolerances,
 }
@@ -303,6 +308,11 @@ impl DimensionStyle {
             dim_roundoff: 0.0,
             tick_size_value: 0.0,
             user_positioned_text_flag: false,
+            dim_tvp: 0.0,
+            jog_angle: 45.0,
+            arc_length_symbol: 0,
+            dim_unit_legacy: None,
+            dim_fit_legacy: None,
             alternate_units: DimensionStyleAlternateUnits::default(),
             tolerances: DimensionStyleTolerances::default(),
         }

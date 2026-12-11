@@ -15,6 +15,7 @@ impl CustomHeaderAccessors {
                 HeaderVariableValue::String(s) => ShadowValue::from_string(s.clone()),
                 HeaderVariableValue::Int16(v) => ShadowValue::from_f64(*v as f64),
                 HeaderVariableValue::Int32(v) => ShadowValue::from_f64(*v as f64),
+                HeaderVariableValue::Int64(v) => ShadowValue::from_f64(*v as f64),
                 HeaderVariableValue::Float(v) => ShadowValue::from_f64(*v),
                 HeaderVariableValue::Bool(b) => ShadowValue::from_bool(*b),
                 HeaderVariableValue::Vector3(v) => {

@@ -31,6 +31,19 @@ internal static partial class Program
         Run("audit-fixes/missing-imagedef-underlaydef-layerstates", AuditMissingDictionaryLookups);
         Run("audit-fixes/proxy-and-surface-opaque-preservation", AuditProxyAndSurfaceOpaque);
         Run("audit-fixes/header-multitag-and-binary-nul", AuditHeaderMultiTagAndBinaryNul);
+        Run("audit-fixes/round3-rotated-dim-direct-subclass", AuditRotatedDimensionDirectSubclass);
+        Run("audit-fixes/round3-layerstate-multi-layer-and-unicode", AuditLayerStateDoubleMoveNextAndDecode);
+        Run("audit-fixes/round3-linetype-optional-group74", AuditLinetypeOptionalGroup74);
+        Run("audit-fixes/round3-text-omitted-height-width-bitwise71", AuditTextOmittedHeightWidthScaleAndFlags);
+        Run("audit-fixes/round3-unguarded-dictionary-lookups", AuditUnguardedDictionaryLookups);
+        Run("audit-fixes/round3-root-dictionary-selection", AuditRootDictionarySelection);
+        Run("audit-fixes/round3-triangular-solid-trace-3dface", AuditTriangularSolidTraceFace3d);
+        Run("audit-fixes/round3-malformed-degenerate-guards", AuditMalformedDegenerateGuards);
+        Run("audit-fixes/round3-writer-encoding-sanitization-wipeout", AuditWriterEncodingSanitizationAndWipeout);
+        Run("audit-fixes/round3-codepage-aliases-and-opaque-entity", AuditCodePageAliasesAndOpaqueEntityEncoding);
+        Run("audit-fixes/round3-viewport-and-layout-optional-tags", AuditViewportAndLayoutOptionalTags);
+        Run("audit-fixes/round3-dimassoc-and-entity-optional-tags", AuditDimAssocHeaderAndEntityOptionalTags);
+        Run("audit-fixes/round3-consistency-fixes", AuditConsistencyFixes);
     }
 
     private static void AuditBinaryR12HeaderProbe()
@@ -554,5 +567,648 @@ internal static partial class Program
         Equal("abcdef", (string)Invoke(reader, "ReadString")!, "Binary WriteString stripped embedded NUL");
         Invoke(reader, "Next");
         Equal("EOF", (string)Invoke(reader, "ReadString")!, "Following record aligned after NUL sanitization");
+    }
+
+    private static void AuditRotatedDimensionDirectSubclass()
+    {
+        // DIMENSION emitting 100 / AcDbRotatedDimension without AcDbAlignedDimension.
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            new(0, "DIMENSION"), new(5, "800"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"),
+            new(10, 10.0), new(20, 5.0), new(30, 0.0),
+            new(11, 5.0), new(21, 5.0), new(31, 0.0),
+            new(70, (short)0),
+            new(100, "AcDbRotatedDimension"),
+            new(13, 0.0), new(23, 0.0), new(33, 0.0),
+            new(14, 10.0), new(24, 0.0), new(34, 0.0),
+            new(50, 30.0),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var doc = DxfDocument.Load(input) ?? throw new InvalidOperationException("Direct AcDbRotatedDimension load failed");
+        var dim = doc.Entities.Dimensions.Single();
+        Check(dim is LinearDimension, "Expected LinearDimension for direct AcDbRotatedDimension");
+        var linear = (LinearDimension)dim;
+        Near(30.0, linear.Rotation, "Direct AcDbRotatedDimension rotation");
+        Near(10.0, linear.SecondReferencePoint.X, "Direct AcDbRotatedDimension second ref X");
+    }
+
+    private static void AuditLayerStateDoubleMoveNextAndDecode()
+    {
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1018"),
+            new(9, "$DWGCODEPAGE"), new(3, "ANSI_1252"), new(9, "$HANDSEED"), new(5, "1000"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "LTYPE"), new(5, "5"), new(100, "AcDbSymbolTable"), new(70, (short)2),
+            new(0, "LTYPE"), new(5, "14"), new(330, "5"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbLinetypeTableRecord"),
+            new(2, "Continuous"), new(70, (short)0), new(3, "Solid"), new(72, (short)65), new(73, (short)0), new(40, 0.0),
+            new(0, "LTYPE"), new(5, "15"), new(330, "5"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbLinetypeTableRecord"),
+            new(2, @"Dash\U+00E9"), new(70, (short)0), new(3, ""), new(72, (short)65), new(73, (short)0), new(40, 0.0),
+            new(0, "ENDTAB"),
+            new(0, "TABLE"), new(2, "LAYER"), new(5, "2"), new(102, "{ACAD_XDICTIONARY"), new(360, "900"), new(102, "}"),
+            new(100, "AcDbSymbolTable"), new(70, (short)3),
+            new(0, "LAYER"), new(5, "10"), new(330, "2"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbLayerTableRecord"),
+            new(2, "0"), new(70, (short)0), new(62, (short)7), new(6, "Continuous"),
+            new(0, "LAYER"), new(5, "11"), new(330, "2"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbLayerTableRecord"),
+            new(2, @"Caf\U+00E9"), new(70, (short)0), new(62, (short)1), new(6, "Continuous"),
+            new(0, "LAYER"), new(5, "12"), new(330, "2"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbLayerTableRecord"),
+            new(2, "Walls"), new(70, (short)0), new(62, (short)2), new(6, "Continuous"),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            new(0, "DICTIONARY"), new(5, "C"), new(330, "0"), new(100, "AcDbDictionary"),
+            new(0, "DICTIONARY"), new(5, "900"), new(330, "2"), new(100, "AcDbDictionary"),
+            new(3, "ACAD_LAYERSTATES"), new(360, "901"),
+            new(0, "DICTIONARY"), new(5, "901"), new(330, "900"), new(100, "AcDbDictionary"),
+            new(3, "StateAll"), new(350, "902"),
+            new(0, "XRECORD"), new(5, "902"), new(330, "901"), new(100, "AcDbXrecord"), new(280, (short)1),
+            new(91, 255),
+            new(8, "0"), new(62, (short)7), new(6, "Continuous"),
+            new(8, @"Caf\U+00E9"), new(62, (short)1), new(6, @"Dash\U+00E9"),
+            new(8, "Walls"), new(62, (short)2), new(6, "Continuous"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var doc = DxfDocument.Load(input) ?? throw new InvalidOperationException("LayerState load failed");
+        var state = doc.Layers.StateManager["StateAll"] ?? throw new InvalidOperationException("StateAll missing");
+        Equal(3, state.Properties.Count, "All three group-8 layer state entries must be read");
+        Check(state.Properties.ContainsKey("0"), "Layer 0 present in layer state");
+        Check(state.Properties.ContainsKey("Café"), "Decoded Café layer present in layer state");
+        Check(state.Properties.ContainsKey("Walls"), "Third layer Walls not skipped by double MoveNext");
+        Equal("Dashé", state.Properties["Café"].LinetypeName, "Decoded non-ASCII linetype in layer state");
+    }
+
+    private static void AuditLinetypeOptionalGroup74()
+    {
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "LTYPE"), new(5, "5"), new(100, "AcDbSymbolTable"), new(70, (short)1),
+            new(0, "LTYPE"), new(5, "20"), new(330, "5"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbLinetypeTableRecord"),
+            new(2, "NO_G74"), new(70, (short)0), new(3, "Dash gap without 74"),
+            new(72, (short)65), new(73, (short)2), new(40, 1.5),
+            new(49, 1.0), new(49, -0.5),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var doc = DxfDocument.Load(input) ?? throw new InvalidOperationException("Linetype without group 74 failed");
+        var ltype = doc.Linetypes["NO_G74"] ?? throw new InvalidOperationException("NO_G74 linetype missing");
+        Equal(2, ltype.Segments.Count, "Both simple segments parsed without group 74");
+        Near(1.0, ltype.Segments[0].Length, "First segment length");
+        Near(-0.5, ltype.Segments[1].Length, "Second segment length");
+    }
+
+    private static void AuditTextOmittedHeightWidthScaleAndFlags()
+    {
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"),
+            new(9, "$ACADVER"), new(1, "AC1032"),
+            new(9, "$TEXTSIZE"), new(40, 3.25),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "STYLE"), new(5, "3"), new(100, "AcDbSymbolTable"), new(70, (short)1),
+            new(0, "STYLE"), new(5, "30"), new(330, "3"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbTextStyleTableRecord"),
+            new(2, "FIXED_STYLE"), new(70, (short)0), new(40, 5.5), new(41, 1.0), new(50, 0.0), new(71, (short)0), new(42, 5.5), new(3, "txt"),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            new(0, "BLOCK"), new(5, "40"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"),
+            new(2, "ATT_BLK"), new(70, (short)2), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ATTDEF"), new(5, "41"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbText"), new(10, 0.0), new(20, 0.0), new(30, 0.0), new(1, "DEF"), new(41, 500.0), new(71, (short)7),
+            new(100, "AcDbAttributeDefinition"), new(3, "Prompt"), new(2, "TAG1"), new(70, (short)0),
+            new(0, "ENDBLK"), new(5, "42"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            new(0, "TEXT"), new(5, "50"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbText"), new(10, 0.0), new(20, 0.0), new(30, 0.0), new(1, "NoHeight"), new(7, "FIXED_STYLE"), new(41, 0.001), new(71, (short)7),
+            new(0, "MTEXT"), new(5, "51"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbMText"), new(10, 0.0), new(20, 0.0), new(30, 0.0), new(1, "MTextNoHeight"),
+            new(0, "INSERT"), new(5, "52"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbBlockReference"), new(66, (short)1), new(2, "ATT_BLK"), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ATTRIB"), new(5, "53"), new(100, "AcDbEntity"), new(8, "0"), new(48, -2.0),
+            new(100, "AcDbText"), new(10, 0.0), new(20, 0.0), new(30, 0.0), new(1, "VAL"), new(41, 0.002), new(71, (short)7),
+            new(100, "AcDbAttribute"), new(2, "TAG1"), new(70, (short)0),
+            new(0, "SEQEND"), new(5, "54"), new(100, "AcDbEntity"), new(8, "0"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var doc = DxfDocument.Load(input) ?? throw new InvalidOperationException("Omitted text height/width/flags fixture failed");
+        var text = doc.Entities.Texts.Single();
+        Near(5.5, text.Height, "TEXT omitted height fell back to style.Height");
+        Near(0.01, text.WidthFactor, "TEXT widthFactor clamped to 0.01");
+        Equal(true, text.IsBackward, "TEXT bitwise 71 backward");
+        Equal(true, text.IsUpsideDown, "TEXT bitwise 71 upside-down");
+
+        var mtext = doc.Entities.MTexts.Single();
+        Near(3.25, mtext.Height, "MTEXT omitted height fell back to $TEXTSIZE");
+
+        var attDef = doc.Blocks["ATT_BLK"].AttributeDefinitions["TAG1"];
+        Near(3.25, attDef.Height, "ATTDEF omitted height fell back to $TEXTSIZE");
+        Near(100.0, attDef.WidthFactor, "ATTDEF widthFactor clamped to 100.0");
+        Equal(true, attDef.IsBackward, "ATTDEF bitwise 71 backward");
+        Equal(true, attDef.IsUpsideDown, "ATTDEF bitwise 71 upside-down");
+
+        var attrib = doc.Entities.Inserts.Single().Attributes.Single();
+        Near(3.25, attrib.Height, "ATTRIB omitted height fell back to $TEXTSIZE");
+        Near(0.01, attrib.WidthFactor, "ATTRIB widthFactor clamped to 0.01");
+        Near(1.0, attrib.LinetypeScale, "ATTRIB non-positive linetypeScale fell back to 1.0");
+        Equal(true, attrib.IsBackward, "ATTRIB bitwise 71 backward");
+        Equal(true, attrib.IsUpsideDown, "ATTRIB bitwise 71 upside-down");
+    }
+
+    private static void AuditUnguardedDictionaryLookups()
+    {
+        // Duplicate blocks, missing nested insert block, duplicate BLOCK_RECORD 340, orphaned GROUP/IMAGEDEF/PDFDEFINITION.
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "BLOCK_RECORD"), new(5, "1"), new(100, "AcDbSymbolTable"), new(70, (short)2),
+            new(0, "BLOCK_RECORD"), new(5, "10"), new(330, "1"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"),
+            new(2, "*Model_Space"), new(340, "99"),
+            new(0, "BLOCK_RECORD"), new(5, "11"), new(330, "1"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"),
+            new(2, "DUP_LAYOUT_PTR"), new(340, "99"),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            new(0, "BLOCK"), new(5, "20"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"),
+            new(2, "DUP_BLK"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "INSERT"), new(5, "21"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockReference"),
+            new(2, "MISSING_NESTED_BLK"), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "22"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "BLOCK"), new(5, "23"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"),
+            new(2, "DUP_BLK"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "24"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            new(0, "DICTIONARY"), new(5, "C"), new(330, "0"), new(100, "AcDbDictionary"),
+            new(0, "GROUP"), new(5, "300"), new(330, "DEAD1"), new(100, "AcDbGroup"), new(300, "Orphan"), new(70, (short)0), new(71, (short)1),
+            new(0, "IMAGEDEF"), new(5, "301"), new(330, "DEAD1"), new(100, "AcDbRasterImageDef"), new(1, "img.png"), new(10, 10.0), new(20, 10.0), new(11, 1.0), new(21, 1.0),
+            new(0, "PDFDEFINITION"), new(5, "302"), new(330, "DEAD1"), new(100, "AcDbUnderlayDefinition"), new(1, "doc.pdf"), new(2, "1"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var doc = DxfDocument.Load(input) ?? throw new InvalidOperationException("Unguarded dictionary lookup fixture failed");
+        Check(doc.Blocks.Contains("DUP_BLK"), "First duplicate block kept");
+        Check(doc.Blocks.Contains("MISSING_NESTED_BLK"), "Missing nested insert block created safely");
+        Equal(0, doc.Groups.Count, "Orphaned group skipped");
+        Equal(0, doc.ImageDefinitions.Count, "Orphaned image definition skipped");
+        Equal(0, doc.UnderlayPdfDefinitions.Count, "Orphaned PDF definition skipped");
+    }
+
+    private static void AuditRootDictionarySelection()
+    {
+        // Extension dictionary (330=200) appears BEFORE root dictionary (330=0).
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(9, "$HANDSEED"), new(5, "1000"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            new(0, "LINE"), new(5, "200"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbLine"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            new(0, "DICTIONARY"), new(5, "500"), new(330, "200"), new(100, "AcDbDictionary"),
+            new(0, "DICTIONARY"), new(5, "C"), new(330, "0"), new(100, "AcDbDictionary"),
+            new(3, "ACAD_GROUP"), new(350, "D"),
+            new(0, "DICTIONARY"), new(5, "D"), new(330, "C"), new(100, "AcDbDictionary"),
+            new(3, "MY_GROUP"), new(350, "E"),
+            new(0, "GROUP"), new(5, "E"), new(330, "D"), new(100, "AcDbGroup"),
+            new(300, "Desc"), new(70, (short)0), new(71, (short)1), new(340, "200"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var doc = DxfDocument.Load(input) ?? throw new InvalidOperationException("Reordered root dictionary fixture failed");
+        Equal("C", doc.NamedObjects.Handle, "Root dictionary with owner 0 selected over earlier non-root dictionary");
+        Equal("D", doc.Groups.Handle, "ACAD_GROUP handle resolved from true root dictionary");
+        Check(doc.Groups.Contains("MY_GROUP"), "Group under reordered root dictionary loaded");
+    }
+
+    private static void AuditTriangularSolidTraceFace3d()
+    {
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            new(0, "SOLID"), new(5, "600"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbTrace"),
+            new(10, 1.0), new(20, 2.0), new(30, 0.0),
+            new(11, 4.0), new(21, 2.0), new(31, 0.0),
+            new(12, 2.5), new(22, 6.0), new(32, 0.0),
+            new(0, "TRACE"), new(5, "601"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbTrace"),
+            new(10, 1.0), new(20, 2.0), new(30, 0.0),
+            new(11, 4.0), new(21, 2.0), new(31, 0.0),
+            new(12, 2.5), new(22, 6.0), new(32, 0.0),
+            new(0, "3DFACE"), new(5, "602"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbFace"),
+            new(10, 1.0), new(20, 2.0), new(30, 3.0),
+            new(11, 4.0), new(21, 2.0), new(31, 3.0),
+            new(12, 2.5), new(22, 6.0), new(32, 5.0),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var doc = DxfDocument.Load(input) ?? throw new InvalidOperationException("Triangular SOLID/TRACE/3DFACE failed");
+        var solid = doc.Entities.Solids.Single();
+        Equal(solid.ThirdVertex, solid.FourthVertex, "Triangular SOLID FourthVertex == ThirdVertex");
+        var trace = doc.Entities.Traces.Single();
+        Equal(trace.ThirdVertex, trace.FourthVertex, "Triangular TRACE FourthVertex == ThirdVertex");
+        var face = doc.Entities.Faces3D.Single();
+        Equal(face.ThirdVertex, face.FourthVertex, "Triangular 3DFACE FourthVertex == ThirdVertex");
+    }
+
+    private static void AuditMalformedDegenerateGuards()
+    {
+        // Collinear IMAGE, out-of-range IMAGE/UNDERLAY sliders, zero-radius ARC_DIMENSION,
+        // negative/2D MLINE & MLINESTYLE, custom header vector without 20, zero pixel IMAGEDEF, unclosed 102, truncated ACDSDATA.
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"),
+            new(9, "$ACADVER"), new(1, "AC1032"),
+            new(9, "$CUSTOM_XONLY"), new(10, 42.0),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            // Collinear IMAGE (skipped)
+            new(0, "IMAGE"), new(5, "700"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbRasterImage"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(12, 2.0), new(22, 0.0), new(32, 0.0),
+            new(13, 10.0), new(23, 10.0), new(340, "800"),
+            // Valid IMAGE with out-of-range brightness/contrast/fade
+            new(0, "IMAGE"), new(5, "701"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbRasterImage"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(12, 0.0), new(22, 1.0), new(32, 0.0),
+            new(13, 10.0), new(23, 10.0), new(340, "800"),
+            new(281, (short)-5), new(282, (short)150), new(283, (short)200),
+            // PDFUNDERLAY with out-of-range contrast/fade
+            new(0, "PDFUNDERLAY"), new(5, "702"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbUnderlayReference"),
+            new(340, "801"), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(281, (short)5), new(282, (short)99),
+            // Zero-radius ARC_DIMENSION (skipped)
+            new(0, "ARC_DIMENSION"), new(5, "703"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(10, 5.0), new(20, 5.0), new(30, 0.0), new(70, (short)0),
+            new(100, "AcDbArcDimension"),
+            new(13, 1.0), new(23, 1.0), new(33, 0.0),
+            new(14, 1.0), new(24, 1.0), new(34, 0.0),
+            new(15, 1.0), new(25, 1.0), new(35, 0.0),
+            // MLINE with missing Z and 1 vertex
+            new(0, "MLINE"), new(5, "704"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbMline"),
+            new(2, "BAD_MLS"), new(40, 1.0), new(70, (short)0), new(71, (short)1), new(72, (short)1), new(73, (short)1),
+            new(11, 0.0), new(21, 0.0), new(12, 1.0), new(22, 0.0), new(13, 0.0), new(23, 1.0),
+            new(74, (short)0), new(75, (short)0),
+            new(0, "LINE"), new(5, "706"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbLine"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(11, 3.0), new(21, 4.0), new(31, 0.0),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            new(0, "DICTIONARY"), new(5, "C"), new(330, "0"), new(100, "AcDbDictionary"),
+            new(3, "ACAD_IMAGE_DICT"), new(350, "D1"),
+            new(3, "ACAD_PDFDEFINITIONS"), new(350, "D2"),
+            new(0, "DICTIONARY"), new(5, "D1"), new(330, "C"), new(100, "AcDbDictionary"),
+            new(3, "ZERO_IMG"), new(350, "800"),
+            new(0, "DICTIONARY"), new(5, "D2"), new(330, "C"), new(100, "AcDbDictionary"),
+            new(3, "MY_PDF"), new(350, "801"),
+            // IMAGEDEF with zero width/height/pixel sizes and unclosed {ACAD_REACTORS
+            new(0, "IMAGEDEF"), new(5, "800"), new(330, "D1"), new(100, "AcDbRasterImageDef"),
+            new(1, "zero.png"), new(10, 0.0), new(20, 0.0), new(11, 0.0), new(21, 0.0),
+            new(102, "{ACAD_REACTORS"), new(330, "D1"),
+            new(0, "PDFDEFINITION"), new(5, "801"), new(330, "D2"), new(100, "AcDbUnderlayDefinition"),
+            new(1, "sample.pdf"), new(2, "1"),
+            // MLINESTYLE with mismatched element tags
+            new(0, "MLINESTYLE"), new(5, "802"), new(330, "C"), new(100, "AcDbMlineStyle"),
+            new(2, "BAD_MLS"), new(71, (short)2), new(49, 0.5),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ACDSDATA"),
+            new(0, "ACDSSCHEMA"), new(1, "truncated"),
+            new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var doc = DxfDocument.Load(input) ?? throw new InvalidOperationException("Malformed/degenerate guard fixture failed");
+        Equal(1, doc.Entities.Images.Count(), "Collinear IMAGE skipped, valid clamped IMAGE retained");
+        var img = doc.Entities.Images.Single();
+        Equal((short)0, img.Brightness, "IMAGE brightness clamped to 0");
+        Equal((short)100, img.Contrast, "IMAGE contrast clamped to 100");
+        Equal((short)100, img.Fade, "IMAGE fade clamped to 100");
+
+        var underlay = doc.Entities.Underlays.Single();
+        Equal((short)20, underlay.Contrast, "UNDERLAY contrast clamped to 20");
+        Equal((short)80, underlay.Fade, "UNDERLAY fade clamped to 80");
+
+        Equal(0, doc.Entities.Dimensions.Count(), "Zero-radius ARC_DIMENSION skipped");
+        Equal(1, doc.Entities.MLines.Count(), "2D MLINE loaded safely");
+        Check(doc.DrawingVariables.TryGetCustomVariable("$CUSTOM_XONLY", out var xOnly), "Scalar group 10 custom header loaded");
+        Near(42.0, (double)xOnly.Value, "Scalar group 10 custom header value");
+        Check(doc.Entities.Lines.Any(), "Valid LINE after unclosed 102 loaded");
+    }
+
+    private static void AuditWriterEncodingSanitizationAndWipeout()
+    {
+        var doc = new DxfDocument(DxfVersion.AutoCad2004);
+        doc.Comments.Clear();
+        doc.Comments.Add("Line1\r\nLine2\0End\nLine3");
+        var dimStyle = new DimensionStyle("CaféStyle");
+        doc.DimensionStyles.Add(dimStyle);
+        doc.Entities.Add(new Leader(new[] { Vector2.Zero, new Vector2(10, 5) }, dimStyle));
+        var imgDef = new ImageDefinition("IMG_UNICODE", "café_image.png", 100, 96, 100, 96, netDxf.Units.ImageResolutionUnits.Inches);
+        doc.Entities.Add(new Image(imgDef, Vector3.Zero, 10, 10));
+        doc.Entities.Add(new MText("Bg")
+        {
+            BackgroundFill = new MTextBackgroundFill
+            {
+                Flags = MTextBackgroundFillFlags.UseDrawingWindowColor,
+                ColorName = "BookCafé"
+            }
+        });
+        // Degenerate zero-size wipeout must not produce NaN.
+        doc.Entities.Add(new Wipeout(new Vector2(5, 5), new Vector2(5, 5)));
+
+        using var stream = new MemoryStream();
+        Check(doc.Save(stream, false), "R2004 encoding/sanitization/wipeout save failed");
+        string asciiText = Encoding.ASCII.GetString(stream.ToArray());
+        Check(!asciiText.Contains("NaN"), "Degenerate wipeout emitted NaN");
+        Check(!asciiText.Contains("\0"), "Output contains unescaped NUL byte");
+
+        stream.Position = 0;
+        var loaded = DxfDocument.Load(stream) ?? throw new InvalidOperationException("R2004 encoding/sanitization reload failed");
+        Equal(3, loaded.Comments.Count, "Multi-line comment split into 3 group-999 records");
+        Equal("Line2End", loaded.Comments[1], "NUL stripped from comment line");
+        Equal("CaféStyle", loaded.Entities.Leaders.Single().Style.Name, "Leader non-ASCII style name round-tripped on R2004");
+        Equal("café_image.png", loaded.ImageDefinitions["IMG_UNICODE"].File, "ImageDefinition non-ASCII file round-tripped on R2004");
+        Equal("BookCafé", loaded.Entities.MTexts.Single().BackgroundFill!.ColorName, "MTextBackgroundFill non-ASCII ColorName round-tripped on R2004");
+    }
+
+    private static void AuditCodePageAliasesAndOpaqueEntityEncoding()
+    {
+        foreach (var pair in new[]
+        {
+            ("ISO-8859-1", 28591, "Café"),
+            ("ISO-8859-2", 28592, "Zażółć"),
+            ("ISO-8859-15", 28605, "Café €"),
+            ("ISO-8859-11", 874, "ภาษาไทย"),
+            ("DOS437", 437, "Grüße"),
+            ("DOS850", 850, "Café")
+        })
+        {
+            var encoding = Encoding.GetEncoding(pair.Item2, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
+            var tags = new List<DxfTag>
+            {
+                new(0, "SECTION"), new(2, "HEADER"),
+                new(9, "$ACADVER"), new(1, "AC1018"),
+                new(9, "$DWGCODEPAGE"), new(3, pair.Item1),
+                new(0, "ENDSEC"),
+                new(0, "SECTION"), new(2, "ENTITIES"),
+                new(0, "TEXT"), new(5, "901"), new(100, "AcDbEntity"), new(8, "0"),
+                new(100, "AcDbText"), new(10, 0.0), new(20, 0.0), new(30, 0.0), new(40, 2.5),
+                new(1, pair.Item3),
+                new(0, "ENDSEC"), new(0, "EOF")
+            };
+            byte[] bytes = RawFixtureBytes(tags, false, encoding);
+            using var rawStream = new MemoryStream(bytes);
+            var raw = DxfRawDocument.Load(rawStream);
+            Equal(pair.Item2, raw.EncodingCodePage, "CodePage alias " + pair.Item1);
+            using var docStream = new MemoryStream(bytes);
+            var doc = DxfDocument.Load(docStream) ?? throw new InvalidOperationException("Failed to load " + pair.Item1);
+            Equal(pair.Item3, doc.Entities.Texts.Single().Value, "Decoded text for " + pair.Item1);
+        }
+
+        // DxfOpaqueEntity on R2004 with non-ASCII private string encoded via legacy codepage.
+        var seed = new DxfDocument(DxfVersion.AutoCad2004);
+        var line = new Line(Vector3.Zero, Vector3.UnitX);
+        seed.Entities.Add(line);
+        using var seedStream = new MemoryStream();
+        Check(seed.Save(seedStream, false), "R2004 opaque seed save failed");
+        seedStream.Position = 0;
+        var seedRaw = DxfRawDocument.Load(seedStream);
+        var lineRec = seedRaw.Sections.Single(s => s.Name == "ENTITIES").Records.Single(r => r.Name == "LINE");
+        var allTags = seedRaw.Tags.ToList();
+        allTags.InsertRange(lineRec.EndTagIndex, new DxfTag[]
+        {
+            new(0, "ACAD_PROXY_ENTITY"), new(5, "F888"), new(330, line.Owner.Record.Handle),
+            new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbProxyEntity"), new(1, "Café")
+        });
+        var patched = DxfRawDocument.Create(allTags);
+        using var opaqueIn = new MemoryStream();
+        patched.Save(opaqueIn, false);
+        opaqueIn.Position = 0;
+        var loaded = DxfDocument.Load(opaqueIn) ?? throw new InvalidOperationException("R2004 opaque entity load failed");
+        using var opaqueOut = new MemoryStream();
+        Check(loaded.Save(opaqueOut, false), "R2004 opaque entity save failed");
+        opaqueOut.Position = 0;
+        var reloaded = DxfDocument.Load(opaqueOut) ?? throw new InvalidOperationException("R2004 opaque entity reload failed");
+        var opaque = reloaded.Entities.OpaqueEntities.Single();
+        Equal("Café", (string)opaque.SourceTags.Single(t => t.Code == 1).Value, "R2004 opaque entity non-ASCII private tag preserved in ANSI_1252");
+    }
+
+    private static void AuditViewportAndLayoutOptionalTags()
+    {
+        var vp = new Viewport(new Vector2(0, 0), new Vector2(100, 80))
+        {
+            PlotStyleSheet = "monochrome.ctb",
+            UcsPerViewport = 1,
+            DisplayUcsIconAtOrigin = 2,
+            UcsOrthographicType = 3,
+            NamedUcsHandle = "A1",
+            BaseUcsHandle = "A2",
+            RenderMode = 4,
+            ShadePlotMode = 2,
+            ShadePlotHandle = "B1",
+            BackgroundHandle = "B2",
+            VisualStyleHandle = "B3",
+            DefaultLightingOn = true,
+            DefaultLightingType = 1,
+            Brightness = 12.5,
+            Contrast = 25.0
+        };
+        var vpClone = (Viewport)vp.Clone();
+        Equal("monochrome.ctb", vpClone.PlotStyleSheet, "Cloned Viewport PlotStyleSheet");
+        Equal((short?)1, vpClone.UcsPerViewport, "Cloned Viewport UcsPerViewport");
+        Equal((short?)4, vpClone.RenderMode, "Cloned Viewport RenderMode");
+        Equal((bool?)true, vpClone.DefaultLightingOn, "Cloned Viewport DefaultLightingOn");
+        Near(12.5, vpClone.Brightness!.Value, "Cloned Viewport Brightness");
+
+        var layout = new Layout("Sheet_Opt")
+        {
+            ControlFlags = 2,
+            UcsOrthographicType = 5,
+            LastActiveViewportHandle = "C1",
+            NamedUcsHandle = "C2",
+            BaseUcsHandle = "C3"
+        };
+        var layoutClone = (Layout)layout.Clone("Sheet_Opt_Copy");
+        Equal((short?)2, layoutClone.ControlFlags, "Cloned Layout ControlFlags");
+        Equal((short)5, layoutClone.UcsOrthographicType, "Cloned Layout UcsOrthographicType");
+        Equal("C1", layoutClone.LastActiveViewportHandle, "Cloned Layout LastActiveViewportHandle");
+        Equal("C2", layoutClone.NamedUcsHandle, "Cloned Layout NamedUcsHandle");
+        Equal("C3", layoutClone.BaseUcsHandle, "Cloned Layout BaseUcsHandle");
+
+        foreach (bool binary in new[] { false, true })
+        {
+            var doc = new DxfDocument(DxfVersion.AutoCad2018);
+            doc.Entities.Add((Viewport)vp.Clone());
+            doc.Layouts.Add((Layout)layout.Clone("Sheet_RT"));
+            using var stream = new MemoryStream();
+            Check(doc.Save(stream, binary), "Viewport/Layout optional tags save failed");
+            stream.Position = 0;
+            var loaded = DxfDocument.Load(stream) ?? throw new InvalidOperationException("Viewport/Layout optional tags reload failed");
+
+            var actualVp = loaded.Entities.Viewports.Single();
+            Equal("monochrome.ctb", actualVp.PlotStyleSheet, "Viewport 1 PlotStyleSheet");
+            Equal((short?)1, actualVp.UcsPerViewport, "Viewport 71 UcsPerViewport");
+            Equal((short?)2, actualVp.DisplayUcsIconAtOrigin, "Viewport 74 DisplayUcsIconAtOrigin");
+            Equal((short?)3, actualVp.UcsOrthographicType, "Viewport 79 UcsOrthographicType");
+            Equal("A1", actualVp.NamedUcsHandle, "Viewport 345 NamedUcsHandle");
+            Equal("A2", actualVp.BaseUcsHandle, "Viewport 346 BaseUcsHandle");
+            Equal((short?)4, actualVp.RenderMode, "Viewport 281 RenderMode");
+            Equal((short?)2, actualVp.ShadePlotMode, "Viewport 170 ShadePlotMode");
+            Equal("B1", actualVp.ShadePlotHandle, "Viewport 333 ShadePlotHandle");
+            Equal("B2", actualVp.BackgroundHandle, "Viewport 332 BackgroundHandle");
+            Equal("B3", actualVp.VisualStyleHandle, "Viewport 348 VisualStyleHandle");
+            Equal((bool?)true, actualVp.DefaultLightingOn, "Viewport 292 DefaultLightingOn");
+            Equal((short?)1, actualVp.DefaultLightingType, "Viewport 282 DefaultLightingType");
+            Near(12.5, actualVp.Brightness!.Value, "Viewport 141 Brightness");
+            Near(25.0, actualVp.Contrast!.Value, "Viewport 142 Contrast");
+
+            var actualLayout = loaded.Layouts["Sheet_RT"];
+            Equal((short?)2, actualLayout.ControlFlags, "Layout 70 ControlFlags");
+            Equal((short)5, actualLayout.UcsOrthographicType, "Layout 76 UcsOrthographicType");
+            Equal("C1", actualLayout.LastActiveViewportHandle, "Layout 331 LastActiveViewportHandle");
+            Equal("C2", actualLayout.NamedUcsHandle, "Layout 345 NamedUcsHandle");
+            Equal("C3", actualLayout.BaseUcsHandle, "Layout 346 BaseUcsHandle");
+        }
+
+        // Verify R2000 gates R2007+ Viewport tags cleanly.
+        var docR2000 = new DxfDocument(DxfVersion.AutoCad2000);
+        docR2000.Entities.Add((Viewport)vp.Clone());
+        using var r2000Stream = new MemoryStream();
+        Check(docR2000.Save(r2000Stream, false), "Viewport R2000 save failed");
+        r2000Stream.Position = 0;
+        var rawR2000 = DxfRawDocument.Load(r2000Stream);
+        var vpRec = rawR2000.Sections.Single(s => s.Name == "ENTITIES").Records.Single(r =>
+            r.Name == "VIEWPORT" && r.Tags.Any(t => t.Code == 1 && (string)t.Value == "monochrome.ctb"));
+        Check(!vpRec.Tags.Any(t => t.Code is 281 or 292 or 282 or 141 or 142 or 332 or 333 or 348 or 170), "R2007+/R2004+ Viewport tags omitted on R2000");
+    }
+
+    private static void AuditDimAssocHeaderAndEntityOptionalTags()
+    {
+        foreach (bool binary in new[] { false, true })
+        {
+            var doc = new DxfDocument(DxfVersion.AutoCad2018);
+            doc.DrawingVariables.AddCustomVariable(new HeaderVariable("$DIMASSOC", 280, (short)2));
+
+            var text = new Text("Thick", Vector3.Zero, 2.5) { Thickness = 1.75 };
+            Equal(1.75, ((Text)text.Clone()).Thickness, "Cloned Text.Thickness");
+            doc.Entities.Add(text);
+
+            var imgDef = new ImageDefinition("CLIP_INV", "clip.png", 10, 96, 10, 96, netDxf.Units.ImageResolutionUnits.Inches);
+            var img = new Image(imgDef, Vector3.Zero, 10, 10) { Clipping = true, ClipModeInverted = true };
+            Equal(true, ((Image)img.Clone()).ClipModeInverted, "Cloned Image.ClipModeInverted");
+            doc.Entities.Add(img);
+
+            var wipeout = new Wipeout(0, 0, 10, 10) { ClipModeInverted = true };
+            Equal(true, ((Wipeout)wipeout.Clone()).ClipModeInverted, "Cloned Wipeout.ClipModeInverted");
+            doc.Entities.Add(wipeout);
+
+            var leader = new Leader(new[] { Vector2.Zero, new Vector2(10, 5) })
+            {
+                HooklineDirection = 1,
+                AnnotationHeight = 3.5,
+                AnnotationWidth = 12.0,
+                BlockOffset = new Vector3(1.0, 2.0, 3.0)
+            };
+            var leaderClone = (Leader)leader.Clone();
+            Equal((short)1, leaderClone.HooklineDirection, "Cloned Leader.HooklineDirection");
+            Near(3.5, leaderClone.AnnotationHeight!.Value, "Cloned Leader.AnnotationHeight");
+            Near(12.0, leaderClone.AnnotationWidth!.Value, "Cloned Leader.AnnotationWidth");
+            Equal((Vector3?)new Vector3(1.0, 2.0, 3.0), leaderClone.BlockOffset, "Cloned Leader.BlockOffset");
+            doc.Entities.Add(leader);
+
+            var radDim = new RadialDimension(Vector2.Zero, new Vector2(5, 0)) { LeaderLength = 2.25 };
+            Near(2.25, ((RadialDimension)radDim.Clone()).LeaderLength, "Cloned RadialDimension.LeaderLength");
+            doc.Entities.Add(radDim);
+
+            var diaDim = new DiametricDimension(Vector2.Zero, new Vector2(6, 0)) { LeaderLength = 3.75 };
+            Near(3.75, ((DiametricDimension)diaDim.Clone()).LeaderLength, "Cloned DiametricDimension.LeaderLength");
+            doc.Entities.Add(diaDim);
+
+            var alignedDim = new AlignedDimension(Vector2.Zero, new Vector2(10, 0), 2.0) { ObliqueAngle = 15.0 };
+            Near(15.0, ((AlignedDimension)alignedDim.Clone()).ObliqueAngle, "Cloned AlignedDimension.ObliqueAngle");
+            doc.Entities.Add(alignedDim);
+
+            var linearDim = new LinearDimension(Vector2.Zero, new Vector2(10, 0), 2.0, 0.0) { ObliqueAngle = 22.5 };
+            Near(22.5, ((LinearDimension)linearDim.Clone()).ObliqueAngle, "Cloned LinearDimension.ObliqueAngle");
+            doc.Entities.Add(linearDim);
+
+            using var stream = new MemoryStream();
+            Check(doc.Save(stream, binary), "Round-3 entity optional tags save failed");
+            stream.Position = 0;
+            var loaded = DxfDocument.Load(stream) ?? throw new InvalidOperationException("Round-3 entity optional tags reload failed");
+
+            Check(loaded.DrawingVariables.TryGetCustomVariable("$DIMASSOC", out var dimAssoc), "$DIMASSOC custom header round-tripped");
+            Equal((short)2, (short)dimAssoc.Value, "$DIMASSOC value preserved");
+            Near(1.75, loaded.Entities.Texts.Single().Thickness, "Text.Thickness round-tripped");
+            Equal(true, loaded.Entities.Images.Single().ClipModeInverted, "Image.ClipModeInverted round-tripped");
+            Equal(true, loaded.Entities.Wipeouts.Single().ClipModeInverted, "Wipeout.ClipModeInverted round-tripped");
+
+            var actualLeader = loaded.Entities.Leaders.Single();
+            Equal((short)1, actualLeader.HooklineDirection, "Leader.HooklineDirection round-tripped");
+            Near(3.5, actualLeader.AnnotationHeight!.Value, "Leader.AnnotationHeight round-tripped");
+            Near(12.0, actualLeader.AnnotationWidth!.Value, "Leader.AnnotationWidth round-tripped");
+            Equal((Vector3?)new Vector3(1.0, 2.0, 3.0), actualLeader.BlockOffset, "Leader.BlockOffset round-tripped");
+
+            Near(2.25, loaded.Entities.Dimensions.OfType<RadialDimension>().Single().LeaderLength, "RadialDimension.LeaderLength round-tripped");
+            Near(3.75, loaded.Entities.Dimensions.OfType<DiametricDimension>().Single().LeaderLength, "DiametricDimension.LeaderLength round-tripped");
+            Near(15.0, loaded.Entities.Dimensions.OfType<AlignedDimension>().Single().ObliqueAngle, "AlignedDimension.ObliqueAngle round-tripped");
+            Near(22.5, loaded.Entities.Dimensions.OfType<LinearDimension>().Single().ObliqueAngle, "LinearDimension.ObliqueAngle round-tripped");
+        }
+    }
+
+    private static void AuditConsistencyFixes()
+    {
+        // 1. DxfEntityCommonData normalizes "0" -> null for 347 and 390.
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            new(0, "LINE"), new(5, "950"), new(100, "AcDbEntity"), new(8, "0"),
+            new(347, "0"), new(390, "0"),
+            new(100, "AcDbLine"), new(10, 0.0), new(20, 0.0), new(30, 0.0), new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using var input = new MemoryStream(RawFixtureBytes(tags, false));
+        var loaded = DxfDocument.Load(input) ?? throw new InvalidOperationException("Entity 347/390 zero-handle load failed");
+        var line = loaded.Entities.Lines.Single();
+        Check(line.MaterialHandle == null, "Entity group 347 '0' normalized to null");
+        Check(line.PlotStyleNameHandle == null, "Entity group 390 '0' normalized to null");
+
+        // 2. ImageDefinition rejects invalid path char at index > 0 in both constructor and File setter.
+        Throws<ArgumentException>(() => new ImageDefinition("BAD", "dir/file\0.png", 10, 96, 10, 96, netDxf.Units.ImageResolutionUnits.Inches));
+        var validDef = new ImageDefinition("GOOD", "dir/file.png", 10, 96, 10, 96, netDxf.Units.ImageResolutionUnits.Inches);
+        Throws<ArgumentException>(() => validDef.File = "dir/bad\0.png");
+
+        // 3. AnalyzeVersionCompatibility DataOmission diagnostics for Entity.MaterialHandle, Layer.ColorName, Layer.MaterialHandle.
+        var doc = new DxfDocument(DxfVersion.AutoCad2018);
+        var layer = new Layer("COMPAT_LAYER") { ColorName = "RAL$3000", MaterialHandle = "AA" };
+        doc.Layers.Add(layer);
+        doc.Entities.Add(new Line(Vector3.Zero, Vector3.UnitX) { Layer = layer, MaterialHandle = "BB" });
+
+        var r2000 = doc.AnalyzeVersionCompatibility(DxfVersion.AutoCad2000);
+        Check(!r2000.HasKnownRejections, "MaterialHandle/Layer.ColorName omissions should not be rejections");
+        Check(r2000.HasKnownLosses, "R2000 report has DataOmission losses");
+        Equal(1, r2000.Diagnostics.Count(d => d.Code == "LAYER_COLOR_NAME_OMITTED" && d.Kind == DxfVersionCompatibilityKind.DataOmission), "R2000 LAYER_COLOR_NAME_OMITTED");
+        Equal(1, r2000.Diagnostics.Count(d => d.Code == "LAYER_MATERIAL_HANDLE_OMITTED" && d.Kind == DxfVersionCompatibilityKind.DataOmission), "R2000 LAYER_MATERIAL_HANDLE_OMITTED");
+        Equal(1, r2000.Diagnostics.Count(d => d.Code == "ENTITY_MATERIAL_HANDLE_OMITTED" && d.Kind == DxfVersionCompatibilityKind.DataOmission), "R2000 ENTITY_MATERIAL_HANDLE_OMITTED");
+
+        var r2004 = doc.AnalyzeVersionCompatibility(DxfVersion.AutoCad2004);
+        Equal(0, r2004.Diagnostics.Count(d => d.Code == "LAYER_COLOR_NAME_OMITTED"), "R2004 retains Layer.ColorName");
+        Equal(1, r2004.Diagnostics.Count(d => d.Code == "LAYER_MATERIAL_HANDLE_OMITTED"), "R2004 omits Layer.MaterialHandle");
+        Equal(1, r2004.Diagnostics.Count(d => d.Code == "ENTITY_MATERIAL_HANDLE_OMITTED"), "R2004 omits Entity.MaterialHandle");
+
+        var r2007 = doc.AnalyzeVersionCompatibility(DxfVersion.AutoCad2007);
+        Equal(0, r2007.Diagnostics.Count, "R2007 retains Layer.ColorName, Layer.MaterialHandle, and Entity.MaterialHandle");
     }
 }

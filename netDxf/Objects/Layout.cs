@@ -55,6 +55,11 @@ namespace netDxf.Objects
         private Viewport viewport;
         private readonly bool isPaperSpace;
         private Block associatedBlock;
+        private short? controlFlags;
+        private short ucsOrthographicType;
+        private string lastActiveViewportHandle;
+        private string namedUcsHandle;
+        private string baseUcsHandle;
 
         #endregion
 
@@ -248,6 +253,51 @@ namespace netDxf.Objects
         }
 
         /// <summary>
+        /// Gets or sets the optional layout control flags (group code 70).
+        /// </summary>
+        public short? ControlFlags
+        {
+            get { return this.controlFlags; }
+            set { this.controlFlags = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the UCS orthographic type (group code 76, default 0).
+        /// </summary>
+        public short UcsOrthographicType
+        {
+            get { return this.ucsOrthographicType; }
+            set { this.ucsOrthographicType = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional last active viewport handle (group code 331).
+        /// </summary>
+        public string LastActiveViewportHandle
+        {
+            get { return this.lastActiveViewportHandle; }
+            set { this.lastActiveViewportHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional named UCS handle (group code 345).
+        /// </summary>
+        public string NamedUcsHandle
+        {
+            get { return this.namedUcsHandle; }
+            set { this.namedUcsHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional base UCS handle (group code 346).
+        /// </summary>
+        public string BaseUcsHandle
+        {
+            get { return this.baseUcsHandle; }
+            set { this.baseUcsHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
         /// Defines if this layout is a paper space.
         /// </summary>
         public bool IsPaperSpace
@@ -348,7 +398,6 @@ namespace netDxf.Objects
 
             Layout copy = new Layout(newName, null, (PlotSettings) this.plot.Clone())
             {
-                TabOrder = this.tabOrder,
                 MinLimit = this.minLimit,
                 MaxLimit = this.maxLimit,
                 BasePoint = this.basePoint,
@@ -358,8 +407,14 @@ namespace netDxf.Objects
                 UcsOrigin = this.origin,
                 UcsXAxis = this.xAxis,
                 UcsYAxis = this.yAxis,
+                ControlFlags = this.controlFlags,
+                UcsOrthographicType = this.ucsOrthographicType,
+                LastActiveViewportHandle = this.lastActiveViewportHandle,
+                NamedUcsHandle = this.namedUcsHandle,
+                BaseUcsHandle = this.baseUcsHandle,
                 Viewport = (Viewport) this.viewport.Clone()
             };
+            copy.tabOrder = this.tabOrder;
 
             foreach (XData data in this.XData.Values)
             {

@@ -53,6 +53,15 @@ fn transparency_raw(t: Transparency) -> i16 {
     t.value()
 }
 
+struct MLineStyleCapture {
+    elements: Vec<(f64, u32)>,
+    flags: i16,
+    start_angle: f64,
+    end_angle: f64,
+    fill_on: bool,
+    fill_argb: u32,
+}
+
 struct CaptureLookup {
     layers: HashMap<String, String>,
     blocks: HashMap<String, String>,
@@ -60,8 +69,9 @@ struct CaptureLookup {
     text_styles: HashMap<String, String>,
     dimension_styles: HashMap<String, String>,
     image_defs: HashMap<String, (String, f64, f64)>,
-    mline_styles: HashMap<String, (Vec<f64>, bool, u32)>,
+    mline_styles: HashMap<String, MLineStyleCapture>,
     spatial_filters: HashMap<String, (bool, Vec<Vec3>)>,
+    handle_to_object_id: HashMap<String, ObjectId>,
 }
 
 impl CaptureLookup {
@@ -99,7 +109,20 @@ impl CaptureLookup {
         }
         let mut mline_styles = HashMap::new();
         for ms in doc.mline_styles.iter() {
-            let offsets: Vec<f64> = ms.elements.iter().map(|e| e.offset).collect();
+            let elements: Vec<(f64, u32)> = ms
+                .elements
+                .iter()
+                .map(|e| {
+                    let argb = if !e.color.use_true_color
+                        && (e.color.index == 256 || e.color.index == 0)
+                    {
+                        0
+                    } else {
+                        color_to_argb(e.color)
+                    };
+                    (e.offset, argb)
+                })
+                .collect();
             let fill_on = ms.flags.contains(MLineStyleFlags::FILL_ON);
             let fill_argb = if !ms.fill_color.use_true_color
                 && (ms.fill_color.index == 256 || ms.fill_color.index == 0)
@@ -110,8 +133,42 @@ impl CaptureLookup {
             };
             mline_styles.insert(
                 ms.table.name.to_ascii_lowercase(),
-                (offsets, fill_on, fill_argb),
+                MLineStyleCapture {
+                    elements,
+                    flags: ms.flags.bits(),
+                    start_angle: ms.start_angle,
+                    end_angle: ms.end_angle,
+                    fill_on,
+                    fill_argb,
+                },
             );
+        }
+        // Pre-map all entity handles (Model Space + Paper Space / Block entities) to their ObjectIds
+        // so Viewport.ClippingBoundary and cross-entity references resolve to the exact captured node.
+        let mut handle_to_object_id = HashMap::new();
+        for block in doc.blocks.iter() {
+            if block.table.name.eq_ignore_ascii_case("*Model_Space") {
+                continue;
+            }
+            for (bidx, bent) in block.entities.iter().enumerate() {
+                if let Some(h) = bent.common().object.handle.as_deref() {
+                    if !h.is_empty() {
+                        handle_to_object_id.insert(
+                            h.to_ascii_uppercase(),
+                            ObjectId::new(format!("O:BlockEntity:{}:{bidx}", block.table.name)),
+                        );
+                    }
+                }
+            }
+        }
+        for entity in doc.entities.iter() {
+            if let Some(h) = entity.common().object.handle.as_deref() {
+                if !h.is_empty() {
+                    handle_to_object_id
+                        .entry(h.to_ascii_uppercase())
+                        .or_insert_with(|| ObjectId::new(format!("H:{h}")));
+                }
+            }
         }
         // Index SPATIAL_FILTER objects by owning Insert handle (direct or via extension dictionary)
         let mut owner_map: HashMap<String, String> = HashMap::new();
@@ -152,6 +209,7 @@ impl CaptureLookup {
             image_defs,
             mline_styles,
             spatial_filters,
+            handle_to_object_id,
         }
     }
 
@@ -620,6 +678,10 @@ impl ShadowSession {
             ShadowValue::from_bool(doc.drawing_variables.ps_lt_scale != 0),
         );
         root_props.insert(
+            "MirrText".into(),
+            ShadowValue::from_bool(doc.drawing_variables.mirr_text),
+        );
+        root_props.insert(
             "PdMode".into(),
             ShadowValue::from_f64(doc.drawing_variables.pd_mode as i16 as f64),
         );
@@ -689,6 +751,12 @@ impl ShadowSession {
             "Position".into(),
             ShadowValue::from_vec3(to_v3(att.position), false),
         );
+        if let Some(ap) = att.second_alignment_point {
+            props.insert(
+                "AlignmentPoint".into(),
+                ShadowValue::from_vec3(Vec3::new(ap.x, ap.y, att.position.z), false),
+            );
+        }
         props.insert("Height".into(), ShadowValue::from_f64(att.height));
         props.insert("Rotation".into(), ShadowValue::from_f64(att.rotation));
         props.insert("WidthFactor".into(), ShadowValue::from_f64(att.width_factor));
@@ -764,6 +832,11 @@ impl ShadowSession {
     ) -> ShadowObject {
         let mut props = BTreeMap::new();
         let common = entity.common();
+        if let Some(ref h) = common.object.handle {
+            if !h.is_empty() {
+                props.insert("Handle".into(), ShadowValue::from_string(h.to_ascii_uppercase()));
+            }
+        }
         let layer_canon = lookup.canonical_layer(&common.layer);
         props.insert("Layer".into(), ShadowValue::from_string(layer_canon.to_string()));
         props.insert(
@@ -897,6 +970,12 @@ impl ShadowSession {
                     "Position".into(),
                     ShadowValue::from_vec3(to_v3(t.position), false),
                 );
+                if let Some(ap) = t.second_alignment_point {
+                    props.insert(
+                        "AlignmentPoint".into(),
+                        ShadowValue::from_vec3(Vec3::new(ap.x, ap.y, t.position.z), false),
+                    );
+                }
                 props.insert("Height".into(), ShadowValue::from_f64(t.height));
                 props.insert("Rotation".into(), ShadowValue::from_f64(t.rotation));
                 props.insert("WidthFactor".into(), ShadowValue::from_f64(t.width_factor));
@@ -1177,14 +1256,33 @@ impl ShadowSession {
                     );
                     gm.insert("Angle".into(), ShadowValue::from_f64(grad.angle));
                     gm.insert("Centered".into(), ShadowValue::from_bool(grad.centered));
-                    gm.insert(
-                        "Color1".into(),
-                        ShadowValue::from_f64(color_to_argb(grad.color1) as f64),
-                    );
-                    gm.insert(
-                        "Color2".into(),
-                        ShadowValue::from_f64(color_to_argb(grad.color2) as f64),
-                    );
+                    gm.insert("SingleColor".into(), ShadowValue::from_bool(grad.single_color));
+                    gm.insert("Tint".into(), ShadowValue::from_f64(grad.tint));
+                    let c1 = color_to_argb(grad.color1);
+                    let c2 = if grad.single_color {
+                        let [r, g, b] = grad.color1.to_rgb();
+                        let t = grad.tint.clamp(0.0, 1.0);
+                        let (nr, ng, nb) = if t < 0.5 {
+                            let f = t * 2.0;
+                            (
+                                ((r as f64) * f).round() as u32,
+                                ((g as f64) * f).round() as u32,
+                                ((b as f64) * f).round() as u32,
+                            )
+                        } else {
+                            let f = (t - 0.5) * 2.0;
+                            (
+                                ((r as f64) + (255.0 - r as f64) * f).round() as u32,
+                                ((g as f64) + (255.0 - g as f64) * f).round() as u32,
+                                ((b as f64) + (255.0 - b as f64) * f).round() as u32,
+                            )
+                        };
+                        0xFF00_0000 | ((nr & 0xFF) << 16) | ((ng & 0xFF) << 8) | (nb & 0xFF)
+                    } else {
+                        color_to_argb(grad.color2)
+                    };
+                    gm.insert("Color1".into(), ShadowValue::from_f64(c1 as f64));
+                    gm.insert("Color2".into(), ShadowValue::from_f64(c2 as f64));
                     props.insert(
                         "Gradient".into(),
                         ShadowValue::Structure(Structure {
@@ -1424,6 +1522,44 @@ impl ShadowSession {
                     "ArcDefinitionPoint".into(),
                     ShadowValue::from_vec3(to_v3(d.arc_definition_point), false),
                 );
+                if d.second_arc_definition_point != Vector3::ZERO {
+                    props.insert(
+                        "SecondArcDefinitionPoint".into(),
+                        ShadowValue::from_vec3(to_v3(d.second_arc_definition_point), false),
+                    );
+                }
+                if d.horizontal_direction.abs() > 1e-12 {
+                    props.insert(
+                        "HorizontalDirection".into(),
+                        ShadowValue::from_f64(d.horizontal_direction),
+                    );
+                }
+                if d.is_partial {
+                    props.insert("IsPartial".into(), ShadowValue::from_bool(true));
+                    props.insert(
+                        "ArcStartParameter".into(),
+                        ShadowValue::from_f64(d.arc_start_parameter),
+                    );
+                    props.insert(
+                        "ArcEndParameter".into(),
+                        ShadowValue::from_f64(d.arc_end_parameter),
+                    );
+                }
+                if d.has_leader {
+                    props.insert("HasLeader".into(), ShadowValue::from_bool(true));
+                    if let Some(lp1) = d.leader_point1 {
+                        props.insert(
+                            "LeaderPoint1".into(),
+                            ShadowValue::from_vec3(to_v3(lp1), false),
+                        );
+                    }
+                    if let Some(lp2) = d.leader_point2 {
+                        props.insert(
+                            "LeaderPoint2".into(),
+                            ShadowValue::from_vec3(to_v3(lp2), false),
+                        );
+                    }
+                }
                 "netDxf.Entities.Dimension"
             }
             EntityObject::Leader(ld) => {
@@ -1443,6 +1579,10 @@ impl ShadowSession {
                     ShadowValue::from_string(format!("{:?}", ld.path_type)),
                 );
                 props.insert("HasHookline".into(), ShadowValue::from_bool(ld.has_hookline));
+                props.insert(
+                    "HooklineDirection".into(),
+                    ShadowValue::from_f64(ld.hookline_direction as f64),
+                );
                 let style_canon = lookup.canonical_dimension_style(&ld.style);
                 props.insert(
                     "Style".into(),
@@ -1618,9 +1758,14 @@ impl ShadowSession {
                     props.insert("FrozenLayers".into(), ShadowValue::sequence(fl));
                 }
                 if let Some(cb) = &vp.clipping_boundary {
+                    let clip_id = lookup
+                        .handle_to_object_id
+                        .get(&cb.to_ascii_uppercase())
+                        .cloned()
+                        .unwrap_or_else(|| ObjectId::new(format!("H:{cb}")));
                     props.insert(
                         "ClippingBoundary".into(),
-                        ShadowValue::reference(ObjectId::new(format!("H:{cb}"))),
+                        ShadowValue::reference(clip_id),
                     );
                 }
                 "netDxf.Entities.Viewport"
@@ -1745,18 +1890,28 @@ impl ShadowSession {
                     ShadowValue::from_bool(ml.flags.contains(MLineFlags::CLOSED)),
                 );
                 props.insert(
+                    "NoStartCaps".into(),
+                    ShadowValue::from_bool(ml.flags.contains(MLineFlags::NO_START_CAPS)),
+                );
+                props.insert(
+                    "NoEndCaps".into(),
+                    ShadowValue::from_bool(ml.flags.contains(MLineFlags::NO_END_CAPS)),
+                );
+                props.insert(
                     "Justification".into(),
                     ShadowValue::from_string(format!("{:?}", ml.justification)),
                 );
                 let mut st_fields = BTreeMap::new();
-                if let Some((offsets, fill_on, fill_argb)) =
-                    lookup.mline_styles.get(&ml.style.to_ascii_lowercase())
-                {
-                    let elems: Vec<ShadowValue> = offsets
+                if let Some(ms) = lookup.mline_styles.get(&ml.style.to_ascii_lowercase()) {
+                    let elems: Vec<ShadowValue> = ms
+                        .elements
                         .iter()
-                        .map(|&o| {
+                        .map(|&(o, col)| {
                             let mut ef = BTreeMap::new();
                             ef.insert("Offset".into(), ShadowValue::from_f64(o));
+                            if col != 0 {
+                                ef.insert("ColorArgb".into(), ShadowValue::from_f64(col as f64));
+                            }
                             ShadowValue::Structure(Structure {
                                 type_name: "netDxf.Objects.MLineStyleElement".into(),
                                 fields: ef,
@@ -1764,10 +1919,13 @@ impl ShadowSession {
                         })
                         .collect();
                     st_fields.insert("Elements".into(), ShadowValue::sequence(elems));
-                    st_fields.insert("FillOn".into(), ShadowValue::from_bool(*fill_on));
+                    st_fields.insert("Flags".into(), ShadowValue::from_f64(ms.flags as f64));
+                    st_fields.insert("StartAngle".into(), ShadowValue::from_f64(ms.start_angle));
+                    st_fields.insert("EndAngle".into(), ShadowValue::from_f64(ms.end_angle));
+                    st_fields.insert("FillOn".into(), ShadowValue::from_bool(ms.fill_on));
                     st_fields.insert(
                         "FillColorArgb".into(),
-                        ShadowValue::from_f64(*fill_argb as f64),
+                        ShadowValue::from_f64(ms.fill_argb as f64),
                     );
                 }
                 props.insert(
@@ -1811,16 +1969,48 @@ impl ShadowSession {
                     "ArrowheadSize".into(),
                     ShadowValue::from_f64(ml.arrowhead_size),
                 );
+                props.insert(
+                    "ContentType".into(),
+                    ShadowValue::from_string(format!("{:?}", ml.content_type)),
+                );
+                props.insert(
+                    "LeaderType".into(),
+                    ShadowValue::from_string(match ml.leader_line_type {
+                        2 => "Spline",
+                        0 => "None",
+                        _ => "Straight",
+                    }),
+                );
                 props.insert("Text".into(), ShadowValue::from_string(ml.text.clone()));
                 props.insert(
                     "TextPosition".into(),
                     ShadowValue::from_vec3(to_v3(ml.text_location), false),
                 );
                 props.insert("TextHeight".into(), ShadowValue::from_f64(ml.text_height));
+                props.insert("TextWidth".into(), ShadowValue::from_f64(ml.text_width));
                 props.insert(
                     "TextRotation".into(),
                     ShadowValue::from_f64(ml.text_rotation),
                 );
+                props.insert(
+                    "BlockLocation".into(),
+                    ShadowValue::from_vec3(to_v3(ml.block_position), false),
+                );
+                props.insert(
+                    "BlockScale".into(),
+                    ShadowValue::from_vec3(to_v3(ml.block_scale), false),
+                );
+                props.insert(
+                    "BlockRotation".into(),
+                    ShadowValue::from_f64(ml.block_rotation),
+                );
+                if let Some(ref bn) = ml.block_name {
+                    let bcanon = lookup.canonical_block(bn);
+                    props.insert(
+                        "Block".into(),
+                        ShadowValue::reference(ObjectId::new(format!("O:Block:{bcanon}"))),
+                    );
+                }
                 let leader_vals: Vec<ShadowValue> = ml
                     .leaders
                     .iter()
@@ -1930,6 +2120,62 @@ impl ShadowSession {
                     .collect();
                 props.insert("Cells".into(), ShadowValue::sequence(cell_vals));
                 "netDxf.Entities.StoredTable"
+            }
+            EntityObject::Ole2Frame(ole) => {
+                props.insert(
+                    "UpperLeftCorner".into(),
+                    ShadowValue::from_vec3(to_v3(ole.upper_left_corner), false),
+                );
+                props.insert(
+                    "LowerRightCorner".into(),
+                    ShadowValue::from_vec3(to_v3(ole.lower_right_corner), false),
+                );
+                props.insert(
+                    "OleClientType".into(),
+                    ShadowValue::from_string(ole.ole_client_type.clone()),
+                );
+                let preview = crate::OleRasterPreview::read(ole);
+                if !matches!(preview, ShadowValue::Null(_)) {
+                    props.insert(crate::OleRasterPreview::PROPERTY.into(), preview);
+                }
+                "netDxf.Entities.Ole2Frame"
+            }
+            EntityObject::Light(lt) => {
+                props.insert("Name".into(), ShadowValue::from_string(lt.name.clone()));
+                props.insert(
+                    "Position".into(),
+                    ShadowValue::from_vec3(to_v3(lt.position), false),
+                );
+                props.insert(
+                    "Target".into(),
+                    ShadowValue::from_vec3(to_v3(lt.target), false),
+                );
+                props.insert(
+                    "LightType".into(),
+                    ShadowValue::from_string(format!("{:?}", lt.light_type)),
+                );
+                props.insert("Intensity".into(), ShadowValue::from_f64(lt.intensity));
+                props.insert("Status".into(), ShadowValue::from_bool(lt.status));
+                "netDxf.Entities.Light"
+            }
+            EntityObject::Section(sec) => {
+                props.insert("Name".into(), ShadowValue::from_string(sec.name.clone()));
+                props.insert(
+                    "Vertexes".into(),
+                    ShadowValue::sequence(
+                        sec.vertices
+                            .iter()
+                            .map(|&v| ShadowValue::from_vec3(to_v3(v), false))
+                            .collect(),
+                    ),
+                );
+                props.insert(
+                    "VerticalDirection".into(),
+                    ShadowValue::from_vec3(to_v3(sec.vertical_direction), false),
+                );
+                props.insert("TopHeight".into(), ShadowValue::from_f64(sec.top_height));
+                props.insert("BottomHeight".into(), ShadowValue::from_f64(sec.bottom_height));
+                "netDxf.Entities.Section"
             }
             _ => "netDxf.Entities.EntityObject",
         };

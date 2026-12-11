@@ -18,6 +18,8 @@ pub struct CadTextSource {
     pub background_argb: Option<u32>,
     #[serde(default)]
     pub background_border_factor: f64,
+    #[serde(default)]
+    pub has_text_frame: bool,
 }
 
 /// Text projection utility helpers (`CadTextProjection.cs`).
@@ -140,9 +142,11 @@ impl CadTextProjection {
         } else {
             None
         };
+        let has_text_frame =
+            (bg_fill_flag & 16) != 0 || r.field("TextFrame").boolean(false);
         let has_background = bg_use_canvas
             || bg_argb.is_some()
-            || bg_fill_flag > 0
+            || (bg_fill_flag & 3) != 0
             || r.field("BackgroundFill").boolean(false);
         let bg_border_factor = r
             .field("BackgroundBorderOffsetFactor")
@@ -182,6 +186,7 @@ impl CadTextProjection {
             background_use_canvas: bg_use_canvas,
             background_argb: bg_argb,
             background_border_factor: bg_border_factor,
+            has_text_frame,
         })
     }
 
@@ -196,7 +201,7 @@ impl CadTextProjection {
     }
 }
 
-fn strip_mtext_formatting(input: &str) -> String {
+pub fn strip_mtext_formatting(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0;

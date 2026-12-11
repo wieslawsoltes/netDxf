@@ -61,6 +61,7 @@ impl PaperSpaceCompiler {
         if viewports.is_empty() {
             return;
         }
+        let ps_lt_scale = snapshot.document().field("PsLtScale").boolean(false);
         let mut projected_items = Vec::new();
         for vp in &viewports {
             for item in &model_scene.items {
@@ -70,9 +71,13 @@ impl PaperSpaceCompiler {
                 if is_frozen(snapshot, item, &vp.frozen_layers) {
                     continue;
                 }
-                if let Some(projected) =
-                    PaperItemProjection::project(item, &vp.projection, vp.back, vp.front)
-                {
+                if let Some(projected) = PaperItemProjection::project_with_psltscale(
+                    item,
+                    &vp.projection,
+                    vp.back,
+                    vp.front,
+                    ps_lt_scale,
+                ) {
                     if !projected.bounds.is_empty() {
                         paper_scene.bounds = paper_scene.bounds.union(projected.bounds);
                     }
@@ -233,6 +238,7 @@ impl PaperSpaceCompiler {
                         clip: RenderClip {
                             bounds: clip_bounds,
                             polygon: clip_poly,
+                            inverted: false,
                         },
                     },
                     back,
@@ -287,12 +293,11 @@ fn is_frozen(snapshot: &ShadowSnapshot, item: &RenderItem, frozen: &BTreeSet<Str
     }
     let mut inherited = String::from("0");
     for id in &item.insert_path {
-        let mut layer = snapshot
-            .read(id.clone())
-            .field("Layer")
-            .field("Name")
-            .text()
-            .to_string();
+        let layer_field = snapshot.read(id.clone()).field("Layer");
+        let mut layer = layer_field.field("Name").text().to_string();
+        if layer.is_empty() {
+            layer = layer_field.text().to_string();
+        }
         if layer.is_empty() || layer == "0" {
             layer = inherited.clone();
         }

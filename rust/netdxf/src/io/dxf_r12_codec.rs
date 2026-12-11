@@ -235,10 +235,10 @@ impl DxfR12Codec {
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
-        // STYLE
+        // STYLE (text styles + shape styles)
         w.write_str(0, DxfObjectCode::TABLE)?;
         w.write_str(2, DxfObjectCode::TEXT_STYLE_TABLE)?;
-        w.write_i16(70, doc.text_styles.len() as i16)?;
+        w.write_i16(70, (doc.text_styles.len() + doc.shape_styles.len()) as i16)?;
         for ts in doc.text_styles.iter() {
             w.write_str(0, DxfObjectCode::TEXT_STYLE)?;
             w.write_str(2, ts.name())?;
@@ -257,6 +257,18 @@ impl DxfR12Codec {
             w.write_f64(42, ts.last_height)?;
             w.write_str(3, &ts.font_file)?;
             w.write_str(4, &ts.big_font)?;
+        }
+        for ss in doc.shape_styles.iter() {
+            w.write_str(0, DxfObjectCode::TEXT_STYLE)?;
+            w.write_str(2, "")?;
+            w.write_i16(70, ss.flags | 1)?;
+            w.write_f64(40, ss.size)?;
+            w.write_f64(41, ss.width_factor)?;
+            w.write_f64(50, ss.oblique_angle)?;
+            w.write_i16(71, ss.text_generation)?;
+            w.write_f64(42, ss.last_height)?;
+            w.write_str(3, &ss.file)?;
+            w.write_str(4, "")?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
@@ -345,7 +357,8 @@ impl DxfR12Codec {
         w.write_str(0, DxfObjectCode::BEGIN_SECTION)?;
         w.write_str(2, DxfObjectCode::BLOCKS_SECTION)?;
         for blk in doc.blocks.iter() {
-            if blk.name().starts_with('*') {
+            let upper = blk.name().to_ascii_uppercase();
+            if upper == "*MODEL_SPACE" || upper.starts_with("*PAPER_SPACE") {
                 continue;
             }
             w.write_str(0, DxfObjectCode::BEGIN_BLOCK)?;
@@ -377,10 +390,16 @@ impl DxfR12Codec {
         for ent in doc.entities.iter() {
             Self::write_r12_entity(ent, w)?;
         }
-        // Active paper space entities (67 = 1)
+        // Active paper space entities (force 67 = 1)
         if let Some(ps) = doc.blocks.get(Block::PAPER_SPACE_NAME) {
             for ent in &ps.entities {
-                Self::write_r12_entity(ent, w)?;
+                if ent.common().is_paper_space {
+                    Self::write_r12_entity(ent, w)?;
+                } else {
+                    let mut ps_ent = ent.clone();
+                    ps_ent.common_mut().is_paper_space = true;
+                    Self::write_r12_entity(&ps_ent, w)?;
+                }
             }
         }
         w.write_str(0, DxfObjectCode::END_SECTION)?;
@@ -444,9 +463,10 @@ impl DxfR12Codec {
         w.write_str(7, &attdef.style)?;
         let (h_align, v_align) = attdef.alignment.to_dxf_codes();
         if h_align != 0 || v_align != 0 {
+            let align2 = attdef.second_alignment_point.unwrap_or(ocs);
             w.write_i16(72, h_align)?;
-            w.write_f64(11, ocs.x)?;
-            w.write_f64(21, ocs.y)?;
+            w.write_f64(11, align2.x)?;
+            w.write_f64(21, align2.y)?;
             w.write_f64(31, elev)?;
             w.write_i16(74, v_align)?;
         }
@@ -483,9 +503,10 @@ impl DxfR12Codec {
         w.write_str(7, &attrib.style)?;
         let (h_align, v_align) = attrib.alignment.to_dxf_codes();
         if h_align != 0 || v_align != 0 {
+            let align2 = attrib.second_alignment_point.unwrap_or(ocs);
             w.write_i16(72, h_align)?;
-            w.write_f64(11, ocs.x)?;
-            w.write_f64(21, ocs.y)?;
+            w.write_f64(11, align2.x)?;
+            w.write_f64(21, align2.y)?;
             w.write_f64(31, elev)?;
             w.write_i16(74, v_align)?;
         }
@@ -587,9 +608,10 @@ impl DxfR12Codec {
                 }
                 let (h_align, v_align) = t.alignment.to_dxf_codes();
                 if h_align != 0 || v_align != 0 {
+                    let align2 = t.second_alignment_point.unwrap_or(ocs);
                     w.write_i16(72, h_align)?;
-                    w.write_f64(11, ocs.x)?;
-                    w.write_f64(21, ocs.y)?;
+                    w.write_f64(11, align2.x)?;
+                    w.write_f64(21, align2.y)?;
                     w.write_f64(31, elev)?;
                     w.write_i16(73, v_align)?;
                 }
@@ -835,6 +857,11 @@ impl DxfR12Codec {
                 if dim_type_code == 8 {
                     dim_type_code = 1; // R12 fallback
                 }
+                if d.dimension_type == DimensionType::Ordinate
+                    && d.ordinate_axis == OrdinateDimensionAxis::X
+                {
+                    dim_type_code |= 64;
+                }
                 if d.text_position_manually_set_flag {
                     dim_type_code |= 128;
                 }
@@ -851,8 +878,38 @@ impl DxfR12Codec {
                 w.write_f64(14, d.second_reference_point.x)?;
                 w.write_f64(24, d.second_reference_point.y)?;
                 w.write_f64(34, d.second_reference_point.z)?;
+                match d.dimension_type {
+                    DimensionType::Radius | DimensionType::Diameter => {
+                        w.write_f64(15, d.first_reference_point.x)?;
+                        w.write_f64(25, d.first_reference_point.y)?;
+                        w.write_f64(35, d.first_reference_point.z)?;
+                        if d.leader_length != 0.0 {
+                            w.write_f64(40, d.leader_length)?;
+                        }
+                    }
+                    DimensionType::Angular => {
+                        w.write_f64(15, d.arc_definition_point.x)?;
+                        w.write_f64(25, d.arc_definition_point.y)?;
+                        w.write_f64(35, d.arc_definition_point.z)?;
+                        w.write_f64(16, d.second_arc_definition_point.x)?;
+                        w.write_f64(26, d.second_arc_definition_point.y)?;
+                        w.write_f64(36, d.second_arc_definition_point.z)?;
+                    }
+                    DimensionType::Angular3Point => {
+                        w.write_f64(15, d.arc_definition_point.x)?;
+                        w.write_f64(25, d.arc_definition_point.y)?;
+                        w.write_f64(35, d.arc_definition_point.z)?;
+                    }
+                    _ => {}
+                }
                 if d.rotation != 0.0 {
                     w.write_f64(50, d.rotation)?;
+                }
+                if d.oblique_angle != 0.0 {
+                    w.write_f64(52, d.oblique_angle)?;
+                }
+                if d.text_rotation != 0.0 {
+                    w.write_f64(53, d.text_rotation)?;
                 }
                 Self::write_r12_normal(d.common.normal, w)?;
             }
@@ -1157,7 +1214,26 @@ impl DxfR12Codec {
                             _ => {}
                         }
                     }
-                    if let Ok(mut ts) = TextStyle::new(name, font) {
+                    if (flags & 1) != 0 {
+                        let style_name = if name.is_empty() {
+                            std::path::Path::new(&font)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("ShapeStyle")
+                                .to_string()
+                        } else {
+                            name
+                        };
+                        if let Ok(mut ss) = ShapeStyle::new(style_name, font) {
+                            ss.size = height;
+                            ss.width_factor = width;
+                            ss.oblique_angle = oblique;
+                            ss.last_height = last_h;
+                            ss.flags = flags;
+                            ss.text_generation = gen;
+                            doc.shape_styles.insert(ss);
+                        }
+                    } else if let Ok(mut ts) = TextStyle::new(name, font) {
                         ts.big_font = big;
                         ts.height = height;
                         ts.width_factor = width;
@@ -1309,6 +1385,7 @@ impl DxfR12Codec {
         let mut attdef = AttributeDefinition::new("");
         let mut first = Vector3::ZERO;
         let mut second = Vector3::ZERO;
+        let mut has_second = false;
         let mut h_align = 0i16;
         let mut v_align = 0i16;
         while reader.next()? && reader.code() != 0 {
@@ -1323,9 +1400,18 @@ impl DxfR12Codec {
                 10 => first.x = reader.value().as_f64(),
                 20 => first.y = reader.value().as_f64(),
                 30 => first.z = reader.value().as_f64(),
-                11 => second.x = reader.value().as_f64(),
-                21 => second.y = reader.value().as_f64(),
-                31 => second.z = reader.value().as_f64(),
+                11 => {
+                    second.x = reader.value().as_f64();
+                    has_second = true;
+                }
+                21 => {
+                    second.y = reader.value().as_f64();
+                    has_second = true;
+                }
+                31 => {
+                    second.z = reader.value().as_f64();
+                    has_second = true;
+                }
                 40 => attdef.height = reader.value().as_f64(),
                 41 => attdef.width_factor = reader.value().as_f64(),
                 50 => attdef.rotation = reader.value().as_f64(),
@@ -1340,11 +1426,18 @@ impl DxfR12Codec {
             }
         }
         attdef.alignment = TextAlignment::from_dxf_codes(h_align, v_align);
-        let ocs = if attdef.alignment == TextAlignment::BaselineLeft {
+        let ocs = if matches!(
+            attdef.alignment,
+            TextAlignment::BaselineLeft | TextAlignment::Aligned | TextAlignment::Fit
+        ) || !has_second
+        {
             first
         } else {
             second
         };
+        if has_second && matches!(attdef.alignment, TextAlignment::Aligned | TextAlignment::Fit) {
+            attdef.second_alignment_point = Some(Vector2::new(second.x, second.y));
+        }
         attdef.position =
             MathHelper::transform_ocs_to_wcs(Vector2::new(ocs.x, ocs.y), attdef.normal, ocs.z);
         Ok(attdef)
@@ -1354,6 +1447,7 @@ impl DxfR12Codec {
         let mut attr = Attribute::new("", "");
         let mut first = Vector3::ZERO;
         let mut second = Vector3::ZERO;
+        let mut has_second = false;
         let mut h_align = 0i16;
         let mut v_align = 0i16;
         while reader.next()? && reader.code() != 0 {
@@ -1367,9 +1461,18 @@ impl DxfR12Codec {
                 10 => first.x = reader.value().as_f64(),
                 20 => first.y = reader.value().as_f64(),
                 30 => first.z = reader.value().as_f64(),
-                11 => second.x = reader.value().as_f64(),
-                21 => second.y = reader.value().as_f64(),
-                31 => second.z = reader.value().as_f64(),
+                11 => {
+                    second.x = reader.value().as_f64();
+                    has_second = true;
+                }
+                21 => {
+                    second.y = reader.value().as_f64();
+                    has_second = true;
+                }
+                31 => {
+                    second.z = reader.value().as_f64();
+                    has_second = true;
+                }
                 40 => attr.height = reader.value().as_f64(),
                 41 => attr.width_factor = reader.value().as_f64(),
                 50 => attr.rotation = reader.value().as_f64(),
@@ -1384,11 +1487,18 @@ impl DxfR12Codec {
             }
         }
         attr.alignment = TextAlignment::from_dxf_codes(h_align, v_align);
-        let ocs = if attr.alignment == TextAlignment::BaselineLeft {
+        let ocs = if matches!(
+            attr.alignment,
+            TextAlignment::BaselineLeft | TextAlignment::Aligned | TextAlignment::Fit
+        ) || !has_second
+        {
             first
         } else {
             second
         };
+        if has_second && matches!(attr.alignment, TextAlignment::Aligned | TextAlignment::Fit) {
+            attr.second_alignment_point = Some(Vector2::new(second.x, second.y));
+        }
         attr.position =
             MathHelper::transform_ocs_to_wcs(Vector2::new(ocs.x, ocs.y), attr.normal, ocs.z);
         Ok(attr)
@@ -1489,6 +1599,7 @@ impl DxfR12Codec {
                 let mut t = Text::new("", Vector3::ZERO, 1.0);
                 let mut first = Vector3::ZERO;
                 let mut second = Vector3::ZERO;
+                let mut has_second = false;
                 let mut h_align = 0i16;
                 let mut v_align = 0i16;
                 while reader.next()? && reader.code() != 0 {
@@ -1502,9 +1613,18 @@ impl DxfR12Codec {
                         10 => first.x = reader.value().as_f64(),
                         20 => first.y = reader.value().as_f64(),
                         30 => first.z = reader.value().as_f64(),
-                        11 => second.x = reader.value().as_f64(),
-                        21 => second.y = reader.value().as_f64(),
-                        31 => second.z = reader.value().as_f64(),
+                        11 => {
+                            second.x = reader.value().as_f64();
+                            has_second = true;
+                        }
+                        21 => {
+                            second.y = reader.value().as_f64();
+                            has_second = true;
+                        }
+                        31 => {
+                            second.z = reader.value().as_f64();
+                            has_second = true;
+                        }
                         39 => t.thickness = reader.value().as_f64(),
                         40 => t.height = reader.value().as_f64(),
                         41 => t.width_factor = reader.value().as_f64(),
@@ -1524,11 +1644,15 @@ impl DxfR12Codec {
                 let ocs = if matches!(
                     t.alignment,
                     TextAlignment::BaselineLeft | TextAlignment::Aligned | TextAlignment::Fit
-                ) {
+                ) || !has_second
+                {
                     first
                 } else {
                     second
                 };
+                if has_second && matches!(t.alignment, TextAlignment::Aligned | TextAlignment::Fit) {
+                    t.second_alignment_point = Some(Vector2::new(second.x, second.y));
+                }
                 t.position = MathHelper::transform_ocs_to_wcs(
                     Vector2::new(ocs.x, ocs.y),
                     t.common.normal,
@@ -1804,6 +1928,8 @@ impl DxfR12Codec {
                             } else {
                                 verts_3d.push(Vector3::new(vx, vy, vz));
                             }
+                        } else if (flags & 4) != 0 && (vflags & 16) != 0 {
+                            // Skip spline control-frame vertices on SPLINE_FIT polylines.
                         } else if is_polygon_mesh || is_3d {
                             verts_3d.push(Vector3::new(vx, vy, vz));
                         } else {
@@ -1852,6 +1978,9 @@ impl DxfR12Codec {
             }
             DxfObjectCode::DIMENSION => {
                 let mut d = Dimension::linear(Vector2::ZERO, Vector2::ZERO, 0.0, 0.0);
+                let mut pt15 = Vector3::ZERO;
+                let mut has_pt15 = false;
+                let mut raw_type = 0i16;
                 while reader.next()? && reader.code() != 0 {
                     let code = reader.code();
                     if Self::apply_r12_common(&mut d.common, code, reader) {
@@ -1878,15 +2007,50 @@ impl DxfR12Codec {
                         14 => d.second_reference_point.x = reader.value().as_f64(),
                         24 => d.second_reference_point.y = reader.value().as_f64(),
                         34 => d.second_reference_point.z = reader.value().as_f64(),
+                        15 => {
+                            pt15.x = reader.value().as_f64();
+                            has_pt15 = true;
+                        }
+                        25 => {
+                            pt15.y = reader.value().as_f64();
+                            has_pt15 = true;
+                        }
+                        35 => {
+                            pt15.z = reader.value().as_f64();
+                            has_pt15 = true;
+                        }
+                        16 => d.second_arc_definition_point.x = reader.value().as_f64(),
+                        26 => d.second_arc_definition_point.y = reader.value().as_f64(),
+                        36 => d.second_arc_definition_point.z = reader.value().as_f64(),
+                        40 => d.leader_length = reader.value().as_f64(),
                         50 => d.rotation = reader.value().as_f64(),
+                        52 => d.oblique_angle = reader.value().as_f64(),
+                        53 => d.text_rotation = reader.value().as_f64(),
                         70 => {
-                            let raw = reader.value().as_i16();
-                            if let Some(dt) = DimensionType::from_i16(raw) {
+                            raw_type = reader.value().as_i16();
+                            if let Some(dt) = DimensionType::from_i16(raw_type) {
                                 d.dimension_type = dt;
                             }
-                            d.text_position_manually_set_flag = (raw & 128) != 0;
+                            d.text_position_manually_set_flag = (raw_type & 128) != 0;
                         }
                         _ => {}
+                    }
+                }
+                if d.dimension_type == DimensionType::Ordinate {
+                    d.ordinate_axis = if (raw_type & 64) != 0 {
+                        OrdinateDimensionAxis::X
+                    } else {
+                        OrdinateDimensionAxis::Y
+                    };
+                }
+                if has_pt15 {
+                    match d.dimension_type {
+                        DimensionType::Radius | DimensionType::Diameter => {
+                            d.first_reference_point = pt15;
+                        }
+                        _ => {
+                            d.arc_definition_point = pt15;
+                        }
                     }
                 }
                 Ok(Some(d.into()))

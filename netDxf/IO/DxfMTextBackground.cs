@@ -108,7 +108,7 @@ namespace netDxf.IO
             if (active || background.ScaleFactor.HasValue) this.chunk.Write(45, background.ScaleFactor ?? 1.5);
             if (active || background.ColorIndex.HasValue) this.chunk.Write(63, background.ColorIndex ?? (short) 7);
             if (background.TrueColor.HasValue) this.chunk.Write(421, background.TrueColor.Value);
-            if (background.ColorName != null) this.chunk.Write(431, this.EncodeNonAsciiCharacters(background.ColorName));
+            if (background.ColorName != null) this.chunk.Write(431, this.EncodeNonAsciiCharacters(background.ColorName).Replace("\0", "\\U+0000").Replace("\r", "\\U+000D").Replace("\n", "\\U+000A"));
             if (background.Transparency.HasValue) this.chunk.Write(441, background.Transparency.Value);
         }
     }

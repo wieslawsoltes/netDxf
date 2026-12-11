@@ -77,13 +77,15 @@ namespace netDxf.IO
                     data.ActualLength += bytes.Length;
                     break;
                 case 347:
-                    data.MaterialHandle = this.chunk.ReadHex();
+                    string materialHandle = this.chunk.ReadHex();
+                    data.MaterialHandle = string.IsNullOrEmpty(materialHandle) || materialHandle == "0" ? null : materialHandle;
                     break;
                 case 380:
                     data.PlotStyleNameType = this.chunk.ReadShort();
                     break;
                 case 390:
-                    data.PlotStyleNameHandle = this.chunk.ReadHex();
+                    string plotStyleHandle = this.chunk.ReadHex();
+                    data.PlotStyleNameHandle = string.IsNullOrEmpty(plotStyleHandle) || plotStyleHandle == "0" ? null : plotStyleHandle;
                     break;
             }
         }

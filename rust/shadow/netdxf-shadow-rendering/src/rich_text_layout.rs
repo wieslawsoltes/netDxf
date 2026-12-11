@@ -120,7 +120,19 @@ impl RichTextLayout {
         wrap_width: f64,
         alignment: &str,
     ) -> RichTextLayoutResult {
+        Self::layout_aligned_with_options(doc, engine, line_spacing, false, wrap_width, alignment)
+    }
+
+    pub fn layout_aligned_with_options(
+        doc: &RichTextDocument,
+        engine: &dyn ITextLayoutEngine,
+        line_spacing: f64,
+        exact_line_spacing: bool,
+        wrap_width: f64,
+        alignment: &str,
+    ) -> RichTextLayoutResult {
         let mut lines: Vec<RichTextLine> = vec![RichTextLine::default()];
+        let mut line_paragraphs: Vec<Option<RichTextParagraphStyle>> = vec![None];
         let mut cur_x = 0.0;
         let max_w = if wrap_width > 1e-6 { wrap_width } else { f64::INFINITY };
         let spacing_mult = (line_spacing.max(0.25)) * (5.0 / 3.0);
@@ -128,13 +140,26 @@ impl RichTextLayout {
         let push_run = |text: &str,
                         style: &RichTextStyle,
                         lines: &mut Vec<RichTextLine>,
+                        line_paragraphs: &mut Vec<Option<RichTextParagraphStyle>>,
                         cur_x: &mut f64| {
+            let para_ref = style.paragraph.as_ref();
+            let eff_max_w = if max_w.is_finite() {
+                let left_pad = para_ref.map_or(0.0, |p| p.left_indent.max(0.0));
+                let right_pad = para_ref.map_or(0.0, |p| p.right_indent.max(0.0));
+                (max_w - left_pad - right_pad).max(style.height.max(1.0))
+            } else {
+                f64::INFINITY
+            };
             let metrics = engine.measure_run(text, style);
-            if *cur_x > 1e-6 && (*cur_x + metrics.width) > max_w {
+            if *cur_x > 1e-6 && (*cur_x + metrics.width) > eff_max_w {
                 lines.push(RichTextLine::default());
+                line_paragraphs.push(style.paragraph.clone());
                 *cur_x = 0.0;
             }
             let line = lines.last_mut().unwrap();
+            if line_paragraphs.last().is_some_and(|p| p.is_none()) && style.paragraph.is_some() {
+                *line_paragraphs.last_mut().unwrap() = style.paragraph.clone();
+            }
             let trimmed_start = if *cur_x <= 1e-6 {
                 text.trim_start_matches(' ')
             } else {
@@ -177,6 +202,7 @@ impl RichTextLayout {
                 };
                 if cur_x > 1e-6 && (cur_x + frac_w) > max_w {
                     lines.push(RichTextLine::default());
+                    line_paragraphs.push(inline.style.paragraph.clone());
                     cur_x = 0.0;
                 }
                 let line = lines.last_mut().unwrap();
@@ -274,25 +300,26 @@ impl RichTextLayout {
                     }
                     cur_x = 0.0;
                     lines.push(RichTextLine::default());
+                    line_paragraphs.push(inline.style.paragraph.clone());
                 }
                 if segment.is_empty() {
                     continue;
                 }
                 if max_w.is_finite() {
-                    // Word-wrap segment preserving spaces
+                    // Word-wrap segment preserving spaces (non-breaking space \u{00A0} does not break!)
                     let mut word_buf = String::new();
                     for ch in segment.chars() {
                         word_buf.push(ch);
                         if ch == ' ' {
-                            push_run(&word_buf, &inline.style, &mut lines, &mut cur_x);
+                            push_run(&word_buf, &inline.style, &mut lines, &mut line_paragraphs, &mut cur_x);
                             word_buf.clear();
                         }
                     }
                     if !word_buf.is_empty() {
-                        push_run(&word_buf, &inline.style, &mut lines, &mut cur_x);
+                        push_run(&word_buf, &inline.style, &mut lines, &mut line_paragraphs, &mut cur_x);
                     }
                 } else {
-                    push_run(segment, &inline.style, &mut lines, &mut cur_x);
+                    push_run(segment, &inline.style, &mut lines, &mut line_paragraphs, &mut cur_x);
                 }
             }
         }
@@ -304,6 +331,7 @@ impl RichTextLayout {
             .map_or(2.5, |i| i.style.height.max(1e-6));
         let mut cursor_top = 0.0;
         let mut total_width = 0.0_f64;
+        let mut para_idx = 0usize;
         for (idx, line) in lines.iter_mut().enumerate() {
             let lh = if line.height > 1e-9 {
                 line.height
@@ -312,18 +340,22 @@ impl RichTextLayout {
             };
             line.height = lh;
             line.line = idx;
-            // Ascent is ~0.8 * lh; baseline sits at cursor_top - lh
+            line.paragraph = para_idx;
+            let step_h = if exact_line_spacing { default_h } else { lh };
             line.baseline = cursor_top - lh;
-            cursor_top -= lh * spacing_mult;
+            cursor_top -= step_h * spacing_mult;
             total_width = total_width.max(line.width);
+            if line.is_paragraph_end {
+                para_idx += 1;
+            }
         }
         let total_height = lines
             .last()
             .map_or(default_h, |l| (-l.baseline).max(default_h));
 
-        // Horizontal alignment & vertical anchor offset from AutoCAD alignment/attachment name
+        // Horizontal alignment & vertical anchor offset from alignment/attachment name
         let align_lower = alignment.to_ascii_lowercase();
-        let h_factor = if align_lower.contains("center") || align_lower == "middle" {
+        let default_h_factor = if align_lower.contains("center") || align_lower == "middle" {
             0.5
         } else if align_lower.contains("right") {
             1.0
@@ -334,10 +366,8 @@ impl RichTextLayout {
             0.0
         } else if align_lower.contains("middle") {
             total_height * 0.5
-        } else if align_lower.contains("bottom") || align_lower.contains("baseline") {
-            total_height
         } else {
-            // Default single-line DXF Text is BaselineLeft -> baseline at y = 0
+            // Bottom, baseline, and default alignment anchor at the bottom edge.
             total_height
         };
 
@@ -352,18 +382,33 @@ impl RichTextLayout {
         let mut min_y = f64::INFINITY;
         let mut max_y = f64::NEG_INFINITY;
 
-        for line in &mut lines {
-            let line_x_shift = -line.width * h_factor;
-            // For centered/right multi-line MText with RectangleWidth, anchor relative to ref_width
+        let mut prev_para_end = true;
+        for (l_idx, line) in lines.iter_mut().enumerate() {
+            let is_first_line = prev_para_end;
+            prev_para_end = line.is_paragraph_end;
+            let para = line_paragraphs.get(l_idx).and_then(|p| p.as_ref());
+            let h_factor = match para.map(|p| p.alignment) {
+                Some(ParagraphAlignment::Center) => 0.5,
+                Some(ParagraphAlignment::Right) => 1.0,
+                _ => default_h_factor,
+            };
+            let indent_x = para.map_or(0.0, |p| {
+                let base = p.left_indent;
+                if is_first_line {
+                    base + p.first_line_indent
+                } else {
+                    base
+                }
+            });
+            let line_x_shift = -line.width * h_factor + indent_x;
             let effective_x_shift = if max_w.is_finite() && h_factor > 0.0 {
-                (ref_width - line.width) * h_factor - ref_width * h_factor
+                (ref_width - line.width) * h_factor - ref_width * h_factor + indent_x
             } else {
                 line_x_shift
             };
             line.left = effective_x_shift;
             line.right = effective_x_shift + line.width;
             line.baseline += y_shift;
-            // Shift pre-existing stacked-fraction bar rules to final line coordinates
             for rule in &mut line.rules {
                 rule.x1 += effective_x_shift;
                 rule.x2 += effective_x_shift;
@@ -372,9 +417,22 @@ impl RichTextLayout {
                 rule.start = Vec3::xy(rule.x1, rule.y1);
                 rule.end = Vec3::xy(rule.x2, rule.y2);
             }
+            let line_h = line.height;
             for run in &mut line.runs {
+                // Honor inline \A vertical alignment when run height differs from line height
+                let va_offset = if (line_h - run.style.height).abs() > 1e-6 && run.y.abs() <= 1e-9 {
+                    if run.style.vertical_alignment.eq_ignore_ascii_case("Top") {
+                        line_h - run.style.height
+                    } else if run.style.vertical_alignment.eq_ignore_ascii_case("Center") {
+                        (line_h - run.style.height) * 0.5
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 run.x += effective_x_shift;
-                run.y += line.baseline;
+                run.y += line.baseline + va_offset;
                 run.origin = Vec3::xy(run.x, run.y);
                 min_x = min_x.min(run.x);
                 max_x = max_x.max(run.x + run.advance);

@@ -80,6 +80,20 @@ impl CodeValue {
     }
 
     #[inline]
+    pub fn as_i64(&self) -> i64 {
+        match *self {
+            Self::Int64(v) => v,
+            Self::Int32(v) => v as i64,
+            Self::Int16(v) => v as i64,
+            Self::Byte(v) => v as i64,
+            Self::Bool(v) => i64::from(v),
+            Self::Double(v) => v as i64,
+            Self::String(ref s) => s.trim().parse::<i64>().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    #[inline]
     pub fn as_bool(&self) -> bool {
         match *self {
             Self::Bool(v) => v,

@@ -92,6 +92,21 @@ namespace netDxf.Entities
         private Vector3 ucsYAxis;
         private double elevation;
         private EntityObject boundary;
+        private string plotStyleSheet;
+        private short? ucsPerViewport;
+        private short? displayUcsIconAtOrigin;
+        private short? ucsOrthographicType;
+        private string namedUcsHandle;
+        private string baseUcsHandle;
+        private short? renderMode;
+        private short? shadePlotMode;
+        private string shadePlotHandle;
+        private string backgroundHandle;
+        private string visualStyleHandle;
+        private bool? defaultLightingOn;
+        private short? defaultLightingType;
+        private double? brightness;
+        private double? contrast;
 
         #endregion
 
@@ -398,6 +413,141 @@ namespace netDxf.Entities
         }
 
         /// <summary>
+        /// Gets or sets the optional plot style sheet name (group code 1).
+        /// </summary>
+        public string PlotStyleSheet
+        {
+            get { return this.plotStyleSheet; }
+            set { this.plotStyleSheet = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional UCS-per-viewport flag (group code 71).
+        /// </summary>
+        public short? UcsPerViewport
+        {
+            get { return this.ucsPerViewport; }
+            set { this.ucsPerViewport = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional display UCS icon at origin flag (group code 74).
+        /// </summary>
+        public short? DisplayUcsIconAtOrigin
+        {
+            get { return this.displayUcsIconAtOrigin; }
+            set { this.displayUcsIconAtOrigin = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional UCS orthographic type (group code 79).
+        /// </summary>
+        public short? UcsOrthographicType
+        {
+            get { return this.ucsOrthographicType; }
+            set { this.ucsOrthographicType = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional named UCS handle (group code 345).
+        /// </summary>
+        public string NamedUcsHandle
+        {
+            get { return this.namedUcsHandle; }
+            set { this.namedUcsHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional base UCS handle (group code 346).
+        /// </summary>
+        public string BaseUcsHandle
+        {
+            get { return this.baseUcsHandle; }
+            set { this.baseUcsHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional render mode (group code 281).
+        /// </summary>
+        public short? RenderMode
+        {
+            get { return this.renderMode; }
+            set { this.renderMode = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional shade plot mode (group code 170).
+        /// </summary>
+        public short? ShadePlotMode
+        {
+            get { return this.shadePlotMode; }
+            set { this.shadePlotMode = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional shade plot object handle (group code 333).
+        /// </summary>
+        public string ShadePlotHandle
+        {
+            get { return this.shadePlotHandle; }
+            set { this.shadePlotHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional background object handle (group code 332).
+        /// </summary>
+        public string BackgroundHandle
+        {
+            get { return this.backgroundHandle; }
+            set { this.backgroundHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional visual style object handle (group code 348).
+        /// </summary>
+        public string VisualStyleHandle
+        {
+            get { return this.visualStyleHandle; }
+            set { this.visualStyleHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional default lighting enabled flag (group code 292).
+        /// </summary>
+        public bool? DefaultLightingOn
+        {
+            get { return this.defaultLightingOn; }
+            set { this.defaultLightingOn = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional default lighting type (group code 282).
+        /// </summary>
+        public short? DefaultLightingType
+        {
+            get { return this.defaultLightingType; }
+            set { this.defaultLightingType = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional viewport brightness (group code 141).
+        /// </summary>
+        public double? Brightness
+        {
+            get { return this.brightness; }
+            set { this.brightness = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional viewport contrast (group code 142).
+        /// </summary>
+        public double? Contrast
+        {
+            get { return this.contrast; }
+            set { this.contrast = value; }
+        }
+
+        /// <summary>
         /// Entity that serves as the viewport clipping boundary (only present if viewport is non-rectangular).
         /// </summary>
         /// <remarks>
@@ -569,7 +719,22 @@ namespace netDxf.Entities
                 UcsOrigin = this.ucsOrigin,
                 UcsXAxis = this.ucsXAxis,
                 UcsYAxis = this.ucsYAxis,
-                Elevation = this.elevation
+                Elevation = this.elevation,
+                PlotStyleSheet = this.plotStyleSheet,
+                UcsPerViewport = this.ucsPerViewport,
+                DisplayUcsIconAtOrigin = this.displayUcsIconAtOrigin,
+                UcsOrthographicType = this.ucsOrthographicType,
+                NamedUcsHandle = this.namedUcsHandle,
+                BaseUcsHandle = this.baseUcsHandle,
+                RenderMode = this.renderMode,
+                ShadePlotMode = this.shadePlotMode,
+                ShadePlotHandle = this.shadePlotHandle,
+                BackgroundHandle = this.backgroundHandle,
+                VisualStyleHandle = this.visualStyleHandle,
+                DefaultLightingOn = this.defaultLightingOn,
+                DefaultLightingType = this.defaultLightingType,
+                Brightness = this.brightness,
+                Contrast = this.contrast
             };
 
             foreach (Layer layer in this.frozenLayers)

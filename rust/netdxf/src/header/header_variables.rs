@@ -121,24 +121,55 @@ impl HeaderVariables {
         }
     }
 
-    /// Adds or replaces a custom header variable (`$...`).
+    /// Adds or replaces a custom header variable (`$...`), rejecting built-in known header
+    /// variables (case-insensitively) and deduplicating existing keys case-insensitively.
     pub fn add_custom_variable(&mut self, variable: HeaderVariable) {
+        if Self::is_known_variable(&variable.name) {
+            return;
+        }
+        if let Some(existing_key) = self
+            .custom_variables
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(&variable.name))
+            .cloned()
+        {
+            if existing_key != variable.name {
+                self.custom_variables.shift_remove(&existing_key);
+            }
+        }
         self.custom_variables.insert(variable.name.clone(), variable);
     }
 
-    /// Removes a custom header variable by name.
+    /// Returns `true` if `name` matches a built-in known DXF header variable (case-insensitive).
+    pub fn is_known_variable(name: &str) -> bool {
+        Self::known_names()
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(name))
+    }
+
+    /// Removes a custom header variable by name (case-insensitive).
     pub fn remove_custom_variable(&mut self, name: &str) -> Option<HeaderVariable> {
-        self.custom_variables.shift_remove(name)
+        let key = self
+            .custom_variables
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(name))
+            .cloned()?;
+        self.custom_variables.shift_remove(&key)
     }
 
-    /// Returns `true` if a custom header variable with `name` exists.
+    /// Returns `true` if a custom header variable with `name` exists (case-insensitive).
     pub fn contains_custom_variable(&self, name: &str) -> bool {
-        self.custom_variables.contains_key(name)
+        self.custom_variables
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case(name))
     }
 
-    /// Looks up a custom header variable by name.
+    /// Looks up a custom header variable by name (case-insensitive).
     pub fn try_get_custom_variable(&self, name: &str) -> Option<&HeaderVariable> {
-        self.custom_variables.get(name)
+        self.custom_variables
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v)
     }
 
     /// Clears all custom header variables.

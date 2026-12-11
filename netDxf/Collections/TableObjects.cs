@@ -66,7 +66,10 @@ namespace netDxf.Collections
 
             if (string.IsNullOrEmpty(handle))
             {
-                this.Owner.NumHandles = base.AssignHandle(this.Owner.NumHandles);
+                do
+                {
+                    this.Owner.NumHandles = base.AssignHandle(this.Owner.NumHandles);
+                } while (this.Owner.AddedObjects.ContainsKey(this.Handle));
             }
             else
             {

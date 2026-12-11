@@ -194,9 +194,15 @@ impl CadSceneBuilder {
             .drain(..)
             .enumerate()
             .map(|(orig, id)| {
+                let id_str = id.as_str();
                 let r = rank
-                    .get(id.as_str())
+                    .get(id_str)
                     .copied()
+                    .or_else(|| {
+                        id_str
+                            .strip_prefix("H:")
+                            .and_then(|h| rank.get(&h.to_ascii_uppercase()).copied())
+                    })
                     .or_else(|| {
                         let handle = snapshot.read(id.clone()).field("Handle").text().to_ascii_uppercase();
                         if handle.is_empty() { None } else { rank.get(&handle).copied() }
@@ -407,6 +413,8 @@ impl CadSceneBuilder {
                 1.0
             };
         let doc_units = snapshot.document().field("InsUnits").number(0.0).round() as i32;
+        let mirr_text_field = snapshot.document().field("MirrText");
+        let mirr_text = mirr_text_field.boolean(false) || mirr_text_field.number(0.0) != 0.0;
         let root_ids = Self::resolve_root_entities(snapshot, options);
         let mut active_blocks = Vec::new();
 
@@ -422,10 +430,12 @@ impl CadSceneBuilder {
                 &[],
                 "",
                 &[],
+                &[],
                 &mut active_blocks,
                 0,
                 doc_lt_scale,
                 doc_units,
+                mirr_text,
                 options,
                 &mut occurrences,
                 &mut scene_bounds,
@@ -441,7 +451,29 @@ impl CadSceneBuilder {
         }
     }
 
-    fn transform_geometry(geom: &mut CadGeometry, transform: Affine3) {
+    fn swap_horizontal_alignment(alignment: &str) -> String {
+        if alignment.contains("Left") {
+            alignment.replace("Left", "Right")
+        } else if alignment.contains("Right") {
+            alignment.replace("Right", "Left")
+        } else {
+            alignment.to_string()
+        }
+    }
+
+    fn swap_vertical_alignment(alignment: &str) -> String {
+        if alignment.contains("Top") {
+            alignment.replace("Top", "Bottom")
+        } else if alignment.contains("Bottom") {
+            alignment.replace("Bottom", "Top")
+        } else if alignment.contains("Baseline") {
+            alignment.replace("Baseline", "Top")
+        } else {
+            alignment.to_string()
+        }
+    }
+
+    fn transform_geometry(geom: &mut CadGeometry, transform: Affine3, mirr_text: bool) {
         if transform == Affine3::IDENTITY {
             return;
         }
@@ -472,6 +504,20 @@ impl CadSceneBuilder {
             text.origin = transform.point(text.origin);
             text.x_axis = transform.point(text.x_axis) - t_origin;
             text.y_axis = transform.point(text.y_axis) - t_origin;
+            // Honor $MIRRTEXT == 0: keep mirrored text legible by restoring right-handed basis
+            // and flipping the anchor edge so the text occupies the mirrored bounding box.
+            if !mirr_text {
+                let det_2d = text.x_axis.x * text.y_axis.y - text.x_axis.y * text.y_axis.x;
+                if det_2d < -1e-12 {
+                    if text.y_axis.y < 0.0 && text.x_axis.x >= 0.0 {
+                        text.y_axis = -text.y_axis;
+                        text.alignment = Self::swap_vertical_alignment(&text.alignment);
+                    } else {
+                        text.x_axis = -text.x_axis;
+                        text.alignment = Self::swap_horizontal_alignment(&text.alignment);
+                    }
+                }
+            }
         }
         for img in &mut geom.images {
             for corner in &mut img.corners {
@@ -485,7 +531,7 @@ impl CadSceneBuilder {
             *pt = transform.point(*pt);
         }
         for comp in &mut geom.components {
-            Self::transform_geometry(&mut comp.geometry, transform);
+            Self::transform_geometry(&mut comp.geometry, transform, mirr_text);
         }
     }
 
@@ -545,10 +591,12 @@ impl CadSceneBuilder {
         insert_path: &[ObjectId],
         key_prefix: &str,
         clip_polygons: &[Vec<Vec3>],
+        clip_inversions: &[bool],
         active_blocks: &mut Vec<ObjectId>,
         depth: usize,
         doc_lt_scale: f64,
         parent_units: i32,
+        mirr_text: bool,
         options: &SceneOptions,
         occurrences: &mut Vec<CadOccurrence>,
         scene_bounds: &mut Bounds2,
@@ -596,10 +644,11 @@ impl CadSceneBuilder {
             let mut next_path = insert_path.to_vec();
             next_path.push(entity_id.clone());
 
-            // Read optional Insert XCLIP / SPATIAL_FILTER clip boundary polygon
-            let mut insert_clip_local: Option<Vec<Vec3>> = None;
+            // Read optional Insert XCLIP / SPATIAL_FILTER clip boundary polygon (including Inverted flag)
+            let mut insert_clip_local: Option<(Vec<Vec3>, bool)> = None;
             let sf = reader.field("SpatialFilter");
-            if sf.exists() && sf.field("Enabled").boolean(true) && !sf.field("Inverted").boolean(false) {
+            if sf.exists() && sf.field("Enabled").boolean(true) {
+                let inverted = sf.field("Inverted").boolean(false);
                 let raw_pts: Vec<Vec3> = sf
                     .field("Boundary")
                     .items()
@@ -609,14 +658,17 @@ impl CadSceneBuilder {
                 if raw_pts.len() == 2 {
                     let a = raw_pts[0];
                     let b = raw_pts[1];
-                    insert_clip_local = Some(vec![
-                        Vec3::xy(a.x, a.y),
-                        Vec3::xy(b.x, a.y),
-                        Vec3::xy(b.x, b.y),
-                        Vec3::xy(a.x, b.y),
-                    ]);
+                    insert_clip_local = Some((
+                        vec![
+                            Vec3::xy(a.x, a.y),
+                            Vec3::xy(b.x, a.y),
+                            Vec3::xy(b.x, b.y),
+                            Vec3::xy(a.x, b.y),
+                        ],
+                        inverted,
+                    ));
                 } else if raw_pts.len() >= 3 {
-                    insert_clip_local = Some(raw_pts);
+                    insert_clip_local = Some((raw_pts, inverted));
                 }
             }
 
@@ -638,10 +690,12 @@ impl CadSceneBuilder {
                                 * Affine3::move_by(-block_origin);
                             let combined = transform * local;
                             let mut child_clips = clip_polygons.to_vec();
-                            if let Some(ref clip_local) = insert_clip_local {
+                            let mut child_clip_inv = clip_inversions.to_vec();
+                            if let Some((ref clip_local, inverted)) = insert_clip_local {
                                 let clip_world: Vec<Vec3> =
                                     clip_local.iter().map(|&p| combined.point(p)).collect();
                                 child_clips.push(clip_world);
+                                child_clip_inv.push(inverted);
                             }
                             let cell_prefix = if rows > 1 || cols > 1 {
                                 if key_prefix.is_empty() {
@@ -664,10 +718,12 @@ impl CadSceneBuilder {
                                         &next_path,
                                         &cell_prefix,
                                         &child_clips,
+                                        &child_clip_inv,
                                         active_blocks,
                                         depth + 1,
                                         doc_lt_scale,
                                         child_units,
+                                        mirr_text,
                                         options,
                                         occurrences,
                                         scene_bounds,
@@ -689,10 +745,12 @@ impl CadSceneBuilder {
                                         &next_path,
                                         &cell_prefix,
                                         &child_clips,
+                                        &child_clip_inv,
                                         active_blocks,
                                         depth + 1,
                                         doc_lt_scale,
                                         parent_units,
+                                        mirr_text,
                                         options,
                                         occurrences,
                                         scene_bounds,
@@ -722,10 +780,12 @@ impl CadSceneBuilder {
                         &next_path,
                         &attr_prefix,
                         clip_polygons,
+                        clip_inversions,
                         active_blocks,
                         depth + 1,
                         doc_lt_scale,
                         parent_units,
+                        mirr_text,
                         options,
                         occurrences,
                         scene_bounds,
@@ -760,10 +820,12 @@ impl CadSceneBuilder {
                                     &next_path,
                                     &dim_prefix,
                                     clip_polygons,
+                                    clip_inversions,
                                     active_blocks,
                                     depth + 1,
                                     doc_lt_scale,
                                     parent_units,
+                                    mirr_text,
                                     options,
                                     occurrences,
                                     scene_bounds,
@@ -777,10 +839,11 @@ impl CadSceneBuilder {
             }
         }
 
-        // 3. Standard / custom projector pipeline (with recursive `geom.components` expansion)
+        // 3. Standard / custom projector pipeline (prioritize styled `geom.components` when present
+        // so projectors like DimensionEntityProjector preserve per-component colors/lineweights)
         for projector in self.projectors.iter().rev() {
             if let Some(mut geom) = projector.project(snapshot, entity_id) {
-                Self::transform_geometry(&mut geom, transform);
+                Self::transform_geometry(&mut geom, transform, mirr_text);
                 let has_primary = !geom.contours.is_empty()
                     || !geom.regions.is_empty()
                     || !geom.stroke_groups.is_empty()
@@ -792,7 +855,22 @@ impl CadSceneBuilder {
                 } else {
                     format!("{key_prefix}{}", entity_id.as_str())
                 };
-                if has_primary {
+                if !geom.components.is_empty() {
+                    let comps = std::mem::take(&mut geom.components);
+                    Self::emit_components(
+                        comps,
+                        entity_id,
+                        insert_path,
+                        transform,
+                        &style,
+                        &key,
+                        clip_polygons,
+                        clip_inversions,
+                        options,
+                        occurrences,
+                        scene_bounds,
+                    );
+                } else if has_primary {
                     let bounds = Self::compute_geometry_bounds(&geom);
                     *scene_bounds = scene_bounds.union(bounds);
                     occurrences.push(CadOccurrence {
@@ -805,21 +883,8 @@ impl CadSceneBuilder {
                         bounds,
                         components: Vec::new(),
                         clip_polygons: clip_polygons.to_vec(),
+                        clip_inversions: clip_inversions.to_vec(),
                     });
-                } else if !geom.components.is_empty() {
-                    let comps = std::mem::take(&mut geom.components);
-                    Self::emit_components(
-                        comps,
-                        entity_id,
-                        insert_path,
-                        transform,
-                        &style,
-                        &key,
-                        clip_polygons,
-                        options,
-                        occurrences,
-                        scene_bounds,
-                    );
                 }
                 self.cache_stats.projections += 1;
                 self.build_stats.roots_projected += 1;
@@ -837,6 +902,7 @@ impl CadSceneBuilder {
         parent_style: &CadStyle,
         key_prefix: &str,
         clip_polygons: &[Vec<Vec3>],
+        clip_inversions: &[bool],
         options: &SceneOptions,
         occurrences: &mut Vec<CadOccurrence>,
         scene_bounds: &mut Bounds2,
@@ -878,6 +944,7 @@ impl CadSceneBuilder {
                     bounds,
                     components: Vec::new(),
                     clip_polygons: clip_polygons.to_vec(),
+                    clip_inversions: clip_inversions.to_vec(),
                 });
             }
             if !sub_comps.is_empty() {
@@ -889,6 +956,7 @@ impl CadSceneBuilder {
                     &comp_style,
                     &comp_key,
                     clip_polygons,
+                    clip_inversions,
                     options,
                     occurrences,
                     scene_bounds,

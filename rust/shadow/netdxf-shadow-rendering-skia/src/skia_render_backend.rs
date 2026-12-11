@@ -100,9 +100,12 @@ impl SkiaRenderBackend {
         let wf = w as f64;
         let hf = h as f64;
         let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
-        let mut surface = surfaces::raster(&info, None, None)?;
-        let canvas = surface.canvas();
-        canvas.clear(Color::new(frame.background_argb));
+        let row_bytes = (w as usize) * 4;
+        let mut pixels = vec![0u8; row_bytes * (h as usize)];
+        {
+            let mut surface = surfaces::wrap_pixels(&info, &mut pixels, row_bytes, None)?;
+            let canvas = surface.canvas();
+            canvas.clear(Color::new(frame.background_argb));
 
         let sel_set: HashSet<&str> = if frame.selection.is_empty() {
             HashSet::new()
@@ -169,7 +172,12 @@ impl SkiaRenderBackend {
                     }
                     cb.close();
                     canvas.save();
-                    canvas.clip_path(&cb.detach(), None, true);
+                    let clip_op = if clip.inverted {
+                        skia_safe::ClipOp::Difference
+                    } else {
+                        skia_safe::ClipOp::Intersect
+                    };
+                    canvas.clip_path(&cb.detach(), Some(clip_op), true);
                     clipped_depth += 1;
                 } else if !clip.bounds.is_empty() {
                     let c0 = frame
@@ -293,7 +301,13 @@ impl SkiaRenderBackend {
             dot_paint.set_color(Color::new(base_argb));
 
             let use_pattern = if let Some(ref pat) = item.paint.pattern {
-                !pat.dashes.is_empty() && !item.filled
+                if !pat.dashes.is_empty() && !item.filled {
+                    let period_px: f64 =
+                        pat.dashes.iter().map(|d| d.abs() * frame.viewport.zoom).sum();
+                    period_px >= 2.5
+                } else {
+                    false
+                }
             } else {
                 false
             };
@@ -424,14 +438,8 @@ impl SkiaRenderBackend {
                 canvas.restore();
             }
         }
-
-        let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-        let row_bytes = (w as usize) * 4;
-        if surface.read_pixels(&info, &mut pixels, row_bytes, (0, 0)) {
-            Some(pixels)
-        } else {
-            None
         }
+        Some(pixels)
     }
 
     fn rasterize_software_rgba8(&self, scene: &RenderScene, frame: &RenderFrame) -> Vec<u8> {
@@ -528,7 +536,11 @@ impl SkiaRenderBackend {
                 .paint
                 .pattern
                 .as_ref()
-                .is_some_and(|p| !p.dashes.is_empty());
+                .is_some_and(|p| {
+                    !p.dashes.is_empty()
+                        && p.dashes.iter().map(|d| d.abs() * frame.viewport.zoom).sum::<f64>()
+                            >= 2.5
+                });
             for c in item.contours.iter().chain(item.strokes.iter()) {
                 if has_pattern {
                     if let Some(ref pat) = item.paint.pattern {
@@ -929,6 +941,22 @@ fn fill_contours_gradient_rgba(
     let eff_alpha = if alpha == 0 { 255 } else { alpha };
     let plan = GradientPlan::from_cad_gradient(gradient, eff_alpha);
     let inv_frame = gradient.frame.try_inverse(1e-9).unwrap_or_default();
+    let mut lut = [[0u8; 4]; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = unpack_argb_to_rgba(sample_gradient_color(&plan, (i as f64) / 255.0));
+    }
+    let step_x_world = frame.viewport.screen_to_world(Vec3::xy(1.0, 0.0))
+        - frame.viewport.screen_to_world(Vec3::ZERO);
+    let dlocal_dx = inv_frame.direction(step_x_world);
+    let vx = plan.end.x - plan.start.x;
+    let vy = plan.end.y - plan.start.y;
+    let lin_denom = vx * vx + vy * vy;
+    let dt_dx_lin = if !plan.radial && lin_denom > 1e-12 {
+        (dlocal_dx.x * vx + dlocal_dx.y * vy) / lin_denom
+    } else {
+        0.0
+    };
+    let inv_rad = 1.0 / plan.radius.max(1e-6);
 
     let y_first = edges[0].y_start;
     let y_last = edges.iter().map(|e| e.y_end).max().unwrap_or(y_first);
@@ -948,44 +976,65 @@ fn fill_contours_gradient_rgba(
             }
             continue;
         }
-        active.sort_by(|x, y| x.0.total_cmp(&y.0));
+        for i in 1..active.len() {
+            let cur = active[i];
+            let mut j = i;
+            while j > 0 && active[j - 1].0 > cur.0 {
+                active[j] = active[j - 1];
+                j -= 1;
+            }
+            active[j] = cur;
+        }
         let row = py as usize * w;
         let fy = f64::from(py) + 0.5;
         let mut paint_span = |x0: i32, x1: i32| {
-            for px in x0..=x1 {
-                let world = frame
-                    .viewport
-                    .screen_to_world(Vec3::xy(f64::from(px) + 0.5, fy));
-                let local = inv_frame.point(world);
-                let t = if plan.radial {
+            let w0 = frame
+                .viewport
+                .screen_to_world(Vec3::xy(f64::from(x0) + 0.5, fy));
+            let mut local = inv_frame.point(w0);
+            if !plan.radial {
+                let mut t = if lin_denom <= 1e-12 {
+                    0.0
+                } else {
+                    ((local.x - plan.start.x) * vx + (local.y - plan.start.y) * vy) / lin_denom
+                };
+                for px in x0..=x1 {
+                    let rgba = lut[(t.clamp(0.0, 1.0) * 255.0).round() as usize];
+                    let idx = (row + px as usize) * 4;
+                    if rgba[3] == 255 {
+                        pixels[idx..idx + 4].copy_from_slice(&rgba);
+                    } else if rgba[3] > 0 {
+                        let aa = u32::from(rgba[3]);
+                        let inv = 255 - aa;
+                        pixels[idx] = div255(u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * inv);
+                        pixels[idx + 1] =
+                            div255(u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * inv);
+                        pixels[idx + 2] =
+                            div255(u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * inv);
+                        pixels[idx + 3] = 255;
+                    }
+                    t += dt_dx_lin;
+                }
+            } else {
+                for px in x0..=x1 {
                     let dx = local.x - plan.start.x;
                     let dy = local.y - plan.start.y;
-                    (dx.hypot(dy) / plan.radius.max(1e-6)).clamp(0.0, 1.0)
-                } else {
-                    let vx = plan.end.x - plan.start.x;
-                    let vy = plan.end.y - plan.start.y;
-                    let denom = vx * vx + vy * vy;
-                    if denom <= 1e-12 {
-                        0.0
-                    } else {
-                        (((local.x - plan.start.x) * vx + (local.y - plan.start.y) * vy) / denom)
-                            .clamp(0.0, 1.0)
+                    let t = (dx.hypot(dy) * inv_rad).clamp(0.0, 1.0);
+                    let rgba = lut[(t * 255.0).round() as usize];
+                    let idx = (row + px as usize) * 4;
+                    if rgba[3] == 255 {
+                        pixels[idx..idx + 4].copy_from_slice(&rgba);
+                    } else if rgba[3] > 0 {
+                        let aa = u32::from(rgba[3]);
+                        let inv = 255 - aa;
+                        pixels[idx] = div255(u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * inv);
+                        pixels[idx + 1] =
+                            div255(u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * inv);
+                        pixels[idx + 2] =
+                            div255(u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * inv);
+                        pixels[idx + 3] = 255;
                     }
-                };
-                let c = sample_gradient_color(&plan, t);
-                let rgba = unpack_argb_to_rgba(c);
-                let idx = (row + px as usize) * 4;
-                if rgba[3] == 255 {
-                    pixels[idx..idx + 4].copy_from_slice(&rgba);
-                } else if rgba[3] > 0 {
-                    let aa = u32::from(rgba[3]);
-                    let inv = 255 - aa;
-                    pixels[idx] = div255(u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * inv);
-                    pixels[idx + 1] =
-                        div255(u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * inv);
-                    pixels[idx + 2] =
-                        div255(u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * inv);
-                    pixels[idx + 3] = 255;
+                    local = local + dlocal_dx;
                 }
             }
         };

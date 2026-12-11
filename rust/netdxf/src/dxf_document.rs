@@ -42,6 +42,9 @@ pub struct DxfDocument {
     pub support_folders: SupportFolders,
     pub classes: Vec<DxfClass>,
     pub thumbnail_image: Vec<u8>,
+    pub acds_data_tags: Vec<crate::io::DxfTag>,
+    pub spline_count_policy: DxfSplineCountPolicy,
+    pub layer_table_object: DxfObject,
     pub build_dimension_blocks: bool,
     pub num_handles: u64,
 
@@ -99,6 +102,9 @@ impl DxfDocument {
             support_folders: SupportFolders::new(),
             classes: Vec::new(),
             thumbnail_image: Vec::new(),
+            acds_data_tags: Vec::new(),
+            spline_count_policy: DxfSplineCountPolicy::WhenRepresentable,
+            layer_table_object: DxfObject::new(DxfObjectCode::LAYER_TABLE),
             build_dimension_blocks: false,
             num_handles: 100,
             application_registries: TableObjects::new("ApplicationRegistry"),
@@ -192,7 +198,42 @@ impl DxfDocument {
 
     /// Assigns handles to all tables, blocks, objects, and entities that don't yet have one.
     pub fn assign_all_handles(&mut self) {
-        let mut seed = self.num_handles.max(0x100);
+        let mut max_existing = self.num_handles.max(0x100);
+        if let Ok(parsed) = u64::from_str_radix(self.drawing_variables.handle_seed.trim(), 16) {
+            max_existing = max_existing.max(parsed);
+        }
+        let mut observe = |h: Option<&str>| {
+            if let Some(s) = h {
+                if let Ok(v) = u64::from_str_radix(s.trim(), 16) {
+                    max_existing = max_existing.max(v.saturating_add(1));
+                }
+            }
+        };
+        observe(self.layer_table_object.handle.as_deref());
+        observe(self.layer_table_object.extension_dictionary_handle.as_deref());
+        for e in self.entities.all() {
+            observe(e.common().object.handle.as_deref());
+            if let EntityObject::Insert(ins) = e {
+                for a in &ins.attributes {
+                    observe(a.object.handle.as_deref());
+                }
+            }
+        }
+        for blk in self.blocks.iter() {
+            observe(blk.record.object.handle.as_deref());
+            observe(blk.table.object.handle.as_deref());
+            observe(blk.end.object.handle.as_deref());
+            for e in &blk.entities {
+                observe(e.common().object.handle.as_deref());
+            }
+            for attdef in blk.attribute_definitions.values() {
+                observe(attdef.object.handle.as_deref());
+            }
+        }
+        for rec in self.object_database.items() {
+            observe(Some(&rec.handle));
+        }
+        let mut seed = max_existing;
         macro_rules! assign_table {
             ($table:expr) => {
                 for item in $table.iter_mut() {
@@ -237,6 +278,7 @@ impl DxfDocument {
         assign_table!(self.table_styles);
         assign_table!(self.groups);
         assign_table!(self.layouts);
+        assign_table!(self.layer_states);
         assign_table!(self.image_definitions);
         assign_table!(self.underlay_dgn_definitions);
         assign_table!(self.underlay_dwf_definitions);
@@ -445,9 +487,9 @@ impl DxfDocument {
         names
     }
 
-    /// Returns the default spline count policy for this document.
+    /// Returns the spline count policy for this document.
     pub fn spline_count_policy(&self) -> crate::DxfSplineCountPolicy {
-        crate::DxfSplineCountPolicy::default()
+        self.spline_count_policy
     }
 
     /// Atomically saves the DXF document to `path` (alias for `save_with_options`).

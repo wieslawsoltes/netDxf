@@ -165,6 +165,8 @@ pub struct CadOccurrence {
     pub components: Vec<CadComponent>,
     #[serde(default)]
     pub clip_polygons: Vec<Vec<Vec3>>,
+    #[serde(default)]
+    pub clip_inversions: Vec<bool>,
 }
 
 impl CadOccurrence {

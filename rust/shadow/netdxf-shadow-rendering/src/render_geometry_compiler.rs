@@ -12,6 +12,7 @@ pub struct RenderGeometryData {
     pub strokes: Vec<RenderStrokeGroup>,
     pub bounds: Bounds2,
     pub text_layout: Option<RichTextLayoutResult>,
+    pub text_layouts: Vec<Option<RichTextLayoutResult>>,
 }
 
 /// Samples analytic [`CadGeometry`] curves, regions, stroke groups, text, and images into
@@ -37,6 +38,7 @@ impl RenderGeometryCompiler {
                 fill_rule: region.fill_rule,
                 argb: region.argb,
                 gradient: region.gradient.clone(),
+                is_background_mask: region.argb == Some(netdxf_shadow_geometry::BACKGROUND_MASK_ARGB),
             });
         }
         let mut strokes = Vec::with_capacity(geometry.stroke_groups.len());
@@ -48,8 +50,9 @@ impl RenderGeometryCompiler {
         }
 
         let mut text_layout = None;
+        let mut text_layouts = Vec::with_capacity(geometry.texts.len());
         for text in &geometry.texts {
-            if text.height > 0.0 {
+            if text.height > 0.0 && !text.content.is_empty() {
                 let doc = crate::RichText::parse_with_mode(
                     &text.content,
                     crate::RichTextStyle {
@@ -71,10 +74,11 @@ impl RenderGeometryCompiler {
                     &crate::RichTextParseOptions::default(),
                     text.multiline,
                 );
-                let layout = crate::RichTextLayout::layout_aligned(
+                let layout = crate::RichTextLayout::layout_aligned_with_options(
                     &doc,
                     text_engine,
                     text.line_spacing.factor,
+                    text.line_spacing.exact,
                     text.width,
                     &text.alignment,
                 );
@@ -88,8 +92,11 @@ impl RenderGeometryCompiler {
                     }
                 }
                 if text_layout.is_none() {
-                    text_layout = Some(layout);
+                    text_layout = Some(layout.clone());
                 }
+                text_layouts.push(Some(layout));
+            } else {
+                text_layouts.push(None);
             }
         }
 
@@ -111,6 +118,7 @@ impl RenderGeometryCompiler {
             strokes,
             bounds,
             text_layout,
+            text_layouts,
         }
     }
 }

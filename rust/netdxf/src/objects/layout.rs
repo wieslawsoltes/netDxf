@@ -20,9 +20,15 @@ pub struct Layout {
     pub origin: Vector3,
     pub x_axis: Vector3,
     pub y_axis: Vector3,
+    pub layout_flags: i16,
     pub tab_order: i16,
+    pub ucs_orthographic_type: i16,
     pub associated_block_name: String,
+    pub associated_block_handle: Option<String>,
     pub viewport_handle: Option<String>,
+    pub ucs_handle: Option<String>,
+    pub base_ucs_handle: Option<String>,
+    pub shade_plot_handle: Option<String>,
     pub is_paper_space: bool,
 }
 
@@ -42,9 +48,15 @@ impl Layout {
             origin: Vector3::ZERO,
             x_axis: Vector3::UNIT_X,
             y_axis: Vector3::UNIT_Y,
+            layout_flags: 1,
             tab_order: 0,
+            ucs_orthographic_type: 0,
             associated_block_name: Block::MODEL_SPACE_NAME.to_string(),
+            associated_block_handle: None,
             viewport_handle: None,
+            ucs_handle: None,
+            base_ucs_handle: None,
+            shade_plot_handle: None,
             is_paper_space: false,
         }
     }
@@ -62,9 +74,15 @@ impl Layout {
             origin: Vector3::ZERO,
             x_axis: Vector3::UNIT_X,
             y_axis: Vector3::UNIT_Y,
+            layout_flags: 1,
             tab_order: 1,
+            ucs_orthographic_type: 0,
             associated_block_name: Block::PAPER_SPACE_NAME.to_string(),
+            associated_block_handle: None,
             viewport_handle: None,
+            ucs_handle: None,
+            base_ucs_handle: None,
+            shade_plot_handle: None,
             is_paper_space: true,
         })
     }

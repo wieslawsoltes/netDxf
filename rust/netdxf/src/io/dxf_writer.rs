@@ -26,7 +26,7 @@ use crate::x_data_record::XDataValue;
 pub struct DxfWriter;
 
 impl DxfWriter {
-    pub fn write<W: Write>(doc: &DxfDocument, writer: W, is_binary: bool) -> Result<()> {
+    pub fn write<W: Write>(doc: &DxfDocument, mut writer: W, is_binary: bool) -> Result<()> {
         let ver = doc.drawing_variables.acad_ver;
         if ver == DxfVersion::AutoCad12 {
             return crate::io::DxfR12Codec::write_stream(doc, writer, is_binary);
@@ -34,42 +34,202 @@ impl DxfWriter {
         let use_utf8 = ver.uses_utf8();
         let cp = &doc.drawing_variables.dwg_code_page;
         let legacy = ver != DxfVersion::Unknown && ver <= DxfVersion::AutoCad13;
+
+        // Compute the highest existing handle in the document so synthesized handles never
+        // collide and $HANDSEED is guaranteed strictly greater than every emitted handle.
+        let max_doc_handle = Self::max_handle_in_doc(doc);
+        let mut handle_seed = max_doc_handle.max(0x100).saturating_add(1);
+
+        // Pre-render body sections into a buffer so we know the exact final handle_seed
+        // before emitting HEADER's $HANDSEED.
+        let mut body_buf = Vec::with_capacity(16 * 1024);
         if is_binary {
-            let mut bw = BinaryCodeValueWriter::with_code_page(writer, legacy, cp, use_utf8)?;
-            Self::write_document(doc, &mut bw, true)?;
-            bw.flush()
+            let mut bw = BinaryCodeValueWriter::with_code_page(&mut body_buf, legacy, cp, use_utf8)?;
+            Self::write_body_sections(doc, &mut handle_seed, &mut bw)?;
+            bw.flush()?;
         } else {
-            let mut tw = TextCodeValueWriter::with_code_page(writer, cp, use_utf8);
-            Self::write_document(doc, &mut tw, false)?;
-            tw.flush()
+            let mut tw = TextCodeValueWriter::with_code_page(&mut body_buf, cp, use_utf8);
+            Self::write_body_sections(doc, &mut handle_seed, &mut tw)?;
+            tw.flush()?;
+        }
+
+        let final_handseed = handle_seed.max(max_doc_handle.saturating_add(1));
+        let handseed_hex = format!("{final_handseed:X}");
+
+        if is_binary {
+            let mut bw = BinaryCodeValueWriter::with_code_page(&mut writer, legacy, cp, use_utf8)?;
+            Self::write_header(doc, &handseed_hex, &mut bw)?;
+            bw.flush()?;
+            let sentinel_len = crate::io::binary_code_value_reader::BINARY_DXF_SENTINEL.len();
+            if body_buf.len() > sentinel_len {
+                writer.write_all(&body_buf[sentinel_len..])?;
+            }
+            writer.flush()?;
+            Ok(())
+        } else {
+            let mut tw = TextCodeValueWriter::with_code_page(&mut writer, cp, use_utf8);
+            for comment in &doc.comments {
+                tw.write_str(999, comment)?;
+            }
+            Self::write_header(doc, &handseed_hex, &mut tw)?;
+            tw.flush()?;
+            writer.write_all(&body_buf)?;
+            writer.flush()?;
+            Ok(())
         }
     }
 
-    fn write_document(
-        doc: &DxfDocument,
-        w: &mut dyn ICodeValueWriter,
-        is_binary: bool,
-    ) -> Result<()> {
-        // Binary DXF does not allow group code 999 comments.
-        if !is_binary {
-            for comment in &doc.comments {
-                w.write_str(999, comment)?;
+    fn max_handle_in_doc(doc: &DxfDocument) -> u64 {
+        let mut max_h = doc.num_handles;
+        let mut observe = |h: Option<&str>| {
+            if let Some(s) = h {
+                if let Ok(v) = u64::from_str_radix(s.trim(), 16) {
+                    if v > max_h {
+                        max_h = v;
+                    }
+                }
+            }
+        };
+        observe(Some(&doc.drawing_variables.handle_seed));
+        observe(doc.layer_table_object.handle.as_deref());
+        observe(doc.layer_table_object.extension_dictionary_handle.as_deref());
+        macro_rules! scan_table {
+            ($table:expr) => {
+                for item in $table.iter() {
+                    observe(item.table_data().object.handle.as_deref());
+                    observe(item.table_data().object.extension_dictionary_handle.as_deref());
+                }
+            };
+        }
+        scan_table!(doc.application_registries);
+        scan_table!(doc.vports);
+        scan_table!(doc.linetypes);
+        scan_table!(doc.layers);
+        scan_table!(doc.text_styles);
+        scan_table!(doc.shape_styles);
+        scan_table!(doc.views);
+        scan_table!(doc.ucss);
+        scan_table!(doc.dimension_styles);
+        scan_table!(doc.mline_styles);
+        scan_table!(doc.mleader_styles);
+        scan_table!(doc.table_styles);
+        scan_table!(doc.groups);
+        scan_table!(doc.layouts);
+        scan_table!(doc.layer_states);
+        scan_table!(doc.image_definitions);
+        scan_table!(doc.underlay_dgn_definitions);
+        scan_table!(doc.underlay_dwf_definitions);
+        scan_table!(doc.underlay_pdf_definitions);
+        for blk in doc.blocks.iter() {
+            observe(blk.record.object.handle.as_deref());
+            observe(blk.table.object.handle.as_deref());
+            observe(blk.end.object.handle.as_deref());
+            for e in &blk.entities {
+                observe(e.common().object.handle.as_deref());
+            }
+            for ad in blk.attribute_definitions.values() {
+                observe(ad.object.handle.as_deref());
             }
         }
+        for e in doc.entities.all() {
+            observe(e.common().object.handle.as_deref());
+            if let EntityObject::Insert(ins) = e {
+                for a in &ins.attributes {
+                    observe(a.object.handle.as_deref());
+                }
+                observe(ins.attribute_sequence_end_handle.as_deref());
+            } else if let EntityObject::Polyline3D(pl) = e {
+                observe(pl.end_sequence_handle.as_deref());
+            } else if let EntityObject::Image(img) = e {
+                observe(img.reactor_handle.as_deref());
+            }
+        }
+        observe(doc.raster_variables.object.handle.as_deref());
+        if let Some(ref wv) = doc.wipeout_variables {
+            observe(wv.object.handle.as_deref());
+        }
+        if let Some(ref geo) = doc.geo_data {
+            observe(geo.object.handle.as_deref());
+        }
+        if let Some(ref sun) = doc.sun {
+            observe(sun.object.handle.as_deref());
+        }
+        for ss in &doc.sun_studies {
+            observe(ss.object.handle.as_deref());
+        }
+        for rec in doc.object_database.items() {
+            observe(Some(&rec.handle));
+            observe(rec.extension_dictionary.as_deref());
+        }
+        max_h
+    }
 
-        let mut handle_seed = doc.num_handles.max(0x10000);
-        Self::write_header(doc, w)?;
+    fn write_body_sections(
+        doc: &DxfDocument,
+        handle_seed: &mut u64,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
+        let layer_table_xdict_handles: Option<(String, String)> = if !doc.layer_states.is_empty() {
+            let xdict_h = doc
+                .layer_table_object
+                .extension_dictionary_handle
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| Self::next_synth_handle(handle_seed));
+            let states_dict_h = doc
+                .object_database
+                .get(&xdict_h)
+                .and_then(|rec| match &rec.payload {
+                    DxfDatabaseObjectPayload::Dictionary(d) => d
+                        .try_get_value("ACAD_LAYERSTATES")
+                        .map(str::to_string),
+                    _ => None,
+                })
+                .unwrap_or_else(|| Self::next_synth_handle(handle_seed));
+            Some((xdict_h, states_dict_h))
+        } else {
+            None
+        };
+
         Self::write_classes(doc, w)?;
-        Self::write_tables(doc, w)?;
-        Self::write_blocks(doc, &mut handle_seed, w)?;
-        Self::write_entities(doc, &mut handle_seed, w)?;
-        Self::write_objects(doc, &mut handle_seed, w)?;
+        Self::write_tables(
+            doc,
+            layer_table_xdict_handles.as_ref().map(|(x, _)| x.as_str()),
+            w,
+        )?;
+        Self::write_blocks(doc, handle_seed, w)?;
+        Self::write_entities(doc, handle_seed, w)?;
+        Self::write_objects(doc, layer_table_xdict_handles.as_ref(), handle_seed, w)?;
         if !doc.thumbnail_image.is_empty() {
             Self::write_thumbnail(doc, w)?;
+        }
+        if doc.drawing_variables.acad_ver >= DxfVersion::AutoCad2013
+            && !doc.acds_data_tags.is_empty()
+        {
+            Self::write_acds_data(doc, w)?;
         }
 
         w.write_str(0, DxfObjectCode::END_OF_FILE)?;
         Ok(())
+    }
+
+    fn write_acds_data(doc: &DxfDocument, w: &mut dyn ICodeValueWriter) -> Result<()> {
+        Self::begin_section(w, DxfObjectCode::ACDS_DATA_SECTION)?;
+        for tag in &doc.acds_data_tags {
+            match &tag.value {
+                CodeValue::String(s) => w.write_str(tag.code, s)?,
+                CodeValue::Double(d) => w.write_f64(tag.code, *d)?,
+                CodeValue::Int16(v) => w.write_i16(tag.code, *v)?,
+                CodeValue::Int32(v) => w.write_i32(tag.code, *v)?,
+                CodeValue::Int64(v) => w.write_i64(tag.code, *v)?,
+                CodeValue::Bool(b) => w.write_bool(tag.code, *b)?,
+                CodeValue::Byte(b) => w.write_byte(tag.code, *b)?,
+                CodeValue::Bytes(bytes) => w.write_bytes(tag.code, bytes)?,
+                CodeValue::None => {}
+            }
+        }
+        Self::end_section(w)
     }
 
     fn begin_section(w: &mut dyn ICodeValueWriter, name: &str) -> Result<()> {
@@ -81,7 +241,11 @@ impl DxfWriter {
         w.write_str(0, DxfObjectCode::END_SECTION)
     }
 
-    fn write_header(doc: &DxfDocument, w: &mut dyn ICodeValueWriter) -> Result<()> {
+    fn write_header(
+        doc: &DxfDocument,
+        handseed: &str,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
         let hv = &doc.drawing_variables;
         Self::begin_section(w, DxfObjectCode::HEADER_SECTION)?;
 
@@ -91,11 +255,13 @@ impl DxfWriter {
         w.write_str(9, HeaderVariableCode::DWG_CODE_PAGE)?;
         w.write_str(3, &hv.dwg_code_page)?;
 
-        w.write_str(9, HeaderVariableCode::LAST_SAVED_BY)?;
-        w.write_str(1, &hv.last_saved_by)?;
+        if hv.acad_ver >= DxfVersion::AutoCad2004 {
+            w.write_str(9, HeaderVariableCode::LAST_SAVED_BY)?;
+            w.write_str(1, &hv.last_saved_by)?;
+        }
 
         w.write_str(9, HeaderVariableCode::HANDLE_SEED)?;
-        w.write_str(5, &hv.handle_seed)?;
+        w.write_str(5, handseed)?;
 
         w.write_str(9, HeaderVariableCode::ANGBASE)?;
         w.write_f64(50, hv.angbase)?;
@@ -222,6 +388,157 @@ impl DxfWriter {
         w.write_f64(20, hv.ucs_y_dir.y)?;
         w.write_f64(30, hv.ucs_y_dir.z)?;
 
+        // Emit standard $DIM* header variables from active DimensionStyle unless overridden in custom_variables.
+        if let Some(ds) = doc
+            .dimension_styles
+            .get(&hv.dim_style)
+            .or_else(|| doc.dimension_styles.get(DimensionStyle::DEFAULT_NAME))
+        {
+            macro_rules! emit_f64 {
+                ($name:expr, $code:expr, $val:expr) => {
+                    if !hv.contains_custom_variable($name) {
+                        w.write_str(9, $name)?;
+                        w.write_f64($code, $val)?;
+                    }
+                };
+            }
+            macro_rules! emit_i16 {
+                ($name:expr, $code:expr, $val:expr) => {
+                    if !hv.contains_custom_variable($name) {
+                        w.write_str(9, $name)?;
+                        w.write_i16($code, $val)?;
+                    }
+                };
+            }
+            macro_rules! emit_str {
+                ($name:expr, $code:expr, $val:expr) => {
+                    if !hv.contains_custom_variable($name) {
+                        w.write_str(9, $name)?;
+                        w.write_str($code, $val)?;
+                    }
+                };
+            }
+
+            let dimgap = if ds.tolerances.display_method
+                == DimensionStyleTolerancesDisplayMethod::Basic
+            {
+                -ds.text_offset.abs()
+            } else {
+                ds.text_offset
+            };
+            let dimpost = if ds.dim_prefix.is_empty() && ds.dim_suffix.is_empty() {
+                String::new()
+            } else {
+                format!("{}<>{}", ds.dim_prefix, ds.dim_suffix)
+            };
+            let dimapost = if ds.alternate_units.prefix.is_empty()
+                && ds.alternate_units.suffix.is_empty()
+            {
+                String::new()
+            } else {
+                format!("{}[]{}", ds.alternate_units.prefix, ds.alternate_units.suffix)
+            };
+            let dimtol = i16::from(matches!(
+                ds.tolerances.display_method,
+                DimensionStyleTolerancesDisplayMethod::Symmetrical
+                    | DimensionStyleTolerancesDisplayMethod::Deviation
+            ));
+            let dimlim = i16::from(
+                ds.tolerances.display_method == DimensionStyleTolerancesDisplayMethod::Limits,
+            );
+            let dimzin = Self::encode_dimzin_bits(
+                ds.suppress_zero_feet,
+                ds.suppress_zero_inches,
+                ds.suppress_linear_leading_zeros,
+                ds.suppress_linear_trailing_zeros,
+            );
+            let dimtzin = Self::encode_dimzin_bits(
+                ds.tolerances.suppress_zero_feet,
+                ds.tolerances.suppress_zero_inches,
+                ds.tolerances.suppress_linear_leading_zeros,
+                ds.tolerances.suppress_linear_trailing_zeros,
+            );
+            let dimaltz = Self::encode_dimzin_bits(
+                ds.alternate_units.suppress_zero_feet,
+                ds.alternate_units.suppress_zero_inches,
+                ds.alternate_units.suppress_linear_leading_zeros,
+                ds.alternate_units.suppress_linear_trailing_zeros,
+            );
+            let dimalttz = Self::encode_dimzin_bits(
+                ds.tolerances.alternate_suppress_zero_feet,
+                ds.tolerances.alternate_suppress_zero_inches,
+                ds.tolerances.alternate_suppress_linear_leading_zeros,
+                ds.tolerances.alternate_suppress_linear_trailing_zeros,
+            );
+            let dimaltu = if ds.alternate_units.stacked_units {
+                match ds.alternate_units.length_units {
+                    crate::units::LinearUnitType::Architectural => 7,
+                    crate::units::LinearUnitType::Fractional => 8,
+                    other => other as i16,
+                }
+            } else {
+                ds.alternate_units.length_units as i16
+            };
+            let dimazin = i16::from(ds.suppress_angular_leading_zeros)
+                | (i16::from(ds.suppress_angular_trailing_zeros) << 1);
+
+            emit_f64!("$DIMSCALE", 40, ds.dim_scale_overall);
+            emit_f64!("$DIMASZ", 40, ds.arrow_size);
+            emit_f64!("$DIMEXO", 40, ds.ext_line_offset);
+            emit_f64!("$DIMDLI", 40, ds.dim_baseline_spacing);
+            emit_f64!("$DIMEXE", 40, ds.ext_line_extend);
+            emit_f64!("$DIMTXT", 40, ds.text_height);
+            emit_f64!("$DIMCEN", 40, ds.center_mark_size);
+            emit_f64!("$DIMTSZ", 40, ds.tick_size_value);
+            emit_f64!("$DIMLFAC", 40, ds.dim_scale_linear);
+            emit_f64!("$DIMTVP", 40, ds.dim_tvp);
+            emit_f64!("$DIMTFAC", 40, ds.text_fraction_height_scale);
+            emit_f64!("$DIMGAP", 40, dimgap);
+            emit_str!("$DIMPOST", 1, &dimpost);
+            emit_str!("$DIMAPOST", 1, &dimapost);
+            emit_i16!("$DIMALT", 70, i16::from(ds.alternate_units.enabled));
+            emit_i16!("$DIMALTD", 70, ds.alternate_units.length_precision);
+            emit_f64!("$DIMALTF", 40, ds.alternate_units.multiplier);
+            emit_i16!("$DIMTOL", 70, dimtol);
+            emit_i16!("$DIMLIM", 70, dimlim);
+            emit_i16!("$DIMTIH", 70, i16::from(ds.text_inside_horizontal));
+            emit_i16!("$DIMTOH", 70, i16::from(ds.text_outside_horizontal));
+            emit_i16!("$DIMSE1", 70, i16::from(ds.ext_line1_off));
+            emit_i16!("$DIMSE2", 70, i16::from(ds.ext_line2_off));
+            emit_i16!("$DIMTAD", 70, ds.text_vertical_placement as i16);
+            emit_i16!("$DIMZIN", 70, dimzin);
+            emit_i16!("$DIMDEC", 70, ds.length_precision);
+            emit_i16!("$DIMTDEC", 70, ds.tolerances.precision);
+            emit_i16!("$DIMALTU", 70, dimaltu);
+            emit_i16!("$DIMALTTD", 70, ds.tolerances.alternate_precision);
+            emit_i16!("$DIMAUNIT", 70, ds.dim_angular_units as i16);
+            emit_i16!("$DIMJUST", 70, ds.text_horizontal_placement as i16);
+            emit_i16!("$DIMSD1", 70, i16::from(ds.dim_line1_off));
+            emit_i16!("$DIMSD2", 70, i16::from(ds.dim_line2_off));
+            emit_i16!("$DIMTOLJ", 70, ds.tolerances.vertical_placement as i16);
+            emit_i16!("$DIMTZIN", 70, dimtzin);
+            emit_i16!("$DIMALTZ", 70, dimaltz);
+            emit_i16!("$DIMALTTZ", 70, dimalttz);
+            emit_i16!("$DIMUPT", 70, i16::from(ds.user_positioned_text_flag));
+            emit_i16!("$DIMTOFL", 70, i16::from(ds.fit_dim_line_force));
+            emit_i16!("$DIMTIX", 70, i16::from(ds.fit_text_inside));
+            emit_i16!("$DIMSOXD", 70, i16::from(ds.fit_dim_line_inside));
+            emit_i16!("$DIMCLRD", 70, ds.dim_line_color.index);
+            emit_i16!("$DIMCLRE", 70, ds.ext_line_color.index);
+            emit_i16!("$DIMCLRT", 70, ds.text_color.index);
+            emit_i16!("$DIMADEC", 70, ds.angular_precision);
+            emit_i16!("$DIMLUNIT", 70, ds.dim_length_units as i16);
+            emit_i16!("$DIMDSEP", 70, ds.decimal_separator as i16);
+            emit_i16!("$DIMTMOVE", 70, ds.fit_text_move as i16);
+            emit_i16!("$DIMLWD", 70, ds.dim_line_lineweight.as_i16());
+            emit_i16!("$DIMLWE", 70, ds.ext_line_lineweight.as_i16());
+            emit_str!("$DIMTXSTY", 7, &ds.text_style);
+            emit_i16!("$DIMSAH", 70, i16::from(ds.dim_arrow1 != ds.dim_arrow2));
+            emit_i16!("$DIMATFIT", 70, ds.fit_options as i16);
+            emit_i16!("$DIMAZIN", 70, dimazin);
+            emit_i16!("$DIMFRAC", 70, ds.fractional_type as i16);
+        }
+
         for var in hv.custom_variables.values() {
             w.write_str(9, &var.name)?;
             match &var.value {
@@ -238,6 +555,7 @@ impl DxfWriter {
                             HeaderVariableValue::Float(v) => *v,
                             HeaderVariableValue::Int16(v) => f64::from(*v),
                             HeaderVariableValue::Int32(v) => f64::from(*v),
+                            HeaderVariableValue::Int64(v) => *v as f64,
                             HeaderVariableValue::Bool(v) => f64::from(u8::from(*v)),
                             HeaderVariableValue::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
                             HeaderVariableValue::Vector3(v) => v.x,
@@ -248,6 +566,7 @@ impl DxfWriter {
                         let n = match &var.value {
                             HeaderVariableValue::Int16(v) => *v,
                             HeaderVariableValue::Int32(v) => *v as i16,
+                            HeaderVariableValue::Int64(v) => *v as i16,
                             HeaderVariableValue::Bool(v) => i16::from(*v),
                             HeaderVariableValue::Float(v) => *v as i16,
                             HeaderVariableValue::String(s) => s.trim().parse::<i16>().unwrap_or(0),
@@ -259,6 +578,7 @@ impl DxfWriter {
                         let n = match &var.value {
                             HeaderVariableValue::Int32(v) => *v,
                             HeaderVariableValue::Int16(v) => i32::from(*v),
+                            HeaderVariableValue::Int64(v) => *v as i32,
                             HeaderVariableValue::Bool(v) => i32::from(*v),
                             HeaderVariableValue::Float(v) => *v as i32,
                             HeaderVariableValue::String(s) => s.trim().parse::<i32>().unwrap_or(0),
@@ -268,6 +588,7 @@ impl DxfWriter {
                     }
                     Some(crate::io::dxf_group_code::DxfTagValueType::Int64) => {
                         let n = match &var.value {
+                            HeaderVariableValue::Int64(v) => *v,
                             HeaderVariableValue::Int32(v) => i64::from(*v),
                             HeaderVariableValue::Int16(v) => i64::from(*v),
                             HeaderVariableValue::Bool(v) => i64::from(*v),
@@ -282,6 +603,7 @@ impl DxfWriter {
                             HeaderVariableValue::Bool(v) => *v,
                             HeaderVariableValue::Int16(v) => *v != 0,
                             HeaderVariableValue::Int32(v) => *v != 0,
+                            HeaderVariableValue::Int64(v) => *v != 0,
                             HeaderVariableValue::Float(v) => *v != 0.0,
                             HeaderVariableValue::String(s) => {
                                 let t = s.trim();
@@ -296,6 +618,7 @@ impl DxfWriter {
                             HeaderVariableValue::String(s) => s.clone(),
                             HeaderVariableValue::Int16(v) => v.to_string(),
                             HeaderVariableValue::Int32(v) => v.to_string(),
+                            HeaderVariableValue::Int64(v) => v.to_string(),
                             HeaderVariableValue::Float(v) => v.to_string(),
                             HeaderVariableValue::Bool(v) => u8::from(*v).to_string(),
                             HeaderVariableValue::Vector3(_) => String::new(),
@@ -322,6 +645,18 @@ impl DxfWriter {
             (true, false) => 3,
         };
         base | if suppress_leading { 4 } else { 0 } | if suppress_trailing { 8 } else { 0 }
+    }
+
+    fn encode_ac_cm_entity_color(color: crate::aci_color::AciColor) -> i32 {
+        if color.is_by_layer() {
+            0xC000_0000_u32 as i32
+        } else if color.is_by_block() {
+            0xC100_0000_u32 as i32
+        } else if color.use_true_color {
+            (0xC200_0000_u32 | (color.to_true_color() as u32 & 0x00FF_FFFF)) as i32
+        } else {
+            (0xC300_0000_u32 | (color.index.clamp(0, 255) as u32)) as i32
+        }
     }
 
     fn write_classes(doc: &DxfDocument, w: &mut dyn ICodeValueWriter) -> Result<()> {
@@ -406,12 +741,36 @@ impl DxfWriter {
         for _ in 0..doc.sun_studies.len() {
             bump("SUNSTUDY");
         }
+        for _ in 0..doc.layouts.len() {
+            bump("LAYOUT");
+        }
+        for _ in 0..doc.layer_states.len() {
+            bump("XRECORD");
+        }
         for rec in doc.object_database.items() {
             match &rec.payload {
+                DxfDatabaseObjectPayload::DictionaryWithDefault(_) => bump("ACDBDICTIONARYWDFLT"),
+                DxfDatabaseObjectPayload::DictionaryVariable(_) => bump("DICTIONARYVAR"),
+                DxfDatabaseObjectPayload::Placeholder(_) => bump("ACDBPLACEHOLDER"),
+                DxfDatabaseObjectPayload::XRecord(_) => bump("XRECORD"),
+                DxfDatabaseObjectPayload::IdBuffer(_) => bump("IDBUFFER"),
                 DxfDatabaseObjectPayload::SpatialFilter(_) => bump("SPATIAL_FILTER"),
+                DxfDatabaseObjectPayload::SpatialIndex(_) => bump("SPATIAL_INDEX"),
+                DxfDatabaseObjectPayload::LayerIndex(_) => bump("LAYER_INDEX"),
+                DxfDatabaseObjectPayload::LightList(_) => bump("LIGHTLIST"),
                 DxfDatabaseObjectPayload::SortentsTable(_) => bump("SORTENTSTABLE"),
+                DxfDatabaseObjectPayload::SectionSettings(_) => bump("SECTIONSETTINGS"),
+                DxfDatabaseObjectPayload::SectionManager(_) => bump("SECTIONMANAGER"),
+                DxfDatabaseObjectPayload::DataTable(_) => bump("DATATABLE"),
+                DxfDatabaseObjectPayload::VbaProject(_) => bump("VBA_PROJECT"),
+                DxfDatabaseObjectPayload::DimAssoc(_) => bump("DIMASSOC"),
                 DxfDatabaseObjectPayload::Field(_) => bump("FIELD"),
                 DxfDatabaseObjectPayload::WipeoutVariables(_) => bump("WIPEOUTVARIABLES"),
+                DxfDatabaseObjectPayload::TableStyle(_) => bump("TABLESTYLE"),
+                DxfDatabaseObjectPayload::MLeaderStyle(_) => bump("MLEADERSTYLE"),
+                DxfDatabaseObjectPayload::GeoData(_) => bump("GEODATA"),
+                DxfDatabaseObjectPayload::Sun(_) => bump("SUN"),
+                DxfDatabaseObjectPayload::SunStudy(_) => bump("SUNSTUDY"),
                 _ => {}
             }
         }
@@ -438,15 +797,37 @@ impl DxfWriter {
             ("MLEADERSTYLE", "AcDbMLeaderStyle", "ACDB_MLEADERSTYLE_CLASS", 4095, false),
             ("ACAD_TABLE", "AcDbTable", "ObjectDBX Classes", 1025, true),
             ("TABLESTYLE", "AcDbTableStyle", "ObjectDBX Classes", 4095, false),
+            ("ACDBDICTIONARYWDFLT", "AcDbDictionaryWithDefault", "ObjectDBX Classes", 0, false),
+            ("DICTIONARYVAR", "AcDbDictionaryVar", "ObjectDBX Classes", 0, false),
+            ("ACDBPLACEHOLDER", "AcDbPlaceHolder", "ObjectDBX Classes", 0, false),
+            ("XRECORD", "AcDbXrecord", "ObjectDBX Classes", 0, false),
+            ("IDBUFFER", "AcDbIdBuffer", "ObjectDBX Classes", 0, false),
             ("SPATIAL_FILTER", "AcDbSpatialFilter", "ObjectDBX Classes", 0, false),
+            ("SPATIAL_INDEX", "AcDbSpatialIndex", "ObjectDBX Classes", 0, false),
+            ("LAYER_INDEX", "AcDbLayerIndex", "ObjectDBX Classes", 0, false),
+            ("LIGHTLIST", "AcDbLightList", "SCENEOE", 0, false),
             ("SORTENTSTABLE", "AcDbSortentsTable", "ObjectDBX Classes", 0, false),
+            ("SECTIONSETTINGS", "AcDbSectionSettings", "ObjectDBX Classes", 0, false),
+            ("SECTIONMANAGER", "AcDbSectionManager", "ObjectDBX Classes", 0, false),
+            ("DATATABLE", "AcDbDataTable", "ObjectDBX Classes", 0, false),
+            ("VBA_PROJECT", "AcDbVbaProject", "ObjectDBX Classes", 0, false),
+            ("DIMASSOC", "AcDbDimAssoc", "ObjectDBX Classes", 0, false),
             ("FIELD", "AcDbField", "ObjectDBX Classes", 0, false),
+            ("LAYOUT", "AcDbLayout", "ObjectDBX Classes", 0, false),
             ("LIGHT", "AcDbLight", "SCENEOE", 1025, true),
             ("SECTION", "AcDbSection", "ObjectDBX Classes", 1025, true),
             ("GEODATA", "AcDbGeoData", "ObjectDBX Classes", 4095, false),
             ("SUN", "AcDbSun", "SCENEOE", 1153, false),
             ("SUNSTUDY", "AcDbSunStudy", "SCENEOE", 1153, false),
         ];
+
+        // Refresh instance counts on existing classes from live document counts.
+        for cls in &mut classes {
+            let key = cls.dxf_name.to_ascii_uppercase();
+            if let Some(&cnt) = counts.get(key.as_str()) {
+                cls.instance_count = cnt;
+            }
+        }
 
         for &(dxf_name, cpp_name, app_name, proxy_caps, is_entity) in catalog {
             if let Some(&cnt) = counts.get(dxf_name) {
@@ -489,7 +870,11 @@ impl DxfWriter {
         w.write_str(0, DxfObjectCode::END_TABLE)
     }
 
-    fn write_tables(doc: &DxfDocument, w: &mut dyn ICodeValueWriter) -> Result<()> {
+    fn write_tables(
+        doc: &DxfDocument,
+        layer_table_xdict_handle: Option<&str>,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
         let ver = doc.drawing_variables.acad_ver;
         Self::begin_section(w, DxfObjectCode::TABLES_SECTION)?;
 
@@ -558,9 +943,11 @@ impl DxfWriter {
                     w.write_str(346, ucs_ref)?;
                 }
             }
-            if let Some(ref sun_h) = vp.sun_handle {
-                if !sun_h.is_empty() {
-                    w.write_str(361, sun_h)?;
+            if ver >= DxfVersion::AutoCad2007 {
+                if let Some(ref sun_h) = vp.sun_handle {
+                    if !sun_h.is_empty() {
+                        w.write_str(361, sun_h)?;
+                    }
                 }
             }
             Self::write_xdata(&vp.table.object, w)?;
@@ -668,12 +1055,25 @@ impl DxfWriter {
         Self::end_table(w)?;
 
         // LAYER
-        Self::begin_table(w, DxfObjectCode::LAYER_TABLE, "2", doc.layers.len())?;
+        let layer_table_handle = doc.layer_table_object.handle.as_deref().unwrap_or("2");
+        w.write_str(0, DxfObjectCode::TABLE)?;
+        w.write_str(2, DxfObjectCode::LAYER_TABLE)?;
+        w.write_str(5, layer_table_handle)?;
+        Self::write_object_reactors_and_xdict_opt(
+            &doc.layer_table_object,
+            &[],
+            layer_table_xdict_handle,
+            w,
+        )?;
+        w.write_str(330, "0")?;
+        w.write_str(100, SubclassMarker::TABLE)?;
+        w.write_i16(70, doc.layers.len() as i16)?;
+        Self::write_xdata(&doc.layer_table_object, w)?;
         for layer in doc.layers.iter() {
             w.write_str(0, DxfObjectCode::LAYER)?;
             if let Some(h) = layer.handle() { w.write_str(5, h)?; }
             Self::write_object_reactors_and_xdict(&layer.table.object, &[], w)?;
-            w.write_str(330, "2")?;
+            w.write_str(330, layer_table_handle)?;
             w.write_str(100, SubclassMarker::TABLE_RECORD)?;
             w.write_str(100, SubclassMarker::LAYER)?;
             w.write_str(2, layer.name())?;
@@ -804,8 +1204,8 @@ impl DxfWriter {
             let view_flags = view.flags | if view.is_paper_space { 1 } else { 0 };
             w.write_i16(70, view_flags)?;
             w.write_f64(40, view.height)?;
-            w.write_f64(10, view.target.x)?;
-            w.write_f64(20, view.target.y)?;
+            w.write_f64(10, view.view_center_dcs.x)?;
+            w.write_f64(20, view.view_center_dcs.y)?;
             w.write_f64(41, view.width)?;
             w.write_f64(11, view.camera.x)?;
             w.write_f64(21, view.camera.y)?;
@@ -817,29 +1217,66 @@ impl DxfWriter {
             w.write_f64(43, view.front_clipping_plane)?;
             w.write_f64(44, view.back_clipping_plane)?;
             w.write_f64(50, view.rotation)?;
+            w.write_i16(71, view.view_mode_flags)?;
             if view.render_mode_value != 0 {
                 w.write_i16(281, view.render_mode_value)?;
             }
-            if view.is_camera_plottable {
-                w.write_bool(292, true)?;
+            if let Some(ref vu) = view.view_ucs {
+                w.write_i16(72, 1)?;
+                w.write_f64(110, vu.origin.x)?;
+                w.write_f64(120, vu.origin.y)?;
+                w.write_f64(130, vu.origin.z)?;
+                w.write_f64(111, vu.x_axis.x)?;
+                w.write_f64(121, vu.x_axis.y)?;
+                w.write_f64(131, vu.x_axis.z)?;
+                w.write_f64(112, vu.y_axis.x)?;
+                w.write_f64(122, vu.y_axis.y)?;
+                w.write_f64(132, vu.y_axis.z)?;
+                w.write_i16(79, vu.orthographic_type)?;
+                w.write_f64(146, vu.elevation)?;
+                if let Some(ref named) = vu.named_ucs {
+                    if let Some(h) = doc.ucss.get(named).and_then(|u| u.handle()) {
+                        w.write_str(345, h)?;
+                    } else if !named.is_empty() && named.chars().all(|c| c.is_ascii_hexdigit()) {
+                        w.write_str(345, named)?;
+                    }
+                }
+                if let Some(ref base) = vu.base_ucs {
+                    if let Some(h) = doc.ucss.get(base).and_then(|u| u.handle()) {
+                        w.write_str(346, h)?;
+                    } else if !base.is_empty() && base.chars().all(|c| c.is_ascii_hexdigit()) {
+                        w.write_str(346, base)?;
+                    }
+                }
+            } else {
+                w.write_i16(72, 0)?;
             }
-            if let Some(ref ls) = view.live_section {
-                if !ls.is_empty() {
-                    w.write_str(334, ls)?;
+            if ver >= DxfVersion::AutoCad2007 {
+                if view.is_camera_plottable {
+                    w.write_bool(292, true)?;
+                }
+                if let Some(ref ls) = view.live_section {
+                    if !ls.is_empty() {
+                        w.write_str(334, ls)?;
+                    }
                 }
             }
-            if let Some(ref ucs_ref) = view.ucs_name {
-                if let Some(h) = doc.ucss.get(ucs_ref).and_then(|u| u.handle()) {
-                    w.write_str(345, h)?;
-                } else if !ucs_ref.is_empty()
-                    && ucs_ref.chars().all(|c| c.is_ascii_hexdigit())
-                {
-                    w.write_str(345, ucs_ref)?;
+            if view.view_ucs.is_none() {
+                if let Some(ref ucs_ref) = view.ucs_name {
+                    if let Some(h) = doc.ucss.get(ucs_ref).and_then(|u| u.handle()) {
+                        w.write_str(345, h)?;
+                    } else if !ucs_ref.is_empty()
+                        && ucs_ref.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        w.write_str(345, ucs_ref)?;
+                    }
                 }
             }
-            if let Some(ref sun_h) = view.sun_handle {
-                if !sun_h.is_empty() {
-                    w.write_str(361, sun_h)?;
+            if ver >= DxfVersion::AutoCad2007 {
+                if let Some(ref sun_h) = view.sun_handle {
+                    if !sun_h.is_empty() {
+                        w.write_str(361, sun_h)?;
+                    }
                 }
             }
             Self::write_xdata(&view.table.object, w)?;
@@ -948,15 +1385,20 @@ impl DxfWriter {
             w.write_f64(46, ds.dim_line_extend)?;
             w.write_f64(47, ds.tolerances.upper_limit)?;
             w.write_f64(48, ds.tolerances.lower_limit)?;
-            w.write_f64(49, ds.ext_line_fixed_length)?;
-            match ds.text_fill_color {
-                None => {}
-                Some(c) if c.is_by_layer() => {
-                    w.write_i16(69, 1)?;
+            if ver >= DxfVersion::AutoCad2007 {
+                w.write_f64(49, ds.ext_line_fixed_length)?;
+                if !MathHelper::is_zero(ds.jog_angle) {
+                    w.write_f64(50, ds.jog_angle)?;
                 }
-                Some(c) => {
-                    w.write_i16(69, 2)?;
-                    w.write_i16(70, c.index)?;
+                match ds.text_fill_color {
+                    None => {}
+                    Some(c) if c.is_by_layer() => {
+                        w.write_i16(69, 1)?;
+                    }
+                    Some(c) => {
+                        w.write_i16(69, 2)?;
+                        w.write_i16(70, c.index)?;
+                    }
                 }
             }
             match ds.tolerances.display_method {
@@ -995,11 +1437,17 @@ impl DxfWriter {
             let dimazin = i16::from(ds.suppress_angular_leading_zeros)
                 | (i16::from(ds.suppress_angular_trailing_zeros) << 1);
             w.write_i16(79, dimazin)?;
+            if ver >= DxfVersion::AutoCad2007 && ds.arc_length_symbol != 0 {
+                w.write_i32(90, i32::from(ds.arc_length_symbol))?;
+            }
             w.write_f64(140, ds.text_height)?;
             w.write_f64(141, ds.center_mark_size)?;
             w.write_f64(142, ds.tick_size_value)?;
             w.write_f64(143, ds.alternate_units.multiplier)?;
             w.write_f64(144, ds.dim_scale_linear)?;
+            if !MathHelper::is_zero(ds.dim_tvp) {
+                w.write_f64(145, ds.dim_tvp)?;
+            }
             w.write_f64(146, ds.text_fraction_height_scale)?;
             let dimgap = if ds.tolerances.display_method
                 == DimensionStyleTolerancesDisplayMethod::Basic
@@ -1021,6 +1469,9 @@ impl DxfWriter {
             w.write_i16(177, ds.ext_line_color.index)?;
             w.write_i16(178, ds.text_color.index)?;
             w.write_i16(179, ds.angular_precision)?;
+            if let Some(dim_unit) = ds.dim_unit_legacy {
+                w.write_i16(270, dim_unit)?;
+            }
             w.write_i16(271, ds.length_precision)?;
             w.write_i16(272, ds.tolerances.precision)?;
             let dimaltu = if ds.alternate_units.stacked_units {
@@ -1070,6 +1521,9 @@ impl DxfWriter {
                     ds.tolerances.alternate_suppress_linear_trailing_zeros,
                 ),
             )?;
+            if let Some(dim_fit) = ds.dim_fit_legacy {
+                w.write_i16(287, dim_fit)?;
+            }
             w.write_i16(288, i16::from(ds.user_positioned_text_flag))?;
             w.write_i16(289, ds.fit_options as i16)?;
             if ver >= DxfVersion::AutoCad2007 {
@@ -1170,9 +1624,11 @@ impl DxfWriter {
                     w.write_str(340, lh)?;
                 }
             }
-            w.write_i16(70, blk.record.units as i16)?;
-            w.write_i16(280, i16::from(blk.record.allow_exploding))?;
-            w.write_i16(281, i16::from(blk.record.scale_uniformly))?;
+            if ver >= DxfVersion::AutoCad2007 {
+                w.write_i16(70, blk.record.units as i16)?;
+                w.write_i16(280, i16::from(blk.record.allow_exploding))?;
+                w.write_i16(281, i16::from(blk.record.scale_uniformly))?;
+            }
             Self::write_xdata(&blk.record.object, w)?;
         }
         Self::end_table(w)?;
@@ -1354,8 +1810,11 @@ impl DxfWriter {
             let (h_al, v_al) = ad.alignment.to_dxf_codes();
             if h_al != 0 { w.write_i16(72, h_al)?; }
             if h_al != 0 || v_al != 0 {
-                w.write_f64(11, ocs.x)?;
-                w.write_f64(21, ocs.y)?;
+                let align2 = ad
+                    .second_alignment_point
+                    .unwrap_or(crate::vector2::Vector2::new(ocs.x, ocs.y));
+                w.write_f64(11, align2.x)?;
+                w.write_f64(21, align2.y)?;
                 w.write_f64(31, ocs.z)?;
             }
             Self::write_normal(ad.normal, w)?;
@@ -1715,8 +2174,11 @@ impl DxfWriter {
                 let (h_align, v_align) = t.alignment.to_dxf_codes();
                 if h_align != 0 { w.write_i16(72, h_align)?; }
                 if t.alignment != TextAlignment::BaselineLeft {
-                    w.write_f64(11, ocs.x)?;
-                    w.write_f64(21, ocs.y)?;
+                    let align2 = t
+                        .second_alignment_point
+                        .unwrap_or(crate::vector2::Vector2::new(ocs.x, ocs.y));
+                    w.write_f64(11, align2.x)?;
+                    w.write_f64(21, align2.y)?;
                     w.write_f64(31, ocs.z)?;
                 }
                 Self::write_normal(t.common.normal, w)?;
@@ -1736,7 +2198,7 @@ impl DxfWriter {
                 w.write_i16(71, mt.attachment_point as i16)?;
                 w.write_i16(72, mt.drawing_direction as i16)?;
                 // Encode tabs and raw newlines for DXF MText, then split into code 3 chunks +
-                // final code 1 respecting both the 250 UTF-8 byte budget and 250-char budget.
+                // final code 1 respecting the encoded byte budget (<= 250) and 250-char budget.
                 let encoded_mtext: std::borrow::Cow<'_, str> =
                     if mt.value.contains('\t') || mt.value.contains('\r') || mt.value.contains('\n') {
                         std::borrow::Cow::Owned(
@@ -1748,34 +2210,47 @@ impl DxfWriter {
                     } else {
                         std::borrow::Cow::Borrowed(&mt.value)
                     };
-                if encoded_mtext.len() <= 250 {
+                let use_utf8 = version.uses_utf8();
+                let cp = &doc.drawing_variables.dwg_code_page;
+                let char_encoded_len = |ch: char| -> usize {
+                    if use_utf8 || ch.is_ascii() {
+                        ch.len_utf8()
+                    } else {
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        crate::io::dxf_encoding::encode_with_code_page(s, cp, false).len()
+                    }
+                };
+                let total_encoded_bytes: usize = if use_utf8 {
+                    encoded_mtext.len()
+                } else {
+                    encoded_mtext.chars().map(char_encoded_len).sum()
+                };
+                if total_encoded_bytes <= 250 && encoded_mtext.chars().count() <= 250 {
                     w.write_str(1, &encoded_mtext)?;
                 } else {
                     let mut rest = encoded_mtext.as_ref();
-                    while rest.len() > 250 {
-                        let mut cut = 0;
+                    while !rest.is_empty() {
+                        let mut cut = 0usize;
+                        let mut enc_bytes = 0usize;
                         for (chars_in_chunk, (byte_idx, ch)) in rest.char_indices().enumerate() {
-                            let next_len = byte_idx + ch.len_utf8();
-                            if next_len > 250 || chars_in_chunk >= 250 {
+                            let ch_bytes = char_encoded_len(ch);
+                            if (enc_bytes + ch_bytes > 250 || chars_in_chunk >= 250) && cut > 0 {
                                 break;
                             }
-                            cut = next_len;
+                            enc_bytes += ch_bytes;
+                            cut = byte_idx + ch.len_utf8();
                         }
                         if cut == 0 {
-                            // Single char > 250 bytes is impossible in UTF-8, safeguard anyway.
                             cut = rest.chars().next().map_or(0, char::len_utf8);
                         }
                         let (chunk, tail) = rest.split_at(cut);
                         if tail.is_empty() {
                             w.write_str(1, chunk)?;
-                            rest = "";
                             break;
                         }
                         w.write_str(3, chunk)?;
                         rest = tail;
-                    }
-                    if !rest.is_empty() || encoded_mtext.is_empty() {
-                        w.write_str(1, rest)?;
                     }
                 }
                 w.write_str(7, &mt.style)?;
@@ -1792,23 +2267,25 @@ impl DxfWriter {
                 w.write_f64(31, dir.z)?;
                 w.write_i16(73, mt.line_spacing_style as i16)?;
                 w.write_f64(44, mt.line_spacing_factor)?;
-                if let Some(ref bg) = mt.background_fill {
-                    w.write_i32(90, bg.flags.bits())?;
-                    if let Some(c) = bg.color {
-                        w.write_i16(63, c.index)?;
-                        if c.use_true_color && version >= DxfVersion::AutoCad2004 {
-                            w.write_i32(421, c.to_true_color())?;
+                if version >= DxfVersion::AutoCad2004 {
+                    if let Some(ref bg) = mt.background_fill {
+                        w.write_i32(90, bg.flags.bits())?;
+                        if let Some(c) = bg.color {
+                            w.write_i16(63, c.index)?;
+                            if c.use_true_color {
+                                w.write_i32(421, c.to_true_color())?;
+                            }
                         }
-                    }
-                    if let Some(ref cname) = bg.color_name {
-                        if !cname.is_empty() && version >= DxfVersion::AutoCad2004 {
-                            w.write_str(431, cname)?;
+                        if let Some(ref cname) = bg.color_name {
+                            if !cname.is_empty() {
+                                w.write_str(431, cname)?;
+                            }
                         }
-                    }
-                    w.write_f64(45, bg.scale_factor)?;
-                    if let Some(t) = bg.transparency {
-                        if t.value() > 0 {
-                            w.write_i32(441, t.to_alpha_value())?;
+                        w.write_f64(45, bg.scale_factor)?;
+                        if let Some(t) = bg.transparency {
+                            if t.value() > 0 {
+                                w.write_i32(441, t.to_alpha_value())?;
+                            }
                         }
                     }
                 }
@@ -1893,12 +2370,16 @@ impl DxfWriter {
                 w.write_i16(75, pl.smooth_type as i16)?;
                 Self::write_xdata(&pl.common.object, w)?;
                 let parent = pl.common.handle().unwrap_or(owner);
+                let in_paper_space = pl.common.is_paper_space || force_paper_space;
                 for v in &pl.vertexes {
                     let vh = Self::next_synth_handle(handle_seed);
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     w.write_str(5, &vh)?;
                     w.write_str(330, parent)?;
                     w.write_str(100, SubclassMarker::ENTITY)?;
+                    if in_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
                     w.write_str(8, &pl.common.layer)?;
                     w.write_str(100, SubclassMarker::VERTEX)?;
                     w.write_str(100, SubclassMarker::POLYLINE_3D_VERTEX)?;
@@ -1907,23 +2388,73 @@ impl DxfWriter {
                     w.write_f64(30, v.z)?;
                     w.write_i16(70, 32)?;
                 }
-                let seq_h = Self::next_synth_handle(handle_seed);
+                let seq_h = pl
+                    .end_sequence_handle
+                    .as_deref()
+                    .filter(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_string)
+                    .unwrap_or_else(|| Self::next_synth_handle(handle_seed));
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
                 w.write_str(5, &seq_h)?;
                 w.write_str(330, parent)?;
                 w.write_str(100, SubclassMarker::ENTITY)?;
+                if in_paper_space {
+                    w.write_i16(67, 1)?;
+                }
                 w.write_str(8, &pl.common.layer)?;
             }
             EntityObject::Spline(s) => {
                 w.write_str(0, DxfObjectCode::SPLINE)?;
                 Self::write_entity_common(&s.common, owner, force_paper_space, version, w)?;
                 w.write_str(100, SubclassMarker::SPLINE)?;
-                Self::write_normal(s.common.normal, w)?;
-                w.write_i16(70, s.flags.bits())?;
+                let is_planar =
+                    s.has_planar_normal || s.flags.contains(SplineTypeFlags::PLANAR);
+                if is_planar {
+                    w.write_f64(210, s.common.normal.x)?;
+                    w.write_f64(220, s.common.normal.y)?;
+                    w.write_f64(230, s.common.normal.z)?;
+                }
+                let has_non_unit_weight = s.weights.iter().any(|&wt| (wt - 1.0).abs() > 1e-12);
+                let is_rational =
+                    has_non_unit_weight || s.flags.contains(SplineTypeFlags::RATIONAL);
+                let mut out_flags = s.flags;
+                if is_planar {
+                    out_flags |= SplineTypeFlags::PLANAR;
+                } else {
+                    out_flags.remove(SplineTypeFlags::PLANAR);
+                }
+                if is_rational {
+                    out_flags |= SplineTypeFlags::RATIONAL;
+                } else {
+                    out_flags.remove(SplineTypeFlags::RATIONAL);
+                }
+                w.write_i16(70, out_flags.bits())?;
                 w.write_i16(71, s.degree)?;
-                w.write_i16(72, s.knots.len() as i16)?;
-                w.write_i16(73, s.control_points.len() as i16)?;
-                w.write_i16(74, s.fit_points.len() as i16)?;
+                let max_i16 = i16::MAX as usize;
+                let counts_fit = s.knots.len() <= max_i16
+                    && s.control_points.len() <= max_i16
+                    && s.fit_points.len() <= max_i16;
+                match doc.spline_count_policy {
+                    crate::DxfSplineCountPolicy::LegacyOmit => {}
+                    crate::DxfSplineCountPolicy::WhenRepresentable => {
+                        if counts_fit {
+                            w.write_i16(72, s.knots.len() as i16)?;
+                            w.write_i16(73, s.control_points.len() as i16)?;
+                            w.write_i16(74, s.fit_points.len() as i16)?;
+                        }
+                    }
+                    crate::DxfSplineCountPolicy::RequireRepresentable => {
+                        if !counts_fit {
+                            return Err(crate::error::DxfError::InvalidValue(
+                                "SPLINE knot/control/fit counts exceed DXF 16-bit signed limit."
+                                    .to_string(),
+                            ));
+                        }
+                        w.write_i16(72, s.knots.len() as i16)?;
+                        w.write_i16(73, s.control_points.len() as i16)?;
+                        w.write_i16(74, s.fit_points.len() as i16)?;
+                    }
+                }
                 w.write_f64(42, s.knot_tolerance)?;
                 w.write_f64(43, s.control_point_tolerance)?;
                 w.write_f64(44, s.fit_tolerance)?;
@@ -1940,8 +2471,10 @@ impl DxfWriter {
                 for &k in &s.knots {
                     w.write_f64(40, k)?;
                 }
-                for &wt in &s.weights {
-                    w.write_f64(41, wt)?;
+                if is_rational {
+                    for &wt in &s.weights {
+                        w.write_f64(41, wt)?;
+                    }
                 }
                 for p in &s.control_points {
                     w.write_f64(10, p.x)?;
@@ -1964,7 +2497,12 @@ impl DxfWriter {
                 w.write_f64(30, h.elevation)?;
                 Self::write_normal(h.common.normal, w)?;
                 w.write_str(2, &h.pattern.name)?;
-                w.write_i16(70, h.pattern.fill as i16)?;
+                let solid_flag = if h.gradient.is_some() {
+                    1
+                } else {
+                    h.pattern.fill as i16
+                };
+                w.write_i16(70, solid_flag)?;
                 w.write_i16(71, i16::from(h.associative))?;
                 w.write_i32(91, h.boundary_paths.len() as i32)?;
                 for path in &h.boundary_paths {
@@ -2007,8 +2545,13 @@ impl DxfWriter {
                                     w.write_f64(10, center.x)?;
                                     w.write_f64(20, center.y)?;
                                     w.write_f64(40, *radius)?;
-                                    w.write_f64(50, *start_angle)?;
-                                    w.write_f64(51, *end_angle)?;
+                                    let (sa, ea) = if *is_counter_clockwise {
+                                        (*start_angle, *end_angle)
+                                    } else {
+                                        (360.0 - *start_angle, 360.0 - *end_angle)
+                                    };
+                                    w.write_f64(50, sa)?;
+                                    w.write_f64(51, ea)?;
                                     w.write_i16(73, i16::from(*is_counter_clockwise))?;
                                 }
                                 HatchBoundaryPathEdge::Ellipse {
@@ -2025,8 +2568,13 @@ impl DxfWriter {
                                     w.write_f64(11, end_major_axis.x)?;
                                     w.write_f64(21, end_major_axis.y)?;
                                     w.write_f64(40, *minor_ratio)?;
-                                    w.write_f64(50, *start_angle)?;
-                                    w.write_f64(51, *end_angle)?;
+                                    let (sa, ea) = if *is_counter_clockwise {
+                                        (*start_angle, *end_angle)
+                                    } else {
+                                        (360.0 - *start_angle, 360.0 - *end_angle)
+                                    };
+                                    w.write_f64(50, sa)?;
+                                    w.write_f64(51, ea)?;
                                     w.write_i16(73, i16::from(*is_counter_clockwise))?;
                                 }
                                 HatchBoundaryPathEdge::Spline {
@@ -2260,8 +2808,11 @@ impl DxfWriter {
                         let (h_al, v_al) = a.alignment.to_dxf_codes();
                         if h_al != 0 { w.write_i16(72, h_al)?; }
                         if h_al != 0 || v_al != 0 {
-                            w.write_f64(11, a_ocs.x)?;
-                            w.write_f64(21, a_ocs.y)?;
+                            let align2 = a
+                                .second_alignment_point
+                                .unwrap_or(crate::vector2::Vector2::new(a_ocs.x, a_ocs.y));
+                            w.write_f64(11, align2.x)?;
+                            w.write_f64(21, align2.y)?;
                             w.write_f64(31, a_ocs.z)?;
                         }
                         Self::write_normal(a.normal, w)?;
@@ -2300,9 +2851,27 @@ impl DxfWriter {
                 w.write_f64(10, d.definition_point.x)?;
                 w.write_f64(20, d.definition_point.y)?;
                 w.write_f64(30, d.definition_point.z)?;
-                w.write_f64(11, d.text_reference_point.x)?;
-                w.write_f64(21, d.text_reference_point.y)?;
-                w.write_f64(31, d.elevation)?;
+                let mid_ocs = if d.common.normal != crate::vector3::Vector3::UNIT_Z {
+                    MathHelper::transform_3d(
+                        crate::vector3::Vector3::new(
+                            d.text_reference_point.x,
+                            d.text_reference_point.y,
+                            d.elevation,
+                        ),
+                        d.common.normal,
+                        CoordinateSystem::World,
+                        CoordinateSystem::Object,
+                    )
+                } else {
+                    crate::vector3::Vector3::new(
+                        d.text_reference_point.x,
+                        d.text_reference_point.y,
+                        d.elevation,
+                    )
+                };
+                w.write_f64(11, mid_ocs.x)?;
+                w.write_f64(21, mid_ocs.y)?;
+                w.write_f64(31, mid_ocs.z)?;
                 let mut dim_flags = d.dimension_type as i16 | 32;
                 if d.dimension_type == DimensionType::Ordinate
                     && d.ordinate_axis == OrdinateDimensionAxis::X
@@ -2318,6 +2887,9 @@ impl DxfWriter {
                 w.write_f64(41, d.line_spacing_factor)?;
                 w.write_f64(42, d.measurement)?;
                 if let Some(ut) = &d.user_text { w.write_str(1, ut)?; }
+                if !MathHelper::is_zero(d.horizontal_direction) {
+                    w.write_f64(51, d.horizontal_direction)?;
+                }
                 w.write_f64(53, d.text_rotation)?;
                 w.write_str(3, &d.style)?;
                 Self::write_normal(d.common.normal, w)?;
@@ -2349,9 +2921,19 @@ impl DxfWriter {
                         w.write_f64(15, d.arc_definition_point.x)?;
                         w.write_f64(25, d.arc_definition_point.y)?;
                         w.write_f64(35, d.arc_definition_point.z)?;
-                        w.write_f64(16, d.arc_definition_point.x)?;
-                        w.write_f64(26, d.arc_definition_point.y)?;
-                        w.write_f64(36, d.arc_definition_point.z)?;
+                        let arc2_ocs = if d.common.normal != crate::vector3::Vector3::UNIT_Z {
+                            MathHelper::transform_3d(
+                                d.second_arc_definition_point,
+                                d.common.normal,
+                                CoordinateSystem::World,
+                                CoordinateSystem::Object,
+                            )
+                        } else {
+                            d.second_arc_definition_point
+                        };
+                        w.write_f64(16, arc2_ocs.x)?;
+                        w.write_f64(26, arc2_ocs.y)?;
+                        w.write_f64(36, arc2_ocs.z)?;
                     }
                     DimensionType::Angular3Point => {
                         w.write_str(100, SubclassMarker::ANGULAR_3_POINT_DIMENSION)?;
@@ -2385,6 +2967,22 @@ impl DxfWriter {
                         w.write_f64(15, d.arc_definition_point.x)?;
                         w.write_f64(25, d.arc_definition_point.y)?;
                         w.write_f64(35, d.arc_definition_point.z)?;
+                        w.write_f64(41, d.arc_start_parameter)?;
+                        w.write_f64(42, d.arc_end_parameter)?;
+                        w.write_i16(70, i16::from(d.is_partial))?;
+                        if d.has_leader || d.leader_point1.is_some() || d.leader_point2.is_some() {
+                            w.write_i16(71, 1)?;
+                            if let Some(lp1) = d.leader_point1 {
+                                w.write_f64(16, lp1.x)?;
+                                w.write_f64(26, lp1.y)?;
+                                w.write_f64(36, lp1.z)?;
+                            }
+                            if let Some(lp2) = d.leader_point2 {
+                                w.write_f64(17, lp2.x)?;
+                                w.write_f64(27, lp2.y)?;
+                                w.write_f64(37, lp2.z)?;
+                            }
+                        }
                     }
                     DimensionType::Radius => {
                         w.write_str(100, SubclassMarker::RADIAL_DIMENSION)?;
@@ -2402,7 +3000,12 @@ impl DxfWriter {
                     }
                 }
                 Self::write_xdata(&d.common.object, w)?;
-                Self::write_dimension_style_overrides(doc, d, w)?;
+                Self::write_dimension_style_overrides(
+                    doc,
+                    &d.common.object,
+                    &d.style_overrides_list,
+                    w,
+                )?;
             }
             EntityObject::Leader(l) => {
                 w.write_str(0, DxfObjectCode::LEADER)?;
@@ -2411,7 +3014,11 @@ impl DxfWriter {
                 w.write_str(3, &l.style)?;
                 w.write_i16(71, i16::from(l.show_arrowhead))?;
                 w.write_i16(72, l.path_type as i16)?;
+                w.write_i16(73, l.annotation_type)?;
+                w.write_i16(74, l.hookline_direction)?;
                 w.write_i16(75, i16::from(l.has_hookline))?;
+                w.write_f64(40, l.annotation_height)?;
+                w.write_f64(41, l.annotation_width)?;
                 w.write_i16(76, l.vertexes.len() as i16)?;
                 for v in &l.vertexes {
                     let wcs = MathHelper::transform_ocs_to_wcs(*v, l.common.normal, l.elevation);
@@ -2419,11 +3026,40 @@ impl DxfWriter {
                     w.write_f64(20, wcs.y)?;
                     w.write_f64(30, wcs.z)?;
                 }
+                if !l.line_color.is_by_layer() {
+                    w.write_i16(77, l.line_color.index)?;
+                }
                 if let Some(ah) = &l.annotation_handle {
                     w.write_str(340, ah)?;
                 }
                 Self::write_normal(l.common.normal, w)?;
+                let hdir = if l.horizontal_direction != crate::vector3::Vector3::UNIT_X
+                    || l.direction == crate::vector2::Vector2::UNIT_X
+                {
+                    l.horizontal_direction
+                } else {
+                    crate::vector3::Vector3::new(l.direction.x, l.direction.y, 0.0)
+                };
+                w.write_f64(211, hdir.x)?;
+                w.write_f64(221, hdir.y)?;
+                w.write_f64(231, hdir.z)?;
+                if l.block_offset != crate::vector3::Vector3::ZERO {
+                    w.write_f64(212, l.block_offset.x)?;
+                    w.write_f64(222, l.block_offset.y)?;
+                    w.write_f64(232, l.block_offset.z)?;
+                }
+                if l.annotation_offset != crate::vector3::Vector3::ZERO {
+                    w.write_f64(213, l.annotation_offset.x)?;
+                    w.write_f64(223, l.annotation_offset.y)?;
+                    w.write_f64(233, l.annotation_offset.z)?;
+                }
                 Self::write_xdata(&l.common.object, w)?;
+                Self::write_dimension_style_overrides(
+                    doc,
+                    &l.common.object,
+                    &l.style_overrides_list,
+                    w,
+                )?;
             }
             EntityObject::MLine(ml) => {
                 w.write_str(0, DxfObjectCode::MLINE)?;
@@ -2712,9 +3348,11 @@ impl DxfWriter {
                 w.write_f64(132, vp.ucs_y_axis_dir.z)?;
                 w.write_i16(79, vp.ucs_orthographic_type)?;
                 w.write_f64(146, vp.elevation)?;
-                if let Some(ref sun_h) = vp.sun {
-                    if !sun_h.is_empty() {
-                        w.write_str(361, sun_h)?;
+                if version >= DxfVersion::AutoCad2007 {
+                    if let Some(ref sun_h) = vp.sun {
+                        if !sun_h.is_empty() {
+                            w.write_str(361, sun_h)?;
+                        }
                     }
                 }
                 Self::write_xdata(&vp.common.object, w)?;
@@ -3116,24 +3754,67 @@ impl DxfWriter {
                 w.write_str(0, DxfObjectCode::MULTILEADER)?;
                 Self::write_entity_common(&ml.common, owner, force_paper_space, version, w)?;
                 w.write_str(100, "AcDbMLeader")?;
-                if let Some(sh) = &ml.style_handle { w.write_str(340, sh)?; }
-                w.write_i16(172, ml.content_type as i16)?;
-                w.write_f64(42, ml.arrowhead_size)?;
+                w.write_i16(270, ml.version)?;
                 w.write_str(300, "CONTEXT_DATA{")?;
                 w.write_f64(40, ml.content_scale)?;
                 w.write_f64(10, ml.content_base_point.x)?;
                 w.write_f64(20, ml.content_base_point.y)?;
                 w.write_f64(30, ml.content_base_point.z)?;
                 w.write_f64(41, ml.text_height)?;
-                w.write_str(304, &ml.text)?;
-                w.write_f64(12, ml.text_location.x)?;
-                w.write_f64(22, ml.text_location.y)?;
-                w.write_f64(32, ml.text_location.z)?;
+                let has_mtext = ml.content_type == MLeaderContentType::MText;
+                let has_block = ml.content_type == MLeaderContentType::Block;
+                w.write_bool(290, has_mtext)?;
+                if has_mtext {
+                    w.write_str(304, &ml.text)?;
+                    if let Some(ref tsh) = ml.text_style_handle {
+                        if !tsh.is_empty() {
+                            w.write_str(340, tsh)?;
+                        }
+                    } else if let Some(tsh) = doc.text_styles.get(&ml.text_style).and_then(|s| s.handle()) {
+                        w.write_str(340, tsh)?;
+                    }
+                    w.write_f64(12, ml.text_location.x)?;
+                    w.write_f64(22, ml.text_location.y)?;
+                    w.write_f64(32, ml.text_location.z)?;
+                    w.write_f64(13, ml.text_direction.x)?;
+                    w.write_f64(23, ml.text_direction.y)?;
+                    w.write_f64(33, ml.text_direction.z)?;
+                    w.write_f64(42, ml.text_rotation)?;
+                    w.write_f64(43, ml.text_width)?;
+                }
+                w.write_bool(296, has_block)?;
+                if has_block {
+                    let bh = ml.block_handle.as_deref().or_else(|| {
+                        ml.block_name
+                            .as_deref()
+                            .and_then(|bn| doc.blocks.get(bn))
+                            .and_then(|b| b.record.object.handle.as_deref())
+                    });
+                    if let Some(h) = bh {
+                        if !h.is_empty() {
+                            w.write_str(344, h)?;
+                        }
+                    }
+                    w.write_f64(15, ml.block_position.x)?;
+                    w.write_f64(25, ml.block_position.y)?;
+                    w.write_f64(35, ml.block_position.z)?;
+                    w.write_f64(16, ml.block_scale.x)?;
+                    w.write_f64(26, ml.block_scale.y)?;
+                    w.write_f64(36, ml.block_scale.z)?;
+                    w.write_f64(46, ml.block_rotation)?;
+                    w.write_i32(93, Self::encode_ac_cm_entity_color(ml.block_color))?;
+                }
                 for node in &ml.leaders {
                     w.write_str(302, "LEADER{")?;
+                    w.write_bool(290, node.has_last_leader_line_point)?;
+                    w.write_bool(291, node.has_dogleg_vector)?;
                     w.write_f64(10, node.last_leader_line_point.x)?;
                     w.write_f64(20, node.last_leader_line_point.y)?;
                     w.write_f64(30, node.last_leader_line_point.z)?;
+                    w.write_f64(11, node.dogleg_vector.x)?;
+                    w.write_f64(21, node.dogleg_vector.y)?;
+                    w.write_f64(31, node.dogleg_vector.z)?;
+                    w.write_i32(90, node.index)?;
                     w.write_f64(40, node.dogleg_length)?;
                     for line in &node.leader_lines {
                         w.write_str(304, "LEADER_LINE{")?;
@@ -3142,11 +3823,39 @@ impl DxfWriter {
                             w.write_f64(20, pt.y)?;
                             w.write_f64(30, pt.z)?;
                         }
+                        w.write_i32(91, line.index)?;
                         w.write_str(305, "}")?;
                     }
                     w.write_str(303, "}")?;
                 }
                 w.write_str(301, "}")?;
+                let style_h = ml.style_handle.as_deref().or_else(|| {
+                    doc.mleader_styles
+                        .get(&ml.style_name)
+                        .and_then(|s| s.handle())
+                });
+                if let Some(sh) = style_h {
+                    if !sh.is_empty() {
+                        w.write_str(340, sh)?;
+                    }
+                }
+                w.write_i16(170, ml.leader_line_type)?;
+                w.write_i32(91, Self::encode_ac_cm_entity_color(ml.leader_line_color))?;
+                w.write_i16(171, ml.leader_line_weight.as_i16())?;
+                w.write_bool(290, ml.enable_landing)?;
+                w.write_bool(291, ml.enable_dogleg)?;
+                w.write_i16(172, ml.content_type as i16)?;
+                w.write_f64(42, ml.arrowhead_size)?;
+                for ah in &ml.arrow_heads {
+                    w.write_i32(94, ah.index)?;
+                    w.write_str(345, &ah.block_handle)?;
+                }
+                for ba in &ml.block_attributes {
+                    w.write_str(330, &ba.attribute_definition_handle)?;
+                    w.write_i16(177, ba.index)?;
+                    w.write_f64(44, ba.width)?;
+                    w.write_str(302, &ba.text)?;
+                }
                 Self::write_xdata(&ml.common.object, w)?;
             }
             EntityObject::Light(l) => {
@@ -3294,16 +4003,15 @@ impl DxfWriter {
 
     fn write_dimension_style_overrides(
         doc: &DxfDocument,
-        d: &Dimension,
+        xdata_obj: &DxfObject,
+        overrides: &[DimensionStyleOverride],
         w: &mut dyn ICodeValueWriter,
     ) -> Result<()> {
-        if d.style_overrides_list.is_empty() {
+        if overrides.is_empty() {
             return Ok(());
         }
         // Avoid emitting a second DSTYLE block if ACAD XData already carries one.
-        if let Some(acad) = d
-            .common
-            .object
+        if let Some(acad) = xdata_obj
             .x_data
             .values()
             .find(|x| x.application_registry.eq_ignore_ascii_case("ACAD"))
@@ -3322,7 +4030,159 @@ impl DxfWriter {
         w.write_str(1001, "ACAD")?;
         w.write_str(1000, "DSTYLE")?;
         w.write_str(1002, "{")?;
-        for ov in &d.style_overrides_list {
+
+        // Combine multi-flag bitfields and prefix/suffix pairs cleanly before emitting individual overrides.
+        let mut dim_prefix: Option<&str> = None;
+        let mut dim_suffix: Option<&str> = None;
+        let mut alt_prefix: Option<&str> = None;
+        let mut alt_suffix: Option<&str> = None;
+        let mut has_dimzin = false;
+        let mut dimzin_zf = true;
+        let mut dimzin_zi = true;
+        let mut dimzin_lead = false;
+        let mut dimzin_trail = false;
+        let mut has_dimazin = false;
+        let mut dimazin_lead = false;
+        let mut dimazin_trail = false;
+        let mut has_dimtzin = false;
+        let mut dimtzin_zf = true;
+        let mut dimtzin_zi = true;
+        let mut dimtzin_lead = false;
+        let mut dimtzin_trail = false;
+        let mut has_dimaltz = false;
+        let mut dimaltz_zf = true;
+        let mut dimaltz_zi = true;
+        let mut dimaltz_lead = false;
+        let mut dimaltz_trail = false;
+        let mut has_dimalttz = false;
+        let mut dimalttz_zf = true;
+        let mut dimalttz_zi = true;
+        let mut dimalttz_lead = false;
+        let mut dimalttz_trail = false;
+        let mut arrow1: Option<Option<&str>> = None;
+        let mut arrow2: Option<Option<&str>> = None;
+
+        for ov in overrides {
+            match (&ov.override_type, &ov.value) {
+                (T::DimPrefix, V::String(s)) => dim_prefix = Some(s.as_str()),
+                (T::DimSuffix, V::String(s)) => dim_suffix = Some(s.as_str()),
+                (T::AltUnitsPrefix, V::String(s)) => alt_prefix = Some(s.as_str()),
+                (T::AltUnitsSuffix, V::String(s)) => alt_suffix = Some(s.as_str()),
+                (T::SuppressZeroFeet, V::Bool(v)) => { has_dimzin = true; dimzin_zf = *v; }
+                (T::SuppressZeroInches, V::Bool(v)) => { has_dimzin = true; dimzin_zi = *v; }
+                (T::SuppressLinearLeadingZeros, V::Bool(v)) => { has_dimzin = true; dimzin_lead = *v; }
+                (T::SuppressLinearTrailingZeros, V::Bool(v)) => { has_dimzin = true; dimzin_trail = *v; }
+                (T::SuppressAngularLeadingZeros, V::Bool(v)) => { has_dimazin = true; dimazin_lead = *v; }
+                (T::SuppressAngularTrailingZeros, V::Bool(v)) => { has_dimazin = true; dimazin_trail = *v; }
+                (T::TolerancesSuppressZeroFeet, V::Bool(v)) => { has_dimtzin = true; dimtzin_zf = *v; }
+                (T::TolerancesSuppressZeroInches, V::Bool(v)) => { has_dimtzin = true; dimtzin_zi = *v; }
+                (T::TolerancesSuppressLinearLeadingZeros, V::Bool(v)) => { has_dimtzin = true; dimtzin_lead = *v; }
+                (T::TolerancesSuppressLinearTrailingZeros, V::Bool(v)) => { has_dimtzin = true; dimtzin_trail = *v; }
+                (T::AltUnitsSuppressZeroFeet, V::Bool(v)) => { has_dimaltz = true; dimaltz_zf = *v; }
+                (T::AltUnitsSuppressZeroInches, V::Bool(v)) => { has_dimaltz = true; dimaltz_zi = *v; }
+                (T::AltUnitsSuppressLinearLeadingZeros, V::Bool(v)) => { has_dimaltz = true; dimaltz_lead = *v; }
+                (T::AltUnitsSuppressLinearTrailingZeros, V::Bool(v)) => { has_dimaltz = true; dimaltz_trail = *v; }
+                (T::TolerancesAltSuppressZeroFeet, V::Bool(v)) => { has_dimalttz = true; dimalttz_zf = *v; }
+                (T::TolerancesAltSuppressZeroInches, V::Bool(v)) => { has_dimalttz = true; dimalttz_zi = *v; }
+                (T::TolerancesAltSuppressLinearLeadingZeros, V::Bool(v)) => { has_dimalttz = true; dimalttz_lead = *v; }
+                (T::TolerancesAltSuppressLinearTrailingZeros, V::Bool(v)) => { has_dimalttz = true; dimalttz_trail = *v; }
+                (T::DimArrow1, V::OptionalString(opt)) => arrow1 = Some(opt.as_deref()),
+                (T::DimArrow1, V::String(s)) => arrow1 = Some(Some(s.as_str())),
+                (T::DimArrow2, V::OptionalString(opt)) => arrow2 = Some(opt.as_deref()),
+                (T::DimArrow2, V::String(s)) => arrow2 = Some(Some(s.as_str())),
+                _ => {}
+            }
+        }
+
+        if dim_prefix.is_some() || dim_suffix.is_some() {
+            w.write_i16(1070, 3)?;
+            w.write_str(
+                1000,
+                &format!("{}<>{}", dim_prefix.unwrap_or(""), dim_suffix.unwrap_or("")),
+            )?;
+        }
+        if alt_prefix.is_some() || alt_suffix.is_some() {
+            w.write_i16(1070, 4)?;
+            w.write_str(
+                1000,
+                &format!("{}[]{}", alt_prefix.unwrap_or(""), alt_suffix.unwrap_or("")),
+            )?;
+        }
+        if has_dimzin {
+            w.write_i16(1070, 78)?;
+            w.write_i16(
+                1070,
+                Self::encode_dimzin_bits(dimzin_zf, dimzin_zi, dimzin_lead, dimzin_trail),
+            )?;
+        }
+        if has_dimazin {
+            w.write_i16(1070, 79)?;
+            w.write_i16(1070, i16::from(dimazin_lead) | (i16::from(dimazin_trail) << 1))?;
+        }
+        if has_dimtzin {
+            w.write_i16(1070, 284)?;
+            w.write_i16(
+                1070,
+                Self::encode_dimzin_bits(dimtzin_zf, dimtzin_zi, dimtzin_lead, dimtzin_trail),
+            )?;
+        }
+        if has_dimaltz {
+            w.write_i16(1070, 285)?;
+            w.write_i16(
+                1070,
+                Self::encode_dimzin_bits(dimaltz_zf, dimaltz_zi, dimaltz_lead, dimaltz_trail),
+            )?;
+        }
+        if has_dimalttz {
+            w.write_i16(1070, 286)?;
+            w.write_i16(
+                1070,
+                Self::encode_dimzin_bits(dimalttz_zf, dimalttz_zi, dimalttz_lead, dimalttz_trail),
+            )?;
+        }
+        if arrow1.is_some() || arrow2.is_some() {
+            let a1 = arrow1.flatten();
+            let a2 = arrow2.flatten();
+            if arrow1.is_some() && arrow2.is_some() && a1 == a2 {
+                w.write_i16(1070, 173)?;
+                w.write_i16(1070, 0)?;
+                if let Some(name) = a1 {
+                    if let Some(h) = doc
+                        .blocks
+                        .get(name)
+                        .and_then(|b| b.record.object.handle.as_deref())
+                    {
+                        w.write_i16(1070, 342)?;
+                        w.write_str(1005, h)?;
+                    }
+                }
+            } else {
+                w.write_i16(1070, 173)?;
+                w.write_i16(1070, 1)?;
+                if let Some(name) = a1 {
+                    if let Some(h) = doc
+                        .blocks
+                        .get(name)
+                        .and_then(|b| b.record.object.handle.as_deref())
+                    {
+                        w.write_i16(1070, 343)?;
+                        w.write_str(1005, h)?;
+                    }
+                }
+                if let Some(name) = a2 {
+                    if let Some(h) = doc
+                        .blocks
+                        .get(name)
+                        .and_then(|b| b.record.object.handle.as_deref())
+                    {
+                        w.write_i16(1070, 344)?;
+                        w.write_str(1005, h)?;
+                    }
+                }
+            }
+        }
+
+        for ov in overrides {
             match (&ov.override_type, &ov.value) {
                 (T::DimScaleOverall, V::Float64(v)) => { w.write_i16(1070, 40)?; w.write_f64(1040, *v)?; }
                 (T::ArrowSize, V::Float64(v)) => { w.write_i16(1070, 41)?; w.write_f64(1040, *v)?; }
@@ -3373,6 +4233,7 @@ impl DxfWriter {
                 (T::TickSize, V::Float64(v)) => { w.write_i16(1070, 142)?; w.write_f64(1040, *v)?; }
                 (T::AltUnitsMultiplier, V::Float64(v)) => { w.write_i16(1070, 143)?; w.write_f64(1040, *v)?; }
                 (T::DimScaleLinear, V::Float64(v)) => { w.write_i16(1070, 144)?; w.write_f64(1040, *v)?; }
+                (T::TextVerticalPosition, V::Float64(v)) => { w.write_i16(1070, 145)?; w.write_f64(1040, *v)?; }
                 (T::TextFractionHeightScale, V::Float64(v)) => { w.write_i16(1070, 146)?; w.write_f64(1040, *v)?; }
                 (T::TextOffset, V::Float64(v)) => { w.write_i16(1070, 147)?; w.write_f64(1040, *v)?; }
                 (T::AltUnitsRoundoff, V::Float64(v)) => { w.write_i16(1070, 148)?; w.write_f64(1040, *v)?; }
@@ -3406,22 +4267,6 @@ impl DxfWriter {
                 (T::FitOptions, V::FitOptions(v)) => { w.write_i16(1070, 289)?; w.write_i16(1070, *v as i16)?; }
                 (T::ExtLineFixed, V::Bool(v)) => { w.write_i16(1070, 290)?; w.write_i16(1070, i16::from(*v))?; }
                 (T::TextDirection, V::TextDirection(v)) => { w.write_i16(1070, 294)?; w.write_i16(1070, *v as i16)?; }
-                (T::DimPrefix, V::String(s)) => {
-                    w.write_i16(1070, 3)?;
-                    w.write_str(1000, &format!("{s}<>"))?;
-                }
-                (T::DimSuffix, V::String(s)) => {
-                    w.write_i16(1070, 3)?;
-                    w.write_str(1000, &format!("<>{s}"))?;
-                }
-                (T::AltUnitsPrefix, V::String(s)) => {
-                    w.write_i16(1070, 4)?;
-                    w.write_str(1000, &format!("{s}[]"))?;
-                }
-                (T::AltUnitsSuffix, V::String(s)) => {
-                    w.write_i16(1070, 4)?;
-                    w.write_str(1000, &format!("[]{s}"))?;
-                }
                 (T::TextStyle, V::String(name)) => {
                     if let Some(h) = doc.text_styles.get(name).and_then(|s| s.handle()) {
                         w.write_i16(1070, 340)?;
@@ -3431,18 +4276,6 @@ impl DxfWriter {
                 (T::LeaderArrow, V::OptionalString(Some(name))) | (T::LeaderArrow, V::String(name)) => {
                     if let Some(h) = doc.blocks.get(name).and_then(|b| b.record.object.handle.as_deref()) {
                         w.write_i16(1070, 341)?;
-                        w.write_str(1005, h)?;
-                    }
-                }
-                (T::DimArrow1, V::OptionalString(Some(name))) | (T::DimArrow1, V::String(name)) => {
-                    if let Some(h) = doc.blocks.get(name).and_then(|b| b.record.object.handle.as_deref()) {
-                        w.write_i16(1070, 343)?;
-                        w.write_str(1005, h)?;
-                    }
-                }
-                (T::DimArrow2, V::OptionalString(Some(name))) | (T::DimArrow2, V::String(name)) => {
-                    if let Some(h) = doc.blocks.get(name).and_then(|b| b.record.object.handle.as_deref()) {
-                        w.write_i16(1070, 344)?;
                         w.write_str(1005, h)?;
                     }
                 }
@@ -3485,7 +4318,7 @@ impl DxfWriter {
         w.write_str(1, &ps.page_setup_name)?;
         w.write_str(2, &ps.plotter_name)?;
         w.write_str(4, &ps.paper_size_name)?;
-        w.write_str(6, "")?;
+        w.write_str(6, &ps.plot_view_name)?;
         w.write_f64(40, ps.paper_margin.left)?;
         w.write_f64(41, ps.paper_margin.bottom)?;
         w.write_f64(42, ps.paper_margin.right)?;
@@ -3494,6 +4327,10 @@ impl DxfWriter {
         w.write_f64(45, ps.paper_size.y)?;
         w.write_f64(46, ps.origin.x)?;
         w.write_f64(47, ps.origin.y)?;
+        w.write_f64(48, ps.plot_window_min.x)?;
+        w.write_f64(49, ps.plot_window_min.y)?;
+        w.write_f64(140, ps.plot_window_max.x)?;
+        w.write_f64(141, ps.plot_window_max.y)?;
         w.write_f64(142, ps.print_scale_numerator)?;
         w.write_f64(143, ps.print_scale_denominator)?;
         w.write_i16(70, ps.flags)?;
@@ -3505,6 +4342,7 @@ impl DxfWriter {
         w.write_i16(76, ps.shade_plot_mode)?;
         w.write_i16(77, ps.shade_plot_resolution_mode)?;
         w.write_i16(78, ps.shade_plot_dpi)?;
+        w.write_f64(147, ps.scale_factor)?;
         w.write_f64(148, ps.paper_image_origin.x)?;
         w.write_f64(149, ps.paper_image_origin.y)?;
         if let Some(ref obj_h) = ps.shade_plot_object {
@@ -3517,6 +4355,7 @@ impl DxfWriter {
 
     fn write_objects(
         doc: &DxfDocument,
+        layer_table_xdict_handles: Option<&(String, String)>,
         handle_seed: &mut u64,
         w: &mut dyn ICodeValueWriter,
     ) -> Result<()> {
@@ -3783,7 +4622,7 @@ impl DxfWriter {
             Self::write_plot_settings_subclass(&l.plot_settings, w)?;
             w.write_str(100, SubclassMarker::LAYOUT)?;
             w.write_str(1, l.name())?;
-            w.write_i16(70, 1)?;
+            w.write_i16(70, l.layout_flags)?;
             w.write_i16(71, l.tab_order)?;
             w.write_f64(10, l.min_limit.x)?;
             w.write_f64(20, l.min_limit.y)?;
@@ -3808,15 +4647,32 @@ impl DxfWriter {
             w.write_f64(17, l.y_axis.x)?;
             w.write_f64(27, l.y_axis.y)?;
             w.write_f64(37, l.y_axis.z)?;
+            w.write_i16(76, l.ucs_orthographic_type)?;
             if let Some(br_h) = doc
                 .blocks
                 .get(&l.associated_block_name)
                 .and_then(|b| b.record.object.handle.as_deref())
+                .or(l.associated_block_handle.as_deref())
             {
                 w.write_str(330, br_h)?;
             }
             if let Some(vp) = &l.viewport_handle {
                 w.write_str(331, vp)?;
+            }
+            if let Some(ref ucs_h) = l.ucs_handle {
+                if !ucs_h.is_empty() {
+                    w.write_str(345, ucs_h)?;
+                }
+            }
+            if let Some(ref base_ucs_h) = l.base_ucs_handle {
+                if !base_ucs_h.is_empty() {
+                    w.write_str(346, base_ucs_h)?;
+                }
+            }
+            if let Some(ref sp_h) = l.shade_plot_handle {
+                if !sp_h.is_empty() {
+                    w.write_str(333, sp_h)?;
+                }
             }
             Self::write_xdata(&l.table.object, w)?;
         }
@@ -3939,20 +4795,58 @@ impl DxfWriter {
             w.write_str(300, ms.name())?;
             w.write_i16(170, ms.content_type as i16)?;
             w.write_i16(173, ms.leader_line_type)?;
+            w.write_i32(91, Self::encode_ac_cm_entity_color(ms.leader_line_color))?;
+            let lt_h = ms.leader_linetype_handle.as_deref().or_else(|| {
+                doc.linetypes
+                    .get(&ms.leader_linetype)
+                    .and_then(|l| l.handle())
+            });
+            if let Some(h) = lt_h {
+                if !h.is_empty() {
+                    w.write_str(340, h)?;
+                }
+            }
+            w.write_i16(171, ms.leader_line_weight as i16)?;
             w.write_bool(290, ms.enable_landing)?;
             w.write_f64(42, ms.landing_gap)?;
             w.write_bool(291, ms.enable_dogleg)?;
             w.write_f64(43, ms.dogleg_length)?;
+            if let Some(ref ah) = ms.arrow_head_handle {
+                if !ah.is_empty() {
+                    w.write_str(341, ah)?;
+                }
+            }
             w.write_f64(44, ms.arrow_size)?;
-            if let Some(ts_h) = doc
-                .text_styles
-                .get(&ms.text_style)
-                .and_then(|s| s.handle())
+            if let Some(ts_h) = ms
+                .text_style_handle
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    doc.text_styles
+                        .get(&ms.text_style)
+                        .and_then(|s| s.handle())
+                })
                 .or(default_text_style_handle)
             {
                 w.write_str(342, ts_h)?;
             }
+            w.write_i16(174, ms.text_left_attachment)?;
+            w.write_i16(175, ms.text_angle_type)?;
+            w.write_i16(176, ms.text_alignment)?;
+            w.write_i16(177, ms.block_connection_type)?;
+            w.write_i16(178, ms.text_right_attachment)?;
+            w.write_i16(179, ms.text_top_attachment)?;
+            w.write_i32(92, Self::encode_ac_cm_entity_color(ms.text_color))?;
             w.write_f64(45, ms.text_height)?;
+            if let Some(ref bh) = ms.block_content_handle {
+                if !bh.is_empty() {
+                    w.write_str(343, bh)?;
+                }
+            }
+            w.write_i32(93, Self::encode_ac_cm_entity_color(ms.block_color))?;
+            w.write_f64(47, ms.block_scale_x)?;
+            w.write_f64(48, ms.block_scale_y)?;
+            w.write_f64(49, ms.block_scale_z)?;
             w.write_f64(142, ms.scale)?;
         }
 
@@ -3966,12 +4860,49 @@ impl DxfWriter {
             }
             w.write_str(330, ts_owner)?;
             w.write_str(100, "AcDbTableStyle")?;
-            w.write_str(3, ts.name())?;
+            let desc = if !ts.description.is_empty() {
+                ts.description.as_str()
+            } else {
+                ts.name()
+            };
+            w.write_str(3, desc)?;
             w.write_i16(70, ts.flow_direction)?;
             w.write_f64(40, ts.horizontal_cell_margin)?;
             w.write_f64(41, ts.vertical_cell_margin)?;
             w.write_i16(280, i16::from(ts.suppress_title))?;
             w.write_i16(281, i16::from(ts.suppress_header))?;
+            if let Some(csm) = ts
+                .cell_style_map
+                .as_deref()
+                .or(ts.stored_cell_style_map.as_deref())
+            {
+                if !csm.is_empty() {
+                    w.write_str(360, csm)?;
+                }
+            }
+            for row in &ts.rows {
+                w.write_str(7, &row.text_style)?;
+                w.write_f64(140, row.text_height)?;
+                w.write_i16(170, row.alignment)?;
+                if let Some(c) = row.text_color {
+                    w.write_i16(62, c.index)?;
+                }
+                if let Some(c) = row.fill_color {
+                    w.write_i16(63, c.index)?;
+                }
+                w.write_i16(283, i16::from(row.fill_enabled))?;
+                w.write_i32(90, row.data_types.data_type)?;
+                w.write_i32(91, row.data_types.unit_type)?;
+                let borders = row.borders.values();
+                for (bi, border) in borders.iter().enumerate() {
+                    let i = bi as i16;
+                    w.write_i16(274 + i, border.lineweight)?;
+                    w.write_i16(284 + i, i16::from(border.visible))?;
+                    if let Some(c) = border.color {
+                        w.write_i16(64 + i, c.index)?;
+                    }
+                }
+            }
         }
 
         // GeoData
@@ -4002,6 +4933,8 @@ impl DxfWriter {
             w.write_f64(22, geo.north_direction.y)?;
             w.write_i32(95, geo.scale_estimation_method)?;
             w.write_f64(141, geo.user_scale_factor)?;
+            w.write_bool(294, geo.sea_level_correction)?;
+            w.write_f64(46, geo.coordinate_projection_radius)?;
             if !geo.coordinate_system_definition.is_empty() {
                 let chars: Vec<char> = geo.coordinate_system_definition.chars().collect();
                 let chunk_count = chars.len().div_ceil(255);
@@ -4023,6 +4956,23 @@ impl DxfWriter {
             if !geo.observation_coverage_tag.is_empty() {
                 w.write_str(307, &geo.observation_coverage_tag)?;
             }
+            if !geo.mesh_points.is_empty() {
+                w.write_i32(93, geo.mesh_points.len() as i32)?;
+                for pt in &geo.mesh_points {
+                    w.write_f64(13, pt.source_x)?;
+                    w.write_f64(23, pt.source_y)?;
+                    w.write_f64(14, pt.target_x)?;
+                    w.write_f64(24, pt.target_y)?;
+                }
+            }
+            if !geo.mesh_faces.is_empty() {
+                w.write_i32(96, geo.mesh_faces.len() as i32)?;
+                for face in &geo.mesh_faces {
+                    w.write_i32(97, face.index1)?;
+                    w.write_i32(98, face.index2)?;
+                    w.write_i32(99, face.index3)?;
+                }
+            }
         }
 
         // Sun
@@ -4032,10 +4982,18 @@ impl DxfWriter {
                 w.write_str(5, h)?;
                 mark_emitted(&mut emitted, h);
             }
+            if let Some(ref owner_h) = sun.object.owner_handle {
+                if !owner_h.is_empty() {
+                    w.write_str(330, owner_h)?;
+                }
+            }
             w.write_str(100, "AcDbSun")?;
             w.write_i32(90, sun.version)?;
             w.write_bool(290, sun.status)?;
             w.write_i16(63, sun.color.index)?;
+            if sun.color.use_true_color {
+                w.write_i32(421, sun.color.to_true_color())?;
+            }
             w.write_f64(40, sun.intensity)?;
             w.write_bool(291, sun.shadows)?;
             w.write_i32(91, sun.julian_day)?;
@@ -4053,6 +5011,11 @@ impl DxfWriter {
                 w.write_str(5, h)?;
                 mark_emitted(&mut emitted, h);
             }
+            if let Some(ref owner_h) = ss.object.owner_handle {
+                if !owner_h.is_empty() {
+                    w.write_str(330, owner_h)?;
+                }
+            }
             w.write_str(100, "AcDbSunStudy")?;
             w.write_i32(90, ss.version)?;
             w.write_str(1, &ss.name)?;
@@ -4069,10 +5032,116 @@ impl DxfWriter {
             w.write_i32(93, ss.start_time_seconds)?;
             w.write_i32(94, ss.end_time_seconds)?;
             w.write_i32(95, ss.interval_seconds)?;
+            if !ss.raw_hour_flags.is_empty() {
+                w.write_i32(96, ss.raw_hour_flags.len() as i32)?;
+                for &hf in &ss.raw_hour_flags {
+                    w.write_i32(97, hf)?;
+                }
+            }
+            if let Some(ref ps_h) = ss.page_setup {
+                if !ps_h.is_empty() {
+                    w.write_str(340, ps_h)?;
+                }
+            }
+            if let Some(ref ts_h) = ss.text_style_handle {
+                if !ts_h.is_empty() {
+                    w.write_str(341, ts_h)?;
+                }
+            }
+            if let Some(ref vw_h) = ss.view_handle {
+                if !vw_h.is_empty() {
+                    w.write_str(342, vw_h)?;
+                }
+            }
+            if let Some(ref vs_h) = ss.visual_style_handle {
+                if !vs_h.is_empty() {
+                    w.write_str(343, vs_h)?;
+                }
+            }
             w.write_bool(293, ss.lock_view_viewport)?;
             w.write_i16(74, ss.shade_plot_type)?;
             w.write_i16(75, ss.viewports_per_page as i16)?;
             w.write_f64(40, ss.spacing_between_viewports)?;
+        }
+
+        // ACAD_LAYERSTATES (attached to LAYER table extension dictionary)
+        if let Some((xdict_h, states_dict_h)) = layer_table_xdict_handles {
+            if !doc.layer_states.is_empty() {
+                let layer_table_handle = doc.layer_table_object.handle.as_deref().unwrap_or("2");
+                if !emitted.contains(&xdict_h.to_ascii_uppercase()) {
+                    w.write_str(0, DxfObjectCode::DICTIONARY)?;
+                    w.write_str(5, xdict_h)?;
+                    mark_emitted(&mut emitted, xdict_h);
+                    w.write_str(330, layer_table_handle)?;
+                    w.write_str(100, SubclassMarker::DICTIONARY)?;
+                    w.write_i16(281, 1)?;
+                    if let Some(existing_rec) = doc.object_database.get(xdict_h) {
+                        if let DxfDatabaseObjectPayload::Dictionary(existing_dict) =
+                            &existing_rec.payload
+                        {
+                            for entry in &existing_dict.entries {
+                                if !entry.name.eq_ignore_ascii_case("ACAD_LAYERSTATES") {
+                                    w.write_str(3, &entry.name)?;
+                                    w.write_str(350, &entry.target_handle)?;
+                                }
+                            }
+                        }
+                    }
+                    w.write_str(3, "ACAD_LAYERSTATES")?;
+                    w.write_str(360, states_dict_h)?;
+                }
+                if !emitted.contains(&states_dict_h.to_ascii_uppercase()) {
+                    w.write_str(0, DxfObjectCode::DICTIONARY)?;
+                    w.write_str(5, states_dict_h)?;
+                    mark_emitted(&mut emitted, states_dict_h);
+                    w.write_str(330, xdict_h)?;
+                    w.write_str(100, SubclassMarker::DICTIONARY)?;
+                    w.write_i16(281, 1)?;
+                    let mut state_handles: Vec<(String, &crate::objects::LayerState)> =
+                        Vec::with_capacity(doc.layer_states.len());
+                    for ls in doc.layer_states.iter() {
+                        let sh = ls
+                            .handle()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| Self::next_synth_handle(handle_seed));
+                        w.write_str(3, ls.name())?;
+                        w.write_str(350, &sh)?;
+                        state_handles.push((sh, ls));
+                    }
+                    for (sh, ls) in state_handles {
+                        if emitted.contains(&sh.to_ascii_uppercase()) {
+                            continue;
+                        }
+                        w.write_str(0, DxfObjectCode::XRECORD)?;
+                        w.write_str(5, &sh)?;
+                        mark_emitted(&mut emitted, &sh);
+                        w.write_str(330, states_dict_h)?;
+                        w.write_str(100, "AcDbXrecord")?;
+                        w.write_i16(280, 1)?;
+                        w.write_str(1, ls.name())?;
+                        w.write_str(301, &ls.description)?;
+                        w.write_str(302, &ls.current_layer)?;
+                        w.write_i32(90, ls.restore_mask)?;
+                        w.write_i32(91, i32::from(ls.paper_space))?;
+                        for prop in ls.properties.values() {
+                            w.write_str(8, &prop.name)?;
+                            let ci = prop.color.index.abs();
+                            let signed_ci = if prop.is_visible { ci } else { -ci };
+                            w.write_i16(62, signed_ci)?;
+                            if prop.color.use_true_color {
+                                w.write_i32(420, prop.color.to_true_color())?;
+                            }
+                            w.write_str(6, &prop.linetype)?;
+                            w.write_i16(70, prop.flags())?;
+                            w.write_bool(290, prop.plot)?;
+                            w.write_i16(370, prop.lineweight.as_i16())?;
+                            if !prop.transparency.is_by_layer() {
+                                w.write_i32(440, prop.transparency.to_alpha_value())?;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // WipeoutVariables
@@ -4242,7 +5311,12 @@ impl DxfWriter {
                     w.write_str(0, "XRECORD")?;
                     w.write_str(5, &rec.handle)?;
                     mark_emitted(&mut emitted, &rec.handle);
-                    Self::write_object_reactors_and_xdict(&xr.object, &rec.persistent_reactors, w)?;
+                    Self::write_object_reactors_and_xdict_opt(
+                        &xr.object,
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
                     w.write_str(330, owner)?;
                     w.write_str(100, "AcDbXrecord")?;
                     w.write_i16(280, xr.cloning_flags)?;
@@ -4290,7 +5364,12 @@ impl DxfWriter {
                     w.write_str(0, "SORTENTSTABLE")?;
                     w.write_str(5, &rec.handle)?;
                     mark_emitted(&mut emitted, &rec.handle);
-                    Self::write_object_reactors_and_xdict(&tbl.object, &rec.persistent_reactors, w)?;
+                    Self::write_object_reactors_and_xdict_opt(
+                        &tbl.object,
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
                     w.write_str(330, owner)?;
                     w.write_str(100, "AcDbSortentsTable")?;
                     if let Some(br) = tbl.block_record_handle.as_deref() {
@@ -4306,7 +5385,12 @@ impl DxfWriter {
                     w.write_str(0, "IDBUFFER")?;
                     w.write_str(5, &rec.handle)?;
                     mark_emitted(&mut emitted, &rec.handle);
-                    Self::write_object_reactors_and_xdict(&buf.object, &rec.persistent_reactors, w)?;
+                    Self::write_object_reactors_and_xdict_opt(
+                        &buf.object,
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
                     w.write_str(330, owner)?;
                     w.write_str(100, "AcDbIdBuffer")?;
                     for h in &buf.object_handles {
@@ -4318,7 +5402,12 @@ impl DxfWriter {
                     w.write_str(0, "PLOTSETTINGS")?;
                     w.write_str(5, &rec.handle)?;
                     mark_emitted(&mut emitted, &rec.handle);
-                    Self::write_object_reactors_and_xdict(&ps.object, &rec.persistent_reactors, w)?;
+                    Self::write_object_reactors_and_xdict_opt(
+                        &ps.object,
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
                     w.write_str(330, owner)?;
                     let mut effective = ps.settings.clone();
                     if effective.page_setup_name.is_empty() && !ps.page_setup_name.is_empty() {
@@ -4331,7 +5420,12 @@ impl DxfWriter {
                     w.write_str(0, "FIELD")?;
                     w.write_str(5, &rec.handle)?;
                     mark_emitted(&mut emitted, &rec.handle);
-                    Self::write_object_reactors_and_xdict(&field.object, &rec.persistent_reactors, w)?;
+                    Self::write_object_reactors_and_xdict_opt(
+                        &field.object,
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
                     w.write_str(330, owner)?;
                     w.write_str(100, "AcDbField")?;
                     w.write_str(1, &field.evaluator_id)?;

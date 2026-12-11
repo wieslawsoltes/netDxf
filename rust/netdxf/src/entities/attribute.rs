@@ -40,6 +40,7 @@ pub struct Attribute {
     pub shadow_mode_value: crate::entities::EntityShadowMode,
     pub proxy_graphics_data: Option<Vec<u8>>,
     pub mtext: Option<crate::entities::AttributeMText>,
+    pub second_alignment_point: Option<crate::vector2::Vector2>,
 }
 
 impl Attribute {
@@ -73,6 +74,7 @@ impl Attribute {
             shadow_mode_value: crate::entities::EntityShadowMode::CastAndReceive,
             proxy_graphics_data: None,
             mtext: None,
+            second_alignment_point: None,
         }
     }
 
@@ -106,6 +108,7 @@ impl Attribute {
             shadow_mode_value: def.shadow_mode_value,
             proxy_graphics_data: def.proxy_graphics_data.clone(),
             mtext: def.mtext.clone(),
+            second_alignment_point: def.second_alignment_point,
         }
     }
 

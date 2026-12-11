@@ -64,6 +64,7 @@ namespace netDxf.Entities
         private double widthFactor;
         private double width;
         private double rotation;
+        private double thickness;
         private bool isBackward;
         private bool isUpsideDown;
 
@@ -308,6 +309,15 @@ namespace netDxf.Entities
             set { this.isUpsideDown = value; }
         }
 
+        /// <summary>
+        /// Gets or sets the text thickness (group code 39, default 0.0).
+        /// </summary>
+        public double Thickness
+        {
+            get { return this.thickness; }
+            set { this.thickness = value; }
+        }
+
         #endregion
 
         #region overrides
@@ -512,6 +522,7 @@ namespace netDxf.Entities
                 Alignment = this.alignment,
                 IsBackward = this.isBackward,
                 isUpsideDown = this.isUpsideDown,
+                Thickness = this.thickness,
                 Style = (TextStyle) this.style.Clone(),
                 Value = this.text
             };

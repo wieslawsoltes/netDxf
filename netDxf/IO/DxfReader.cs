@@ -219,9 +219,9 @@ namespace netDxf.IO
             this.imgToImgDefHandles = new Dictionary<Image, string>();
             this.mLineToStyleNames = new Dictionary<MLine, string>();
             this.underlayToDefinitionHandles = new Dictionary<Underlay, string>();
-            this.underlayDefHandles = new Dictionary<string, UnderlayDefinition>();
+            this.underlayDefHandles = new Dictionary<string, UnderlayDefinition>(StringComparer.OrdinalIgnoreCase);
             this.layerStateManagerDictionaryHandle = string.Empty;
-            this.xRecords = new Dictionary<string, XRecord>() ;
+            this.xRecords = new Dictionary<string, XRecord>(StringComparer.OrdinalIgnoreCase);
 
 
             // for layouts errors workarounds
@@ -287,6 +287,10 @@ namespace netDxf.IO
                         }
                     }
                 }
+                if (this.chunk.Code == 0 && this.chunk.ReadString() == DxfObjectCode.EndOfFile)
+                {
+                    break;
+                }
                 this.chunk.Next();
             }
 
@@ -319,6 +323,7 @@ namespace netDxf.IO
 
             // to play safe we will add the default table objects to the document in case they do not exist,
             // if they already present nothing is overridden
+            this.AdvanceSyntheticHandleSeed();
             // add default layer
             this.doc.Layers.Add(Layer.Default);
 
@@ -393,6 +398,7 @@ namespace netDxf.IO
                     case HeaderVariableCode.HandleSeed:
                         string handleSeed = this.chunk.ReadHex();
                         this.doc.DrawingVariables.HandleSeed = handleSeed;
+                        this.hasHandleSeed = true;
                         if (ulong.TryParse(handleSeed, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out ulong seed) &&
                             seed > 0 && seed < (ulong) long.MaxValue - 1)
                         {
@@ -652,7 +658,8 @@ namespace netDxf.IO
                         // avoid reading the $ACADMAINTVER variable the official DXF documentation says "Maintenance version number (should be ignored)"
                         // avoid reading the $INTERFEREOBJVS and $INTERFEREVPVS variables, they are related to the visual style information that netDxf does not support
                         // and if present in a saved DXF file they, somehow, interfere with the copying to the clipboard inside AutoCAD
-                        if (varName.StartsWith("$DIM", StringComparison.InvariantCultureIgnoreCase) ||
+                        if ((varName.StartsWith("$DIM", StringComparison.InvariantCultureIgnoreCase) &&
+                             !varName.Equals("$DIMASSOC", StringComparison.InvariantCultureIgnoreCase)) ||
                             varName.Equals("$ACADMAINTVER", StringComparison.InvariantCultureIgnoreCase) ||
                             varName.Equals("$INTERFEREOBJVS", StringComparison.InvariantCultureIgnoreCase) ||
                             varName.Equals("$INTERFEREVPVS", StringComparison.InvariantCultureIgnoreCase))
@@ -671,18 +678,29 @@ namespace netDxf.IO
                             {
                                 double x = this.chunk.ReadDouble();
                                 this.ReadNextHeaderTag();
-                                double y = this.chunk.ReadDouble();
-                                this.ReadNextHeaderTag();
-                                // the code 30 might not exist
-                                if (this.chunk.Code == 30)
+                                if (this.chunk.Code == 20)
                                 {
-                                    double z = this.chunk.ReadDouble();
+                                    double y = this.chunk.ReadDouble();
                                     this.ReadNextHeaderTag();
-                                    variable = new HeaderVariable(varName, 30, new Vector3(x, y, z));
+                                    // the code 30 might not exist
+                                    if (this.chunk.Code == 30)
+                                    {
+                                        double z = this.chunk.ReadDouble();
+                                        this.ReadNextHeaderTag();
+                                        variable = new HeaderVariable(varName, 30, new Vector3(x, y, z));
+                                    }
+                                    else
+                                    {
+                                        variable = new HeaderVariable(varName, 20, new Vector2(x, y));
+                                    }
                                 }
                                 else
                                 {
-                                    variable = new HeaderVariable(varName, 20, new Vector2(x, y));
+                                    variable = new HeaderVariable(varName, 10, x);
+                                }
+                                while (this.chunk.Code != 0 && this.chunk.Code != 9)
+                                {
+                                    this.ReadNextHeaderTag();
                                 }
                             }
                             else
@@ -891,7 +909,10 @@ namespace netDxf.IO
                 {
                     case DxfObjectCode.BeginBlock:
                         Block block = this.ReadBlock();
-                        blocks.Add(block.Name, block);
+                        if (!blocks.ContainsKey(block.Name))
+                        {
+                            blocks.Add(block.Name, block);
+                        }
                         break;
                     default:
                         this.chunk.Next();
@@ -904,7 +925,19 @@ namespace netDxf.IO
             foreach (KeyValuePair<Insert, string> pair in this.nestedInserts)
             {
                 Insert insert = pair.Key;
-                insert.Block = blocks[pair.Value];
+                if (string.IsNullOrEmpty(pair.Value))
+                {
+                    continue;
+                }
+                if (!blocks.TryGetValue(pair.Value, out Block nestedBlock))
+                {
+                    if (!this.doc.Blocks.TryGetValue(pair.Value, out nestedBlock))
+                    {
+                        nestedBlock = new Block(pair.Value, null, null, false);
+                        blocks.Add(nestedBlock.Name, nestedBlock);
+                    }
+                }
+                insert.Block = nestedBlock;
                 foreach (Attribute att in insert.Attributes)
                 {
                     // attribute definitions might be null if an INSERT entity attribute has not been defined in the block
@@ -963,6 +996,9 @@ namespace netDxf.IO
         {
             Debug.Assert(this.chunk.ReadString() == DxfObjectCode.ObjectsSection);
 
+            DictionaryObject firstDictionary = null;
+            bool hasRootDictionary = false;
+
             this.chunk.Next();
             while (!(this.chunk.Code == 0 && this.chunk.ReadString() == DxfObjectCode.EndSection))
             {
@@ -976,13 +1012,28 @@ namespace netDxf.IO
                 {
                     case "ACDBDICTIONARYWDFLT":
                     case DxfObjectCode.Dictionary:
-                        DictionaryObject dictionary = this.ReadDictionaryDatabaseRecord();
-                        this.dictionaries.Add(dictionary.Handle, dictionary);
-                        // the named dictionary is always the first in the objects section
-                        if (this.namedDictionary == null)
+                        DictionaryObject dictionary = this.ReadDictionaryDatabaseRecord(out string dictOwner);
+                        if (!string.IsNullOrEmpty(dictionary.Handle) && !this.dictionaries.ContainsKey(dictionary.Handle))
                         {
-                            this.CreateObjectCollection(dictionary);
+                            this.dictionaries.Add(dictionary.Handle, dictionary);
+                        }
+                        if (firstDictionary == null)
+                        {
+                            firstDictionary = dictionary;
+                        }
+                        // Prefer the root dictionary whose owner handle is "0" (or omitted); fall back to the first dictionary after the loop.
+                        if (!hasRootDictionary && (string.IsNullOrEmpty(dictOwner) || dictOwner == "0"))
+                        {
+                            hasRootDictionary = true;
                             this.namedDictionary = dictionary;
+                            if (this.doc.Layouts == null)
+                            {
+                                this.CreateObjectCollection(dictionary);
+                            }
+                            else
+                            {
+                                this.UpdateObjectCollectionHandles(dictionary);
+                            }
                         }
                         break;
                     case DxfObjectCode.RasterVariables:
@@ -991,9 +1042,9 @@ namespace netDxf.IO
                         this.doc.RasterVariables = rasterVariables;
                         break;
                     case DxfObjectCode.ImageDef:
+                        if (this.doc.Layouts == null) this.CreateObjectCollection(firstDictionary ?? new DictionaryObject(null));
                         ImageDefinition imageDefinition = this.ReadImageDefinition();
                         this.RecordSourceObject(imageDefinition, source);
-                        Debug.Assert(imageDefinition != null, "ImageDefinition cannot be null");
                         if (imageDefinition != null)
                         {
                             this.doc.ImageDefinitions.Add(imageDefinition, false);
@@ -1005,27 +1056,31 @@ namespace netDxf.IO
                         this.managedReactorHandles.Add(reactor.Handle);
                         break;
                     case DxfObjectCode.MLineStyle:
+                        if (this.doc.Layouts == null) this.CreateObjectCollection(firstDictionary ?? new DictionaryObject(null));
                         MLineStyle style = this.ReadMLineStyle();
                         this.RecordSourceObject(style, source);
-                        Debug.Assert(style != null, "MLineStyle cannot be null");
                         if (style != null)
                         {
                             this.doc.MlineStyles.Add(style, false);
                         }
                         break;
                     case DxfObjectCode.Group:
+                        if (this.doc.Layouts == null) this.CreateObjectCollection(firstDictionary ?? new DictionaryObject(null));
                         Group group = this.ReadGroup();
                         this.RecordSourceObject(group, source);
-                        Debug.Assert(group != null, "Group cannot be null");
                         if (group != null)
                         {
                             this.doc.Groups.Add(group, false);
                         }
                         break;
                     case DxfObjectCode.Layout:
+                        if (this.doc.Layouts == null) this.CreateObjectCollection(firstDictionary ?? new DictionaryObject(null));
                         Layout layout = this.ReadLayout();
                         this.RecordSourceObject(layout, source);
-                        Debug.Assert(layout != null, "Layout cannot be null");
+                        if (layout == null)
+                        {
+                            break;
+                        }
                         if (layout.AssociatedBlock == null)
                         {
                             this.orphanLayouts.Add(layout);
@@ -1036,27 +1091,27 @@ namespace netDxf.IO
                         }
                         break;
                     case DxfObjectCode.UnderlayDgnDefinition:
+                        if (this.doc.Layouts == null) this.CreateObjectCollection(firstDictionary ?? new DictionaryObject(null));
                         UnderlayDgnDefinition underlayDgnDef = (UnderlayDgnDefinition) this.ReadUnderlayDefinition(UnderlayType.DGN);
                         this.RecordSourceObject(underlayDgnDef, source);
-                        Debug.Assert(underlayDgnDef != null, "UnderlayDgnDefinition cannot be null");
                         if (underlayDgnDef != null)
                         {
                             this.doc.UnderlayDgnDefinitions.Add(underlayDgnDef, false);
                         }
                         break;
                     case DxfObjectCode.UnderlayDwfDefinition:
+                        if (this.doc.Layouts == null) this.CreateObjectCollection(firstDictionary ?? new DictionaryObject(null));
                         UnderlayDwfDefinition underlayDwfDef = (UnderlayDwfDefinition) this.ReadUnderlayDefinition(UnderlayType.DWF);
                         this.RecordSourceObject(underlayDwfDef, source);
-                        Debug.Assert(underlayDwfDef != null, "UnderlayDwfDefinition cannot be null");
                         if (underlayDwfDef != null)
                         {
                             this.doc.UnderlayDwfDefinitions.Add(underlayDwfDef, false);
                         }
                         break;
                     case DxfObjectCode.UnderlayPdfDefinition:
+                        if (this.doc.Layouts == null) this.CreateObjectCollection(firstDictionary ?? new DictionaryObject(null));
                         UnderlayPdfDefinition underlayPdfDef = (UnderlayPdfDefinition) this.ReadUnderlayDefinition(UnderlayType.PDF);
                         this.RecordSourceObject(underlayPdfDef, source);
-                        Debug.Assert(underlayPdfDef != null, "UnderlayPdfDefinition cannot be null");
                         if (underlayPdfDef != null)
                         {
                             this.doc.UnderlayPdfDefinitions.Add(underlayPdfDef, false);
@@ -1065,7 +1120,7 @@ namespace netDxf.IO
                     case DxfObjectCode.XRecord:
                         XRecord xRecord = this.ReadXRecordDatabaseRecord();
                         // Private opaque XRECORDs remain in the object database without a layer-state projection.
-                        if (xRecord != null)
+                        if (xRecord != null && !string.IsNullOrEmpty(xRecord.Handle) && !this.xRecords.ContainsKey(xRecord.Handle))
                         {
                             this.xRecords.Add(xRecord.Handle, xRecord);
                         }
@@ -1073,6 +1128,15 @@ namespace netDxf.IO
                     default:
                         this.ReadDatabaseRecord();
                         break;
+                }
+            }
+
+            if (this.namedDictionary == null && firstDictionary != null)
+            {
+                this.namedDictionary = firstDictionary;
+                if (this.doc.Layouts == null)
+                {
+                    this.CreateObjectCollection(firstDictionary);
                 }
             }
 
@@ -1106,7 +1170,7 @@ namespace netDxf.IO
         {
             Debug.Assert(this.chunk.ReadString() == DxfObjectCode.AcdsDataSection);
 
-            while (this.chunk.ReadString() != DxfObjectCode.EndSection)
+            while (!(this.chunk.Code == 0 && (this.chunk.ReadString() == DxfObjectCode.EndSection || this.chunk.ReadString() == DxfObjectCode.EndOfFile)))
             {
                 if (this.chunk.Code == 0) this.hasDiscardedAcdsData = true;
                 //read the ACDSSCHEMA and ACDSRECORD, multiple entries
@@ -1151,7 +1215,7 @@ namespace netDxf.IO
                         {
                             this.layerStateManagerDictionaryHandle = dictHandle;
                         }
-                        this.chunk.Next();
+                        if (this.chunk.Code != 0) this.chunk.Next();
                         break;
                     case 100:
                         Debug.Assert(this.chunk.ReadString() == SubclassMarker.Table || this.chunk.ReadString() == SubclassMarker.DimensionStyleTable);
@@ -1287,7 +1351,7 @@ namespace netDxf.IO
                             break;
                         case 102:
                             this.ReadExtensionDictionaryGroup();
-                            this.chunk.Next();
+                            if (this.chunk.Code != 0) this.chunk.Next();
                             break;
                         default:
                             this.chunk.Next();
@@ -1536,7 +1600,7 @@ namespace netDxf.IO
                 }
             }
 
-            if (!string.IsNullOrEmpty(pointerToLayout) && pointerToLayout != "0")
+            if (!string.IsNullOrEmpty(pointerToLayout) && pointerToLayout != "0" && !this.blockRecordPointerToLayout.ContainsKey(pointerToLayout))
             {
                 this.blockRecordPointerToLayout.Add(pointerToLayout, record);
             }
@@ -2501,11 +2565,14 @@ namespace netDxf.IO
                     case 49:
                         // read linetype segments multiple entries
                         double length = this.chunk.ReadDouble();
-                        // code 49 should be followed by code 74 that defines if the linetype segment is simple, text or shape
+                        // code 49 may be followed by optional code 74 that defines if the linetype segment is simple, text or shape
                         this.chunk.Next();
-                        Debug.Assert(this.chunk.Code == 74, "Bad formatted linetype data.");
-                        short type = this.chunk.ReadShort();
-                        this.chunk.Next();
+                        short type = 0;
+                        if (this.chunk.Code == 74)
+                        {
+                            type = this.chunk.ReadShort();
+                            this.chunk.Next();
+                        }
 
                         LinetypeSegment segment;
                         if (type == 0)
@@ -3074,7 +3141,10 @@ namespace netDxf.IO
                     }
                 }
                 // block entities for post processing (MLines and Images references other objects (MLineStyle and ImageDefinition) that will be defined later
-                this.blockEntities.Add(block, entities);
+                if (!this.blockEntities.ContainsKey(block))
+                {
+                    this.blockEntities.Add(block, entities);
+                }
             }
 
             return block;
@@ -3179,19 +3249,8 @@ namespace netDxf.IO
                         break;
                     case 71:
                         short textGeneration = this.chunk.ReadShort();
-                        if (textGeneration - 2 == 0)
-                        {
-                            isBackward = true;
-                        }
-                        if (textGeneration - 4 == 0)
-                        {
-                            isUpsideDown = true;
-                        }
-                        if (textGeneration - 6 == 0)
-                        {
-                            isBackward = true;
-                            isUpsideDown = true;
-                        }
+                        isBackward = (textGeneration & 2) != 0;
+                        isUpsideDown = (textGeneration & 4) != 0;
                         this.chunk.Next();
                         break;
                     case 72:
@@ -3249,6 +3308,11 @@ namespace netDxf.IO
                     break;
             }
 
+            height = this.ResolveTextHeight(height, style);
+            double resolvedWidthFactor = MathHelper.IsZero(widthFactor) ? style.WidthFactor : widthFactor;
+            if (resolvedWidthFactor < 0.01) resolvedWidthFactor = 0.01;
+            else if (resolvedWidthFactor > 100.0) resolvedWidthFactor = 100.0;
+
             AttributeDefinition attDef = new AttributeDefinition(tag)
             {
                 Position = MathHelper.Transform(ocsBasePoint, normal, CoordinateSystem.Object, CoordinateSystem.World),
@@ -3260,7 +3324,7 @@ namespace netDxf.IO
                 Style = style,
                 Height = height,
                 Width = width,
-                WidthFactor = MathHelper.IsZero(widthFactor) ? style.WidthFactor : widthFactor,
+                WidthFactor = resolvedWidthFactor,
                 ObliqueAngle = obliqueAngle,
                 Rotation = rotation,
                 IsBackward = isBackward,
@@ -3372,6 +3436,10 @@ namespace netDxf.IO
                         break;
                     case 48: // line type scale
                         linetypeScale = this.chunk.ReadDouble();
+                        if (linetypeScale <= 0.0)
+                        {
+                            linetypeScale = 1.0;
+                        }
                         this.chunk.Next();
                         break;
                     case 60: //object visibility
@@ -3471,19 +3539,8 @@ namespace netDxf.IO
                         break;
                     case 71:
                         short textGeneration = this.chunk.ReadShort();
-                        if (textGeneration - 2 == 0)
-                        {
-                            isBackward = true;
-                        }
-                        if (textGeneration - 4 == 0)
-                        {
-                            isUpsideDown = true;
-                        }
-                        if (textGeneration - 6 == 0)
-                        {
-                            isBackward = true;
-                            isUpsideDown = true;
-                        }
+                        isBackward = (textGeneration & 2) != 0;
+                        isUpsideDown = (textGeneration & 4) != 0;
                         this.chunk.Next();
                         break;
                     case 72:
@@ -3544,6 +3601,11 @@ namespace netDxf.IO
             if (string.IsNullOrEmpty(attTag))
                 throw new FormatException("The attribute tag cannot be null or empty.");
 
+            height = this.ResolveTextHeight(height, style);
+            double resolvedWidthFactor = MathHelper.IsZero(widthFactor) ? style.WidthFactor : widthFactor;
+            if (resolvedWidthFactor < 0.01) resolvedWidthFactor = 0.01;
+            else if (resolvedWidthFactor > 100.0) resolvedWidthFactor = 100.0;
+
             Attribute attribute = new Attribute(attTag)
             {
                 Handle = handle,
@@ -3563,7 +3625,7 @@ namespace netDxf.IO
                 Style = style,
                 Height = height,
                 Width = width,
-                WidthFactor = MathHelper.IsZero(widthFactor) ? style.WidthFactor : widthFactor,
+                WidthFactor = resolvedWidthFactor,
                 ObliqueAngle = obliqueAngle,
                 Rotation = rotation,
                 IsBackward = isBackward,
@@ -3623,7 +3685,7 @@ namespace netDxf.IO
                         break;
                     case 102:
                         this.ReadExtensionDictionaryGroup();
-                        this.chunk.Next();
+                        if (this.chunk.Code != 0) this.chunk.Next();
                         break;
                     case 330:
                         owner = this.chunk.ReadHex();
@@ -3918,6 +3980,7 @@ namespace netDxf.IO
             ClippingBoundaryType boundaryType = ClippingBoundaryType.Rectangular;
             double x = 0.0;
             double imageHeight = 1.0;
+            bool clipModeInverted = false;
             List<Vector2> vertexes = new List<Vector2>();
             List<XData> xData = new List<XData>();
 
@@ -3982,6 +4045,10 @@ namespace netDxf.IO
                         vertexes.Add(new Vector2(x, this.chunk.ReadDouble()));
                         this.chunk.Next();
                         break;
+                    case 290:
+                        clipModeInverted = this.chunk.ReadBool();
+                        this.chunk.Next();
+                        break;
                     case 1001:
                         string appId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         XData data = this.ReadXDataRecord(this.GetApplicationRegistry(appId));
@@ -4014,7 +4081,10 @@ namespace netDxf.IO
                 vertexes[i] = new Vector2(vertexes[i].X + 0.5, imageHeight - 0.5 - vertexes[i].Y);
             ClippingBoundary clippingBoundary = boundaryType == ClippingBoundaryType.Rectangular
                 ? new ClippingBoundary(vertexes[0], vertexes[1]) : new ClippingBoundary(vertexes);
-            Wipeout entity = new Wipeout(clippingBoundary);
+            Wipeout entity = new Wipeout(clippingBoundary)
+            {
+                ClipModeInverted = clipModeInverted
+            };
             entity.TransformBy(new Matrix3(u.X, v.X, 0.0, u.Y, v.Y, 0.0, u.Z, v.Z, 0.0), position);
 
             entity.XData.AddRange(xData);
@@ -4133,6 +4203,11 @@ namespace netDxf.IO
             {
                 clippingBoundary = new ClippingBoundary(clippingVertexes);
             }
+
+            if (contrast < 20) contrast = 20;
+            else if (contrast > 100) contrast = 100;
+            if (fade < 0) fade = 0;
+            else if (fade > 80) fade = 80;
 
             Underlay underlay = new Underlay
             {
@@ -4374,11 +4449,16 @@ namespace netDxf.IO
             bool showArrowhead = true;
             LeaderPathType path = LeaderPathType.StraightLineSegments;
             bool hasHookline = false;
+            short hooklineDirection = 0;
+            double? annotationHeight = null;
+            double? annotationWidth = null;
             List<Vector3> wcsVertexes = null;
             AciColor lineColor = AciColor.ByLayer;
             string annotation = string.Empty;
             Vector3 normal = Vector3.UnitZ;
             Vector3 offset = Vector3.Zero;
+            Vector3 blockOffset = Vector3.Zero;
+            bool hasBlockOffset = false;
             Vector3 direction = Vector3.UnitX;
 
             List<XData> xData = new List<XData>();
@@ -4408,10 +4488,19 @@ namespace netDxf.IO
                         this.chunk.Next();
                         break;
                     case 74:
+                        hooklineDirection = this.chunk.ReadShort();
                         this.chunk.Next();
                         break;
                     case 75:
                         hasHookline = this.chunk.ReadShort() != 0;
+                        this.chunk.Next();
+                        break;
+                    case 40:
+                        annotationHeight = this.chunk.ReadDouble();
+                        this.chunk.Next();
+                        break;
+                    case 41:
+                        annotationWidth = this.chunk.ReadDouble();
                         this.chunk.Next();
                         break;
                     case 76:
@@ -4450,6 +4539,21 @@ namespace netDxf.IO
                         break;
                     case 231:
                         direction.Z = this.chunk.ReadDouble();
+                        this.chunk.Next();
+                        break;
+                    case 212:
+                        blockOffset.X = this.chunk.ReadDouble();
+                        hasBlockOffset = true;
+                        this.chunk.Next();
+                        break;
+                    case 222:
+                        blockOffset.Y = this.chunk.ReadDouble();
+                        hasBlockOffset = true;
+                        this.chunk.Next();
+                        break;
+                    case 232:
+                        blockOffset.Z = this.chunk.ReadDouble();
+                        hasBlockOffset = true;
                         this.chunk.Next();
                         break;
                     case 213:
@@ -4494,6 +4598,10 @@ namespace netDxf.IO
             {
                 ShowArrowhead = showArrowhead,
                 PathType = path,
+                HooklineDirection = hooklineDirection,
+                AnnotationHeight = annotationHeight,
+                AnnotationWidth = annotationWidth,
+                BlockOffset = hasBlockOffset ? (Vector3?) blockOffset : null,
                 LineColor = lineColor,
                 Elevation = elevation,
                 Normal = normal,
@@ -4958,6 +5066,66 @@ namespace netDxf.IO
                         viewport.Elevation = this.chunk.ReadDouble();
                         this.chunk.Next();
                         break;
+                    case 1:
+                        if (sunContext.IsPublic) viewport.PlotStyleSheet = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
+                        this.chunk.Next();
+                        break;
+                    case 71:
+                        if (sunContext.IsPublic) viewport.UcsPerViewport = this.chunk.ReadShort();
+                        this.chunk.Next();
+                        break;
+                    case 74:
+                        if (sunContext.IsPublic) viewport.DisplayUcsIconAtOrigin = this.chunk.ReadShort();
+                        this.chunk.Next();
+                        break;
+                    case 79:
+                        if (sunContext.IsPublic) viewport.UcsOrthographicType = this.chunk.ReadShort();
+                        this.chunk.Next();
+                        break;
+                    case 345:
+                        if (sunContext.IsPublic) viewport.NamedUcsHandle = this.chunk.ReadHex();
+                        this.chunk.Next();
+                        break;
+                    case 346:
+                        if (sunContext.IsPublic) viewport.BaseUcsHandle = this.chunk.ReadHex();
+                        this.chunk.Next();
+                        break;
+                    case 281:
+                        if (sunContext.IsPublic) viewport.RenderMode = this.chunk.ReadShort();
+                        this.chunk.Next();
+                        break;
+                    case 170:
+                        if (sunContext.IsPublic) viewport.ShadePlotMode = this.chunk.ReadShort();
+                        this.chunk.Next();
+                        break;
+                    case 333:
+                        if (sunContext.IsPublic) viewport.ShadePlotHandle = this.chunk.ReadHex();
+                        this.chunk.Next();
+                        break;
+                    case 332:
+                        if (sunContext.IsPublic) viewport.BackgroundHandle = this.chunk.ReadHex();
+                        this.chunk.Next();
+                        break;
+                    case 348:
+                        if (sunContext.IsPublic) viewport.VisualStyleHandle = this.chunk.ReadHex();
+                        this.chunk.Next();
+                        break;
+                    case 292:
+                        if (sunContext.IsPublic) viewport.DefaultLightingOn = this.chunk.ReadBool();
+                        this.chunk.Next();
+                        break;
+                    case 282:
+                        if (sunContext.IsPublic) viewport.DefaultLightingType = this.chunk.ReadShort();
+                        this.chunk.Next();
+                        break;
+                    case 141:
+                        if (sunContext.IsPublic) viewport.Brightness = this.chunk.ReadDouble();
+                        this.chunk.Next();
+                        break;
+                    case 142:
+                        if (sunContext.IsPublic) viewport.Contrast = this.chunk.ReadDouble();
+                        this.chunk.Next();
+                        break;
                     case 1001:
                         string appId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         XData data = this.ReadXDataRecord(this.GetApplicationRegistry(appId));
@@ -4997,6 +5165,7 @@ namespace netDxf.IO
             string imageDefHandle = string.Empty;
             ImageDisplayFlags displayOptions = ImageDisplayFlags.ShowImage | ImageDisplayFlags.ShowImageWhenNotAlignedWithScreen | ImageDisplayFlags.UseClippingBoundary;
             bool clipping = false;
+            bool clipModeInverted = false;
             short brightness = 50;
             short contrast = 50;
             short fade = 0;
@@ -5095,6 +5264,10 @@ namespace netDxf.IO
                         vertexes.Add(new Vector2(x, this.chunk.ReadDouble()));
                         this.chunk.Next();
                         break;
+                    case 290:
+                        clipModeInverted = this.chunk.ReadBool();
+                        this.chunk.Next();
+                        break;
                     case 1001:
                         string appId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         XData data = this.ReadXDataRecord(this.GetApplicationRegistry(appId));
@@ -5107,13 +5280,19 @@ namespace netDxf.IO
                 }
             }
 
-            if (u == Vector3.Zero || v == Vector3.Zero) return null;
+            if (u == Vector3.Zero || v == Vector3.Zero || width <= 0.0 || height <= 0.0) return null;
 
             Vector3 normal = Vector3.CrossProduct(u, v);
+            if (Vector3.IsZero(normal)) return null;
             List<Vector3> uvOCS = MathHelper.Transform(new [] {u, v}, normal, CoordinateSystem.World, CoordinateSystem.Object);
             //double rotation = Vector2.Angle(new Vector2(uOCS.X, uOCS.Y))*MathHelper.RadToDeg;
             double uLength = u.Modulus();
             double vLength = v.Modulus();
+            if (width * uLength <= 0.0 || height * vLength <= 0.0) return null;
+
+            if (brightness < 0) brightness = 0; else if (brightness > 100) brightness = 100;
+            if (contrast < 0) contrast = 0; else if (contrast > 100) contrast = 100;
+            if (fade < 0) fade = 0; else if (fade > 100) fade = 100;
 
             // for polygonal boundaries the last vertex is equal to the first, we will remove it
             if (boundaryType == ClippingBoundaryType.Polygonal && vertexes.Count > 1 && vertexes[0].Equals(vertexes[vertexes.Count - 1]))
@@ -5153,6 +5332,7 @@ namespace netDxf.IO
                 //Rotation = rotation,
                 DisplayOptions = displayOptions,
                 Clipping = clipping,
+                ClipModeInverted = clipModeInverted,
                 Brightness = brightness,
                 Contrast = contrast,
                 Fade = fade,
@@ -5453,6 +5633,7 @@ namespace netDxf.IO
                     case 100:
                         subclassMarker = this.chunk.ReadString();
                         if (subclassMarker == SubclassMarker.AlignedDimension ||
+                            subclassMarker == SubclassMarker.LinearDimension ||
                             subclassMarker == SubclassMarker.RadialDimension ||
                             subclassMarker == SubclassMarker.DiametricDimension ||
                             subclassMarker == SubclassMarker.Angular3PointDimension ||
@@ -6378,6 +6559,7 @@ namespace netDxf.IO
         {
             Vector3 firstRef = Vector3.Zero;
             Vector3 secondRef = Vector3.Zero;
+            double obliqueAngle = 0.0;
             List<XData> xData = new List<XData>();
 
             while (this.chunk.Code != 0)
@@ -6408,6 +6590,10 @@ namespace netDxf.IO
                         secondRef.Z = this.chunk.ReadDouble();
                         this.chunk.Next();
                         break;
+                    case 52:
+                        obliqueAngle = this.chunk.ReadDouble();
+                        this.chunk.Next();
+                        break;
                     case 1001:
                         string appId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         XData data = this.ReadXDataRecord(this.GetApplicationRegistry(appId));
@@ -6431,6 +6617,7 @@ namespace netDxf.IO
             {
                 FirstReferencePoint = new Vector2(ocsPoints[0].X, ocsPoints[0].Y),
                 SecondReferencePoint = new Vector2(ocsPoints[1].X, ocsPoints[1].Y),
+                ObliqueAngle = obliqueAngle,
                 Elevation = ocsPoints[2].Z,
                 Normal = normal
             };
@@ -6447,6 +6634,7 @@ namespace netDxf.IO
             Vector3 firstRef = Vector3.Zero;
             Vector3 secondRef = Vector3.Zero;
             double rot = 0.0;
+            double obliqueAngle = 0.0;
             List<XData> xData = new List<XData>();
 
             while (this.chunk.Code != 0)
@@ -6482,7 +6670,7 @@ namespace netDxf.IO
                         this.chunk.Next();
                         break;
                     case 52:
-                        // AutoCAD is unable to recognized code 52 for oblique dimension line even though it appears as valid in the DXF documentation
+                        obliqueAngle = this.chunk.ReadDouble();
                         this.chunk.Next();
                         break;
                     case 1001:
@@ -6509,6 +6697,7 @@ namespace netDxf.IO
                 FirstReferencePoint = new Vector2(ocsPoints[0].X, ocsPoints[0].Y),
                 SecondReferencePoint = new Vector2(ocsPoints[1].X, ocsPoints[1].Y),
                 Rotation = rot,
+                ObliqueAngle = obliqueAngle,
                 Elevation = ocsPoints[2].Z,
                 Normal = normal
             };
@@ -6523,6 +6712,7 @@ namespace netDxf.IO
         private RadialDimension ReadRadialDimension(Vector3 defPoint, Vector3 normal)
         {
             Vector3 circunferenceRef = Vector3.Zero;
+            double leaderLength = 0.0;
             List<XData> xData = new List<XData>();
 
             while (this.chunk.Code != 0)
@@ -6542,6 +6732,7 @@ namespace netDxf.IO
                         this.chunk.Next();
                         break;
                     case 40:
+                        leaderLength = this.chunk.ReadDouble();
                         this.chunk.Next();
                         break;
                     case 1001:
@@ -6568,6 +6759,7 @@ namespace netDxf.IO
                 ReferencePoint = new Vector2(ocsPoints[0].X, ocsPoints[0].Y),
                 CenterPoint = new Vector2(ocsPoints[1].X, ocsPoints[1].Y),
                 DefinitionPoint = new Vector2(ocsPoints[1].X, ocsPoints[1].Y),
+                LeaderLength = leaderLength,
                 Elevation = ocsPoints[1].Z,
                 Normal = normal
             };
@@ -6580,6 +6772,7 @@ namespace netDxf.IO
         private DiametricDimension ReadDiametricDimension(Vector3 defPoint, Vector3 normal)
         {
             Vector3 circunferenceRef = Vector3.Zero;
+            double leaderLength = 0.0;
             List<XData> xData = new List<XData>();
 
             while (this.chunk.Code != 0)
@@ -6599,6 +6792,7 @@ namespace netDxf.IO
                         this.chunk.Next();
                         break;
                     case 40:
+                        leaderLength = this.chunk.ReadDouble();
                         this.chunk.Next();
                         break;
                     case 1001:
@@ -6626,6 +6820,7 @@ namespace netDxf.IO
                 CenterPoint = new Vector2(center.X, center.Y),
                 ReferencePoint = new Vector2(ocsPoints[0].X, ocsPoints[0].Y),
                 DefinitionPoint = new Vector2(ocsPoints[1].X, ocsPoints[1].Y),
+                LeaderLength = leaderLength,
                 Elevation = ocsPoints[1].Z,
                 Normal = normal
             };
@@ -7014,10 +7209,16 @@ namespace netDxf.IO
             Vector2 arcStart = new Vector2(ocsPoints[1].X, ocsPoints[1].Y);
             Vector2 arcEnd = new Vector2(ocsPoints[2].X, ocsPoints[2].Y);
 
+            double radius = Vector2.Distance(arcCenter, arcStart);
+            if (radius <= MathHelper.Epsilon || double.IsNaN(radius) || double.IsInfinity(radius))
+            {
+                return null;
+            }
+
             ArcLengthDimension entity = new ArcLengthDimension
             {
                 CenterPoint = arcCenter,
-                Radius = Vector2.Distance(arcCenter, arcStart),
+                Radius = radius,
                 StartAngle = Vector2.Angle(arcStart - arcCenter) * MathHelper.RadToDeg,
                 EndAngle = Vector2.Angle(arcEnd - arcCenter) * MathHelper.RadToDeg,
                 Elevation = ocsPoints[3].Z,
@@ -7208,6 +7409,7 @@ namespace netDxf.IO
             Vector3 v1 = Vector3.Zero;
             Vector3 v2 = Vector3.Zero;
             Vector3 v3 = Vector3.Zero;
+            bool hasV3 = false;
             Face3DEdgeFlags flags = Face3DEdgeFlags.None;
             List<XData> xData = new List<XData>();
 
@@ -7254,14 +7456,17 @@ namespace netDxf.IO
                         break;
                     case 13:
                         v3.X = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 23:
                         v3.Y = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 33:
                         v3.Z = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 70:
@@ -7278,6 +7483,11 @@ namespace netDxf.IO
                         this.chunk.Next();
                         break;
                 }
+            }
+
+            if (!hasV3)
+            {
+                v3 = v2;
             }
 
             Face3D entity = new Face3D
@@ -7342,7 +7552,7 @@ namespace netDxf.IO
                         this.chunk.Next();
                         break;
                     case 2:
-                        name = this.chunk.ReadString();
+                        name = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         this.chunk.Next();
                         break;
                     case 50:
@@ -7424,6 +7634,7 @@ namespace netDxf.IO
             Vector3 v1 = Vector3.Zero;
             Vector3 v2 = Vector3.Zero;
             Vector3 v3 = Vector3.Zero;
+            bool hasV3 = false;
             double thickness = 0.0;
             Vector3 normal = Vector3.UnitZ;
             List<XData> xData = new List<XData>();
@@ -7471,14 +7682,17 @@ namespace netDxf.IO
                         break;
                     case 13:
                         v3.X = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 23:
                         v3.Y = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 33:
                         v3.Z = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 39:
@@ -7509,6 +7723,11 @@ namespace netDxf.IO
                 }
             }
 
+            if (!hasV3)
+            {
+                v3 = v2;
+            }
+
             Solid entity = new Solid
             {
                 FirstVertex = new Vector2(v0.X, v0.Y),
@@ -7531,6 +7750,7 @@ namespace netDxf.IO
             Vector3 v1 = Vector3.Zero;
             Vector3 v2 = Vector3.Zero;
             Vector3 v3 = Vector3.Zero;
+            bool hasV3 = false;
             double thickness = 0.0;
             Vector3 normal = Vector3.UnitZ;
             List<XData> xData = new List<XData>();
@@ -7578,14 +7798,17 @@ namespace netDxf.IO
                         break;
                     case 13:
                         v3.X = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 23:
                         v3.Y = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 33:
                         v3.Z = this.chunk.ReadDouble();
+                        hasV3 = true;
                         this.chunk.Next();
                         break;
                     case 39:
@@ -7614,6 +7837,11 @@ namespace netDxf.IO
                         this.chunk.Next();
                         break;
                 }
+            }
+
+            if (!hasV3)
+            {
+                v3 = v2;
             }
 
             Trace entity = new Trace
@@ -8418,51 +8646,55 @@ namespace netDxf.IO
             elevation = 0.0;
 
             List<MLineVertex> segments = new List<MLineVertex>();
-            for (int i = 0; i < numVertexes; i++)
+            if (numVertexes <= 0 || numStyleElements < 0)
+            {
+                if (this.chunk.Code == 11) this.chunk.Next();
+                return segments;
+            }
+
+            for (int i = 0; i < numVertexes && this.chunk.Code == 11; i++)
             {
                 Vector3 vertex = new Vector3();
                 vertex.X = this.chunk.ReadDouble(); // code 11
                 this.chunk.Next();
-                vertex.Y = this.chunk.ReadDouble(); // code 21
-                this.chunk.Next();
-                vertex.Z = this.chunk.ReadDouble(); // code 31
-                this.chunk.Next();
+                if (this.chunk.Code == 21) { vertex.Y = this.chunk.ReadDouble(); this.chunk.Next(); }
+                if (this.chunk.Code == 31) { vertex.Z = this.chunk.ReadDouble(); this.chunk.Next(); }
 
                 Vector3 dir = new Vector3();
-                dir.X = this.chunk.ReadDouble(); // code 12
-                this.chunk.Next();
-                dir.Y = this.chunk.ReadDouble(); // code 22
-                this.chunk.Next();
-                dir.Z = this.chunk.ReadDouble(); // code 32
-                this.chunk.Next();
+                if (this.chunk.Code == 12) { dir.X = this.chunk.ReadDouble(); this.chunk.Next(); }
+                if (this.chunk.Code == 22) { dir.Y = this.chunk.ReadDouble(); this.chunk.Next(); }
+                if (this.chunk.Code == 32) { dir.Z = this.chunk.ReadDouble(); this.chunk.Next(); }
 
                 Vector3 miter = new Vector3();
-                miter.X = this.chunk.ReadDouble(); // code 13
-                this.chunk.Next();
-                miter.Y = this.chunk.ReadDouble(); // code 23
-                this.chunk.Next();
-                miter.Z = this.chunk.ReadDouble(); // code 33
-                this.chunk.Next();
+                if (this.chunk.Code == 13) { miter.X = this.chunk.ReadDouble(); this.chunk.Next(); }
+                if (this.chunk.Code == 23) { miter.Y = this.chunk.ReadDouble(); this.chunk.Next(); }
+                if (this.chunk.Code == 33) { miter.Z = this.chunk.ReadDouble(); this.chunk.Next(); }
 
                 List<double>[] distances = new List<double>[numStyleElements];
                 for (int j = 0; j < numStyleElements; j++)
                 {
                     distances[j] = new List<double>();
-                    short numDistances = this.chunk.ReadShort(); // code 74
-                    this.chunk.Next();
-                    for (short k = 0; k < numDistances; k++)
+                    if (this.chunk.Code == 74)
                     {
-                        distances[j].Add(this.chunk.ReadDouble()); // code 41
+                        short numDistances = this.chunk.ReadShort(); // code 74
                         this.chunk.Next();
+                        for (short k = 0; k < numDistances && this.chunk.Code == 41; k++)
+                        {
+                            distances[j].Add(this.chunk.ReadDouble()); // code 41
+                            this.chunk.Next();
+                        }
                     }
 
                     // no more info is needed, fill parameters are not supported
-                    short numFillParams = this.chunk.ReadShort(); // code 75
-                    this.chunk.Next();
-                    for (short k = 0; k < numFillParams; k++)
+                    if (this.chunk.Code == 75)
                     {
-                        //double param = this.chunk.ReadDouble(); // code 42
+                        short numFillParams = this.chunk.ReadShort(); // code 75
                         this.chunk.Next();
+                        for (short k = 0; k < numFillParams && this.chunk.Code == 42; k++)
+                        {
+                            //double param = this.chunk.ReadDouble(); // code 42
+                            this.chunk.Next();
+                        }
                     }
                 }
 
@@ -9019,6 +9251,7 @@ namespace netDxf.IO
             double widthFactor = 1.0;
             double rotation = 0.0;
             double obliqueAngle = 0.0;
+            double thickness = 0.0;
             TextStyle style = TextStyle.Default;
             Vector3 firstAlignmentPoint = Vector3.Zero;
             Vector3 secondAlignmentPoint = Vector3.Zero;
@@ -9037,6 +9270,10 @@ namespace netDxf.IO
                 {
                     case 1:
                         textString = this.chunk.ReadString();
+                        this.chunk.Next();
+                        break;
+                    case 39:
+                        thickness = this.chunk.ReadDouble();
                         this.chunk.Next();
                         break;
                     case 10:
@@ -9065,18 +9302,12 @@ namespace netDxf.IO
                         break;
                     case 40:
                         height = this.chunk.ReadDouble();
-                        if (height <= 0.0)
-                        {
-                            height = this.doc.DrawingVariables.TextSize;
-                        }
                         this.chunk.Next();
                         break;
                     case 41:
                         widthFactor = this.chunk.ReadDouble();
-                        if (widthFactor < 0.01 || widthFactor > 100.0)
-                        {
-                            widthFactor = 1.0;
-                        }
+                        if (widthFactor < 0.01) widthFactor = 0.01;
+                        else if (widthFactor > 100.0) widthFactor = 100.0;
                         this.chunk.Next();
                         break;
                     case 50:
@@ -9102,19 +9333,8 @@ namespace netDxf.IO
                         break;
                     case 71:
                         short textGeneration = this.chunk.ReadShort();
-                        if (textGeneration - 2 == 0)
-                        {
-                            isBackward = true;
-                        }
-                        if (textGeneration - 4 == 0)
-                        {
-                            isUpsideDown = true;
-                        }
-                        if (textGeneration - 6 == 0)
-                        {
-                            isBackward = true;
-                            isUpsideDown = true;
-                        }
+                        isBackward = (textGeneration & 2) != 0;
+                        isUpsideDown = (textGeneration & 4) != 0;
                         this.chunk.Next();
                         break;
                     case 72:
@@ -9172,6 +9392,7 @@ namespace netDxf.IO
                     break;
             }
 
+            height = this.ResolveTextHeight(height, style);
             textString = this.DecodeEncodedNonAsciiCharacters(textString);
             Text text = new Text
             {
@@ -9181,6 +9402,7 @@ namespace netDxf.IO
                 WidthFactor = widthFactor,
                 Rotation = rotation,
                 ObliqueAngle = obliqueAngle,
+                Thickness = thickness,
                 IsBackward = isBackward,
                 IsUpsideDown = isUpsideDown,
                 Style = style,
@@ -9269,10 +9491,6 @@ namespace netDxf.IO
                         break;
                     case 40:
                         height = this.chunk.ReadDouble();
-                        if (height <= 0.0)
-                        {
-                            height = this.doc.DrawingVariables.TextSize;
-                        }
                         this.chunk.Next();
                         break;
                     case 41:
@@ -9368,6 +9586,8 @@ namespace netDxf.IO
                 definedHeight = columns.DefinedHeight;
             }
             Vector3 ocsDirection = MathHelper.Transform(direction, normal, CoordinateSystem.World, CoordinateSystem.Object);
+
+            height = this.ResolveTextHeight(height, style);
 
             MText entity = new MText
             {
@@ -10207,6 +10427,51 @@ namespace netDxf.IO
             this.doc.UnderlayPdfDefinitions = new UnderlayPdfDefinitions(this.doc, underlayPdfDefsHandle);
         }
 
+        private void UpdateObjectCollectionHandles(DictionaryObject namedDict)
+        {
+            foreach (KeyValuePair<string, string> entry in namedDict.Entries)
+            {
+                switch (entry.Value)
+                {
+                    case DxfObjectCode.GroupDictionary:
+                        this.ReassignCollectionHandle(this.doc.Groups, entry.Key);
+                        break;
+                    case DxfObjectCode.LayoutDictionary:
+                        this.ReassignCollectionHandle(this.doc.Layouts, entry.Key);
+                        break;
+                    case DxfObjectCode.MLineStyleDictionary:
+                        this.ReassignCollectionHandle(this.doc.MlineStyles, entry.Key);
+                        break;
+                    case DxfObjectCode.ImageDefDictionary:
+                        this.ReassignCollectionHandle(this.doc.ImageDefinitions, entry.Key);
+                        break;
+                    case DxfObjectCode.UnderlayDgnDefinitionDictionary:
+                        this.ReassignCollectionHandle(this.doc.UnderlayDgnDefinitions, entry.Key);
+                        break;
+                    case DxfObjectCode.UnderlayDwfDefinitionDictionary:
+                        this.ReassignCollectionHandle(this.doc.UnderlayDwfDefinitions, entry.Key);
+                        break;
+                    case DxfObjectCode.UnderlayPdfDefinitionDictionary:
+                        this.ReassignCollectionHandle(this.doc.UnderlayPdfDefinitions, entry.Key);
+                        break;
+                }
+            }
+            this.doc.Layouts?.XData.AddRange(namedDict.XData.Values);
+        }
+
+        private void ReassignCollectionHandle(DxfObject collection, string newHandle)
+        {
+            if (collection == null || string.IsNullOrEmpty(newHandle)) return;
+            if (string.Equals(collection.Handle, newHandle, StringComparison.OrdinalIgnoreCase)) return;
+            if (this.doc.AddedObjects.ContainsKey(newHandle)) return;
+            if (!string.IsNullOrEmpty(collection.Handle))
+            {
+                this.doc.AddedObjects.Remove(collection.Handle);
+            }
+            collection.Handle = newHandle;
+            this.doc.AddedObjects.Add(newHandle, collection);
+        }
+
         private RasterVariables ReadRasterVariables()
         {
             RasterVariables variables = new RasterVariables(this.doc);
@@ -10296,7 +10561,7 @@ namespace netDxf.IO
                         if (this.chunk.ReadString().Equals("{ACAD_REACTORS", StringComparison.OrdinalIgnoreCase))
                         {
                             this.chunk.Next();
-                            while (this.chunk.Code != 102)
+                            while (this.chunk.Code != 102 && this.chunk.Code != 0)
                             {
                                 // the first entry is the ownerHandle,
                                 // the rest of the 330 values are not needed the IMAGEDEF_REACTOR already holds the handle to its corresponding IMAGEDEF
@@ -10307,7 +10572,10 @@ namespace netDxf.IO
                                 this.chunk.Next();
                             }
                         }
-                        this.chunk.Next();
+                        if (this.chunk.Code != 0)
+                        {
+                            this.chunk.Next();
+                        }
                         break;
                     case 281:
                         units = (ImageResolutionUnits) this.chunk.ReadShort();
@@ -10344,27 +10612,35 @@ namespace netDxf.IO
                 file = FileNotValid + ".JPG";
             }
 
-            if (ownerHandle != null)
+            if (!string.IsNullOrEmpty(ownerHandle) && this.dictionaries.TryGetValue(ownerHandle, out DictionaryObject imageDefDict))
             {
-                DictionaryObject imageDefDict = this.dictionaries[ownerHandle];
-                if (handle == null)
+                if (string.IsNullOrEmpty(handle) || !imageDefDict.Entries.TryGetValue(handle, out name))
                 {
-                    throw new NullReferenceException();
+                    return null;
                 }
-                name = imageDefDict.Entries[handle];
             }
 
             // IMAGEDEF is named by an object-dictionary key, not a symbol-table
             // entry. ImageDefinition deliberately permits punctuation that table
             // names reject, so retain the key instead of discarding its target.
             if (string.IsNullOrEmpty(name))
-                throw new InvalidDataException("IMAGEDEF requires a named image dictionary entry.");
+            {
+                return null;
+            }
 
             // The documentation says that this is the size of one pixel in AutoCAD units, but it seems that this is always the size of one pixel in millimeters
             // this value is used to calculate the image resolution in DPI or DPC, and the default image size.
             // The documentation in this regard and its relation with the final image size in drawing units is a complete nonsense
+            int imgWidth = width >= 1.0 && width <= int.MaxValue ? (int) width : 1;
+            int imgHeight = height >= 1.0 && height <= int.MaxValue ? (int) height : 1;
+            double safeWPixel = wPixel > 0.0 && !double.IsNaN(wPixel) && !double.IsInfinity(wPixel) ? wPixel : 1.0;
+            double safeHPixel = hPixel > 0.0 && !double.IsNaN(hPixel) && !double.IsInfinity(hPixel) ? hPixel : 1.0;
             double factor = UnitHelper.ConversionFactor((ImageUnits) units, DrawingUnits.Millimeters);
-            ImageDefinition imageDefinition = new ImageDefinition(name, file, (int) width, factor/wPixel, (int) height, factor/hPixel, units)
+            double hRes = factor / safeWPixel;
+            double vRes = factor / safeHPixel;
+            if (hRes <= 0.0 || double.IsNaN(hRes) || double.IsInfinity(hRes)) hRes = 1.0;
+            if (vRes <= 0.0 || double.IsNaN(vRes) || double.IsInfinity(vRes)) vRes = 1.0;
+            ImageDefinition imageDefinition = new ImageDefinition(name, file, imgWidth, hRes, imgHeight, vRes, units)
             {
                 Handle = handle
             };
@@ -10372,10 +10648,13 @@ namespace netDxf.IO
 
             if (string.IsNullOrEmpty(imageDefinition.Handle))
             {
-                throw new NullReferenceException("Underlay reference definition handle.");
+                return null;
             }
 
-            this.imgDefHandles.Add(imageDefinition.Handle, imageDefinition);
+            if (!this.imgDefHandles.ContainsKey(imageDefinition.Handle))
+            {
+                this.imgDefHandles.Add(imageDefinition.Handle, imageDefinition);
+            }
             return imageDefinition;
         }
 
@@ -10515,13 +10794,17 @@ namespace netDxf.IO
             
             List<MLineStyleElement> elements = new List<MLineStyleElement>();
 
-            for (short i = 0; i < numElements; i++)
+            for (short i = 0; i < numElements && this.chunk.Code == 49; i++)
             {
                 double offset = this.chunk.ReadDouble(); // code 49
                 this.chunk.Next();
 
-                AciColor color = AciColor.FromCadIndex(this.chunk.ReadShort());
-                this.chunk.Next();
+                AciColor color = AciColor.ByLayer;
+                if (this.chunk.Code == 62)
+                {
+                    color = AciColor.FromCadIndex(this.chunk.ReadShort());
+                    this.chunk.Next();
+                }
 
                 if (this.chunk.Code == 420)
                 {
@@ -10529,9 +10812,13 @@ namespace netDxf.IO
                     this.chunk.Next();
                 }
 
-                string linetypeName = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString()); // code 6
-                Linetype linetype = this.GetLinetype(linetypeName);
-                this.chunk.Next();
+                Linetype linetype = Linetype.ByLayer;
+                if (this.chunk.Code == 6)
+                {
+                    string linetypeName = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString()); // code 6
+                    linetype = this.GetLinetype(linetypeName);
+                    this.chunk.Next();
+                }
 
                 MLineStyleElement element = new MLineStyleElement(offset)
                 {
@@ -10540,6 +10827,11 @@ namespace netDxf.IO
                 };
 
                 elements.Add(element);
+            }
+
+            if (elements.Count == 0)
+            {
+                elements.Add(new MLineStyleElement(0.0));
             }
 
             return elements;
@@ -10598,16 +10890,12 @@ namespace netDxf.IO
                 }
             }
 
-            if (!string.IsNullOrEmpty(ownerHandle))
+            if (!string.IsNullOrEmpty(ownerHandle) && this.dictionaries.TryGetValue(ownerHandle, out DictionaryObject dict))
             {
-                DictionaryObject dict = this.dictionaries[ownerHandle];
-                Debug.Assert(!string.IsNullOrEmpty(handle), "Null handle in group dictionary.");
-
-                if (string.IsNullOrEmpty(handle))
+                if (string.IsNullOrEmpty(handle) || !dict.Entries.TryGetValue(handle, out name))
                 {
                     return null;
                 }
-                name = dict.Entries[handle];
             }
 
             // we need to keep track of the group names generated
@@ -10649,7 +10937,9 @@ namespace netDxf.IO
             PlotSettings plot = new PlotSettings();
             string handle = null;
             string name = string.Empty;
+            short? controlFlags = null;
             short tabOrder = 1;
+            short ucsOrthographicType = 0;
             Vector2 minLimit = new Vector2(-20.0, -7.5);
             Vector2 maxLimit = new Vector2(277.0, 202.5);
             Vector3 basePoint = Vector3.Zero;
@@ -10660,6 +10950,9 @@ namespace netDxf.IO
             Vector3 ucsXAxis = Vector3.UnitX;
             Vector3 ucsYAxis = Vector3.UnitY;
             string ownerRecordHandle = null;
+            string lastActiveViewportHandle = null;
+            string namedUcsHandle = null;
+            string baseUcsHandle = null;
             List<XData> xData = new List<XData>();
 
             string dxfCode = this.chunk.ReadString();
@@ -10677,7 +10970,7 @@ namespace netDxf.IO
                         break;
                     case 102:
                         this.ReadExtensionDictionaryGroup();
-                        this.chunk.Next();
+                        if (this.chunk.Code != 0) this.chunk.Next();
                         break;
                     case 330:
                         //string owner = this.chunk.ReadHandle();
@@ -10704,8 +10997,16 @@ namespace netDxf.IO
                         name = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         this.chunk.Next();
                         break;
+                    case 70:
+                        controlFlags = this.chunk.ReadShort();
+                        this.chunk.Next();
+                        break;
                     case 71:
                         tabOrder = this.chunk.ReadShort();
+                        this.chunk.Next();
+                        break;
+                    case 76:
+                        ucsOrthographicType = this.chunk.ReadShort();
                         this.chunk.Next();
                         break;
                     case 10:
@@ -10804,6 +11105,21 @@ namespace netDxf.IO
                         ownerRecordHandle = this.chunk.ReadHex();
                         this.chunk.Next();
                         break;
+                    case 331:
+                        string h331 = this.chunk.ReadHex();
+                        lastActiveViewportHandle = string.IsNullOrEmpty(h331) || h331 == "0" ? null : h331;
+                        this.chunk.Next();
+                        break;
+                    case 345:
+                        string h345 = this.chunk.ReadHex();
+                        namedUcsHandle = string.IsNullOrEmpty(h345) || h345 == "0" ? null : h345;
+                        this.chunk.Next();
+                        break;
+                    case 346:
+                        string h346 = this.chunk.ReadHex();
+                        baseUcsHandle = string.IsNullOrEmpty(h346) || h346 == "0" ? null : h346;
+                        this.chunk.Next();
+                        break;
                     case 1001:
                         string appId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         XData data = this.ReadXDataRecord(new ApplicationRegistry(appId));
@@ -10860,8 +11176,13 @@ namespace netDxf.IO
                 UcsOrigin = ucsOrigin,
                 UcsXAxis = ucsXAxis,
                 UcsYAxis = ucsYAxis,
+                ControlFlags = controlFlags,
+                UcsOrthographicType = ucsOrthographicType,
+                LastActiveViewportHandle = lastActiveViewportHandle,
+                NamedUcsHandle = namedUcsHandle,
+                BaseUcsHandle = baseUcsHandle,
                 TabOrder = tabOrder > 0 ? tabOrder : (short) (this.doc.Layouts.Count + 1),
-                AssociatedBlock = ownerRecord == null ? null : this.doc.Blocks[ownerRecord.Name]
+                AssociatedBlock = ownerRecord == null ? null : this.GetBlock(ownerRecord.Name)
             };
 
             layout.XData.AddRange(xData);
@@ -10939,16 +11260,12 @@ namespace netDxf.IO
                 file = FileNotValid;
             }
 
-            if (!string.IsNullOrEmpty(ownerHandle))
+            if (!string.IsNullOrEmpty(ownerHandle) && this.dictionaries.TryGetValue(ownerHandle, out DictionaryObject underlayDefDict))
             {
-                DictionaryObject underlayDefDict = this.dictionaries[ownerHandle];
-                Debug.Assert(!string.IsNullOrEmpty(handle), "Null handle in underlay definition dictionary.");
-
-                if (string.IsNullOrEmpty(handle))
+                if (string.IsNullOrEmpty(handle) || !underlayDefDict.Entries.TryGetValue(handle, out name))
                 {
                     return null;
                 }
-                name = underlayDefDict.Entries[handle];
             }
 
             Debug.Assert(TableObject.IsValidName(name), "Table object name is not valid.");
@@ -11005,10 +11322,13 @@ namespace netDxf.IO
 
             if (string.IsNullOrEmpty(underlayDef.Handle))
             {
-                throw new NullReferenceException("Underlay reference definition handle.");
+                return null;
             }
 
-            this.underlayDefHandles.Add(underlayDef.Handle, underlayDef);
+            if (!this.underlayDefHandles.ContainsKey(underlayDef.Handle))
+            {
+                this.underlayDefHandles.Add(underlayDef.Handle, underlayDef);
+            }
 
             underlayDef.XData.AddRange(xData);
 
@@ -11038,29 +11358,29 @@ namespace netDxf.IO
                 BlockRecord record;
 
                 record = this.doc.GetObjectByHandle(pair.Value[0]) as BlockRecord;
-                pair.Key.DimArrow1 = record == null ? null : this.doc.Blocks[record.Name];
+                pair.Key.DimArrow1 = record != null && this.doc.Blocks.TryGetValue(record.Name, out Block arrow1) ? arrow1 : null;
 
                 record = this.doc.GetObjectByHandle(pair.Value[1]) as BlockRecord;
-                pair.Key.DimArrow2 = record == null ? null : this.doc.Blocks[record.Name];
+                pair.Key.DimArrow2 = record != null && this.doc.Blocks.TryGetValue(record.Name, out Block arrow2) ? arrow2 : null;
 
                 record = this.doc.GetObjectByHandle(pair.Value[2]) as BlockRecord;
-                pair.Key.LeaderArrow = record == null ? null : this.doc.Blocks[record.Name];
+                pair.Key.LeaderArrow = record != null && this.doc.Blocks.TryGetValue(record.Name, out Block leaderArrow) ? leaderArrow : null;
 
                 TextStyle txtStyle;
 
                 txtStyle = this.doc.GetObjectByHandle(pair.Value[3]) as TextStyle;
-                pair.Key.TextStyle = txtStyle == null ? this.doc.TextStyles[defaultDim.TextStyle.Name] : this.doc.TextStyles[txtStyle.Name];
+                pair.Key.TextStyle = txtStyle == null ? this.GetTextStyle(defaultDim.TextStyle.Name) : this.GetTextStyle(txtStyle.Name);
 
                 Linetype ltype;
 
                 ltype = this.doc.GetObjectByHandle(pair.Value[4]) as Linetype;
-                pair.Key.DimLineLinetype = ltype == null ? this.doc.Linetypes[defaultDim.DimLineLinetype.Name] : this.doc.Linetypes[ltype.Name];
+                pair.Key.DimLineLinetype = ltype == null ? this.GetLinetype(defaultDim.DimLineLinetype.Name) : this.GetLinetype(ltype.Name);
 
                 ltype = this.doc.GetObjectByHandle(pair.Value[5]) as Linetype;
-                pair.Key.ExtLine1Linetype = ltype == null ? this.doc.Linetypes[defaultDim.ExtLine1Linetype.Name] : this.doc.Linetypes[ltype.Name];
+                pair.Key.ExtLine1Linetype = ltype == null ? this.GetLinetype(defaultDim.ExtLine1Linetype.Name) : this.GetLinetype(ltype.Name);
 
                 ltype = this.doc.GetObjectByHandle(pair.Value[6]) as Linetype;
-                pair.Key.ExtLine2Linetype = ltype == null ? this.doc.Linetypes[defaultDim.ExtLine2Linetype.Name] : this.doc.Linetypes[ltype.Name];
+                pair.Key.ExtLine2Linetype = ltype == null ? this.GetLinetype(defaultDim.ExtLine2Linetype.Name) : this.GetLinetype(ltype.Name);
             }
 
             HashSet<EntityObject> orphanedEntities = null;
@@ -11407,7 +11727,7 @@ namespace netDxf.IO
 
                                 break;
                             case 8:
-                                properties = this.ReadLayerStateProperties((string) recordEntry.Value, enumerator);
+                                properties = this.ReadLayerStateProperties(this.DecodeEncodedNonAsciiCharacters((string) recordEntry.Value), enumerator);
                                 // only layer properties that exist in the actual document will be added
                                 if (this.doc.Layers.Contains(properties.Name))
                                 {
@@ -11422,7 +11742,6 @@ namespace netDxf.IO
                                         layerState.Properties.Add(properties.Name, properties);
                                     }
                                 }
-                                enumerator.MoveNext();
                                 break;
                             default:
                                 enumerator.MoveNext();
@@ -11474,7 +11793,7 @@ namespace netDxf.IO
                     case 6:
                         // bad decision of storing the same information in two different codes (6 and 331)
                         // if there is a discrepancy between the values which one should be chosen?
-                        lineTypeName = (string) recordEntry.Value;
+                        lineTypeName = this.DecodeEncodedNonAsciiCharacters((string) recordEntry.Value);
                         break;
                     case 1:
                         //plotStyle = (string) recordEntry.Value;
@@ -11528,7 +11847,7 @@ namespace netDxf.IO
                         continue;
                     }
                     // we have a suitable layout
-                    layout.AssociatedBlock = this.doc.Blocks[r.Name];
+                    layout.AssociatedBlock = this.GetBlock(r.Name);
                     this.orphanLayouts.Remove(layout);
                     this.doc.Layouts.Add(layout);
                     continue;
@@ -11550,7 +11869,7 @@ namespace netDxf.IO
                     if (layout != null)
                     {
                         // we have a suitable layout
-                        layout.AssociatedBlock = this.doc.Blocks[r.Name];
+                        layout.AssociatedBlock = this.GetBlock(r.Name);
                         this.doc.Layouts.Add(layout);
                         this.orphanLayouts.Remove(layout);
                         continue;
@@ -11569,7 +11888,7 @@ namespace netDxf.IO
                 layout = new Layout(layoutName)
                 {
                     TabOrder = (short) (this.doc.Layouts.Count + 1),
-                    AssociatedBlock = this.doc.Blocks[r.Name]
+                    AssociatedBlock = this.GetBlock(r.Name)
                 };
 
                 this.doc.Layouts.Add(layout);
@@ -11585,6 +11904,19 @@ namespace netDxf.IO
             this.doc.Layouts.Add(Layout.ModelSpace);
         }
 
+        private double ResolveTextHeight(double height, TextStyle style)
+        {
+            if (height > 0.0 && !double.IsInfinity(height))
+            {
+                return height;
+            }
+            if (style != null && style.Height > 0.0 && !double.IsInfinity(style.Height))
+            {
+                return style.Height;
+            }
+            return this.doc.DrawingVariables.TextSize > 0.0 ? this.doc.DrawingVariables.TextSize : 2.5;
+        }
+
         private string ReadExtensionDictionaryGroup()
         {
             string handle = string.Empty;
@@ -11592,7 +11924,7 @@ namespace netDxf.IO
 
             this.chunk.Next();
             
-            while (this.chunk.Code != 102)
+            while (this.chunk.Code != 102 && this.chunk.Code != 0)
             {
                 switch (this.chunk.Code)
                 {

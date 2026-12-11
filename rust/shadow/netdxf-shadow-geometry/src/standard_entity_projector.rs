@@ -1479,19 +1479,28 @@ impl IEntityProjector for StandardEntityProjector {
                 }
                 let scale = reader.field("Scale").number(1.0);
                 let closed = reader.field("IsClosed").boolean(false);
+                let no_start_caps = reader.field("NoStartCaps").boolean(false);
+                let no_end_caps = reader.field("NoEndCaps").boolean(false);
                 let just = reader.field("Justification").text().to_string();
-                let mut offsets: Vec<f64> = reader
-                    .field("Style")
+                let style_reader = reader.field("Style");
+                let style_flags = style_reader.field("Flags").number(0.0).round() as u32;
+                let start_angle_deg = style_reader.field("StartAngle").number(90.0).clamp(10.0, 170.0);
+                let end_angle_deg = style_reader.field("EndAngle").number(90.0).clamp(10.0, 170.0);
+                let mut elem_specs: Vec<(f64, Option<u32>)> = style_reader
                     .field("Elements")
                     .items()
                     .iter()
-                    .map(|e| e.field("Offset").number(0.0) * scale)
+                    .map(|e| {
+                        let off = e.field("Offset").number(0.0) * scale;
+                        let col = e.field("ColorArgb").number(0.0) as u32;
+                        (off, (col != 0).then_some(col))
+                    })
                     .collect();
-                if offsets.is_empty() {
-                    offsets = vec![0.5 * scale, -0.5 * scale];
+                if elem_specs.is_empty() {
+                    elem_specs = vec![(0.5 * scale, None), (-0.5 * scale, None)];
                 }
-                let min_off = offsets.iter().copied().fold(f64::INFINITY, f64::min);
-                let max_off = offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let min_off = elem_specs.iter().map(|e| e.0).fold(f64::INFINITY, f64::min);
+                let max_off = elem_specs.iter().map(|e| e.0).fold(f64::NEG_INFINITY, f64::max);
                 let shift = if just.eq_ignore_ascii_case("Top") {
                     -max_off
                 } else if just.eq_ignore_ascii_case("Bottom") {
@@ -1499,9 +1508,11 @@ impl IEntityProjector for StandardEntityProjector {
                 } else {
                     0.0
                 };
-                let shifted: Vec<f64> = offsets.iter().map(|&o| o + shift).collect();
+                let shifted_elems: Vec<(f64, Option<u32>)> =
+                    elem_specs.into_iter().map(|(o, c)| (o + shift, c)).collect();
+                let shifted: Vec<f64> = shifted_elems.iter().map(|e| e.0).collect();
 
-                // Compute per-vertex miter offset vectors
+                // Compute per-vertex miter offset vectors (with optional StartAngle/EndAngle slant)
                 let n = verts.len();
                 let mut miters = Vec::with_capacity(n);
                 for i in 0..n {
@@ -1521,19 +1532,28 @@ impl IEntityProjector for StandardEntityProjector {
                     };
                     let n1 = Vec3::cross(basis.z, prev_dir).normalized();
                     let n2 = Vec3::cross(basis.z, next_dir).normalized();
-                    let bis = n1 + n2;
-                    let miter = if bis.length() > 1e-6 {
-                        let u = bis.normalized();
-                        let cos_half = Vec3::dot(u, n1).clamp(0.25, 1.0);
-                        u * (1.0 / cos_half)
+                    let miter = if !closed && i == 0 && (start_angle_deg - 90.0).abs() > 0.1 {
+                        let cot = 1.0 / start_angle_deg.to_radians().tan();
+                        n1 + next_dir * cot
+                    } else if !closed && i + 1 == n && (end_angle_deg - 90.0).abs() > 0.1 {
+                        let cot = 1.0 / end_angle_deg.to_radians().tan();
+                        n1 - prev_dir * cot
                     } else {
-                        n1
+                        let bis = n1 + n2;
+                        if bis.length() > 1e-6 {
+                            let u = bis.normalized();
+                            let cos_half = Vec3::dot(u, n1).clamp(0.25, 1.0);
+                            u * (1.0 / cos_half)
+                        } else {
+                            n1
+                        }
                     };
                     miters.push(miter);
                 }
 
                 let mut contours = Vec::new();
-                for &off in &shifted {
+                let mut stroke_groups = Vec::new();
+                for &(off, elem_color) in &shifted_elems {
                     let offset_pts: Vec<Vec3> = (0..n).map(|i| verts[i] + miters[i] * off).collect();
                     let segs = if closed { n } else { n - 1 };
                     let mut curves = Vec::with_capacity(segs);
@@ -1543,32 +1563,120 @@ impl IEntityProjector for StandardEntityProjector {
                             b: offset_pts[(i + 1) % n],
                         }));
                     }
-                    contours.push(CadContour { curves, closed });
+                    let contour = CadContour { curves, closed };
+                    if let Some(argb) = elem_color {
+                        stroke_groups.push(CadStrokeGroup {
+                            contours: vec![contour],
+                            argb: Some(argb),
+                        });
+                    } else {
+                        contours.push(contour);
+                    }
                 }
 
-                // Start/end caps if not closed
-                if !closed && shifted.len() >= 2 {
+                // DisplayJoints (MLineStyleFlags::DISPLAY_JOINTS = 2): miter lines at interior vertices
+                if (style_flags & 2) != 0 && shifted.len() >= 2 {
                     let lo = shifted.iter().copied().fold(f64::INFINITY, f64::min);
                     let hi = shifted.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    contours.push(CadContour {
-                        curves: vec![Curve3::Line(LineCurve {
-                            a: verts[0] + miters[0] * lo,
-                            b: verts[0] + miters[0] * hi,
-                        })],
-                        closed: false,
-                    });
-                    contours.push(CadContour {
-                        curves: vec![Curve3::Line(LineCurve {
-                            a: verts[n - 1] + miters[n - 1] * lo,
-                            b: verts[n - 1] + miters[n - 1] * hi,
-                        })],
-                        closed: false,
-                    });
+                    let start_i = if closed { 0 } else { 1 };
+                    let end_i = if closed { n } else { n.saturating_sub(1) };
+                    for i in start_i..end_i {
+                        contours.push(CadContour {
+                            curves: vec![Curve3::Line(LineCurve {
+                                a: verts[i] + miters[i] * lo,
+                                b: verts[i] + miters[i] * hi,
+                            })],
+                            closed: false,
+                        });
+                    }
+                }
+
+                // Start/end caps: line caps (16/256), outer arc caps (64/1024), inner arc caps (32/512)
+                if !closed && shifted.len() >= 2 {
+                    let mut sorted_offs = shifted.clone();
+                    sorted_offs.sort_by(|a, b| a.total_cmp(b));
+                    let lo = sorted_offs[0];
+                    let hi = *sorted_offs.last().unwrap();
+                    let show_start_line = !no_start_caps
+                        && ((style_flags & 16) != 0 || (style_flags & (16 | 32 | 64)) == 0);
+                    let show_end_line = !no_end_caps
+                        && ((style_flags & 256) != 0 || (style_flags & (256 | 512 | 1024)) == 0);
+                    if show_start_line {
+                        contours.push(CadContour {
+                            curves: vec![Curve3::Line(LineCurve {
+                                a: verts[0] + miters[0] * lo,
+                                b: verts[0] + miters[0] * hi,
+                            })],
+                            closed: false,
+                        });
+                    }
+                    if show_end_line {
+                        contours.push(CadContour {
+                            curves: vec![Curve3::Line(LineCurve {
+                                a: verts[n - 1] + miters[n - 1] * lo,
+                                b: verts[n - 1] + miters[n - 1] * hi,
+                            })],
+                            closed: false,
+                        });
+                    }
+                    let emit_arc_cap = |v: Vec3, m: Vec3, tangent_out: Vec3, o_a: f64, o_b: f64, out: &mut Vec<CadContour>| {
+                        let pa = v + m * o_a;
+                        let pb = v + m * o_b;
+                        let mid = (pa + pb) * 0.5;
+                        let rad_vec = pb - mid;
+                        let r = rad_vec.length();
+                        if r > 1e-6 {
+                            let u = rad_vec;
+                            let v_axis = tangent_out.normalized() * r;
+                            out.push(CadContour {
+                                curves: vec![Curve3::Ellipse(EllipseCurve {
+                                    center: mid,
+                                    u,
+                                    v: v_axis,
+                                    start_angle: 0.0,
+                                    sweep: std::f64::consts::PI,
+                                })],
+                                closed: false,
+                            });
+                        }
+                    };
+                    let start_out = (verts[0] - verts[1]).normalized();
+                    let end_out = (verts[n - 1] - verts[n - 2]).normalized();
+                    if !no_start_caps && (style_flags & 64) != 0 {
+                        emit_arc_cap(verts[0], miters[0], start_out, lo, hi, &mut contours);
+                    }
+                    if !no_start_caps && (style_flags & 32) != 0 && sorted_offs.len() >= 4 {
+                        for pair in 1..(sorted_offs.len() / 2) {
+                            emit_arc_cap(
+                                verts[0],
+                                miters[0],
+                                start_out,
+                                sorted_offs[pair],
+                                sorted_offs[sorted_offs.len() - 1 - pair],
+                                &mut contours,
+                            );
+                        }
+                    }
+                    if !no_end_caps && (style_flags & 1024) != 0 {
+                        emit_arc_cap(verts[n - 1], miters[n - 1], end_out, lo, hi, &mut contours);
+                    }
+                    if !no_end_caps && (style_flags & 512) != 0 && sorted_offs.len() >= 4 {
+                        for pair in 1..(sorted_offs.len() / 2) {
+                            emit_arc_cap(
+                                verts[n - 1],
+                                miters[n - 1],
+                                end_out,
+                                sorted_offs[pair],
+                                sorted_offs[sorted_offs.len() - 1 - pair],
+                                &mut contours,
+                            );
+                        }
+                    }
                 }
 
                 // Optional MLine background fill
                 let mut regions = Vec::new();
-                if reader.field("Style").field("FillOn").boolean(false) && shifted.len() >= 2 {
+                if style_reader.field("FillOn").boolean(false) && shifted.len() >= 2 {
                     let lo = shifted.iter().copied().fold(f64::INFINITY, f64::min);
                     let hi = shifted.iter().copied().fold(f64::NEG_INFINITY, f64::max);
                     let mut ring: Vec<Vec3> = (0..n).map(|i| verts[i] + miters[i] * hi).collect();
@@ -1581,7 +1689,7 @@ impl IEntityProjector for StandardEntityProjector {
                             b: ring[(i + 1) % ring.len()],
                         }))
                         .collect();
-                    let fill_c = reader.field("Style").field("FillColorArgb").number(0.0) as u32;
+                    let fill_c = style_reader.field("FillColorArgb").number(0.0) as u32;
                     regions.push(CadRegion {
                         contours: vec![CadContour {
                             curves,
@@ -1596,6 +1704,7 @@ impl IEntityProjector for StandardEntityProjector {
                 Some(CadGeometry {
                     contours,
                     regions,
+                    stroke_groups,
                     ..Default::default()
                 })
             }
@@ -1628,19 +1737,7 @@ impl IEntityProjector for StandardEntityProjector {
                     let y_bot = y_top - row_h;
                     let mut x_cur = 0.0;
                     for cell in cells {
-                        let clean = cell
-                            .replace("{\\Fgdt;j}", "⌖")
-                            .replace("{\\Fgdt;n}", "⌀")
-                            .replace("{\\Fgdt;m}", "Ⓜ")
-                            .replace("{\\Fgdt;l}", "Ⓛ")
-                            .replace("{\\Fgdt;p}", "Ⓟ")
-                            .replace("{\\Fgdt;u}", "—")
-                            .replace("{\\Fgdt;c}", "⏥")
-                            .replace("{\\Fgdt;e}", "○")
-                            .replace("{\\Fgdt;g}", "⌭")
-                            .replace("{\\Fgdt;f}", "∥")
-                            .replace("{\\Fgdt;b}", "⊥")
-                            .replace("{\\Fgdt;a}", "∠");
+                        let clean = decode_gdt_symbols(cell);
                         let cw = (clean.chars().count().max(1) as f64) * h * 0.72 + pad_x * 2.0;
                         let p0 = pos + x_dir * x_cur + y_dir * y_bot;
                         let p1 = pos + x_dir * (x_cur + cw) + y_dir * y_bot;
@@ -1680,14 +1777,24 @@ impl IEntityProjector for StandardEntityProjector {
             "MultiLeader" | "MLeader" => {
                 let basis = Self::entity_ocs_basis(&reader);
                 let arrow_size = reader.field("ArrowheadSize").number(2.5).abs().max(0.0);
+                let leader_type = reader.field("LeaderType").text().to_string();
+                let is_spline_leader = leader_type.eq_ignore_ascii_case("Spline");
+                let landing_gap = reader.field("LandingGap").number(0.0).max(0.0);
                 let mut contours = Vec::new();
                 let mut regions = Vec::new();
+                let mut primary_dogleg_sign = 1.0_f64;
+                let mut primary_dogleg_end: Option<Vec3> = None;
                 for leader in reader.field("Leaders").items() {
                     let landing = leader.field("LandingPoint").vector(Vec3::ZERO);
                     let dogleg_dir = leader.field("DoglegDirection").vector(Vec3::UNIT_X);
                     let dogleg_len = leader.field("DoglegLength").number(0.0);
                     if dogleg_len.abs() > 1e-6 && dogleg_dir.length() > 1e-12 {
-                        let d_end = landing + dogleg_dir.normalized() * dogleg_len;
+                        let d_unit = dogleg_dir.normalized();
+                        if d_unit.x < -1e-6 {
+                            primary_dogleg_sign = -1.0;
+                        }
+                        let d_end = landing + d_unit * dogleg_len;
+                        primary_dogleg_end.get_or_insert(d_end + d_unit * landing_gap);
                         contours.push(CadContour {
                             curves: vec![Curve3::Line(LineCurve { a: landing, b: d_end })],
                             closed: false,
@@ -1706,10 +1813,31 @@ impl IEntityProjector for StandardEntityProjector {
                         if Vec3::distance(*pts.last().unwrap(), landing) > 1e-6 {
                             pts.push(landing);
                         }
-                        let curves: Vec<Curve3> = pts
-                            .windows(2)
-                            .map(|w| Curve3::Line(LineCurve { a: w[0], b: w[1] }))
-                            .collect();
+                        let curves: Vec<Curve3> = if is_spline_leader && pts.len() >= 3 {
+                            let deg = 3usize.min(pts.len() - 1);
+                            let n = pts.len();
+                            let m = n + deg + 1;
+                            let mut knots = Vec::with_capacity(m);
+                            for i in 0..m {
+                                if i <= deg {
+                                    knots.push(0.0);
+                                } else if i >= n {
+                                    knots.push(1.0);
+                                } else {
+                                    knots.push((i - deg) as f64 / (n - deg) as f64);
+                                }
+                            }
+                            vec![Curve3::Nurbs(NurbsCurve {
+                                degree: deg,
+                                control_points: pts.clone(),
+                                knots,
+                                weights: vec![1.0; n],
+                            })]
+                        } else {
+                            pts.windows(2)
+                                .map(|w| Curve3::Line(LineCurve { a: w[0], b: w[1] }))
+                                .collect()
+                        };
                         if !curves.is_empty() {
                             contours.push(CadContour {
                                 curves,
@@ -1744,13 +1872,42 @@ impl IEntityProjector for StandardEntityProjector {
                     }
                 }
                 let mut texts = Vec::new();
+                let content_type = reader.field("ContentType").text().to_string();
                 let txt = reader.field("Text").text().to_string();
-                if !txt.trim().is_empty() {
-                    let tpos = reader.field("TextPosition").vector(Vec3::ZERO);
+                if content_type.eq_ignore_ascii_case("Block") {
+                    let bpos = reader
+                        .field("BlockLocation")
+                        .vector(primary_dogleg_end.unwrap_or(Vec3::ZERO));
+                    let bscale = reader.field("BlockScale").vector(Vec3::new(1.0, 1.0, 1.0));
+                    let r = (arrow_size.max(2.0)) * bscale.x.abs().max(0.25);
+                    contours.push(CadContour {
+                        curves: vec![Curve3::Ellipse(EllipseCurve {
+                            center: bpos,
+                            u: basis.x * r,
+                            v: basis.y * r,
+                            start_angle: 0.0,
+                            sweep: TAU,
+                        })],
+                        closed: true,
+                    });
+                } else if !txt.trim().is_empty() {
+                    let raw_tpos = reader.field("TextPosition").vector(Vec3::ZERO);
+                    let tpos = if raw_tpos == Vec3::ZERO {
+                        primary_dogleg_end.unwrap_or(raw_tpos)
+                    } else if landing_gap > 1e-6 && primary_dogleg_end.is_some() {
+                        raw_tpos + basis.x * (primary_dogleg_sign * landing_gap)
+                    } else {
+                        raw_tpos
+                    };
                     let th = reader.field("TextHeight").number(2.5).max(0.25);
                     let tw = reader.field("TextWidth").number(0.0).max(0.0);
                     let rot = reader.field("TextRotation").number(0.0).to_radians();
                     let tf = Affine3::rotate_z(rot);
+                    let alignment = if primary_dogleg_sign < 0.0 {
+                        "MiddleRight"
+                    } else {
+                        "MiddleLeft"
+                    };
                     texts.push(CadText {
                         content: txt,
                         origin: tpos,
@@ -1759,7 +1916,7 @@ impl IEntityProjector for StandardEntityProjector {
                         height: th,
                         width: tw,
                         width_factor: 1.0,
-                        alignment: "MiddleLeft".into(),
+                        alignment: alignment.into(),
                         is_mtext: true,
                         multiline: true,
                         ..Default::default()
@@ -1772,6 +1929,127 @@ impl IEntityProjector for StandardEntityProjector {
                     contours,
                     regions,
                     texts,
+                    ..Default::default()
+                })
+            }
+            "Ole2Frame" => {
+                let preview = reader.field("$oleRasterPreview");
+                let mut corners: Vec<Vec3> = if preview.exists() {
+                    preview
+                        .field("Corners")
+                        .items()
+                        .iter()
+                        .map(|p| p.vector(Vec3::ZERO))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if corners.len() != 4 {
+                    let ul = reader.field("UpperLeftCorner").vector(Vec3::ZERO);
+                    let lr = reader.field("LowerRightCorner").vector(Vec3::ZERO);
+                    if Vec3::distance(ul, lr) <= 1e-9 {
+                        return None;
+                    }
+                    corners = vec![
+                        Vec3::new(ul.x, lr.y, lr.z),
+                        Vec3::new(lr.x, lr.y, lr.z),
+                        Vec3::new(lr.x, ul.y, ul.z),
+                        Vec3::new(ul.x, ul.y, ul.z),
+                    ];
+                }
+                let mut curves = Vec::with_capacity(4);
+                for i in 0..4 {
+                    curves.push(Curve3::Line(LineCurve {
+                        a: corners[i],
+                        b: corners[(i + 1) % 4],
+                    }));
+                }
+                let mut images = Vec::new();
+                if preview.exists() {
+                    let href = preview.field("Reference").text().to_string();
+                    if !href.is_empty() {
+                        images.push(CadImage {
+                            file_name: href,
+                            corners: corners.clone(),
+                            clip_polygon: Vec::new(),
+                            clip_outside: false,
+                            brightness: 50,
+                            contrast: 50,
+                            fade: 0,
+                            visible: true,
+                        });
+                    }
+                }
+                Some(CadGeometry {
+                    contours: vec![CadContour {
+                        curves,
+                        closed: true,
+                    }],
+                    images,
+                    ..Default::default()
+                })
+            }
+            "Light" => {
+                let pos = reader.field("Position").vector(Vec3::ZERO);
+                let target = reader.field("Target").vector(pos);
+                let r = 2.0_f64;
+                let mut contours = vec![
+                    CadContour {
+                        curves: vec![Curve3::Ellipse(EllipseCurve {
+                            center: pos,
+                            u: Vec3::xy(r, 0.0),
+                            v: Vec3::xy(0.0, r),
+                            start_angle: 0.0,
+                            sweep: TAU,
+                        })],
+                        closed: true,
+                    },
+                    CadContour {
+                        curves: vec![Curve3::Line(LineCurve {
+                            a: pos - Vec3::xy(r * 1.5, 0.0),
+                            b: pos + Vec3::xy(r * 1.5, 0.0),
+                        })],
+                        closed: false,
+                    },
+                    CadContour {
+                        curves: vec![Curve3::Line(LineCurve {
+                            a: pos - Vec3::xy(0.0, r * 1.5),
+                            b: pos + Vec3::xy(0.0, r * 1.5),
+                        })],
+                        closed: false,
+                    },
+                ];
+                if Vec3::distance(pos, target) > 1e-6 {
+                    contours.push(CadContour {
+                        curves: vec![Curve3::Line(LineCurve { a: pos, b: target })],
+                        closed: false,
+                    });
+                }
+                Some(CadGeometry {
+                    contours,
+                    points: vec![pos],
+                    ..Default::default()
+                })
+            }
+            "Section" => {
+                let verts: Vec<Vec3> = reader
+                    .field("Vertexes")
+                    .items()
+                    .iter()
+                    .map(|p| p.vector(Vec3::ZERO))
+                    .collect();
+                if verts.len() < 2 {
+                    return None;
+                }
+                let curves: Vec<Curve3> = verts
+                    .windows(2)
+                    .map(|w| Curve3::Line(LineCurve { a: w[0], b: w[1] }))
+                    .collect();
+                Some(CadGeometry {
+                    contours: vec![CadContour {
+                        curves,
+                        closed: false,
+                    }],
                     ..Default::default()
                 })
             }
@@ -1880,10 +2158,16 @@ impl IEntityProjector for StandardEntityProjector {
                 if src.text.content.trim().is_empty() {
                     return None;
                 }
+                let mut contours = Vec::new();
                 let mut regions = Vec::new();
-                if src.has_background {
+                if src.has_background || src.has_text_frame {
                     let t = &src.text;
-                    let lines: Vec<&str> = t.content.split("\\P").collect();
+                    let stripped = if t.is_mtext {
+                        crate::cad_text_projection::strip_mtext_formatting(&t.content)
+                    } else {
+                        t.content.clone()
+                    };
+                    let lines: Vec<&str> = stripped.split('\n').collect();
                     let line_count = lines.len().max(1) as f64;
                     let max_chars = lines
                         .iter()
@@ -1919,27 +2203,34 @@ impl IEntityProjector for StandardEntityProjector {
                     let p1 = t.origin + t.x_axis * x1 + t.y_axis * y0;
                     let p2 = t.origin + t.x_axis * x1 + t.y_axis * y1;
                     let p3 = t.origin + t.x_axis * x0 + t.y_axis * y1;
-                    let bg_color = if src.background_use_canvas {
-                        Some(BACKGROUND_MASK_ARGB)
-                    } else {
-                        src.background_argb.or(Some(BACKGROUND_MASK_ARGB))
+                    let box_contour = CadContour {
+                        curves: vec![
+                            Curve3::Line(LineCurve { a: p0, b: p1 }),
+                            Curve3::Line(LineCurve { a: p1, b: p2 }),
+                            Curve3::Line(LineCurve { a: p2, b: p3 }),
+                            Curve3::Line(LineCurve { a: p3, b: p0 }),
+                        ],
+                        closed: true,
                     };
-                    regions.push(CadRegion {
-                        contours: vec![CadContour {
-                            curves: vec![
-                                Curve3::Line(LineCurve { a: p0, b: p1 }),
-                                Curve3::Line(LineCurve { a: p1, b: p2 }),
-                                Curve3::Line(LineCurve { a: p2, b: p3 }),
-                                Curve3::Line(LineCurve { a: p3, b: p0 }),
-                            ],
-                            closed: true,
-                        }],
-                        fill_rule: CadFillRule::EvenOdd,
-                        argb: bg_color,
-                        gradient: None,
-                    });
+                    if src.has_background {
+                        let bg_color = if src.background_use_canvas {
+                            Some(BACKGROUND_MASK_ARGB)
+                        } else {
+                            src.background_argb.or(Some(BACKGROUND_MASK_ARGB))
+                        };
+                        regions.push(CadRegion {
+                            contours: vec![box_contour.clone()],
+                            fill_rule: CadFillRule::EvenOdd,
+                            argb: bg_color,
+                            gradient: None,
+                        });
+                    }
+                    if src.has_text_frame {
+                        contours.push(box_contour);
+                    }
                 }
                 Some(CadGeometry {
+                    contours,
                     regions,
                     texts: vec![src.text],
                     ..Default::default()
@@ -1948,6 +2239,49 @@ impl IEntityProjector for StandardEntityProjector {
             _ => None,
         }
     }
+}
+
+fn decode_gdt_symbols(cell: &str) -> String {
+    let mut out = String::with_capacity(cell.len());
+    let mut rest = cell;
+    while let Some(pos) = rest.find("{\\Fgdt;") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 7..];
+        if let Some(end) = after.find('}') {
+            for ch in after[..end].chars() {
+                match ch.to_ascii_lowercase() {
+                    'a' => out.push('∠'),
+                    'b' => out.push('⊥'),
+                    'c' => out.push('⏥'),
+                    'd' => out.push('⌓'),
+                    'e' => out.push('○'),
+                    'f' => out.push('∥'),
+                    'g' => out.push('⌭'),
+                    'h' => out.push('↗'),
+                    'i' => out.push('⌯'),
+                    'j' => out.push('⌖'),
+                    'k' => out.push('⌒'),
+                    'l' => out.push('Ⓛ'),
+                    'm' => out.push('Ⓜ'),
+                    'n' => out.push('⌀'),
+                    'p' => out.push('Ⓟ'),
+                    'r' => out.push('◎'),
+                    's' => out.push('Ⓢ'),
+                    't' => out.push('⌰'),
+                    'u' => out.push('—'),
+                    'v' => out.push('⌳'),
+                    'z' => out.push('⌴'),
+                    other => out.push(other),
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[pos..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 impl StandardEntityProjector {

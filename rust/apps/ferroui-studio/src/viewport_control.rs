@@ -441,7 +441,6 @@ impl VisualImpl for CadViewportControl {
             context.pop(clip);
             return;
         };
-        this.sync_os_cursor();
 
         let mut renderer = this.renderer.borrow_mut();
 
@@ -758,40 +757,40 @@ impl VisualImpl for CadViewportControl {
                 let pb_pen = renderer.pen(pb_argb, pb_w);
                 context.draw_rectangle_outline(&pb_pen, Rect::new(px - 5.5, py - 5.5, 11.0, 11.0), 0.0);
             } else {
-                // Full-screen pixel-aligned split CAD crosshair (batched into 1 StreamGeometry in 2D!)
+                // Full-screen pixel-aligned split CAD crosshair using analytic 1px fill_rectangle
+                // (coalesces directly into ProGPU's analytic quad batch with ZERO StreamGeometry reopen!)
                 let gap = if is_idle_select { 5.0 } else { 3.0 };
+                let x_bar = px - 0.5;
+                let y_bar = py - 0.5;
                 if is_iso_3d {
-                    let mut h_segs = Vec::with_capacity(2);
-                    let mut v_segs = Vec::with_capacity(2);
+                    let h_brush = renderer.brush(0xD8EF_6B73);
                     if px > gap {
-                        h_segs.push(((0.0, py), (px - gap, py)));
+                        context.fill_rectangle(&h_brush, Rect::new(0.0, y_bar, px - gap, 1.0), 0.0);
                     }
                     if px + gap < w {
-                        h_segs.push(((px + gap, py), (w, py)));
+                        context.fill_rectangle(&h_brush, Rect::new(px + gap, y_bar, w - (px + gap), 1.0), 0.0);
                     }
+                    let v_brush = renderer.brush(0xD86E_E7B7);
                     if py > gap {
-                        v_segs.push(((px, 0.0), (px, py - gap)));
+                        context.fill_rectangle(&v_brush, Rect::new(x_bar, 0.0, 1.0, py - gap), 0.0);
                     }
                     if py + gap < h {
-                        v_segs.push(((px, py + gap), (px, h)));
+                        context.fill_rectangle(&v_brush, Rect::new(x_bar, py + gap, 1.0, h - (py + gap)), 0.0);
                     }
-                    renderer.draw_segments_batched(context, &h_segs, 0xD8EF_6B73, 1.0, 0);
-                    renderer.draw_segments_batched(context, &v_segs, 0xD86E_E7B7, 1.0, 0);
                 } else {
-                    let mut segs = Vec::with_capacity(4);
+                    let ch_brush = renderer.brush(0xE8DC_E5EF);
                     if px > gap {
-                        segs.push(((0.0, py), (px - gap, py)));
+                        context.fill_rectangle(&ch_brush, Rect::new(0.0, y_bar, px - gap, 1.0), 0.0);
                     }
                     if px + gap < w {
-                        segs.push(((px + gap, py), (w, py)));
+                        context.fill_rectangle(&ch_brush, Rect::new(px + gap, y_bar, w - (px + gap), 1.0), 0.0);
                     }
                     if py > gap {
-                        segs.push(((px, 0.0), (px, py - gap)));
+                        context.fill_rectangle(&ch_brush, Rect::new(x_bar, 0.0, 1.0, py - gap), 0.0);
                     }
                     if py + gap < h {
-                        segs.push(((px, py + gap), (px, h)));
+                        context.fill_rectangle(&ch_brush, Rect::new(x_bar, py + gap, 1.0, h - (py + gap)), 0.0);
                     }
-                    renderer.draw_segments_batched(context, &segs, 0xE8DC_E5EF, 1.0, 0);
                 }
 
                 if is_idle_select {

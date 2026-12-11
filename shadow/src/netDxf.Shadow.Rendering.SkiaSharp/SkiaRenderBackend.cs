@@ -16,6 +16,7 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
     private readonly Dictionary<(RenderScene, Viewport, long ImageRevision, long FontRevision, uint Background), SKPicture> pictures = new();
     private readonly Dictionary<(RenderClip, Viewport), SKPath> clipPaths = new();
     private readonly Dictionary<(double Brightness, double Contrast, double Fade, uint Background), SKColorFilter> imageFilters = new();
+    private readonly Dictionary<(CadGradient Gradient, Viewport Viewport, byte Alpha), SKShader> gradientShaders = new();
     private List<int>? pooledVisibleIndices = new();
     private SKPaint? itemPaint = CreateItemPaint();
     private SKPaint? imagePaint = CreateImagePaint();
@@ -189,6 +190,7 @@ public sealed partial class SkiaRenderBackend : IRasterRenderBackend
             foreach (var picture in pictures.Values) picture.Dispose(); pictures.Clear();
             foreach (var path in clipPaths.Values) path.Dispose(); clipPaths.Clear();
             foreach (var filter in imageFilters.Values) filter.Dispose(); imageFilters.Clear();
+            foreach (var shader in gradientShaders.Values) shader.Dispose(); gradientShaders.Clear();
             cachedSurface?.Dispose(); cachedSurface = null;
             scratchPath?.Dispose(); scratchPath = null;
             batchPath?.Dispose(); batchPath = null;

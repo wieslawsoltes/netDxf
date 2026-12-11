@@ -44,6 +44,7 @@ fn sample_scene() -> RenderScene {
         fill_rule: CadFillRule::EvenOdd,
         argb: Some(0xFF22_C55E),
         gradient: None,
+        is_background_mask: false,
     });
 
     RenderScene {
@@ -240,6 +241,7 @@ fn progpu_and_skia_render_gradients_item_filled_and_concave_even_odd_regions() {
         fill_rule: CadFillRule::EvenOdd,
         argb: None,
         gradient: Some(grad),
+        is_background_mask: false,
     });
 
     let scene = RenderScene {
@@ -275,4 +277,22 @@ fn progpu_and_skia_render_gradients_item_filled_and_concave_even_odd_regions() {
     let tidx = ((ty * p_img.width + tx) * 4) as usize;
     assert_eq!(&p_img.bytes[tidx..tidx + 3], &[0xEF, 0x44, 0x44], "ProGPU item.filled triangle must fill red");
     assert_eq!(&s_img.bytes[tidx..tidx + 3], &[0xEF, 0x44, 0x44], "Skia item.filled triangle must fill red");
+}
+
+#[test]
+fn round3_clip_polygon_into_matches_allocating_version() {
+    let poly = [
+        (-50.0, 20.0),
+        (120.0, -30.0),
+        (160.0, 140.0),
+        (10.0, 130.0),
+    ];
+    let expected = clip_polygon_to_rect(&poly, 0.0, 0.0, 100.0, 100.0);
+    let mut a = Vec::new();
+    let mut b = Vec::new();
+    let ok = netdxf_shadow_rendering_progpu::clip_polygon_to_rect_into(
+        &poly, 0.0, 0.0, 100.0, 100.0, &mut a, &mut b,
+    );
+    assert!(ok);
+    assert_eq!(a, expected);
 }

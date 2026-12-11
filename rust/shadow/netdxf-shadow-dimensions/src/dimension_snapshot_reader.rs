@@ -220,6 +220,12 @@ impl DimensionSnapshotReader {
                     style.dim_line_color = c;
                 }
             }
+            if s.field("ExtLineColor").exists() {
+                let idx = s.field("ExtLineColor").field("Index").number(0.0) as i16;
+                if let Ok(c) = AciColor::from_index(idx) {
+                    style.ext_line_color = c;
+                }
+            }
             if s.field("TextColor").exists() {
                 let idx = s.field("TextColor").field("Index").number(0.0) as i16;
                 if let Ok(c) = AciColor::from_index(idx) {
@@ -234,6 +240,12 @@ impl DimensionSnapshotReader {
                 if v > 0.0 && v.is_finite() {
                     style.dim_scale_linear = v;
                 }
+            }
+            if s.field("DimPrefix").exists() {
+                style.dim_prefix = s.field("DimPrefix").text().to_string();
+            }
+            if s.field("DimSuffix").exists() {
+                style.dim_suffix = s.field("DimSuffix").text().to_string();
             }
         }
         style

@@ -402,6 +402,7 @@ fn round2_extended_cad_entities_gradients_stacked_fractions_and_hit_testing() {
                 fill_rule: CadFillRule::EvenOdd,
                 argb: None,
                 gradient: Some(lin_grad),
+                is_background_mask: false,
             }],
             ..RenderItem::default()
         }],
@@ -414,5 +415,140 @@ fn round2_extended_cad_entities_gradients_stacked_fractions_and_hit_testing() {
     assert!(
         svg.contains("<linearGradient"),
         "SVG backend should emit <linearGradient> for CadGradient regions"
+    );
+}
+
+#[test]
+fn round3_multi_text_tolerance_sortents_masks_and_rich_text_parity() {
+    use netdxf::entities::{
+        EntityObject, Line, MText, MTextBackgroundFill, MTextBackgroundFillFlags, Tolerance,
+        Wipeout,
+    };
+    use netdxf::objects::{DxfDatabaseObjectPayload, DxfSortOrderEntry, DxfSortentsTable};
+    use netdxf::{AciColor, ClippingBoundary, DxfDocument, Vector2, Vector3};
+    use netdxf_shadow_geometry::{CadSceneBuilder, SceneOptions};
+    use netdxf_shadow_netdxf::{ShadowCaptureOptions, ShadowSession};
+    use netdxf_shadow_rendering::{
+        RenderCompileOptions, RenderCompiler, RichText, RichTextParseOptions, RichTextStyle,
+    };
+
+    // 1. Combined %%u%%o decoration bitflags and non-breaking \~
+    let rt = RichText::parse(
+        r"%%u%%oBOTH%%uONLY_OVER%%o A\~B",
+        RichTextStyle::default(),
+        &RichTextParseOptions::default(),
+    );
+    assert!(rt
+        .inlines
+        .iter()
+        .any(|i| i.text == "BOTH" && i.style.has_underline() && i.style.has_overline()));
+    assert!(rt
+        .inlines
+        .iter()
+        .any(|i| i.text == "ONLY_OVER" && !i.style.has_underline() && i.style.has_overline()));
+    assert!(rt.inlines.iter().any(|i| i.text.contains('\u{00A0}')));
+
+    // 2. Multi-text Tolerance renders ALL cells + MText TextFrame + Wipeout background mask + SORTENTSTABLE
+    let mut doc = DxfDocument::new();
+    let mut l1 = Line::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 0.0, 0.0));
+    l1.common.object.handle = Some("A1".into());
+    let mut l2 = Line::new(Vector3::new(0.0, 5.0, 0.0), Vector3::new(10.0, 5.0, 0.0));
+    l2.common.object.handle = Some("A2".into());
+    doc.add_entity(EntityObject::Line(Box::new(l1)));
+    doc.add_entity(EntityObject::Line(Box::new(l2)));
+    let mut st = DxfSortentsTable::new();
+    st.entries = vec![
+        DxfSortOrderEntry {
+            entity_handle: "A2".into(),
+            sort_handle: "10".into(),
+        },
+        DxfSortOrderEntry {
+            entity_handle: "A1".into(),
+            sort_handle: "20".into(),
+        },
+    ];
+    doc.object_database
+        .register(
+            DxfDatabaseObjectPayload::SortentsTable(st),
+            Some("C"),
+            Some("S1"),
+        )
+        .expect("register sortents");
+
+    let mut tol = Tolerance::new("{\\Fgdt;j}%%v0.05%%vA%%vB", Vector3::new(20.0, 20.0, 0.0));
+    tol.text_height = 2.5;
+    doc.add_entity(EntityObject::Tolerance(Box::new(tol)));
+
+    let mut mt = MText::new("Framed Note", Vector3::new(50.0, 20.0, 0.0), 3.0);
+    mt.background_fill = Some(MTextBackgroundFill {
+        flags: MTextBackgroundFillFlags::USE_DRAWING_WINDOW_COLOR
+            | MTextBackgroundFillFlags::TEXT_FRAME,
+        scale_factor: 1.5,
+        color: Some(AciColor::from_cad_index(1)),
+        color_name: None,
+        transparency: None,
+    });
+    doc.add_entity(EntityObject::MText(Box::new(mt)));
+
+    let wo = Wipeout::new(ClippingBoundary::rectangular(
+        Vector2::new(0.0, 0.0),
+        Vector2::new(8.0, 8.0),
+    ));
+    doc.add_entity(EntityObject::Wipeout(Box::new(wo)));
+
+    let snap = ShadowSession::capture(&doc, "round3", ShadowCaptureOptions::default());
+    let mut builder = CadSceneBuilder::new();
+    let cad_scene = builder.build(&snap, &SceneOptions::default());
+
+    // SORTENTSTABLE puts A2 before A1
+    let pos_a2 = cad_scene
+        .occurrences
+        .iter()
+        .position(|o| o.entity.as_str() == "H:A2")
+        .expect("A2");
+    let pos_a1 = cad_scene
+        .occurrences
+        .iter()
+        .position(|o| o.entity.as_str() == "H:A1")
+        .expect("A1");
+    assert!(pos_a2 < pos_a1, "SORTENTSTABLE must order H:A2 before H:A1");
+
+    let mut compiler = RenderCompiler::new();
+    let rscene = compiler.compile(&cad_scene, &RenderCompileOptions::default());
+
+    // All 4 tolerance cells emitted (not just the first!)
+    let tol_texts: Vec<&str> = rscene
+        .items
+        .iter()
+        .filter_map(|i| i.text.as_deref())
+        .filter(|t| matches!(*t, "⌖" | "0.05" | "A" | "B"))
+        .collect();
+    assert_eq!(
+        tol_texts.len(),
+        4,
+        "RenderCompiler must emit all 4 Tolerance cell texts, got: {tol_texts:?}"
+    );
+
+    // Wipeout & MText background mask regions flagged with is_background_mask
+    let mask_count = rscene
+        .items
+        .iter()
+        .flat_map(|i| i.regions.iter())
+        .filter(|r| r.is_background_mask)
+        .count();
+    assert!(
+        mask_count >= 2,
+        "Wipeout + MText background mask must both set is_background_mask, got {mask_count}"
+    );
+
+    // MText TextFrame emits a closed frame contour
+    let framed_mtext = rscene
+        .items
+        .iter()
+        .find(|i| i.text.as_deref() == Some("Framed Note"))
+        .expect("Framed Note MText");
+    assert!(
+        !framed_mtext.contours.is_empty(),
+        "MText with TEXT_FRAME flag must emit border contour"
     );
 }

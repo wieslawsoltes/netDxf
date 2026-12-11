@@ -7,6 +7,7 @@ use crate::math_helper::MathHelper;
 use crate::tables::{
     DimensionStyle, DimensionStyleTextVerticalPlacement, DimensionStyleTolerancesDisplayMethod,
 };
+use crate::units::LinearUnitType;
 use crate::vector2::Vector2;
 
 /// Synthesizes anonymous `*D<n>` dimension block geometry (`netDxf.Entities.DimensionBlock`).
@@ -403,7 +404,11 @@ impl DimensionBlock {
                             * (radius + style.text_offset * scale + text_height * 0.5)
                 };
                 let text_str = if dim.dimension_type == DimensionType::ArcLength {
-                    Self::format_with_prefix(dim, style, "\\U+2312", "")
+                    match style.arc_length_symbol {
+                        0 => Self::format_with_prefix(dim, style, "\\U+2312", ""),
+                        1 => Self::format_with_prefix(dim, style, "\\U+2312\\P", ""),
+                        _ => Self::format_with_prefix(dim, style, "", ""),
+                    }
                 } else {
                     Self::format_angular_measurement(dim, style)
                 };
@@ -652,21 +657,105 @@ impl DimensionBlock {
             value = MathHelper::round_to_nearest(value, style.dim_roundoff);
         }
         let prec = style.length_precision.clamp(0, 8) as usize;
-        let mut formatted = format!("{value:.prec$}");
-        if style.suppress_linear_trailing_zeros && prec > 0 && formatted.contains('.') {
-            while formatted.ends_with('0') {
-                formatted.pop();
+        let formatted = match style.dim_length_units {
+            LinearUnitType::Scientific => {
+                let mut s = format!("{value:.prec$E}");
+                if style.decimal_separator != '.' {
+                    s = s.replace('.', &style.decimal_separator.to_string());
+                }
+                s
             }
-            if formatted.ends_with('.') {
-                formatted.pop();
+            LinearUnitType::Engineering => {
+                let sign = if value < 0.0 { "-" } else { "" };
+                let abs_in = value.abs();
+                let feet = (abs_in / 12.0).floor() as i64;
+                let inches = abs_in - (feet as f64) * 12.0;
+                let mut inch_str = format!("{inches:.prec$}");
+                if style.suppress_linear_trailing_zeros && prec > 0 && inch_str.contains('.') {
+                    while inch_str.ends_with('0') {
+                        inch_str.pop();
+                    }
+                    if inch_str.ends_with('.') {
+                        inch_str.pop();
+                    }
+                }
+                if style.decimal_separator != '.' {
+                    inch_str = inch_str.replace('.', &style.decimal_separator.to_string());
+                }
+                if feet == 0 && style.suppress_zero_feet {
+                    format!("{sign}{inch_str}\"")
+                } else if inches.abs() < 1e-9 && style.suppress_zero_inches {
+                    format!("{sign}{feet}'")
+                } else {
+                    format!("{sign}{feet}'-{inch_str}\"")
+                }
             }
-        }
-        if style.suppress_linear_leading_zeros && formatted.starts_with("0.") {
-            formatted.remove(0);
-        }
-        if style.decimal_separator != '.' {
-            formatted = formatted.replace('.', &style.decimal_separator.to_string());
-        }
+            LinearUnitType::Architectural => {
+                let sign = if value < 0.0 { "-" } else { "" };
+                let denom = 1i64 << prec.min(8);
+                let total_ticks = (value.abs() * denom as f64).round() as i64;
+                let feet = total_ticks / (12 * denom);
+                let rem_ticks = total_ticks % (12 * denom);
+                let whole_in = rem_ticks / denom;
+                let mut num = rem_ticks % denom;
+                let mut den = denom;
+                while num > 0 && num % 2 == 0 && den % 2 == 0 {
+                    num /= 2;
+                    den /= 2;
+                }
+                let inch_part = if num == 0 {
+                    format!("{whole_in}\"")
+                } else if whole_in == 0 {
+                    format!("{num}/{den}\"")
+                } else {
+                    format!("{whole_in} {num}/{den}\"")
+                };
+                if feet == 0 && style.suppress_zero_feet {
+                    format!("{sign}{inch_part}")
+                } else if rem_ticks == 0 && style.suppress_zero_inches {
+                    format!("{sign}{feet}'")
+                } else {
+                    format!("{sign}{feet}'-{inch_part}")
+                }
+            }
+            LinearUnitType::Fractional => {
+                let sign = if value < 0.0 { "-" } else { "" };
+                let denom = 1i64 << prec.min(8);
+                let total_ticks = (value.abs() * denom as f64).round() as i64;
+                let whole = total_ticks / denom;
+                let mut num = total_ticks % denom;
+                let mut den = denom;
+                while num > 0 && num % 2 == 0 && den % 2 == 0 {
+                    num /= 2;
+                    den /= 2;
+                }
+                if num == 0 {
+                    format!("{sign}{whole}")
+                } else if whole == 0 {
+                    format!("{sign}{num}/{den}")
+                } else {
+                    format!("{sign}{whole} {num}/{den}")
+                }
+            }
+            LinearUnitType::Decimal | LinearUnitType::WindowsDesktop => {
+                let mut s = format!("{value:.prec$}");
+                if style.suppress_linear_trailing_zeros && prec > 0 && s.contains('.') {
+                    while s.ends_with('0') {
+                        s.pop();
+                    }
+                    if s.ends_with('.') {
+                        s.pop();
+                    }
+                }
+                if style.suppress_linear_leading_zeros && s.starts_with("0.") {
+                    s.remove(0);
+                }
+                if style.decimal_separator != '.' {
+                    s = s.replace('.', &style.decimal_separator.to_string());
+                }
+                s
+            }
+        };
 
         // Tolerance suffixes
         let tol_prec = style.tolerances.precision.clamp(0, 8) as usize;

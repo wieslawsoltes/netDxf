@@ -221,36 +221,61 @@ impl ProGpuRenderBackend {
             px.copy_from_slice(&bg_px);
         }
 
-        // 1. Resolved raster images (with clip support and per-frame image memoization)
+        // 1. Resolved raster images (affine quad + brightness/contrast/fade + clip polygon support)
         type CachedRgbaImage = (u32, u32, Vec<u8>);
         let mut resolved_images: HashMap<&str, Option<CachedRgbaImage>> = HashMap::new();
         for item in &scene.items {
-            if let Some(ref img) = item.image {
+            let img_name = item
+                .cad_image
+                .as_ref()
+                .filter(|ci| ci.visible && !ci.file_name.is_empty())
+                .map(|ci| ci.file_name.as_str())
+                .or(item.image.as_deref());
+            if let Some(img) = img_name {
                 let entry = resolved_images
-                    .entry(img.as_str())
+                    .entry(img)
                     .or_insert_with(|| self.resolve_image(img));
                 if let Some((iw, ih, ref rgba)) = *entry {
-                    if iw > 0 && ih > 0 && !item.bounds.is_empty() {
+                    if iw > 0 && ih > 0 {
                         let clip_rect = item_clip_screen_rect(item, frame.viewport);
-                        let p0 = frame
-                            .viewport
-                            .world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.max_y));
-                        let p1 = frame
-                            .viewport
-                            .world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.min_y));
-                        blit_rgba_nearest(
-                            &mut buf,
-                            w,
-                            h,
-                            rgba,
-                            iw as usize,
-                            ih as usize,
-                            p0.x,
-                            p0.y,
-                            p1.x,
-                            p1.y,
-                            clip_rect,
-                        );
+                        if let Some(ref ci) = item.cad_image {
+                            if ci.corners.len() >= 4 {
+                                blit_rgba_affine_quad(
+                                    &mut buf,
+                                    w,
+                                    h,
+                                    rgba,
+                                    iw as usize,
+                                    ih as usize,
+                                    ci,
+                                    frame.viewport,
+                                    bg_px,
+                                    clip_rect,
+                                );
+                                continue;
+                            }
+                        }
+                        if !item.bounds.is_empty() {
+                            let p0 = frame
+                                .viewport
+                                .world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.max_y));
+                            let p1 = frame
+                                .viewport
+                                .world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.min_y));
+                            blit_rgba_nearest(
+                                &mut buf,
+                                w,
+                                h,
+                                rgba,
+                                iw as usize,
+                                ih as usize,
+                                p0.x,
+                                p0.y,
+                                p1.x,
+                                p1.y,
+                                clip_rect,
+                            );
+                        }
                     }
                 }
             }
@@ -366,19 +391,22 @@ impl IRasterRenderBackend for ProGpuRenderBackend {
     }
 }
 
-/// Sutherland-Hodgman polygon clip against an axis-aligned rectangle `(min_x, min_y, max_x, max_y)`.
+/// Zero-allocation Sutherland-Hodgman polygon clip against `(min_x, min_y, max_x, max_y)`.
 ///
-/// Fast-paths polygons completely inside or outside the rectangle, and ping-pongs two buffers
-/// instead of allocating 5 intermediate `Vec`s.
-pub fn clip_polygon_to_rect(
+/// Writes the resulting clipped polygon into `buf_a` (using `buf_b` as scratch) and returns `true`
+/// if at least 3 vertices remain.
+pub fn clip_polygon_to_rect_into(
     points: &[(f64, f64)],
     min_x: f64,
     min_y: f64,
     max_x: f64,
     max_y: f64,
-) -> Vec<(f64, f64)> {
+    buf_a: &mut Vec<(f64, f64)>,
+    buf_b: &mut Vec<(f64, f64)>,
+) -> bool {
+    buf_a.clear();
     if points.len() < 3 {
-        return Vec::new();
+        return false;
     }
     let mut pmin_x = f64::INFINITY;
     let mut pmax_x = f64::NEG_INFINITY;
@@ -391,33 +419,50 @@ pub fn clip_polygon_to_rect(
         pmax_y = pmax_y.max(y);
     }
     if pmax_x < min_x || pmin_x > max_x || pmax_y < min_y || pmin_y > max_y {
-        return Vec::new();
+        return false;
     }
     if pmin_x >= min_x && pmax_x <= max_x && pmin_y >= min_y && pmax_y <= max_y {
-        return points.to_vec();
+        buf_a.extend_from_slice(points);
+        return true;
     }
 
-    let mut a = Vec::with_capacity(points.len() + 4);
-    let mut b = Vec::with_capacity(points.len() + 4);
-    a.extend_from_slice(points);
+    buf_a.extend_from_slice(points);
+    clip_edge_into(buf_a, buf_b, |p| p.0 >= min_x, |u, v| intersect_x(u, v, min_x));
+    if buf_b.len() < 3 {
+        buf_a.clear();
+        return false;
+    }
+    clip_edge_into(buf_b, buf_a, |p| p.0 <= max_x, |u, v| intersect_x(u, v, max_x));
+    if buf_a.len() < 3 {
+        buf_a.clear();
+        return false;
+    }
+    clip_edge_into(buf_a, buf_b, |p| p.1 >= min_y, |u, v| intersect_y(u, v, min_y));
+    if buf_b.len() < 3 {
+        buf_a.clear();
+        return false;
+    }
+    clip_edge_into(buf_b, buf_a, |p| p.1 <= max_y, |u, v| intersect_y(u, v, max_y));
+    buf_a.len() >= 3
+}
 
-    clip_edge_into(&a, &mut b, |p| p.0 >= min_x, |u, v| intersect_x(u, v, min_x));
-    if b.len() < 3 {
-        return Vec::new();
-    }
-    clip_edge_into(&b, &mut a, |p| p.0 <= max_x, |u, v| intersect_x(u, v, max_x));
-    if a.len() < 3 {
-        return Vec::new();
-    }
-    clip_edge_into(&a, &mut b, |p| p.1 >= min_y, |u, v| intersect_y(u, v, min_y));
-    if b.len() < 3 {
-        return Vec::new();
-    }
-    clip_edge_into(&b, &mut a, |p| p.1 <= max_y, |u, v| intersect_y(u, v, max_y));
-    if a.len() < 3 {
-        Vec::new()
-    } else {
+/// Sutherland-Hodgman polygon clip against an axis-aligned rectangle `(min_x, min_y, max_x, max_y)`.
+///
+/// Fast-paths polygons completely inside or outside the rectangle, and ping-pongs two buffers
+/// instead of allocating 5 intermediate `Vec`s.
+pub fn clip_polygon_to_rect(
+    points: &[(f64, f64)],
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Vec<(f64, f64)> {
+    let mut a = Vec::with_capacity(points.len().saturating_add(4));
+    let mut b = Vec::with_capacity(points.len().saturating_add(4));
+    if clip_polygon_to_rect_into(points, min_x, min_y, max_x, max_y, &mut a, &mut b) {
         a
+    } else {
+        Vec::new()
     }
 }
 
@@ -933,6 +978,156 @@ fn clip_line_liang_barsky(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn blit_rgba_affine_quad(
+    dst: &mut [u8],
+    dw: usize,
+    dh: usize,
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    ci: &netdxf_shadow_geometry::CadImage,
+    vp: Viewport,
+    bg_px: [u8; 4],
+    clip_rect: Option<(f64, f64, f64, f64)>,
+) {
+    let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(dw, dh, clip_rect) else {
+        return;
+    };
+    if sw == 0 || sh == 0 || ci.corners.len() < 4 {
+        return;
+    }
+    let s0 = vp.world_to_screen(ci.corners[0]);
+    let s1 = vp.world_to_screen(ci.corners[1]);
+    let s2 = vp.world_to_screen(ci.corners[2]);
+    let s3 = vp.world_to_screen(ci.corners[3]);
+    let min_x = (s0.x.min(s1.x).min(s2.x).min(s3.x).floor() as i32).max(cx0);
+    let max_x = (s0.x.max(s1.x).max(s2.x).max(s3.x).ceil() as i32).min(cx1);
+    let min_y = (s0.y.min(s1.y).min(s2.y).min(s3.y).floor() as i32).max(cy0);
+    let max_y = (s0.y.max(s1.y).max(s2.y).max(s3.y).ceil() as i32).min(cy1);
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    // Affine basis from top-left s3: u along (s1 - s0), v along (s0 - s3)
+    let ux = s1.x - s0.x;
+    let uy = s1.y - s0.y;
+    let vx = s0.x - s3.x;
+    let vy = s0.y - s3.y;
+    let det = ux * vy - uy * vx;
+    if det.abs() < 1e-9 {
+        return;
+    }
+    let inv_det = 1.0 / det;
+    let clip_poly: Vec<(f64, f64)> = ci
+        .clip_polygon
+        .iter()
+        .map(|&p| {
+            let sp = vp.world_to_screen(p);
+            (sp.x, sp.y)
+        })
+        .collect();
+    let has_poly_clip = clip_poly.len() >= 3;
+    let needs_adjust = ci.brightness != 50 || ci.contrast != 50 || ci.fade != 0;
+    let contrast = (f64::from(ci.contrast.clamp(0, 100)) / 50.0).clamp(0.0, 2.0);
+    let bright = (f64::from(ci.brightness.clamp(0, 100)) - 50.0) * 2.55;
+    let fade = f64::from(ci.fade.clamp(0, 100)) / 100.0;
+    let inv_fade = 1.0 - fade;
+    let sw_f = sw as f64;
+    let sh_f = sh as f64;
+    let du_dx = vy * inv_det;
+    let dv_dx = -uy * inv_det;
+
+    for py in min_y..=max_y {
+        let fy = f64::from(py) + 0.5;
+        let rx0 = (f64::from(min_x) + 0.5) - s3.x;
+        let ry0 = fy - s3.y;
+        let mut u = (rx0 * vy - ry0 * vx) * inv_det;
+        let mut v = (ux * ry0 - uy * rx0) * inv_det;
+        let dst_row = py as usize * dw;
+        for px in min_x..=max_x {
+            if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                let inside = if has_poly_clip {
+                    let pip = point_in_poly_2d(f64::from(px) + 0.5, fy, &clip_poly);
+                    if ci.clip_outside { !pip } else { pip }
+                } else {
+                    true
+                };
+                if inside {
+                    let sx = ((u * sw_f) as usize).min(sw - 1);
+                    let sy = ((v * sh_f) as usize).min(sh - 1);
+                    let s_idx = (sy * sw + sx) * 4;
+                    if s_idx + 3 < src.len() {
+                        let sa = src[s_idx + 3];
+                        if sa > 0 {
+                            let (mut sr, mut sg, mut sb) =
+                                (src[s_idx], src[s_idx + 1], src[s_idx + 2]);
+                            if needs_adjust {
+                                let adj = |c: u8, bg_c: u8| -> u8 {
+                                    let v = ((f64::from(c) - 127.5) * contrast + 127.5 + bright)
+                                        .clamp(0.0, 255.0);
+                                    (v * inv_fade + f64::from(bg_c) * fade)
+                                        .round()
+                                        .clamp(0.0, 255.0) as u8
+                                };
+                                sr = adj(sr, bg_px[0]);
+                                sg = adj(sg, bg_px[1]);
+                                sb = adj(sb, bg_px[2]);
+                            }
+                            let d_idx = (dst_row + px as usize) * 4;
+                            if sa == 255 {
+                                dst[d_idx] = sr;
+                                dst[d_idx + 1] = sg;
+                                dst[d_idx + 2] = sb;
+                                dst[d_idx + 3] = 255;
+                            } else {
+                                let alpha = u32::from(sa);
+                                let inv = 255 - alpha;
+                                dst[d_idx] =
+                                    div255(u32::from(sr) * alpha + u32::from(dst[d_idx]) * inv);
+                                dst[d_idx + 1] =
+                                    div255(u32::from(sg) * alpha + u32::from(dst[d_idx + 1]) * inv);
+                                dst[d_idx + 2] =
+                                    div255(u32::from(sb) * alpha + u32::from(dst[d_idx + 2]) * inv);
+                                dst[d_idx + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            u += du_dx;
+            v += dv_dx;
+        }
+    }
+}
+
+#[inline]
+fn point_in_poly_2d(px: f64, py: f64, poly: &[(f64, f64)]) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+#[inline]
+fn insertion_sort_active_edges(active: &mut [(f64, f64, i32, i32)]) {
+    for i in 1..active.len() {
+        let cur = active[i];
+        let mut j = i;
+        while j > 0 && active[j - 1].0 > cur.0 {
+            active[j] = active[j - 1];
+            j -= 1;
+        }
+        active[j] = cur;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blit_rgba_nearest(
     dst: &mut [u8],
     dw: usize,
@@ -1296,7 +1491,7 @@ fn fill_contours_aet_rgba(
             }
             continue;
         }
-        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+        insertion_sort_active_edges(&mut active);
 
         let row = py as usize * w;
         match fill_rule {
@@ -1351,6 +1546,24 @@ fn fill_contours_gradient_rgba(
     let eff_alpha = if alpha == 0 { 255 } else { alpha };
     let plan = GradientPlan::from_cad_gradient(gradient, eff_alpha);
     let inv_frame = gradient.frame.try_inverse(1e-9).unwrap_or_default();
+    // Precompute 256-entry RGBA8 lookup table once per gradient fill
+    let mut lut = [[0u8; 4]; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        let c = sample_gradient_color(&plan, (i as f64) / 255.0);
+        let (r, g, b, a) = argb_to_rgba(c);
+        *slot = [r, g, b, a];
+    }
+    let step_x_world = vp.screen_to_world(Vec3::xy(1.0, 0.0)) - vp.screen_to_world(Vec3::ZERO);
+    let dlocal_dx = inv_frame.direction(step_x_world);
+    let vx = plan.end.x - plan.start.x;
+    let vy = plan.end.y - plan.start.y;
+    let lin_denom = vx * vx + vy * vy;
+    let dt_dx_lin = if !plan.radial && lin_denom > 1e-12 {
+        (dlocal_dx.x * vx + dlocal_dx.y * vy) / lin_denom
+    } else {
+        0.0
+    };
+    let inv_rad = 1.0 / plan.radius.max(1e-6);
 
     let y_first = edges[0].y_start;
     let y_last = edges.iter().map(|e| e.y_end).max().unwrap_or(y_first);
@@ -1370,30 +1583,60 @@ fn fill_contours_gradient_rgba(
             }
             continue;
         }
-        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+        insertion_sort_active_edges(&mut active);
 
         let row = py as usize * w;
         let fy = f64::from(py) + 0.5;
         let mut paint_span = |x0: i32, x1: i32| {
-            for px in x0..=x1 {
-                let world = vp.screen_to_world(Vec3::xy(f64::from(px) + 0.5, fy));
-                let local = inv_frame.point(world);
-                let t = sample_gradient_t(&plan, local);
-                let c = sample_gradient_color(&plan, t);
-                let (r, g, b, a) = argb_to_rgba(c);
-                let idx = (row + px as usize) * 4;
-                if a == 255 {
-                    buf[idx] = r;
-                    buf[idx + 1] = g;
-                    buf[idx + 2] = b;
-                    buf[idx + 3] = 255;
-                } else if a > 0 {
-                    let aa = u32::from(a);
-                    let inv = 255 - aa;
-                    buf[idx] = div255(u32::from(r) * aa + u32::from(buf[idx]) * inv);
-                    buf[idx + 1] = div255(u32::from(g) * aa + u32::from(buf[idx + 1]) * inv);
-                    buf[idx + 2] = div255(u32::from(b) * aa + u32::from(buf[idx + 2]) * inv);
-                    buf[idx + 3] = 255;
+            let w0 = vp.screen_to_world(Vec3::xy(f64::from(x0) + 0.5, fy));
+            let mut local = inv_frame.point(w0);
+            if !plan.radial {
+                let mut t = if lin_denom <= 1e-12 {
+                    0.0
+                } else {
+                    ((local.x - plan.start.x) * vx + (local.y - plan.start.y) * vy) / lin_denom
+                };
+                for px in x0..=x1 {
+                    let li = (t.clamp(0.0, 1.0) * 255.0).round() as usize;
+                    let [r, g, b, a] = lut[li];
+                    let idx = (row + px as usize) * 4;
+                    if a == 255 {
+                        buf[idx] = r;
+                        buf[idx + 1] = g;
+                        buf[idx + 2] = b;
+                        buf[idx + 3] = 255;
+                    } else if a > 0 {
+                        let aa = u32::from(a);
+                        let inv = 255 - aa;
+                        buf[idx] = div255(u32::from(r) * aa + u32::from(buf[idx]) * inv);
+                        buf[idx + 1] = div255(u32::from(g) * aa + u32::from(buf[idx + 1]) * inv);
+                        buf[idx + 2] = div255(u32::from(b) * aa + u32::from(buf[idx + 2]) * inv);
+                        buf[idx + 3] = 255;
+                    }
+                    t += dt_dx_lin;
+                }
+            } else {
+                for px in x0..=x1 {
+                    let dx = local.x - plan.start.x;
+                    let dy = local.y - plan.start.y;
+                    let t = (dx.hypot(dy) * inv_rad).clamp(0.0, 1.0);
+                    let li = (t * 255.0).round() as usize;
+                    let [r, g, b, a] = lut[li];
+                    let idx = (row + px as usize) * 4;
+                    if a == 255 {
+                        buf[idx] = r;
+                        buf[idx + 1] = g;
+                        buf[idx + 2] = b;
+                        buf[idx + 3] = 255;
+                    } else if a > 0 {
+                        let aa = u32::from(a);
+                        let inv = 255 - aa;
+                        buf[idx] = div255(u32::from(r) * aa + u32::from(buf[idx]) * inv);
+                        buf[idx + 1] = div255(u32::from(g) * aa + u32::from(buf[idx + 1]) * inv);
+                        buf[idx + 2] = div255(u32::from(b) * aa + u32::from(buf[idx + 2]) * inv);
+                        buf[idx + 3] = 255;
+                    }
+                    local = local + dlocal_dx;
                 }
             }
         };
@@ -1424,25 +1667,6 @@ fn fill_contours_gradient_rgba(
         }
         for e in &mut active {
             e.0 += e.1;
-        }
-    }
-}
-
-#[inline]
-fn sample_gradient_t(plan: &GradientPlan, local: Vec3) -> f64 {
-    if plan.radial {
-        let dx = local.x - plan.start.x;
-        let dy = local.y - plan.start.y;
-        (dx.hypot(dy) / plan.radius.max(1e-6)).clamp(0.0, 1.0)
-    } else {
-        let vx = plan.end.x - plan.start.x;
-        let vy = plan.end.y - plan.start.y;
-        let denom = vx * vx + vy * vy;
-        if denom <= 1e-12 {
-            0.0
-        } else {
-            (((local.x - plan.start.x) * vx + (local.y - plan.start.y) * vy) / denom)
-                .clamp(0.0, 1.0)
         }
     }
 }

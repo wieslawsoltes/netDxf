@@ -223,7 +223,7 @@ impl RichText {
                             i += 2;
                         }
                         '~' => {
-                            buf.push(' ');
+                            buf.push('\u{00A0}');
                             i += 2;
                         }
                         '\\' | '{' | '}' => {
@@ -441,29 +441,20 @@ impl RichText {
                         }
                         'u' | 'U' => {
                             flush(&mut buf, &cur_style, &mut inlines);
-                            cur_style.decoration = if cur_style.decoration == TextDecoration::Underline {
-                                TextDecoration::None
-                            } else {
-                                TextDecoration::Underline
-                            };
+                            let next_on = !cur_style.has_underline();
+                            cur_style.set_decoration_flag(DECORATION_UNDERLINE, next_on);
                             i += 3;
                         }
                         'o' | 'O' => {
                             flush(&mut buf, &cur_style, &mut inlines);
-                            cur_style.decoration = if cur_style.decoration == TextDecoration::Overline {
-                                TextDecoration::None
-                            } else {
-                                TextDecoration::Overline
-                            };
+                            let next_on = !cur_style.has_overline();
+                            cur_style.set_decoration_flag(DECORATION_OVERLINE, next_on);
                             i += 3;
                         }
                         'k' | 'K' => {
                             flush(&mut buf, &cur_style, &mut inlines);
-                            cur_style.decoration = if cur_style.decoration == TextDecoration::StrikeThrough {
-                                TextDecoration::None
-                            } else {
-                                TextDecoration::StrikeThrough
-                            };
+                            let next_on = !cur_style.has_strikethrough();
+                            cur_style.set_decoration_flag(DECORATION_STRIKETHROUGH, next_on);
                             i += 3;
                         }
                         d if d.is_ascii_digit() && i + 4 < chars.len() && chars[i + 3].is_ascii_digit() && chars[i + 4].is_ascii_digit() => {

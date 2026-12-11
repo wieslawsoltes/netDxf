@@ -27,6 +27,8 @@ pub struct RenderRegion {
     pub fill_rule: CadFillRule,
     pub argb: Option<u32>,
     pub gradient: Option<CadGradient>,
+    #[serde(default)]
+    pub is_background_mask: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +54,8 @@ pub struct RenderItem {
     pub clip: Option<RenderClip>,
     pub clips: Vec<RenderClip>,
     pub image: Option<String>,
+    #[serde(default)]
+    pub cad_image: Option<netdxf_shadow_geometry::CadImage>,
     pub image_clip: Option<RenderClip>,
     pub style: Option<String>,
     pub text: Option<String>,

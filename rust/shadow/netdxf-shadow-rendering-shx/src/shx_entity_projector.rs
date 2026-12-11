@@ -47,7 +47,12 @@ impl ShxEntityProjector {
             if !f.is_empty() {
                 f
             } else {
-                style.field("File").text().to_string()
+                let f2 = style.field("File").text().to_string();
+                if !f2.is_empty() {
+                    f2
+                } else {
+                    style.text().to_string()
+                }
             }
         } else {
             String::new()
@@ -162,72 +167,102 @@ impl IEntityProjector for ShxEntityProjector {
                 }
             }
         } else {
-            let text = reader.field("Value").text().to_string();
+            let raw_text = reader.field("Value").text().to_string();
+            let is_mtext = ty == "MText" || reader.field("HasMText").boolean(false);
+            let parsed = netdxf_shadow_rendering::RichText::parse_with_mode(
+                &raw_text,
+                netdxf_shadow_rendering::RichTextStyle {
+                    height,
+                    width_factor,
+                    oblique_degrees: reader.field("ObliqueAngle").number(0.0),
+                    ..Default::default()
+                },
+                &netdxf_shadow_rendering::RichTextParseOptions::default(),
+                is_mtext,
+            );
             let mut cursor_x = 0.0f64;
             let mut cursor_y = 0.0f64;
             let line_step = (font.above as f64 + font.below as f64).max(units_above) * 1.35;
+            let mut emitted_chars = 0usize;
+            let max_chars = self.options.maximum_characters.max(1);
 
-            for ch in text.chars().take(self.options.maximum_characters.max(1)) {
-                if ch == '\n' {
-                    cursor_x = 0.0;
-                    cursor_y -= line_step;
-                    continue;
-                }
-                if ch == '\r' {
-                    continue;
-                }
-                let code = ch as u32;
-                if let Some(glyph) = ShxGlyphCompiler::compile(font, code, &exec_opts) {
-                    let sample_opts = netdxf_shadow_geometry::SamplingOptions {
-                        tolerance: 0.05,
-                        ..Default::default()
-                    };
-                    for c in glyph.contours {
-                        let mut curves = Vec::with_capacity(c.curves.len());
-                        for cv in c.curves {
-                            if total_curves >= self.options.maximum_curves.max(1_000) {
-                                break;
-                            }
-                            match cv {
-                                Curve3::Line(l) => {
-                                    curves.push(Curve3::Line(LineCurve {
-                                        a: map_pt(l.a.x, l.a.y, cursor_x, cursor_y),
-                                        b: map_pt(l.b.x, l.b.y, cursor_x, cursor_y),
-                                    }));
-                                    total_curves += 1;
+            for inline in &parsed.inlines {
+                let run_h_scale = (inline.style.height / height).clamp(0.1, 10.0);
+                let run_wf = inline.style.width_factor.max(1e-3);
+                let run_oblique = inline.style.oblique_degrees.to_radians().tan();
+                for ch in inline.text.chars() {
+                    if emitted_chars >= max_chars {
+                        break;
+                    }
+                    emitted_chars += 1;
+                    if ch == '\n' {
+                        cursor_x = 0.0;
+                        cursor_y -= line_step;
+                        continue;
+                    }
+                    if ch == '\r' {
+                        continue;
+                    }
+                    let code = if ch == '\u{00A0}' { ' ' as u32 } else { ch as u32 };
+                    if let Some(glyph) = ShxGlyphCompiler::compile(font, code, &exec_opts) {
+                        let sample_opts = netdxf_shadow_geometry::SamplingOptions {
+                            tolerance: 0.05,
+                            ..Default::default()
+                        };
+                        let map_inline = |gx: f64, gy: f64, cx: f64, cy: f64| -> Vec3 {
+                            let sgx = gx * run_h_scale;
+                            let sgy = gy * run_h_scale;
+                            let lx = (cx + sgx * run_wf + sgy * run_oblique) * scale;
+                            let ly = (cy + sgy) * scale;
+                            frame.point(Vec3::new(lx, ly, 0.0))
+                        };
+                        for c in glyph.contours {
+                            let mut curves = Vec::with_capacity(c.curves.len());
+                            for cv in c.curves {
+                                if total_curves >= self.options.maximum_curves.max(1_000) {
+                                    break;
                                 }
-                                other => {
-                                    let pts = netdxf_shadow_geometry::CurveSampler::sample(&other, &sample_opts);
-                                    for w in pts.windows(2) {
-                                        if total_curves >= self.options.maximum_curves.max(1_000) {
-                                            break;
-                                        }
+                                match cv {
+                                    Curve3::Line(l) => {
                                         curves.push(Curve3::Line(LineCurve {
-                                            a: map_pt(w[0].x, w[0].y, cursor_x, cursor_y),
-                                            b: map_pt(w[1].x, w[1].y, cursor_x, cursor_y),
+                                            a: map_inline(l.a.x, l.a.y, cursor_x, cursor_y),
+                                            b: map_inline(l.b.x, l.b.y, cursor_x, cursor_y),
                                         }));
                                         total_curves += 1;
                                     }
+                                    other => {
+                                        let pts = netdxf_shadow_geometry::CurveSampler::sample(&other, &sample_opts);
+                                        for w in pts.windows(2) {
+                                            if total_curves >= self.options.maximum_curves.max(1_000) {
+                                                break;
+                                            }
+                                            curves.push(Curve3::Line(LineCurve {
+                                                a: map_inline(w[0].x, w[0].y, cursor_x, cursor_y),
+                                                b: map_inline(w[1].x, w[1].y, cursor_x, cursor_y),
+                                            }));
+                                            total_curves += 1;
+                                        }
+                                    }
                                 }
                             }
+                            if !curves.is_empty() {
+                                out_contours.push(CadContour {
+                                    curves,
+                                    closed: c.closed,
+                                });
+                            }
                         }
-                        if !curves.is_empty() {
-                            out_contours.push(CadContour {
-                                curves,
-                                closed: c.closed,
-                            });
-                        }
-                    }
-                    let adv = if glyph.advance.abs() > 1e-6 {
-                        glyph.advance
-                    } else if !glyph.bounds.is_empty() {
-                        glyph.bounds.width()
+                        let adv = if glyph.advance.abs() > 1e-6 {
+                            glyph.advance
+                        } else if !glyph.bounds.is_empty() {
+                            glyph.bounds.width()
+                        } else {
+                            units_above * 0.6
+                        };
+                        cursor_x += adv * run_h_scale * run_wf;
                     } else {
-                        units_above * 0.6
-                    };
-                    cursor_x += adv * width_factor;
-                } else {
-                    cursor_x += units_above * 0.6 * width_factor;
+                        cursor_x += units_above * 0.6 * run_h_scale * run_wf;
+                    }
                 }
             }
         }

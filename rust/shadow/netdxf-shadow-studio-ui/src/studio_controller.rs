@@ -544,7 +544,7 @@ pub struct ViewportFrameData {
     pub scene: Arc<RenderScene>,
     pub viewport: Viewport,
     pub background_argb: u32,
-    pub selection: BTreeSet<ObjectId>,
+    pub selection: Arc<BTreeSet<ObjectId>>,
     pub grips: Vec<(ObjectId, usize, f64, f64)>,
     pub grip_kinds: Vec<&'static str>,
     pub active_snap: Option<ActiveSnapHit>,
@@ -672,6 +672,8 @@ pub struct StudioDocumentTab {
     pub cached_scene_layout: String,
     pub cached_scene: Option<Arc<RenderScene>>,
     cached_entity_items: HashMap<ObjectId, Vec<usize>>,
+    cached_selection_vec: Vec<ObjectId>,
+    cached_selection_set: Arc<BTreeSet<ObjectId>>,
 }
 
 fn build_entity_item_index(scene: &RenderScene) -> HashMap<ObjectId, Vec<usize>> {
@@ -713,6 +715,8 @@ impl StudioDocumentTab {
             cached_scene_layout: "Model".to_string(),
             cached_scene: Some(scene),
             cached_entity_items: entity_index,
+            cached_selection_vec: Vec::new(),
+            cached_selection_set: Arc::new(BTreeSet::new()),
         }
     }
 
@@ -752,7 +756,19 @@ impl StudioDocumentTab {
             cached_scene_layout: "Model".to_string(),
             cached_scene: Some(scene),
             cached_entity_items: entity_index,
+            cached_selection_vec: Vec::new(),
+            cached_selection_set: Arc::new(BTreeSet::new()),
         })
+    }
+
+    /// Returns a cached `Arc<BTreeSet<ObjectId>>` of the current selection, rebuilding only when
+    /// `studio.selection` changes (O(1) `Arc::clone` during pan/zoom!).
+    pub fn selection_set(&mut self) -> Arc<BTreeSet<ObjectId>> {
+        if self.cached_selection_vec != self.studio.selection {
+            self.cached_selection_vec = self.studio.selection.clone();
+            self.cached_selection_set = Arc::new(self.studio.selection.iter().cloned().collect());
+        }
+        Arc::clone(&self.cached_selection_set)
     }
 
     /// Commits a batch of upserts/removals onto the active snapshot with full Undo/Redo history.
@@ -5311,10 +5327,14 @@ impl StudioController {
     /// Builds all scene geometry + CAD overlays needed to render one frame of the viewport.
     pub fn viewport_frame_data(&mut self, width: f64, height: f64) -> ViewportFrameData {
         self.resize_viewport(width, height);
-        let scene = self.active_doc_mut().render_scene();
+        let (scene, selection) = {
+            let tab = self.active_doc_mut();
+            let s = tab.render_scene();
+            let sel = tab.selection_set();
+            (s, sel)
+        };
         let tab = self.active_doc();
         let vp = tab.viewport;
-        let selection: BTreeSet<ObjectId> = tab.studio.selection.iter().cloned().collect();
 
         let mut grips = Vec::new();
         let mut grip_kinds = Vec::new();
@@ -5548,7 +5568,7 @@ impl StudioController {
                         let a = vp.world_to_screen(base);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
                         let delta = cur_w - base;
-                        for sel_id in &selection {
+                        for sel_id in selection.iter() {
                             if let Some(indices) = tab.cached_entity_items.get(sel_id) {
                                 for &idx in indices {
                                     let item = &scene.items[idx];
@@ -5575,7 +5595,7 @@ impl StudioController {
                             let dy = p.y - pivot.y;
                             Vec3::new(pivot.x + dx * ca - dy * sa, pivot.y + dx * sa + dy * ca, p.z)
                         };
-                        for sel_id in &selection {
+                        for sel_id in selection.iter() {
                             if let Some(indices) = tab.cached_entity_items.get(sel_id) {
                                 for &idx in indices {
                                     let item = &scene.items[idx];
@@ -5596,7 +5616,7 @@ impl StudioController {
                         let a = vp.world_to_screen(pivot);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
                         let mut max_d = 0.0_f64;
-                        for sel_id in &selection {
+                        for sel_id in selection.iter() {
                             if let Some(indices) = tab.cached_entity_items.get(sel_id) {
                                 for &idx in indices {
                                     let item = &scene.items[idx];
@@ -5616,7 +5636,7 @@ impl StudioController {
                         let ref_dist = if max_d > 1e-3 { max_d } else { 10.0 };
                         let factor = ((cur_w - pivot).length() / ref_dist).clamp(0.05, 50.0);
                         let sc = |p: Vec3| pivot + (p - pivot) * factor;
-                        for sel_id in &selection {
+                        for sel_id in selection.iter() {
                             if let Some(indices) = tab.cached_entity_items.get(sel_id) {
                                 for &idx in indices {
                                     let item = &scene.items[idx];
@@ -5642,7 +5662,7 @@ impl StudioController {
                                 let rel = v - p1;
                                 p1 + dir * (2.0 * Vec3::dot(rel, dir)) - rel
                             };
-                            for sel_id in &selection {
+                            for sel_id in selection.iter() {
                                 if let Some(indices) = tab.cached_entity_items.get(sel_id) {
                                     for &idx in indices {
                                         let item = &scene.items[idx];

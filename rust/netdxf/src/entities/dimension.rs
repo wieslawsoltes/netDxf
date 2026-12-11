@@ -65,6 +65,14 @@ pub struct Dimension {
     pub first_reference_point: Vector3,
     pub second_reference_point: Vector3,
     pub arc_definition_point: Vector3,
+    pub second_arc_definition_point: Vector3,
+    pub horizontal_direction: f64,
+    pub is_partial: bool,
+    pub arc_start_parameter: f64,
+    pub arc_end_parameter: f64,
+    pub has_leader: bool,
+    pub leader_point1: Option<Vector3>,
+    pub leader_point2: Option<Vector3>,
     pub rotation: f64,
     pub oblique_angle: f64,
     pub leader_length: f64,
@@ -94,6 +102,14 @@ impl Dimension {
             first_reference_point: first_point.to_vector3(0.0),
             second_reference_point: second_point.to_vector3(0.0),
             arc_definition_point: Vector3::ZERO,
+            second_arc_definition_point: Vector3::ZERO,
+            horizontal_direction: 0.0,
+            is_partial: false,
+            arc_start_parameter: 0.0,
+            arc_end_parameter: 0.0,
+            has_leader: false,
+            leader_point1: None,
+            leader_point2: None,
             rotation,
             oblique_angle: 0.0,
             leader_length: 0.0,
@@ -128,6 +144,14 @@ impl Dimension {
             first_reference_point: reference_point.to_vector3(0.0),
             second_reference_point: Vector3::ZERO,
             arc_definition_point: Vector3::ZERO,
+            second_arc_definition_point: Vector3::ZERO,
+            horizontal_direction: 0.0,
+            is_partial: false,
+            arc_start_parameter: 0.0,
+            arc_end_parameter: 0.0,
+            has_leader: false,
+            leader_point1: None,
+            leader_point2: None,
             rotation: 0.0,
             oblique_angle: 0.0,
             leader_length: 0.0,
@@ -208,6 +232,54 @@ impl Dimension {
                 }
                 self.measurement = r * ang;
             }
+        }
+    }
+
+    /// Applies an affine transformation `(transformation * p + translation)` to this `Dimension`.
+    pub fn transform_by(&mut self, transformation: crate::matrix3::Matrix3, translation: Vector3) {
+        let old_normal = self.common.normal;
+        let rad = self.rotation * crate::math_helper::MathHelper::DEG_TO_RAD;
+        let old_rot_wcs = crate::math_helper::MathHelper::transform_ocs_to_wcs(
+            Vector2::new(rad.cos(), rad.sin()),
+            old_normal,
+            0.0,
+        );
+
+        self.definition_point = transformation * self.definition_point + translation;
+        self.first_reference_point = transformation * self.first_reference_point + translation;
+        self.second_reference_point = transformation * self.second_reference_point + translation;
+        self.arc_definition_point = transformation * self.arc_definition_point + translation;
+        self.second_arc_definition_point =
+            transformation * self.second_arc_definition_point + translation;
+
+        let new_mid = transformation
+            * Vector3::new(
+                self.text_reference_point.x,
+                self.text_reference_point.y,
+                self.elevation,
+            )
+            + translation;
+        self.text_reference_point = Vector2::new(new_mid.x, new_mid.y);
+        self.elevation = new_mid.z;
+
+        if let Some(lp1) = &mut self.leader_point1 {
+            *lp1 = transformation * *lp1 + translation;
+        }
+        if let Some(lp2) = &mut self.leader_point2 {
+            *lp2 = transformation * *lp2 + translation;
+        }
+
+        if let Some(n) = Vector3::normalize_finite_direction(transformation * old_normal) {
+            self.common.normal = n;
+        }
+
+        let new_rot_wcs = transformation * old_rot_wcs;
+        let (rot_ocs, _) =
+            crate::math_helper::MathHelper::transform_wcs_to_ocs(new_rot_wcs, self.common.normal);
+        if rot_ocs.modulus() > f64::EPSILON {
+            self.rotation = crate::math_helper::MathHelper::normalize_angle(
+                Vector2::angle(rot_ocs) * crate::math_helper::MathHelper::RAD_TO_DEG,
+            );
         }
     }
 }

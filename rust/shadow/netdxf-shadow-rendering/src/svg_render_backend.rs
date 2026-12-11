@@ -111,10 +111,42 @@ impl SvgRenderBackend {
                 .replace('"', "&quot;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;");
-            let active_clip = item.clips.first().or(item.clip.as_ref());
-            let clip_attr = if let Some(clip) = active_clip {
-                if clip.polygon.len() >= 3 {
-                    clip_idx += 1;
+            let mut active_clips: Vec<&RenderClip> = item
+                .clips
+                .iter()
+                .filter(|c| c.polygon.len() >= 3)
+                .collect();
+            if active_clips.is_empty() {
+                if let Some(ref c) = item.clip {
+                    if c.polygon.len() >= 3 {
+                        active_clips.push(c);
+                    }
+                }
+            }
+            let mut open_clip_groups = 0usize;
+            for clip in &active_clips {
+                clip_idx += 1;
+                if clip.inverted {
+                    let mut d = format!(
+                        "M0,0 L{:.2},0 L{:.2},{:.2} L0,{:.2} Z ",
+                        frame.viewport.width,
+                        frame.viewport.width,
+                        frame.viewport.height,
+                        frame.viewport.height
+                    );
+                    for (i, &p) in clip.polygon.iter().enumerate() {
+                        let s = frame.viewport.world_to_screen(p);
+                        if i == 0 {
+                            d.push_str(&format!("M{:.2},{:.2}", s.x, s.y));
+                        } else {
+                            d.push_str(&format!(" L{:.2},{:.2}", s.x, s.y));
+                        }
+                    }
+                    d.push_str(" Z");
+                    defs.push_str(&format!(
+                        "    <clipPath id=\"vpclip{clip_idx}\"><path d=\"{d}\" clip-rule=\"evenodd\"/></clipPath>\n"
+                    ));
+                } else {
                     let mut pts = String::new();
                     for (i, &p) in clip.polygon.iter().enumerate() {
                         let s = frame.viewport.world_to_screen(p);
@@ -126,16 +158,55 @@ impl SvgRenderBackend {
                     defs.push_str(&format!(
                         "    <clipPath id=\"vpclip{clip_idx}\"><polygon points=\"{pts}\"/></clipPath>\n"
                     ));
-                    format!(" clip-path=\"url(#vpclip{clip_idx})\"")
-                } else {
-                    String::new()
                 }
-            } else {
-                String::new()
-            };
-            body.push_str(&format!(
-                "  <g data-layer=\"{layer_escaped}\"{clip_attr}>\n"
-            ));
+                body.push_str(&format!("  <g clip-path=\"url(#vpclip{clip_idx})\">\n"));
+                open_clip_groups += 1;
+            }
+            body.push_str(&format!("  <g data-layer=\"{layer_escaped}\">\n"));
+
+            // Raster image / OLE preview quad with affine matrix transform and optional clip boundary
+            if let Some(ref img) = item.cad_image {
+                if img.visible && img.corners.len() >= 4 && !img.file_name.is_empty() {
+                    let s0 = frame.viewport.world_to_screen(img.corners[0]);
+                    let s1 = frame.viewport.world_to_screen(img.corners[1]);
+                    let s3 = frame.viewport.world_to_screen(img.corners[3]);
+                    // Map unit image rect (0,0)-(1,1) where (0,0) = top-left (corner[3]),
+                    // +X = corner[1]-corner[0], +Y = corner[0]-corner[3].
+                    let m11 = s1.x - s0.x;
+                    let m12 = s1.y - s0.y;
+                    let m21 = s0.x - s3.x;
+                    let m22 = s0.y - s3.y;
+                    let tx = s3.x;
+                    let ty = s3.y;
+                    let fade_op = if img.fade > 0 {
+                        let op = (1.0 - (img.fade.clamp(0, 100) as f64) / 100.0).clamp(0.05, 1.0);
+                        format!(" opacity=\"{op:.3}\"")
+                    } else {
+                        String::new()
+                    };
+                    let img_clip_attr = if img.clip_polygon.len() >= 3 {
+                        clip_idx += 1;
+                        let mut pts = String::new();
+                        for (i, &p) in img.clip_polygon.iter().enumerate() {
+                            let s = frame.viewport.world_to_screen(p);
+                            if i > 0 {
+                                pts.push(' ');
+                            }
+                            pts.push_str(&format!("{:.2},{:.2}", s.x, s.y));
+                        }
+                        defs.push_str(&format!(
+                            "    <clipPath id=\"imgclip{clip_idx}\"><polygon points=\"{pts}\"/></clipPath>\n"
+                        ));
+                        format!(" clip-path=\"url(#imgclip{clip_idx})\"")
+                    } else {
+                        String::new()
+                    };
+                    body.push_str(&format!(
+                        "  <g{img_clip_attr}><image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" {} transform=\"matrix({m11:.4} {m12:.4} {m21:.4} {m22:.4} {tx:.2} {ty:.2})\"{fade_op}/></g>\n",
+                        Self::attribute("href", &img.file_name)
+                    ));
+                }
+            }
 
             for region in &item.regions {
                 let mut d = String::new();
@@ -402,6 +473,9 @@ impl SvgRenderBackend {
             }
 
             body.push_str("  </g>\n");
+            for _ in 0..open_clip_groups {
+                body.push_str("  </g>\n");
+            }
         }
         if !defs.is_empty() {
             svg.push_str("  <defs>\n");

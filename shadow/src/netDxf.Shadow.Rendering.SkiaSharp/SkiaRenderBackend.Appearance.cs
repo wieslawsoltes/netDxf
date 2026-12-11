@@ -5,7 +5,7 @@ namespace netDxf.Shadow.Rendering.SkiaSharp;
 
 public sealed partial class SkiaRenderBackend
 {
-    private static void DrawRegions(SKCanvas canvas, RenderItem item, RenderFrame frame, SKPaint paint, SKPath path, bool selected)
+    private void DrawRegions(SKCanvas canvas, RenderItem item, RenderFrame frame, SKPaint paint, SKPath path, bool selected)
     {
         if (item.Regions.IsDefaultOrEmpty) return;
         foreach (var region in item.Regions)
@@ -16,13 +16,26 @@ public sealed partial class SkiaRenderBackend
             var ink = region.Argb == CadRegion.BackgroundMaskArgb
                 ? new SKColor(frame.Background)
                 : (selected ? color : new SKColor(RenderPaint.Resolve(region.Argb, (uint)color)));
-            using var shader = !selected && region.Gradient is { } gradient ? GradientShader(gradient, frame.Viewport, ink.Alpha) : null;
+            var shader = !selected && region.Gradient is { } gradient ? GetCachedGradientShader(gradient, frame.Viewport, ink.Alpha) : null;
             paint.Style = SKPaintStyle.Fill; paint.Shader = shader;
             // Shader stops already contain the occurrence/run opacity. White prevents applying it twice.
             paint.Color = shader is not null ? SKColors.White : ink;
             try { canvas.DrawPath(path, paint); }
             finally { paint.Color = color; paint.Shader = null; paint.Style = SKPaintStyle.Stroke; }
         }
+    }
+    private SKShader GetCachedGradientShader(CadGradient gradient, Viewport viewport, byte alpha)
+    {
+        var key = (gradient, viewport, alpha);
+        if (gradientShaders.TryGetValue(key, out var cached)) return cached;
+        if (gradientShaders.Count >= 64)
+        {
+            foreach (var old in gradientShaders.Values) old.Dispose();
+            gradientShaders.Clear();
+        }
+        var shader = GradientShader(gradient, viewport, alpha);
+        gradientShaders[key] = shader;
+        return shader;
     }
     private static SKShader GradientShader(CadGradient gradient, Viewport viewport, byte alpha)
     {

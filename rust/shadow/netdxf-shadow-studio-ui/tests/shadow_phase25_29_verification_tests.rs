@@ -422,6 +422,7 @@ fn skia_render_backend_regions_dashes_text_images_and_ferro_studio_commands() {
                 fill_rule: CadFillRule::EvenOdd,
                 argb: Some(0xFF00_00FF),
                 gradient: None,
+                is_background_mask: false,
             }],
             bounds: Bounds2::new(0.0, 0.0, 20.0, 20.0),
             image: Some("logo.png".into()),

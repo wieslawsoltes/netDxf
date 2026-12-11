@@ -1782,6 +1782,7 @@ fn run_pan_zoom_benchmark(
             bitmap.render(&root_vis);
 
             let mut frame_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
+            let mut vp_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
             let total_start = Instant::now();
             for step in 0..frame_count {
                 {
@@ -1798,15 +1799,20 @@ fn run_pan_zoom_benchmark(
                 let t0 = Instant::now();
                 bitmap.render(&root_vis);
                 frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                vp_ms.push(state.controller.borrow().viewport_render_stats.last_frame_ms);
             }
             let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
             bitmap.dispose();
 
             frame_ms.sort_by(f64::total_cmp);
+            vp_ms.sort_by(f64::total_cmp);
             let n = frame_ms.len().max(1);
             let avg_ms = frame_ms.iter().sum::<f64>() / n as f64;
             let p50_ms = frame_ms[n / 2];
             let p95_ms = frame_ms[(n * 95 / 100).min(n - 1)];
+            let vp_avg_ms = vp_ms.iter().sum::<f64>() / n as f64;
+            let vp_p50_ms = vp_ms[n / 2];
+            let vp_p95_ms = vp_ms[(n * 95 / 100).min(n - 1)];
             let fps = if avg_ms > 1e-6 { 1000.0 / avg_ms } else { 0.0 };
             let stats = state.controller.borrow().viewport_render_stats;
             let entities = state
@@ -1819,9 +1825,10 @@ fn run_pan_zoom_benchmark(
                 .len();
 
             println!(
-                "BENCH_RESULT:{{\"renderer\":\"{renderer_name}\",\"entities\":{entities},\"frames\":{frame_count},\"pixelWidth\":{pw},\"pixelHeight\":{ph},\"totalMs\":{total_ms:.2},\"avgMs\":{avg_ms:.3},\"p50Ms\":{p50_ms:.3},\"p95Ms\":{p95_ms:.3},\"fps\":{fps:.1},\"strokeBatches\":{},\"fillBatches\":{},\"cacheHits\":{},\"cacheRebuilds\":{},\"oversizedFillsClipped\":{}}}",
+                "BENCH_RESULT:{{\"renderer\":\"{renderer_name}\",\"entities\":{entities},\"frames\":{frame_count},\"pixelWidth\":{pw},\"pixelHeight\":{ph},\"totalMs\":{total_ms:.2},\"avgMs\":{avg_ms:.3},\"p50Ms\":{p50_ms:.3},\"p95Ms\":{p95_ms:.3},\"viewportAvgMs\":{vp_avg_ms:.3},\"viewportP50Ms\":{vp_p50_ms:.3},\"viewportP95Ms\":{vp_p95_ms:.3},\"fps\":{fps:.1},\"strokeBatches\":{},\"fillBatches\":{},\"textRuns\":{},\"cacheHits\":{},\"cacheRebuilds\":{},\"oversizedFillsClipped\":{}}}",
                 stats.stroke_batches,
                 stats.fill_batches,
+                stats.text_runs,
                 stats.cache_hits,
                 stats.cache_rebuilds,
                 stats.oversized_fills_clipped

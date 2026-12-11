@@ -39,7 +39,17 @@ impl ApproximateTextLayoutEngine {
 
 impl ITextLayoutEngine for ApproximateTextLayoutEngine {
     fn measure_run(&self, text: &str, style: &RichTextStyle) -> TextRunMetrics {
-        let width = text.chars().count() as f64 * style.height * 0.6;
+        let wf = if style.width_factor.is_finite() && style.width_factor > 0.05 {
+            style.width_factor
+        } else {
+            1.0
+        };
+        let tr = if style.tracking.is_finite() && style.tracking > 0.1 {
+            style.tracking
+        } else {
+            1.0
+        };
+        let width = text.chars().count() as f64 * style.height * 0.6 * wf * tr;
         TextRunMetrics {
             width,
             ascent: style.height * 0.8,

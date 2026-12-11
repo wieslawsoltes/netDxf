@@ -23,6 +23,8 @@
 //
 #endregion
 
+using System;
+using System.Globalization;
 using netDxf.Collections;
 using netDxf.Objects;
 
@@ -30,9 +32,34 @@ namespace netDxf.IO
 {
     internal sealed partial class DxfReader
     {
+        private bool hasHandleSeed;
+
+        private void EnsureSyntheticHandleSeed()
+        {
+            if (!this.hasHandleSeed && this.doc.NumHandles < 0x7FFF0000)
+            {
+                this.doc.NumHandles = 0x7FFF0000;
+            }
+        }
+
+        private void AdvanceSyntheticHandleSeed()
+        {
+            this.EnsureSyntheticHandleSeed();
+
+            foreach (string existing in this.doc.AddedObjects.Keys)
+            {
+                if (long.TryParse(existing, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long value) &&
+                    value >= this.doc.NumHandles && value < long.MaxValue)
+                {
+                    this.doc.NumHandles = value + 1;
+                }
+            }
+        }
+
         // Idempotent: collections parsed from TABLES retain their handles and metadata.
         private void EnsureTableCollections()
         {
+            this.EnsureSyntheticHandleSeed();
             // check if all table collections has been created
             if (this.doc.ApplicationRegistries == null)
             {
@@ -79,6 +106,7 @@ namespace netDxf.IO
         // A real named-object dictionary takes precedence. Synthesize only when absent.
         private void EnsureObjectCollections()
         {
+            this.EnsureSyntheticHandleSeed();
             if (this.doc.Layouts == null)
             {
                 this.CreateObjectCollection(new DictionaryObject(null));
