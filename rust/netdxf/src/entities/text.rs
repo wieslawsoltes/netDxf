@@ -49,6 +49,62 @@ impl Text {
         self.width_factor
     }
 
+    /// Decodes DXF control codes (`%%c`, `%%d`, `%%p`, `%%o`, `%%u`, `%%%`, `%%nnn`) and
+    /// `\U+XXXX` / `\M+nXXXX` escapes into plain display text.
+    pub fn plain_text(&self) -> String {
+        let decoded = crate::io::decode_dxf_escapes(&self.value);
+        let mut out = String::with_capacity(decoded.len());
+        let mut chars = decoded.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' && chars.peek() == Some(&'%') {
+                chars.next();
+                match chars.peek().copied() {
+                    Some('c' | 'C') => {
+                        chars.next();
+                        out.push('Ø');
+                    }
+                    Some('d' | 'D') => {
+                        chars.next();
+                        out.push('°');
+                    }
+                    Some('p' | 'P') => {
+                        chars.next();
+                        out.push('±');
+                    }
+                    Some('o' | 'O' | 'u' | 'U') => {
+                        chars.next();
+                    }
+                    Some('%') => {
+                        chars.next();
+                        out.push('%');
+                    }
+                    Some(d) if d.is_ascii_digit() => {
+                        let mut num = String::with_capacity(3);
+                        for _ in 0..3 {
+                            if let Some(&dc) = chars.peek() {
+                                if dc.is_ascii_digit() {
+                                    num.push(dc);
+                                    chars.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Ok(code) = num.parse::<u32>() {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    _ => out.push_str("%%"),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
         let old_normal = self.common.normal;
         let rad = self.rotation * crate::math_helper::MathHelper::DEG_TO_RAD;

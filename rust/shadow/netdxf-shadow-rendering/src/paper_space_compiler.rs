@@ -114,9 +114,10 @@ impl PaperSpaceCompiler {
             candidate_ids.extend(snapshot.objects.keys().cloned());
         }
 
-        let mut out = Vec::new();
+        let max_vp = max_viewports.max(1);
+        let mut out: Vec<(f64, PaperViewport)> = Vec::new();
         for id in candidate_ids {
-            if out.len() >= max_viewports {
+            if out.len() >= max_vp {
                 break;
             }
             let Some(obj) = snapshot.objects.get(&id) else {
@@ -153,7 +154,6 @@ impl PaperSpaceCompiler {
                 Vec3::UNIT_Z
             };
             let twist_rad = r.field("TwistAngle").number(0.0).to_radians();
-            // Camera basis (world -> view space): Z along view_dir, rotated by twist
             let cam_basis = Affine3::object_coordinates(view_dir) * Affine3::rotate_z(-twist_rad);
             let world_to_view = cam_basis.try_inverse(1e-10).unwrap_or(Affine3::IDENTITY)
                 * Affine3::move_by(-view_target);
@@ -165,18 +165,34 @@ impl PaperSpaceCompiler {
 
             let half_w = width * 0.5;
             let half_h = height * 0.5;
-            let clip_bounds = Bounds2 {
+            let mut clip_bounds = Bounds2 {
                 min_x: center.x - half_w,
                 min_y: center.y - half_h,
                 max_x: center.x + half_w,
                 max_y: center.y + half_h,
             };
-            let clip_poly = vec![
+            let mut clip_poly = vec![
                 Vec3::xy(clip_bounds.min_x, clip_bounds.min_y),
                 Vec3::xy(clip_bounds.max_x, clip_bounds.min_y),
                 Vec3::xy(clip_bounds.max_x, clip_bounds.max_y),
                 Vec3::xy(clip_bounds.min_x, clip_bounds.max_y),
             ];
+
+            // Non-rectangular polygonal ClippingBoundary support (NonRectangularClipping = 65536)
+            if let Some(clip_ent_id) = r.field("ClippingBoundary").id() {
+                if let Some(poly) = project_clipping_boundary_polygon(snapshot, clip_ent_id) {
+                    if poly.len() >= 3 {
+                        let mut cb = Bounds2::EMPTY;
+                        for &p in &poly {
+                            cb = cb.include(p);
+                        }
+                        if !cb.is_empty() {
+                            clip_bounds = cb;
+                            clip_poly = poly;
+                        }
+                    }
+                }
+            }
 
             let mut frozen_layers = BTreeSet::new();
             for item in r.field("FrozenLayers").items() {
@@ -191,38 +207,75 @@ impl PaperSpaceCompiler {
                 }
             }
 
-            let back = if r.field("BackClipPlane").exists() {
+            // Gate depth clip planes strictly on ViewportStatusFlags (FrontClipping = 2, BackClipping = 4)
+            let back = if (status & 4) != 0 && r.field("BackClipPlane").exists() {
                 r.field("BackClipPlane").number(f64::NEG_INFINITY)
             } else {
                 f64::NEG_INFINITY
             };
-            let front = if r.field("FrontClipPlane").exists() {
+            let front = if (status & 2) != 0 && r.field("FrontClipPlane").exists() {
                 r.field("FrontClipPlane").number(f64::INFINITY)
             } else {
                 f64::INFINITY
             };
 
-            out.push(PaperViewport {
-                entity: obj.id.clone(),
-                projection: PaperViewportProjection {
-                    viewport_entity: Some(obj.id.clone()),
-                    transform: model_to_paper,
-                    model_to_paper,
-                    paper_to_model,
-                    scale,
-                    perspective: None,
-                    clip: RenderClip {
-                        bounds: clip_bounds,
-                        polygon: clip_poly,
+            out.push((
+                stacking,
+                PaperViewport {
+                    entity: obj.id.clone(),
+                    projection: PaperViewportProjection {
+                        viewport_entity: Some(obj.id.clone()),
+                        transform: model_to_paper,
+                        model_to_paper,
+                        paper_to_model,
+                        scale,
+                        perspective: None,
+                        clip: RenderClip {
+                            bounds: clip_bounds,
+                            polygon: clip_poly,
+                        },
                     },
+                    back,
+                    front,
+                    frozen_layers,
                 },
-                back,
-                front,
-                frozen_layers,
-            });
+            ));
         }
-        out
+        // Sort viewports by Stacking descending (matches DXF viewport draw order)
+        out.sort_by(|a, b| b.0.total_cmp(&a.0));
+        out.into_iter().map(|(_, vp)| vp).collect()
     }
+}
+
+fn project_clipping_boundary_polygon(
+    snapshot: &ShadowSnapshot,
+    clip_id: &ObjectId,
+) -> Option<Vec<Vec3>> {
+    use netdxf_shadow_geometry::{CurveSampler, IEntityProjector, SamplingOptions, StandardEntityProjector};
+    let geom = StandardEntityProjector.project(snapshot, clip_id)?;
+    let opts = SamplingOptions {
+        tolerance: 0.1,
+        ..Default::default()
+    };
+    let mut pts = Vec::new();
+    for contour in geom
+        .contours
+        .iter()
+        .chain(geom.regions.iter().flat_map(|r| r.contours.iter()))
+    {
+        for cv in &contour.curves {
+            for (i, p) in CurveSampler::sample(cv, &opts).into_iter().enumerate() {
+                if i == 0 && !pts.is_empty() {
+                    continue;
+                }
+                pts.push(p);
+            }
+        }
+        if pts.len() >= 3 {
+            return Some(pts);
+        }
+    }
+    None
 }
 
 fn is_frozen(snapshot: &ShadowSnapshot, item: &RenderItem, frozen: &BTreeSet<String>) -> bool {

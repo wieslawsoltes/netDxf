@@ -323,7 +323,10 @@ namespace netDxf.Tables
                 Lineweight = this.Lineweight,
                 transparency = (Transparency) this.Transparency.Clone(),
                 HasTransparencyAssignment = this.HasTransparencyAssignment,
-                HasTransparencyReset = this.HasTransparencyReset
+                HasTransparencyReset = this.HasTransparencyReset,
+                ColorName = this.ColorName,
+                MaterialHandle = this.MaterialHandle,
+                PlotStyleNameHandle = this.PlotStyleNameHandle
             };
 
             foreach (XData data in this.XData.Values)

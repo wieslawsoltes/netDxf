@@ -25,7 +25,7 @@ public sealed partial class CadSceneBuilder
         var membership = rootMembership is { } previous && ReferenceEquals(previous.Entities, entityMembership) && ReferenceEquals(previous.Definitions, definitionMembership)
             ? previous.Membership : new ShadowValue.Sequence([entityMembership, definitionMembership]);
         rootMembership = (entityMembership, definitionMembership, membership);
-        var roots = entities.Items.Concat(definitions.Items.Select(entry => entry["Value"]));
+        var roots = ApplySortentsOrder(snapshot, owner, entities.Items).Concat(definitions.Items.Select(entry => entry["Value"]));
         if (!options.RootEntities.IsDefault)
         {
             if (options.RootEntities.Length > options.MaximumOccurrences || options.RootEntities.Distinct().Count() != options.RootEntities.Length)
@@ -51,7 +51,7 @@ public sealed partial class CadSceneBuilder
             }
             rootReads = new();
             var start = output.Count; var issueStart = diagnostics.Count; var startVisits = visits;
-            Visit(entity.Observe(rootReads), Affine3.Identity, [], string.Empty, null, default, 0);
+            Visit(entity.Observe(rootReads), Affine3.Identity, [], string.Empty, null, default, [], 0);
             rootTransaction.Add(rootId, new(output.Skip(start).ToImmutableArray(), diagnostics.Skip(issueStart).ToImmutableArray(), rootReads.Freeze(), visits - startVisits));
         }
         var scene = new CadScene(snapshot.DocumentId, snapshot.Revision, options.Layout, output.ToImmutable(), diagnostics.ToImmutable());
@@ -60,7 +60,7 @@ public sealed partial class CadSceneBuilder
         rootTransaction.Commit();
         return scene;
 
-        void Visit(ShadowReader entity, Affine3 matrix, ImmutableArray<ObjectId> insertPath, string prefix, CadStyle? inherited, ShadowReader inheritedLayer, int depth)
+        void Visit(ShadowReader entity, Affine3 matrix, ImmutableArray<ObjectId> insertPath, string prefix, CadStyle? inherited, ShadowReader inheritedLayer, ImmutableArray<ImmutableArray<Vec3>> clipPolygons, int depth)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (++visits > options.MaximumOccurrences) throw new InvalidOperationException("Scene occurrence budget exceeded.");
@@ -80,19 +80,44 @@ public sealed partial class CadSceneBuilder
                 var block = entity["Block"];
                 if (block.Id is not { } blockId) { diagnostics.Add(new("insert.block", "Insert has no block.", id)); return; }
                 if (!activeBlocks.Add(blockId)) { diagnostics.Add(new("insert.cycle", "Cyclic block reference was not expanded.", id)); return; }
+                var insertClipLocal = ReadInsertSpatialFilterClip(snapshot, id);
                 try
                 {
                     foreach (var cell in InsertCells(entity, block, matrix, key, options.MaximumOccurrences))
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+                        var childClips = clipPolygons;
+                        if (!insertClipLocal.IsDefaultOrEmpty)
+                        {
+                            var worldClip = insertClipLocal.Select(cell.Transform.Point).ToImmutableArray();
+                            childClips = childClips.Add(worldClip);
+                        }
                         foreach (var child in block["Entities"].Items)
-                            Visit(child, cell.Transform, insertPath.Add(id), cell.Key, style, layer, depth + 1);
+                            Visit(child, cell.Transform, insertPath.Add(id), cell.Key, style, layer, childClips, depth + 1);
                         foreach (var attribute in entity["Attributes"].Items)
-                            Visit(attribute, cell.AttributeTransform, insertPath.Add(id), cell.Key + "attribute/", style, layer, depth + 1);
+                            Visit(attribute, cell.AttributeTransform, insertPath.Add(id), cell.Key + "attribute/", style, layer, childClips, depth + 1);
                     }
                 }
                 finally { activeBlocks.Remove(blockId); }
                 return;
+            }
+            if (entity.Type is "StoredTable" or "Table")
+            {
+                var tableBlock = entity["References"].Items.FirstOrDefault(r => r.Object is { Kind: ShadowObjectKind.Block });
+                if (tableBlock.Id is { } tableBlockId && activeBlocks.Add(tableBlockId))
+                {
+                    try
+                    {
+                        var children = tableBlock["Entities"].Items.ToImmutableArray();
+                        if (children.Length > 0)
+                        {
+                            foreach (var child in children)
+                                Visit(child, matrix, insertPath, key + "/", style, layer, clipPolygons, depth + 1);
+                            return;
+                        }
+                    }
+                    finally { activeBlocks.Remove(tableBlockId); }
+                }
             }
             foreach (var projector in projectors)
             {
@@ -101,7 +126,11 @@ public sealed partial class CadSceneBuilder
                     if (!cache.TryProject(projector, entity, out var geometry, out var diagnostic, rootReads)) continue;
                     if (diagnostic is not null) diagnostics.Add(new("geometry.approximation", diagnostic, id));
                     if (geometry.Components.IsDefaultOrEmpty)
-                        output.Add(cache.Occurrence(snapshot.DocumentId, key, id, insertPath, style, geometry, matrix));
+                    {
+                        var occ = cache.Occurrence(snapshot.DocumentId, key, id, insertPath, style, geometry, matrix);
+                        if (!clipPolygons.IsDefaultOrEmpty) occ = occ with { ClipPolygons = clipPolygons };
+                        output.Add(occ);
+                    }
                     else
                     {
                         var components = new List<CadOccurrence>();
@@ -119,7 +148,7 @@ public sealed partial class CadSceneBuilder
             if (entity.Type.EndsWith("Dimension", StringComparison.Ordinal) && entity["Block"].Id is { } dimensionBlock)
             {
                 if (!activeBlocks.Add(dimensionBlock)) { diagnostics.Add(new("dimension.cycle", "Cyclic dimension block.", id)); return; }
-                try { foreach (var child in entity["Block"]["Entities"].Items) Visit(child, matrix, insertPath, key + "/", style, layer, depth + 1); }
+                try { foreach (var child in entity["Block"]["Entities"].Items) Visit(child, matrix, insertPath, key + "/", style, layer, clipPolygons, depth + 1); }
                 finally { activeBlocks.Remove(dimensionBlock); }
                 return;
             }
@@ -133,7 +162,9 @@ public sealed partial class CadSceneBuilder
                 {
                     if (componentStyle.LinetypeAlignment != options.LinetypeAlignment)
                         componentStyle = componentStyle with { LinetypeAlignment = options.LinetypeAlignment };
-                    components.Add(cache.Occurrence(snapshot.DocumentId, componentKey, id, insertPath, componentStyle, geometry, matrix));
+                    var occ = cache.Occurrence(snapshot.DocumentId, componentKey, id, insertPath, componentStyle, geometry, matrix);
+                    if (!clipPolygons.IsDefaultOrEmpty) occ = occ with { ClipPolygons = clipPolygons };
+                    components.Add(occ);
                     return;
                 }
                 if (!geometry.Contours.IsDefaultOrEmpty || geometry.Text is not null || geometry.Image is not null || !geometry.Regions.IsDefaultOrEmpty || !geometry.Strokes.IsDefaultOrEmpty || !geometry.DisplayContours.IsDefaultOrEmpty)
@@ -148,6 +179,62 @@ public sealed partial class CadSceneBuilder
                 }
             }
         }
+    }
+
+    private static IEnumerable<ShadowReader> ApplySortentsOrder(ShadowSnapshot snapshot, ShadowReader ownerBlock, IEnumerable<ShadowReader> entities)
+    {
+        var list = entities as IReadOnlyList<ShadowReader> ?? entities.ToList();
+        if (list.Count <= 1) return list;
+        var blockRecordId = ownerBlock["Record"].Id;
+        Dictionary<ObjectId, ulong>? orderById = null;
+        foreach (var obj in snapshot.Objects.Values)
+        {
+            if (!obj.TypeName.EndsWith("DxfSortentsTable", StringComparison.OrdinalIgnoreCase)
+                && !obj.TypeName.Equals("SORTENTSTABLE", StringComparison.OrdinalIgnoreCase)) continue;
+            var table = snapshot.Read(obj.Id);
+            if (blockRecordId is not null && table["BlockRecord"].Id is { } tblBlock && tblBlock != blockRecordId) continue;
+            var entries = table["Entries"].Items.ToList();
+            if (entries.Count == 0) continue;
+            orderById ??= new Dictionary<ObjectId, ulong>(entries.Count);
+            for (var i = 0; i < entries.Count; i++)
+            {
+                var entry = entries[i];
+                var targetId = entry["Entity"].Id ?? entry["Target"].Id;
+                if (targetId is null) continue;
+                var sortHex = entry["SortHandle"].Text;
+                var rank = !string.IsNullOrEmpty(sortHex) && ulong.TryParse(sortHex, System.Globalization.NumberStyles.HexNumber,
+                    System.Globalization.CultureInfo.InvariantCulture, out var parsed) ? parsed : (ulong)i;
+                orderById[targetId.Value] = rank;
+            }
+        }
+        if (orderById is null || orderById.Count == 0) return list;
+        return list
+            .Select((ent, idx) => (Entity: ent, Rank: ent.Id is { } eid && orderById.TryGetValue(eid, out var r) ? r : ulong.MaxValue, Index: idx))
+            .OrderBy(x => x.Rank).ThenBy(x => x.Index)
+            .Select(x => x.Entity);
+    }
+
+    private static ImmutableArray<Vec3> ReadInsertSpatialFilterClip(ShadowSnapshot snapshot, ObjectId insertId)
+    {
+        foreach (var obj in snapshot.Objects.Values)
+        {
+            if (!obj.TypeName.EndsWith("DxfSpatialFilter", StringComparison.OrdinalIgnoreCase)
+                && !obj.TypeName.Equals("SPATIAL_FILTER", StringComparison.OrdinalIgnoreCase)) continue;
+            var sf = snapshot.Read(obj.Id);
+            if (!sf["IsClippingEnabled"].Boolean(true) || sf["IsInverted"].Boolean(false)) continue;
+            // Match spatial filter owned by this Insert (via Owner or parent extension dictionary)
+            var owner = sf["Owner"];
+            var belongs = owner.Id == insertId || (owner.Exists && owner["Owner"].Id == insertId);
+            if (!belongs) continue;
+            var rawPts = sf["Boundary"].Items.Select(v => v.Vector()).ToArray();
+            if (rawPts.Length == 2)
+            {
+                var a = rawPts[0]; var b = rawPts[1];
+                return [new(a.X, a.Y), new(b.X, a.Y), new(b.X, b.Y), new(a.X, b.Y)];
+            }
+            if (rawPts.Length >= 3) return [.. rawPts];
+        }
+        return [];
     }
 
 }

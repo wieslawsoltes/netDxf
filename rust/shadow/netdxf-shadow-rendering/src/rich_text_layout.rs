@@ -163,6 +163,107 @@ impl RichTextLayout {
         };
 
         for inline in &doc.inlines {
+            // Stacked fractions (\Snum/den;, \Snum#den;, \Snum^den;)
+            if let Some(ref lower) = inline.lower {
+                let mut sub_style = inline.style.clone();
+                sub_style.height = (inline.style.height * 0.7).max(0.1);
+                let sep = inline.stack_separator.unwrap_or('/');
+                let m_up = engine.measure_run(&inline.text, &sub_style);
+                let m_lo = engine.measure_run(lower, &sub_style);
+                let frac_w = if sep == '#' {
+                    m_up.width + m_lo.width + sub_style.height * 0.4
+                } else {
+                    m_up.width.max(m_lo.width)
+                };
+                if cur_x > 1e-6 && (cur_x + frac_w) > max_w {
+                    lines.push(RichTextLine::default());
+                    cur_x = 0.0;
+                }
+                let line = lines.last_mut().unwrap();
+                let x0 = cur_x;
+                let base_h = inline.style.height;
+                if sep == '#' {
+                    // Diagonal fraction
+                    if !inline.text.is_empty() {
+                        line.runs.push(PositionedTextRun {
+                            text: inline.text.clone(),
+                            origin: Vec3::xy(x0, base_h * 0.38),
+                            x: x0,
+                            y: base_h * 0.38,
+                            advance: m_up.width,
+                            style: sub_style.clone(),
+                            metrics: m_up,
+                        });
+                    }
+                    let lo_x = x0 + m_up.width + sub_style.height * 0.35;
+                    if !lower.is_empty() {
+                        line.runs.push(PositionedTextRun {
+                            text: lower.clone(),
+                            origin: Vec3::xy(lo_x, 0.0),
+                            x: lo_x,
+                            y: 0.0,
+                            advance: m_lo.width,
+                            style: sub_style.clone(),
+                            metrics: m_lo,
+                        });
+                    }
+                    let slash_x0 = x0 + m_up.width + sub_style.height * 0.05;
+                    let slash_x1 = lo_x - sub_style.height * 0.05;
+                    line.rules.push(TextRule {
+                        start: Vec3::xy(slash_x0, 0.0),
+                        end: Vec3::xy(slash_x1, base_h * 0.95),
+                        x1: slash_x0,
+                        y1: 0.0,
+                        x2: slash_x1,
+                        y2: base_h * 0.95,
+                        color: inline.style.argb,
+                        thickness: (base_h * 0.05).max(0.04),
+                    });
+                } else {
+                    // Horizontal fraction ('/') or tolerance stack ('^')
+                    let up_x = x0 + (frac_w - m_up.width) * 0.5;
+                    let lo_x = x0 + (frac_w - m_lo.width) * 0.5;
+                    if !inline.text.is_empty() {
+                        line.runs.push(PositionedTextRun {
+                            text: inline.text.clone(),
+                            origin: Vec3::xy(up_x, base_h * 0.58),
+                            x: up_x,
+                            y: base_h * 0.58,
+                            advance: m_up.width,
+                            style: sub_style.clone(),
+                            metrics: m_up,
+                        });
+                    }
+                    if !lower.is_empty() {
+                        line.runs.push(PositionedTextRun {
+                            text: lower.clone(),
+                            origin: Vec3::xy(lo_x, -base_h * 0.12),
+                            x: lo_x,
+                            y: -base_h * 0.12,
+                            advance: m_lo.width,
+                            style: sub_style.clone(),
+                            metrics: m_lo,
+                        });
+                    }
+                    if sep == '/' {
+                        let bar_y = base_h * 0.48;
+                        line.rules.push(TextRule {
+                            start: Vec3::xy(x0, bar_y),
+                            end: Vec3::xy(x0 + frac_w, bar_y),
+                            x1: x0,
+                            y1: bar_y,
+                            x2: x0 + frac_w,
+                            y2: bar_y,
+                            color: inline.style.argb,
+                            thickness: (base_h * 0.05).max(0.04),
+                        });
+                    }
+                }
+                cur_x += frac_w;
+                line.width = cur_x;
+                line.height = line.height.max(base_h * 1.25);
+                continue;
+            }
             for (seg_idx, segment) in inline.text.split('\n').enumerate() {
                 if seg_idx > 0 {
                     if let Some(last) = lines.last_mut() {
@@ -262,21 +363,26 @@ impl RichTextLayout {
             line.left = effective_x_shift;
             line.right = effective_x_shift + line.width;
             line.baseline += y_shift;
+            // Shift pre-existing stacked-fraction bar rules to final line coordinates
+            for rule in &mut line.rules {
+                rule.x1 += effective_x_shift;
+                rule.x2 += effective_x_shift;
+                rule.y1 += line.baseline;
+                rule.y2 += line.baseline;
+                rule.start = Vec3::xy(rule.x1, rule.y1);
+                rule.end = Vec3::xy(rule.x2, rule.y2);
+            }
             for run in &mut line.runs {
                 run.x += effective_x_shift;
-                run.y = line.baseline;
+                run.y += line.baseline;
                 run.origin = Vec3::xy(run.x, run.y);
                 min_x = min_x.min(run.x);
                 max_x = max_x.max(run.x + run.advance);
                 min_y = min_y.min(run.y);
                 max_y = max_y.max(run.y + run.style.height);
-                let rule_y = match run.style.decoration {
-                    TextDecoration::Underline => Some(run.y - run.style.height * 0.12),
-                    TextDecoration::Overline => Some(run.y + run.style.height * 1.08),
-                    TextDecoration::StrikeThrough => Some(run.y + run.style.height * 0.42),
-                    TextDecoration::None => None,
-                };
-                if let Some(ry) = rule_y {
+                let thickness = (run.style.height * 0.06).max(0.05);
+                if run.style.has_underline() {
+                    let ry = run.y - run.style.height * 0.12;
                     line.rules.push(TextRule {
                         start: Vec3::xy(run.x, ry),
                         end: Vec3::xy(run.x + run.advance, ry),
@@ -285,7 +391,33 @@ impl RichTextLayout {
                         x2: run.x + run.advance,
                         y2: ry,
                         color: run.style.argb,
-                        thickness: (run.style.height * 0.06).max(0.05),
+                        thickness,
+                    });
+                }
+                if run.style.has_overline() {
+                    let ry = run.y + run.style.height * 1.08;
+                    line.rules.push(TextRule {
+                        start: Vec3::xy(run.x, ry),
+                        end: Vec3::xy(run.x + run.advance, ry),
+                        x1: run.x,
+                        y1: ry,
+                        x2: run.x + run.advance,
+                        y2: ry,
+                        color: run.style.argb,
+                        thickness,
+                    });
+                }
+                if run.style.has_strikethrough() {
+                    let ry = run.y + run.style.height * 0.42;
+                    line.rules.push(TextRule {
+                        start: Vec3::xy(run.x, ry),
+                        end: Vec3::xy(run.x + run.advance, ry),
+                        x1: run.x,
+                        y1: ry,
+                        x2: run.x + run.advance,
+                        y2: ry,
+                        color: run.style.argb,
+                        thickness,
                     });
                 }
             }

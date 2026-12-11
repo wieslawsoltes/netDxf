@@ -54,12 +54,17 @@ impl DxfRawDocument {
     /// Loads a `DxfRawDocument` from any seekable reader (ASCII or Binary).
     pub fn load_from_reader<R: Read + Seek>(mut stream: R) -> Result<Self> {
         let start = stream.stream_position()?;
-        let (version, is_binary) = DxfReader::check_version(&mut stream)?;
-        let encoding: &'static Encoding = if version.uses_utf8() {
+        let (version, is_binary, legacy_group_codes, code_page) =
+            DxfReader::probe_stream(&mut stream)?;
+        let use_utf8 = version.uses_utf8();
+        let encoding: &'static Encoding = if use_utf8 {
             UTF_8
+        } else if let Some(ref cp) = code_page {
+            crate::io::resolve_dxf_encoding(cp)
         } else {
             WINDOWS_1252
         };
+        let effective_cp = if use_utf8 { None } else { code_page };
         stream.seek(SeekFrom::Start(start))?;
 
         let mut sentinel = [0u8; 22];
@@ -72,10 +77,12 @@ impl DxfRawDocument {
 
         let buf = BufReader::new(stream);
         let tags = if binary {
-            let mut reader = BinaryCodeValueReader::new(buf, encoding, false)?;
+            let mut reader = BinaryCodeValueReader::new(buf, encoding, legacy_group_codes)?;
+            reader.set_code_page(effective_cp);
             Self::read_all_tags(&mut reader)?
         } else {
             let mut reader = TextCodeValueReader::new(buf, encoding);
+            reader.set_code_page(effective_cp);
             Self::read_all_tags(&mut reader)?
         };
 
@@ -506,15 +513,37 @@ impl DxfRawDocument {
 
     /// Serializes the raw document to any writer.
     pub fn save_to_writer<W: Write>(&self, writer: W, is_binary: bool) -> Result<()> {
+        let ver = self.version();
+        let use_utf8 = match ver {
+            None => true,
+            Some(v) => v == crate::header::DxfVersion::Unknown || v.uses_utf8(),
+        };
+        let legacy = ver.is_some_and(|v| {
+            v != crate::header::DxfVersion::Unknown && v <= crate::header::DxfVersion::AutoCad13
+        });
+        let cp = self.code_page().unwrap_or("ANSI_1252");
         if is_binary {
-            let mut bw = BinaryCodeValueWriter::new(writer, false)?;
+            let mut bw = BinaryCodeValueWriter::with_code_page(writer, legacy, cp, use_utf8)?;
             Self::write_tags(&self.tags, &mut bw, true)?;
             bw.flush()
         } else {
-            let mut tw = TextCodeValueWriter::new(writer);
+            let mut tw = TextCodeValueWriter::with_code_page(writer, cp, use_utf8);
             Self::write_tags(&self.tags, &mut tw, false)?;
             tw.flush()
         }
+    }
+
+    /// Returns the `$DWGCODEPAGE` string if present in the `HEADER` section.
+    pub fn code_page(&self) -> Option<&str> {
+        let mut saw_var = false;
+        for tag in &self.tags {
+            if tag.code == 9 {
+                saw_var = tag.value.as_str().eq_ignore_ascii_case("$DWGCODEPAGE");
+            } else if saw_var && tag.code == 3 {
+                return Some(tag.value.as_str());
+            }
+        }
+        None
     }
 
     fn write_tags(tags: &[DxfTag], w: &mut dyn ICodeValueWriter, is_binary: bool) -> Result<()> {

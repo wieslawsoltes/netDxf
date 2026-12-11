@@ -111,12 +111,10 @@ impl DxfDateTimeFormat {
                         ));
                     }
                 }
-                '\\' => {
-                    if chars.next().is_none() {
-                        return Err(DxfError::InvalidValue(
-                            "Trailing escape '\\' in date mask".to_string(),
-                        ));
-                    }
+                '\\' if chars.next().is_none() => {
+                    return Err(DxfError::InvalidValue(
+                        "Trailing escape '\\' in date mask".to_string(),
+                    ));
                 }
                 _ => {}
             }

@@ -15,7 +15,7 @@ use netdxf_shadow_studio_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -541,7 +541,7 @@ fn default_true_aid() -> bool {
 
 /// Complete frame payload passed to the FerroUI `CadViewportControl` renderer.
 pub struct ViewportFrameData {
-    pub scene: RenderScene,
+    pub scene: Arc<RenderScene>,
     pub viewport: Viewport,
     pub background_argb: u32,
     pub selection: BTreeSet<ObjectId>,
@@ -670,7 +670,16 @@ pub struct StudioDocumentTab {
     pub redo_stack: Vec<Arc<ShadowSnapshot>>,
     pub cached_scene_revision: i64,
     pub cached_scene_layout: String,
-    pub cached_scene: Option<RenderScene>,
+    pub cached_scene: Option<Arc<RenderScene>>,
+    cached_entity_items: HashMap<ObjectId, Vec<usize>>,
+}
+
+fn build_entity_item_index(scene: &RenderScene) -> HashMap<ObjectId, Vec<usize>> {
+    let mut map: HashMap<ObjectId, Vec<usize>> = HashMap::with_capacity(scene.items.len());
+    for (idx, item) in scene.items.iter().enumerate() {
+        map.entry(item.entity.clone()).or_default().push(idx);
+    }
+    map
 }
 
 impl StudioDocumentTab {
@@ -682,7 +691,8 @@ impl StudioDocumentTab {
             height: 600.0,
             ..Viewport::default()
         };
-        let scene = studio.compile_render_scene("Model");
+        let scene = Arc::new(studio.compile_render_scene("Model"));
+        let entity_index = build_entity_item_index(&scene);
         fit_viewport_to_bounds(&mut viewport, scene.bounds, 0.12);
         let rev = studio.current_snapshot().revision;
         Self {
@@ -702,6 +712,7 @@ impl StudioDocumentTab {
             cached_scene_revision: rev,
             cached_scene_layout: "Model".to_string(),
             cached_scene: Some(scene),
+            cached_entity_items: entity_index,
         }
     }
 
@@ -719,7 +730,8 @@ impl StudioDocumentTab {
             height: 600.0,
             ..Viewport::default()
         };
-        let scene = studio.compile_render_scene("Model");
+        let scene = Arc::new(studio.compile_render_scene("Model"));
+        let entity_index = build_entity_item_index(&scene);
         fit_viewport_to_bounds(&mut viewport, scene.bounds, 0.12);
         let rev = studio.current_snapshot().revision;
         Ok(Self {
@@ -739,6 +751,7 @@ impl StudioDocumentTab {
             cached_scene_revision: rev,
             cached_scene_layout: "Model".to_string(),
             cached_scene: Some(scene),
+            cached_entity_items: entity_index,
         })
     }
 
@@ -781,22 +794,24 @@ impl StudioDocumentTab {
         }
     }
 
-    pub fn render_scene(&mut self) -> RenderScene {
+    pub fn render_scene(&mut self) -> Arc<RenderScene> {
         let rev = self.studio.current_snapshot().revision;
         if self.cached_scene_revision == rev && self.cached_scene_layout == self.active_layout {
             if let Some(ref scene) = self.cached_scene {
-                return scene.clone();
+                return Arc::clone(scene);
             }
         }
-        let scene = self.studio.compile_render_scene(&self.active_layout);
+        let scene = Arc::new(self.studio.compile_render_scene(&self.active_layout));
+        self.cached_entity_items = build_entity_item_index(&scene);
         self.cached_scene_revision = rev;
         self.cached_scene_layout = self.active_layout.clone();
-        self.cached_scene = Some(scene.clone());
+        self.cached_scene = Some(Arc::clone(&scene));
         scene
     }
 
     pub fn invalidate_scene(&mut self) {
         self.cached_scene = None;
+        self.cached_entity_items.clear();
     }
 
     pub fn zoom_extents(&mut self) {
@@ -3650,15 +3665,11 @@ impl StudioController {
                 if let Some(ShadowValue::Sequence(seq)) = updated.properties.get_mut("Vertexes") {
                     if let Some(item) = seq.items.get_mut(grip_idx) {
                         match item {
-                            ShadowValue::Structure(st) => {
-                                if st.fields.contains_key("Position") {
-                                    st.fields.insert(
-                                        "Position".into(),
-                                        ShadowValue::from_vec3(new_pos, false),
-                                    );
-                                } else {
-                                    *item = ShadowValue::from_vec3(new_pos, false);
-                                }
+                            ShadowValue::Structure(st) if st.fields.contains_key("Position") => {
+                                st.fields.insert(
+                                    "Position".into(),
+                                    ShadowValue::from_vec3(new_pos, false),
+                                );
                             }
                             _ => {
                                 *item = ShadowValue::from_vec3(new_pos, false);
@@ -5537,13 +5548,16 @@ impl StudioController {
                         let a = vp.world_to_screen(base);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
                         let delta = cur_w - base;
-                        for item in &scene.items {
-                            if selection.contains(&item.entity) {
-                                for c in item.contours.iter().chain(item.strokes.iter()) {
-                                    for win in c.points.windows(2) {
-                                        let sa = vp.world_to_screen(win[0] + delta);
-                                        let sb = vp.world_to_screen(win[1] + delta);
-                                        preview_ghost_segments.push(((sa.x, sa.y), (sb.x, sb.y)));
+                        for sel_id in &selection {
+                            if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                for &idx in indices {
+                                    let item = &scene.items[idx];
+                                    for c in item.contours.iter().chain(item.strokes.iter()) {
+                                        for win in c.points.windows(2) {
+                                            let sa = vp.world_to_screen(win[0] + delta);
+                                            let sb = vp.world_to_screen(win[1] + delta);
+                                            preview_ghost_segments.push(((sa.x, sa.y), (sb.x, sb.y)));
+                                        }
                                     }
                                 }
                             }
@@ -5561,13 +5575,16 @@ impl StudioController {
                             let dy = p.y - pivot.y;
                             Vec3::new(pivot.x + dx * ca - dy * sa, pivot.y + dx * sa + dy * ca, p.z)
                         };
-                        for item in &scene.items {
-                            if selection.contains(&item.entity) {
-                                for c in item.contours.iter().chain(item.strokes.iter()) {
-                                    for win in c.points.windows(2) {
-                                        let p0 = vp.world_to_screen(rot(win[0]));
-                                        let p1 = vp.world_to_screen(rot(win[1]));
-                                        preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                        for sel_id in &selection {
+                            if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                for &idx in indices {
+                                    let item = &scene.items[idx];
+                                    for c in item.contours.iter().chain(item.strokes.iter()) {
+                                        for win in c.points.windows(2) {
+                                            let p0 = vp.world_to_screen(rot(win[0]));
+                                            let p1 = vp.world_to_screen(rot(win[1]));
+                                            preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                                        }
                                     }
                                 }
                             }
@@ -5579,28 +5596,36 @@ impl StudioController {
                         let a = vp.world_to_screen(pivot);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
                         let mut max_d = 0.0_f64;
-                        for item in &scene.items {
-                            if selection.contains(&item.entity) && !item.bounds.is_empty() {
-                                for corner in [
-                                    Vec3::xy(item.bounds.min_x, item.bounds.min_y),
-                                    Vec3::xy(item.bounds.max_x, item.bounds.min_y),
-                                    Vec3::xy(item.bounds.max_x, item.bounds.max_y),
-                                    Vec3::xy(item.bounds.min_x, item.bounds.max_y),
-                                ] {
-                                    max_d = max_d.max((corner - pivot).length());
+                        for sel_id in &selection {
+                            if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                for &idx in indices {
+                                    let item = &scene.items[idx];
+                                    if !item.bounds.is_empty() {
+                                        for corner in [
+                                            Vec3::xy(item.bounds.min_x, item.bounds.min_y),
+                                            Vec3::xy(item.bounds.max_x, item.bounds.min_y),
+                                            Vec3::xy(item.bounds.max_x, item.bounds.max_y),
+                                            Vec3::xy(item.bounds.min_x, item.bounds.max_y),
+                                        ] {
+                                            max_d = max_d.max((corner - pivot).length());
+                                        }
+                                    }
                                 }
                             }
                         }
                         let ref_dist = if max_d > 1e-3 { max_d } else { 10.0 };
                         let factor = ((cur_w - pivot).length() / ref_dist).clamp(0.05, 50.0);
                         let sc = |p: Vec3| pivot + (p - pivot) * factor;
-                        for item in &scene.items {
-                            if selection.contains(&item.entity) {
-                                for c in item.contours.iter().chain(item.strokes.iter()) {
-                                    for win in c.points.windows(2) {
-                                        let p0 = vp.world_to_screen(sc(win[0]));
-                                        let p1 = vp.world_to_screen(sc(win[1]));
-                                        preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                        for sel_id in &selection {
+                            if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                for &idx in indices {
+                                    let item = &scene.items[idx];
+                                    for c in item.contours.iter().chain(item.strokes.iter()) {
+                                        for win in c.points.windows(2) {
+                                            let p0 = vp.world_to_screen(sc(win[0]));
+                                            let p1 = vp.world_to_screen(sc(win[1]));
+                                            preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                                        }
                                     }
                                 }
                             }
@@ -5617,13 +5642,16 @@ impl StudioController {
                                 let rel = v - p1;
                                 p1 + dir * (2.0 * Vec3::dot(rel, dir)) - rel
                             };
-                            for item in &scene.items {
-                                if selection.contains(&item.entity) {
-                                    for c in item.contours.iter().chain(item.strokes.iter()) {
-                                        for win in c.points.windows(2) {
-                                            let s0 = vp.world_to_screen(refl(win[0]));
-                                            let s1 = vp.world_to_screen(refl(win[1]));
-                                            preview_ghost_segments.push(((s0.x, s0.y), (s1.x, s1.y)));
+                            for sel_id in &selection {
+                                if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                    for &idx in indices {
+                                        let item = &scene.items[idx];
+                                        for c in item.contours.iter().chain(item.strokes.iter()) {
+                                            for win in c.points.windows(2) {
+                                                let s0 = vp.world_to_screen(refl(win[0]));
+                                                let s1 = vp.world_to_screen(refl(win[1]));
+                                                preview_ghost_segments.push(((s0.x, s0.y), (s1.x, s1.y)));
+                                            }
                                         }
                                     }
                                 }
@@ -5753,11 +5781,11 @@ impl StudioController {
         // Optional topology graph overlay connecting referencing entity centers
         let mut graph_edges = Vec::new();
         if self.aids.graph_overlay {
-            let mut centers: BTreeMap<ObjectId, (f64, f64)> = BTreeMap::new();
+            let mut centers: HashMap<&ObjectId, (f64, f64)> = HashMap::with_capacity(scene.items.len());
             for item in &scene.items {
                 if !item.bounds.is_empty() {
                     let s = vp.world_to_screen(item.bounds.center());
-                    centers.insert(item.entity.clone(), (s.x, s.y));
+                    centers.insert(&item.entity, (s.x, s.y));
                 }
             }
             let snap = tab.studio.current_snapshot();

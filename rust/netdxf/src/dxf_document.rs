@@ -244,6 +244,11 @@ impl DxfDocument {
         if self.raster_variables.object.handle.is_none() {
             seed = self.raster_variables.object.assign_handle(seed);
         }
+        if let Some(wv) = &mut self.wipeout_variables {
+            if wv.object.handle.is_none() {
+                seed = wv.object.assign_handle(seed);
+            }
+        }
         if let Some(geo) = &mut self.geo_data {
             if geo.object.handle.is_none() {
                 seed = geo.object.assign_handle(seed);

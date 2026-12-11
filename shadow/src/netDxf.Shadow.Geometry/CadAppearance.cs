@@ -14,6 +14,8 @@ public sealed record CadStrokeGroup(ImmutableArray<CadContour> Contours, uint? A
 public sealed record CadRegion(ImmutableArray<CadContour> Contours, CadFillRule FillRule = CadFillRule.EvenOdd,
     CadGradient? Gradient = null)
 {
+    /// <summary>Sentinel ARGB indicating the region fills with the active canvas background (Wipeout / MText mask).</summary>
+    public const uint BackgroundMaskArgb = 0x0000_0001u;
     public uint? Argb { get; init; }
     public CadRegion Transform(Affine3 transform) => this with
     {

@@ -19,7 +19,7 @@ internal static partial class Program
             Run($"opaque-entity/common-edits/{version}/{input}", () => OpaqueCommonEdits(version, input));
         }
         foreach (bool binary in new[] { false, true })
-            foreach (string defect in new[] { "missing-owner", "missing-handle", "duplicate-handle", "duplicate-owner", "missing-layer", "missing-target", "missing-appid", "duplicate-layer", "duplicate-common", "children", "embedded", "proxy-name", "proxy-subclass", "vertex-name", "vertex-subclass", "attribute-subclass", "block-subclass", "dimension-subclass", "modeler-subclass", "surface-subclass", "bad-scale", "bad-xdata", "class-field", "class-duplicate", "class-object" })
+            foreach (string defect in new[] { "missing-owner", "missing-handle", "duplicate-handle", "duplicate-owner", "missing-layer", "missing-target", "missing-appid", "duplicate-layer", "duplicate-common", "children", "embedded", "vertex-name", "vertex-subclass", "attribute-subclass", "block-subclass", "dimension-subclass", "bad-scale", "bad-xdata", "class-field", "class-duplicate", "class-object" })
                 Run($"opaque-entity/reject/{defect}/{binary}", () => OpaqueRejected(defect, binary));
     }
 

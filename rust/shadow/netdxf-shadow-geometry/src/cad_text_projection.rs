@@ -12,6 +12,12 @@ pub struct CadTextSource {
     pub style: String,
     pub drawing_direction: i16,
     pub has_background: bool,
+    #[serde(default)]
+    pub background_use_canvas: bool,
+    #[serde(default)]
+    pub background_argb: Option<u32>,
+    #[serde(default)]
+    pub background_border_factor: f64,
 }
 
 /// Text projection utility helpers (`CadTextProjection.cs`).
@@ -50,17 +56,14 @@ impl CadTextProjection {
         };
         let rotation = r.field("Rotation").number(0.0);
         let frame = Self::build_frame(origin, normal, rotation.to_radians());
-        let height = r.field("Height").number(1.0).max(1e-6);
+        let mut height = r.field("Height").number(1.0).max(1e-6);
         let width = r.field("RectangleWidth").number(0.0).max(0.0);
-        let width_factor = r.field("WidthFactor").number(1.0).max(1e-6);
+        let mut width_factor = r.field("WidthFactor").number(1.0).max(1e-6);
         let oblique_angle = r.field("ObliqueAngle").number(0.0);
         let is_backward = r.field("IsBackward").boolean(false);
         let is_upside_down = r.field("IsUpsideDown").boolean(false);
         let x_sign = if is_backward { -1.0 } else { 1.0 };
         let y_sign = if is_upside_down { -1.0 } else { 1.0 };
-        let shear = oblique_angle.clamp(-85.0, 85.0).to_radians().tan();
-        let x_axis = frame.x * (width_factor * x_sign);
-        let y_axis = (frame.y + frame.x * shear) * y_sign;
 
         let style_reader = r.field("Style");
         let style_name = if style_reader.exists() {
@@ -92,15 +95,63 @@ impl CadTextProjection {
             "BaselineLeft".to_string()
         };
 
+        // Support TextAlignment::Aligned and TextAlignment::Fit stretching between Position and AlignmentPoint
+        let mut eff_frame = frame;
+        if !is_mtext && (alignment.eq_ignore_ascii_case("Aligned") || alignment.eq_ignore_ascii_case("Fit")) {
+            let align_pt = r.field("AlignmentPoint").vector(origin);
+            let span_vec = align_pt - origin;
+            let span_len = span_vec.length();
+            let char_count = content.chars().count().max(1) as f64;
+            let natural_w = (char_count * height * 0.6 * width_factor).max(1e-6);
+            if span_len > 1e-6 {
+                let dir = span_vec / span_len;
+                let angle = dir.y.atan2(dir.x);
+                eff_frame = Self::build_frame(origin, normal, angle);
+                if alignment.eq_ignore_ascii_case("Aligned") {
+                    let ratio = span_len / natural_w;
+                    height *= ratio.clamp(0.1, 10.0);
+                } else {
+                    width_factor = (width_factor * (span_len / natural_w)).clamp(0.05, 20.0);
+                }
+            }
+        }
+
+        // Keep x_axis / y_axis unscaled by width_factor/oblique (RichTextStyle applies them once
+        // without double-scaling!).
+        let x_axis = eff_frame.x * x_sign;
+        let y_axis = eff_frame.y * y_sign;
+
         let line_spacing_factor = r.field("LineSpacingFactor").number(1.0).max(0.25);
         let line_spacing_exact = r
             .field("LineSpacingStyle")
             .text()
             .eq_ignore_ascii_case("Exact");
         let drawing_direction = r.field("DrawingDirection").number(1.0) as i16;
-        let has_background = r.field("BackgroundFill").exists()
-            || r.field("BackgroundFillColor").exists()
-            || r.field("UseBackgroundColor").boolean(false);
+        let bg_fill_flag = r.field("BackgroundFill").number(0.0) as i32;
+        let bg_use_canvas = r.field("UseBackgroundColor").boolean(false)
+            || (bg_fill_flag & 2) != 0
+            || r.field("BackgroundFill").field("UseBackgroundColor").boolean(false);
+        let bg_argb = if r.field("BackgroundFillColor").exists() {
+            let c = r.field("BackgroundFillColor").number(0.0) as u32;
+            if c != 0 { Some(c) } else { None }
+        } else if r.field("BackgroundFill").field("ColorArgb").exists() {
+            let c = r.field("BackgroundFill").field("ColorArgb").number(0.0) as u32;
+            if c != 0 { Some(c) } else { None }
+        } else {
+            None
+        };
+        let has_background = bg_use_canvas
+            || bg_argb.is_some()
+            || bg_fill_flag > 0
+            || r.field("BackgroundFill").boolean(false);
+        let bg_border_factor = r
+            .field("BackgroundBorderOffsetFactor")
+            .number(
+                r.field("BackgroundFill")
+                    .field("BorderOffsetFactor")
+                    .number(1.5),
+            )
+            .clamp(1.0, 5.0);
 
         Some(CadTextSource {
             text: CadText {
@@ -128,6 +179,9 @@ impl CadTextProjection {
             style: style_name,
             drawing_direction,
             has_background,
+            background_use_canvas: bg_use_canvas,
+            background_argb: bg_argb,
+            background_border_factor: bg_border_factor,
         })
     }
 

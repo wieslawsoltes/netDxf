@@ -94,6 +94,7 @@ impl SvgRenderBackend {
         let mut defs = String::new();
         let mut body = String::new();
         let mut clip_idx = 0usize;
+        let mut grad_idx = 0usize;
         for item in &scene.items {
             let rgb = item.paint.argb & 0x00FF_FFFF;
             let alpha = ((item.paint.argb >> 24) & 0xFF) as f64 / 255.0;
@@ -153,22 +154,67 @@ impl SvgRenderBackend {
                     d.push_str(" Z ");
                 }
                 if !d.is_empty() {
-                    let fill_argb = region.argb.unwrap_or(item.paint.argb);
-                    let fill_rgb = fill_argb & 0x00FF_FFFF;
-                    let fill_alpha = ((fill_argb >> 24) & 0xFF) as f64 / 255.0;
-                    let fill_op = if fill_alpha < 0.995 {
-                        format!(" fill-opacity=\"{fill_alpha:.3}\"")
-                    } else {
-                        String::new()
-                    };
                     let rule = match region.fill_rule {
                         CadFillRule::EvenOdd => "evenodd",
                         CadFillRule::NonZero => "nonzero",
                     };
-                    body.push_str(&format!(
-                        "  <path d=\"{}\" fill=\"#{fill_rgb:06x}\"{fill_op} fill-rule=\"{rule}\" stroke=\"none\"/>\n",
-                        d.trim_end()
-                    ));
+                    if let Some(ref grad) = region.gradient {
+                        grad_idx += 1;
+                        let gid = format!("cadgrad{grad_idx}");
+                        let item_a = ((item.paint.argb >> 24) & 0xFF) as u8;
+                        let plan = GradientPlan::from_cad_gradient(
+                            grad,
+                            if item_a == 0 { 255 } else { item_a },
+                        );
+                        let origin = frame.viewport.world_to_screen(grad.frame.translation);
+                        let sc = frame.viewport.zoom;
+                        let a = grad.frame.x.x * sc;
+                        let b = -grad.frame.x.y * sc;
+                        let c = grad.frame.y.x * sc;
+                        let d_m = -grad.frame.y.y * sc;
+                        let mut stops = String::new();
+                        for (&col, &pos) in plan.colors.iter().zip(plan.positions.iter()) {
+                            let ca = ((col >> 24) & 0xFF) as f64 / 255.0;
+                            let op = if ca < 0.995 {
+                                format!(" stop-opacity=\"{ca:.3}\"")
+                            } else {
+                                String::new()
+                            };
+                            stops.push_str(&format!(
+                                "<stop offset=\"{:.2}%\" stop-color=\"#{:06x}\"{op}/>",
+                                pos * 100.0,
+                                col & 0x00FF_FFFF
+                            ));
+                        }
+                        if plan.radial {
+                            defs.push_str(&format!(
+                                "    <radialGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" cx=\"{:.4}\" cy=\"{:.4}\" r=\"{:.4}\" gradientTransform=\"matrix({a:.4} {b:.4} {c:.4} {d_m:.4} {:.4} {:.4})\">{stops}</radialGradient>\n",
+                                plan.start.x, plan.start.y, plan.radius.max(1e-6), origin.x, origin.y
+                            ));
+                        } else {
+                            defs.push_str(&format!(
+                                "    <linearGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" gradientTransform=\"matrix({a:.4} {b:.4} {c:.4} {d_m:.4} {:.4} {:.4})\">{stops}</linearGradient>\n",
+                                plan.start.x, plan.start.y, plan.end.x, plan.end.y, origin.x, origin.y
+                            ));
+                        }
+                        body.push_str(&format!(
+                            "  <path d=\"{}\" fill=\"url(#{gid})\" fill-rule=\"{rule}\" stroke=\"none\"/>\n",
+                            d.trim_end()
+                        ));
+                    } else {
+                        let fill_argb = region.argb.unwrap_or(item.paint.argb);
+                        let fill_rgb = fill_argb & 0x00FF_FFFF;
+                        let fill_alpha = ((fill_argb >> 24) & 0xFF) as f64 / 255.0;
+                        let fill_op = if fill_alpha < 0.995 {
+                            format!(" fill-opacity=\"{fill_alpha:.3}\"")
+                        } else {
+                            String::new()
+                        };
+                        body.push_str(&format!(
+                            "  <path d=\"{}\" fill=\"#{fill_rgb:06x}\"{fill_op} fill-rule=\"{rule}\" stroke=\"none\"/>\n",
+                            d.trim_end()
+                        ));
+                    }
                 }
             }
 
@@ -263,14 +309,20 @@ impl SvgRenderBackend {
             }
 
             if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
-                let angle_deg = (-ct.x_axis.y).atan2(ct.x_axis.x).to_degrees();
+                let x_len = ct.x_axis.length().max(1e-6);
+                let y_len = ct.y_axis.length().max(1e-6);
+                let ux_x = ct.x_axis.x / x_len;
+                let ux_y = -ct.x_axis.y / x_len;
+                let uy_x = -ct.y_axis.x / y_len;
+                let uy_y = ct.y_axis.y / y_len;
+                let x_to_y = x_len / y_len;
                 for run in &layout.runs {
                     if run.text.is_empty() {
                         continue;
                     }
                     let world_pt = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
                     let s = frame.viewport.world_to_screen(world_pt);
-                    let font_size = (run.style.height * ct.y_axis.length() * frame.viewport.zoom)
+                    let font_size = (run.style.height * y_len * frame.viewport.zoom)
                         .clamp(1.0, 256.0);
                     let r_rgb = run.style.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
                     let escaped = run
@@ -278,14 +330,41 @@ impl SvgRenderBackend {
                         .replace('&', "&amp;")
                         .replace('<', "&lt;")
                         .replace('>', "&gt;");
-                    if angle_deg.abs() > 0.05 {
+                    let fam = if run.style.font_family.is_empty() {
+                        "sans-serif"
+                    } else {
+                        run.style.font_family.as_str()
+                    };
+                    let fam_esc = fam
+                        .replace('&', "&amp;")
+                        .replace('"', "&quot;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;");
+                    let weight_attr = if run.style.bold { " font-weight=\"bold\"" } else { "" };
+                    let style_attr = if run.style.italic { " font-style=\"italic\"" } else { "" };
+                    let wf = if run.style.width_factor.is_finite() && run.style.width_factor > 0.05 {
+                        run.style.width_factor
+                    } else {
+                        1.0
+                    };
+                    let shear = -run.style.oblique_degrees.clamp(-85.0, 85.0).to_radians().tan();
+                    let sx = wf * x_to_y;
+                    let m11 = sx * ux_x;
+                    let m12 = sx * ux_y;
+                    let m21 = shear * ux_x + uy_x;
+                    let m22 = shear * ux_y + uy_y;
+                    let is_id = (m11 - 1.0).abs() <= 1e-3
+                        && m12.abs() <= 1e-3
+                        && m21.abs() <= 1e-3
+                        && (m22 - 1.0).abs() <= 1e-3;
+                    if is_id {
                         body.push_str(&format!(
-                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"sans-serif\"{opacity_attr} transform=\"rotate({angle_deg:.2},{:.2},{:.2})\">{escaped}</text>\n",
-                            s.x, s.y, s.x, s.y
+                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"{fam_esc}\"{weight_attr}{style_attr}{opacity_attr}>{escaped}</text>\n",
+                            s.x, s.y
                         ));
                     } else {
                         body.push_str(&format!(
-                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"sans-serif\"{opacity_attr}>{escaped}</text>\n",
+                            "  <text x=\"0\" y=\"0\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"{fam_esc}\"{weight_attr}{style_attr}{opacity_attr} transform=\"matrix({m11:.4} {m12:.4} {m21:.4} {m22:.4} {:.2} {:.2})\">{escaped}</text>\n",
                             s.x, s.y
                         ));
                     }

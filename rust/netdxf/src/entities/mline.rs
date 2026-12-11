@@ -29,6 +29,7 @@ pub struct MLineVertex {
     pub direction: Vector2,
     pub miter: Vector2,
     pub distances: Vec<Vec<f64>>,
+    pub area_fill_params: Vec<Vec<f64>>,
 }
 
 impl MLineVertex {
@@ -38,6 +39,7 @@ impl MLineVertex {
             direction: Vector2::UNIT_X,
             miter: Vector2::UNIT_Y,
             distances: Vec::new(),
+            area_fill_params: Vec::new(),
         }
     }
 }
@@ -47,9 +49,12 @@ impl MLineVertex {
 pub struct MLine {
     pub common: EntityCommon,
     pub style: String,
+    pub style_handle: Option<String>,
     pub scale: f64,
     pub justification: MLineJustification,
     pub flags: MLineFlags,
+    pub element_count: i16,
+    pub start_point: Option<Vector3>,
     pub elevation: f64,
     pub vertexes: Vec<MLineVertex>,
 }
@@ -59,9 +64,12 @@ impl MLine {
         let mut ml = Self {
             common: EntityCommon::new(EntityType::MLine, DxfObjectCode::MLINE),
             style: "Standard".to_string(),
+            style_handle: None,
             scale: 1.0,
             justification: MLineJustification::Top,
             flags: MLineFlags::HAS,
+            element_count: 2,
+            start_point: None,
             elevation: 0.0,
             vertexes: vertexes.into_iter().map(MLineVertex::new).collect(),
         };

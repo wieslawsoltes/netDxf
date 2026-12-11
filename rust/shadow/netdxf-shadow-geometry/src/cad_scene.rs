@@ -163,6 +163,8 @@ pub struct CadOccurrence {
     pub geometry: CadGeometry,
     pub bounds: Bounds2,
     pub components: Vec<CadComponent>,
+    #[serde(default)]
+    pub clip_polygons: Vec<Vec<Vec3>>,
 }
 
 impl CadOccurrence {

@@ -321,15 +321,7 @@ impl CurveSampler {
                 }
                 pts
             }
-            Curve3::Nurbs(n) => {
-                let segments = (n.control_points.len().saturating_mul(8))
-                    .clamp(8, options.maximum_points.saturating_sub(1).max(8));
-                let mut pts = Vec::with_capacity(segments + 1);
-                for i in 0..=segments {
-                    pts.push(n.evaluate(i as f64 / segments as f64));
-                }
-                pts
-            }
+            Curve3::Nurbs(n) => Self::sample_nurbs_adaptive(n, options),
             Curve3::WidthBoundary(w) => Self::sample(&w.centerline, options),
             Curve3::Reversed(r) => {
                 let mut pts = Self::sample(&r.curve, options);
@@ -337,6 +329,104 @@ impl CurveSampler {
                 pts
             }
         }
+    }
+
+    fn sample_nurbs_adaptive(n: &NurbsCurve, options: &SamplingOptions) -> Vec<Vec3> {
+        let cp_len = n.control_points.len();
+        if cp_len == 0 {
+            return Vec::new();
+        }
+        if cp_len == 1 {
+            return vec![n.control_points[0]];
+        }
+        let u_start = n.domain_start();
+        let u_end = n.domain_end();
+        if !u_start.is_finite() || !u_end.is_finite() || (u_end - u_start).abs() <= 1e-12 {
+            return n.control_points.clone();
+        }
+        let tol = options.tolerance.max(1e-6);
+        let tol_sq = tol * tol;
+        let max_pts = options.maximum_points.max(16);
+        let max_depth = options.maximum_depth.clamp(1, 16);
+
+        // Seed initial spans at unique knot intervals (at least 4 intervals) so sharp bends
+        // never get missed by a single flat chord check.
+        let mut seeds: Vec<f64> = Vec::new();
+        seeds.push(u_start);
+        if n.knots.len() > cp_len + n.degree.min(cp_len - 1) {
+            for &k in &n.knots {
+                if k > u_start + 1e-12
+                    && k < u_end - 1e-12
+                    && seeds.last().map_or(true, |&prev| k - prev > 1e-12)
+                {
+                    seeds.push(k);
+                }
+            }
+        }
+        if seeds.len() < 5 {
+            seeds.clear();
+            let base = (cp_len * 2).clamp(4, 32);
+            for i in 0..=base {
+                seeds.push(u_start + (u_end - u_start) * (i as f64 / base as f64));
+            }
+        } else {
+            seeds.push(u_end);
+        }
+
+        let mut out = Vec::with_capacity(seeds.len() * 2);
+        let mut p_prev = n.at(seeds[0]);
+        out.push(p_prev);
+
+        #[allow(clippy::too_many_arguments)]
+        fn subdivide(
+            n: &NurbsCurve,
+            u0: f64,
+            p0: Vec3,
+            u1: f64,
+            p1: Vec3,
+            depth: usize,
+            max_depth: usize,
+            tol_sq: f64,
+            max_pts: usize,
+            out: &mut Vec<Vec3>,
+        ) {
+            if out.len() >= max_pts {
+                return;
+            }
+            let um = 0.5 * (u0 + u1);
+            let pm = n.at(um);
+            if depth < max_depth {
+                let ab = p1 - p0;
+                let ab_len_sq = Vec3::dot(ab, ab);
+                let ap = pm - p0;
+                let dev_sq = if ab_len_sq <= 1e-18 {
+                    Vec3::dot(ap, ap)
+                } else {
+                    let t = (Vec3::dot(ap, ab) / ab_len_sq).clamp(0.0, 1.0);
+                    let proj = p0 + ab * t;
+                    let d = pm - proj;
+                    Vec3::dot(d, d)
+                };
+                if dev_sq > tol_sq {
+                    subdivide(n, u0, p0, um, pm, depth + 1, max_depth, tol_sq, max_pts, out);
+                    subdivide(n, um, pm, u1, p1, depth + 1, max_depth, tol_sq, max_pts, out);
+                    return;
+                }
+            }
+            out.push(p1);
+        }
+
+        for pair in seeds.windows(2) {
+            let u0 = pair[0];
+            let u1 = pair[1];
+            let p1 = n.at(u1);
+            subdivide(n, u0, p_prev, u1, p1, 0, max_depth, tol_sq, max_pts, &mut out);
+            p_prev = p1;
+            if out.len() >= max_pts {
+                break;
+            }
+        }
+        out
     }
 
     pub fn circle(center: Vec3, radius: f64) -> Curve3 {

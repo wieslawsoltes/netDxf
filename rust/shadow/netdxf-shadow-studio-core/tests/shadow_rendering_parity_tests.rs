@@ -235,3 +235,184 @@ fn round2_shadow_parity_dimensions_units_hatch_islands_paperspace_and_singleline
         "SVG from SkiaRenderBackend should include viewport clipPath"
     );
 }
+
+#[test]
+fn round2_extended_cad_entities_gradients_stacked_fractions_and_hit_testing() {
+    use netdxf_shadow::{Affine3, Bounds2, ObjectId, Vec3};
+    use netdxf_shadow_geometry::{CadFillRule, CadGradient};
+    use netdxf_shadow_rendering::{
+        GradientPlan, RenderContour, RenderHitTesting, RenderItem, RenderPaint, RenderRegion,
+        RenderScene,
+    };
+
+    // 1. Point ($PDMODE=35, $PDSIZE=4), Wipeout (WIPEOUTFRAME=1), Leader with arrowhead,
+    //    locked layer 50% alpha fade, and MText with background mask + stacked fraction \S1/2;
+    let dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n",
+        "9\n$ACADVER\n1\nAC1018\n",
+        "9\n$PDMODE\n70\n35\n",
+        "9\n$PDSIZE\n40\n4.0\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nLAYER\n",
+        "0\nLAYER\n5\n10\n2\n0\n70\n0\n62\n7\n6\nContinuous\n",
+        "0\nLAYER\n5\n11\n2\nLOCKED_LAYER\n70\n4\n62\n1\n6\nContinuous\n",
+        "0\nENDTAB\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        // Point at (10, 10) -> PDMODE=35 (X + circle) emits multiple contours
+        "0\nPOINT\n5\n200\n8\n0\n10\n10\n20\n10\n30\n0\n",
+        // Locked-layer diagonal line (0,0)-(100,100) -> 50% alpha fade + diagonal hit testing
+        "0\nLINE\n5\n201\n8\nLOCKED_LAYER\n62\n256\n10\n0\n20\n0\n30\n0\n11\n100\n21\n100\n31\n0\n",
+        // Leader from (20, 20) to (40, 20) to (50, 30) with arrowhead (71=1)
+        "0\nLEADER\n5\n202\n8\n0\n71\n1\n72\n0\n75\n1\n76\n3\n",
+        "10\n20\n20\n20\n30\n0\n",
+        "10\n40\n20\n20\n30\n0\n",
+        "10\n50\n20\n30\n30\n0\n",
+        // MText with stacked fraction \S1/2; and background fill (90=3)
+        "0\nMTEXT\n5\n203\n8\n0\n10\n60\n20\n10\n30\n0\n40\n5\n41\n40\n71\n1\n1\nDIM \\S1/2; IN\n90\n3\n45\n1.25\n",
+        "0\nENDSEC\n0\nEOF\n"
+    );
+
+    let doc = DxfDocument::load_from_bytes(dxf.as_bytes()).expect("extended DXF should parse");
+    let snap = ShadowSession::capture(&doc, "extended-test", ShadowCaptureOptions::default());
+    let scene = CadSceneBuilder::new().build(&snap, &SceneOptions::default());
+    let compile_opts = RenderCompileOptions {
+        background_argb: 0xFF10_1820,
+        ..RenderCompileOptions::default()
+    };
+    let render_scene = RenderCompiler::new().compile(&scene, &compile_opts);
+
+    // Point PDMODE=35 emits circle + X marker contours (3 contours)
+    let point_item = render_scene
+        .items
+        .iter()
+        .find(|i| i.entity.as_str().contains("200"))
+        .expect("POINT entity should compile");
+    assert!(
+        point_item.contours.len() >= 3,
+        "PDMODE=35 point should emit X + circle contours, got {}",
+        point_item.contours.len()
+    );
+
+    // Locked layer line should have ~50% alpha (<= 0x88)
+    let locked_line = render_scene
+        .items
+        .iter()
+        .find(|i| i.entity.as_str().contains("201"))
+        .expect("LOCKED_LAYER line should compile");
+    let locked_alpha = (locked_line.paint.argb >> 24) & 0xFF;
+    assert!(
+        (0x70..=0x88).contains(&locked_alpha),
+        "Locked layer line should fade to ~50% alpha, got 0x{locked_alpha:02X}"
+    );
+
+    // Exact hit testing on diagonal line (0,0)-(100,100): hits midpoint (50,50), misses corner (0,100)
+    assert!(
+        RenderHitTesting::contains(locked_line, Vec3::xy(50.0, 50.0), 1.0),
+        "Diagonal line midpoint (50,50) must hit"
+    );
+    assert!(
+        !RenderHitTesting::contains(locked_line, Vec3::xy(0.0, 100.0), 1.0),
+        "Diagonal line empty AABB corner (0,100) must NOT hit"
+    );
+
+    // Leader with arrowhead emits filled arrowhead region
+    let leader_item = render_scene
+        .items
+        .iter()
+        .find(|i| i.entity.as_str().contains("202"))
+        .expect("LEADER entity should compile");
+    assert!(
+        !leader_item.regions.is_empty(),
+        "Leader with arrowhead should emit filled arrowhead triangle region"
+    );
+
+    // MText background mask resolves BACKGROUND_MASK_ARGB -> compile_opts.background_argb
+    let mtext_item = render_scene
+        .items
+        .iter()
+        .find(|i| i.entity.as_str().contains("203"))
+        .expect("MTEXT entity should compile");
+    assert!(
+        mtext_item
+            .regions
+            .iter()
+            .any(|r| r.argb == Some(0xFF10_1820)),
+        "MText background fill mask should resolve to compile background_argb"
+    );
+
+    // Stacked fraction \S1/2; parses into numerator + denominator runs and emits a fraction bar rule
+    let stacked_doc = RichText::parse(
+        "DIM \\S1/2; IN",
+        RichTextStyle {
+            height: 5.0,
+            ..RichTextStyle::default()
+        },
+        &RichTextParseOptions::default(),
+    );
+    let stacked_layout =
+        RichTextLayout::layout(&stacked_doc, &ApproximateTextLayoutEngine, 1.0);
+    assert!(
+        !stacked_layout.rules.is_empty(),
+        "Stacked fraction \\S1/2; should emit a horizontal fraction bar rule"
+    );
+    assert!(
+        stacked_layout.runs.iter().any(|r| r.text == "1")
+            && stacked_layout.runs.iter().any(|r| r.text == "2"),
+        "Stacked fraction should lay out numerator '1' and denominator '2'"
+    );
+
+    // GradientPlan::from_cad_gradient + SVG <linearGradient>/<radialGradient>
+    let lin_grad = CadGradient {
+        kind: "Linear".to_string(),
+        color1: 0xFFFF_0000,
+        color2: 0xFF00_00FF,
+        shift: 0.0,
+        frame: Affine3 {
+            x: Vec3::new(100.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 50.0, 0.0),
+            z: Vec3::new(0.0, 0.0, 1.0),
+            translation: Vec3::xy(0.0, 0.0),
+        },
+    };
+    let plan = GradientPlan::from_cad_gradient(&lin_grad, 255);
+    assert_eq!(plan.colors.len(), 2);
+
+    let grad_scene = RenderScene {
+        document_id: "grad".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 50.0),
+        diagnostics: Vec::new(),
+        items: vec![RenderItem {
+            key: "g1".to_string(),
+            entity: ObjectId::new("g1"),
+            paint: RenderPaint::default(),
+            bounds: Bounds2::new(0.0, 0.0, 100.0, 50.0),
+            regions: vec![RenderRegion {
+                contours: vec![RenderContour {
+                    points: vec![
+                        Vec3::xy(0.0, 0.0),
+                        Vec3::xy(100.0, 0.0),
+                        Vec3::xy(100.0, 50.0),
+                        Vec3::xy(0.0, 50.0),
+                    ],
+                    closed: true,
+                }],
+                fill_rule: CadFillRule::EvenOdd,
+                argb: None,
+                gradient: Some(lin_grad),
+            }],
+            ..RenderItem::default()
+        }],
+    };
+    let mut gframe = RenderFrame::default();
+    gframe.viewport.width = 200.0;
+    gframe.viewport.height = 100.0;
+    gframe.viewport.fit(grad_scene.bounds, 0.05);
+    let svg = SvgRenderBackend.render_svg_string(&grad_scene, &gframe);
+    assert!(
+        svg.contains("<linearGradient"),
+        "SVG backend should emit <linearGradient> for CadGradient regions"
+    );
+}

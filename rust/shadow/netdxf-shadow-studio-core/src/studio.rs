@@ -903,6 +903,9 @@ impl Studio {
         builder.add_projector(Box::new(
             netdxf_shadow_dimensions::DimensionEntityProjector::default(),
         ));
+        builder.add_projector(Box::new(
+            netdxf_shadow_rendering_shx::ShxEntityProjector::default(),
+        ));
         builder
     }
 

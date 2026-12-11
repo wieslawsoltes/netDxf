@@ -110,8 +110,8 @@ namespace netDxf.Entities
             :this(2)
         {
             this.center = new Vector3((topRightCorner.X + bottomLeftCorner.X) * 0.5, (topRightCorner.Y + bottomLeftCorner.Y) * 0.5, 0);
-            this.width = (topRightCorner.X - bottomLeftCorner.X) * 0.5;
-            this.height = (topRightCorner.Y - bottomLeftCorner.Y) * 0.5;
+            this.width = Math.Abs(topRightCorner.X - bottomLeftCorner.X);
+            this.height = Math.Abs(topRightCorner.Y - bottomLeftCorner.Y);
         }
 
         public Viewport(Vector2 center, double width, double height)

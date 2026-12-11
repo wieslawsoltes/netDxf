@@ -2,8 +2,9 @@ use crate::shadow_capture::ShadowCaptureOptions;
 use crate::shadow_source_validation_mode::ShadowSourceValidationMode;
 use netdxf::entities::{
     Attribute, AttributeFlags, EntityObject, HatchBoundaryPathEdge, HatchFillType, HatchStyle,
-    SplineTypeFlags,
+    ImageDisplayFlags, MLineFlags, MTextBackgroundFillFlags, SplineTypeFlags,
 };
+use netdxf::objects::{DxfDatabaseObjectPayload, MLineStyleFlags};
 use netdxf::{AciColor, DxfDocument, Lineweight, Transparency, Vector3};
 use netdxf_shadow::{
     IShadowGraphStore, IShadowStore, ObjectId, ShadowEditBatch, ShadowGraphPatch,
@@ -58,6 +59,9 @@ struct CaptureLookup {
     linetypes: HashMap<String, String>,
     text_styles: HashMap<String, String>,
     dimension_styles: HashMap<String, String>,
+    image_defs: HashMap<String, (String, f64, f64)>,
+    mline_styles: HashMap<String, (Vec<f64>, bool, u32)>,
+    spatial_filters: HashMap<String, (bool, Vec<Vec3>)>,
 }
 
 impl CaptureLookup {
@@ -82,12 +86,72 @@ impl CaptureLookup {
         for ds in doc.dimension_styles.iter() {
             dimension_styles.insert(ds.table.name.to_ascii_lowercase(), ds.table.name.clone());
         }
+        let mut image_defs = HashMap::new();
+        for idef in doc.image_definitions.iter() {
+            image_defs.insert(
+                idef.table.name.to_ascii_lowercase(),
+                (
+                    idef.file.clone(),
+                    (idef.width.max(1)) as f64,
+                    (idef.height.max(1)) as f64,
+                ),
+            );
+        }
+        let mut mline_styles = HashMap::new();
+        for ms in doc.mline_styles.iter() {
+            let offsets: Vec<f64> = ms.elements.iter().map(|e| e.offset).collect();
+            let fill_on = ms.flags.contains(MLineStyleFlags::FILL_ON);
+            let fill_argb = if !ms.fill_color.use_true_color
+                && (ms.fill_color.index == 256 || ms.fill_color.index == 0)
+            {
+                0
+            } else {
+                color_to_argb(ms.fill_color)
+            };
+            mline_styles.insert(
+                ms.table.name.to_ascii_lowercase(),
+                (offsets, fill_on, fill_argb),
+            );
+        }
+        // Index SPATIAL_FILTER objects by owning Insert handle (direct or via extension dictionary)
+        let mut owner_map: HashMap<String, String> = HashMap::new();
+        for rec in doc.object_database.items() {
+            if let Some(ref ow) = rec.owner_handle {
+                owner_map.insert(rec.handle.to_ascii_uppercase(), ow.to_ascii_uppercase());
+            }
+        }
+        let mut spatial_filters = HashMap::new();
+        for rec in doc.object_database.items() {
+            if let DxfDatabaseObjectPayload::SpatialFilter(sf) = &rec.payload {
+                let pts: Vec<Vec3> = sf
+                    .boundary_points
+                    .iter()
+                    .map(|p| Vec3::xy(p.x, p.y))
+                    .collect();
+                if pts.len() >= 2 {
+                    let mut cur = rec.owner_handle.as_deref().map(|s| s.to_ascii_uppercase());
+                    for _ in 0..4 {
+                        if let Some(ref h) = cur {
+                            spatial_filters
+                                .entry(h.clone())
+                                .or_insert_with(|| (sf.is_clipping_enabled, pts.clone()));
+                            cur = owner_map.get(h).cloned();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         Self {
             layers,
             blocks,
             linetypes,
             text_styles,
             dimension_styles,
+            image_defs,
+            mline_styles,
+            spatial_filters,
         }
     }
 
@@ -555,6 +619,43 @@ impl ShadowSession {
             "PsLtScale".into(),
             ShadowValue::from_bool(doc.drawing_variables.ps_lt_scale != 0),
         );
+        root_props.insert(
+            "PdMode".into(),
+            ShadowValue::from_f64(doc.drawing_variables.pd_mode as i16 as f64),
+        );
+        root_props.insert(
+            "PdSize".into(),
+            ShadowValue::from_f64(doc.drawing_variables.pd_size),
+        );
+        root_props.insert(
+            "WipeoutFrame".into(),
+            ShadowValue::from_f64(
+                doc.wipeout_variables
+                    .as_ref()
+                    .map_or(1, |w| w.display_frame) as f64,
+            ),
+        );
+        let mut draw_order_vals = Vec::new();
+        for rec in doc.object_database.items() {
+            if let DxfDatabaseObjectPayload::SortentsTable(st) = &rec.payload {
+                for entry in &st.entries {
+                    let mut ef = BTreeMap::new();
+                    ef.insert(
+                        "EntityHandle".into(),
+                        ShadowValue::from_string(entry.entity_handle.to_ascii_uppercase()),
+                    );
+                    let sort_num = u64::from_str_radix(entry.sort_handle.trim(), 16).unwrap_or(0);
+                    ef.insert("SortHandle".into(), ShadowValue::from_f64(sort_num as f64));
+                    draw_order_vals.push(ShadowValue::Structure(Structure {
+                        type_name: "netDxf.Objects.DxfSortOrderEntry".into(),
+                        fields: ef,
+                    }));
+                }
+            }
+        }
+        if !draw_order_vals.is_empty() {
+            root_props.insert("DrawOrder".into(), ShadowValue::sequence(draw_order_vals));
+        }
         root_props.insert("Layers".into(), ShadowValue::sequence(layer_refs));
         root_props.insert("Linetypes".into(), ShadowValue::sequence(linetype_refs));
         root_props.insert("TextStyles".into(), ShadowValue::sequence(text_style_refs));
@@ -849,6 +950,27 @@ impl ShadowSession {
                     "Style".into(),
                     ShadowValue::reference(ObjectId::new(format!("O:TextStyle:{style_canon}"))),
                 );
+                if let Some(ref bg) = m.background_fill {
+                    let bits = bg.flags.bits();
+                    props.insert("BackgroundFill".into(), ShadowValue::from_f64(bits as f64));
+                    props.insert(
+                        "UseBackgroundColor".into(),
+                        ShadowValue::from_bool(
+                            bg.flags
+                                .contains(MTextBackgroundFillFlags::USE_DRAWING_WINDOW_COLOR),
+                        ),
+                    );
+                    props.insert(
+                        "BackgroundBorderOffsetFactor".into(),
+                        ShadowValue::from_f64(bg.scale_factor),
+                    );
+                    if let Some(c) = bg.color {
+                        props.insert(
+                            "BackgroundFillColor".into(),
+                            ShadowValue::from_f64(color_to_argb(c) as f64),
+                        );
+                    }
+                }
                 "netDxf.Entities.MText"
             }
             EntityObject::Insert(ins) => {
@@ -857,6 +979,31 @@ impl ShadowSession {
                     "Block".into(),
                     ShadowValue::reference(ObjectId::new(format!("O:Block:{bcanon}"))),
                 );
+                if let Some(ref h) = ins.common.object.handle {
+                    if let Some((enabled, ref boundary)) =
+                        lookup.spatial_filters.get(&h.to_ascii_uppercase())
+                    {
+                        let mut sf_fields = BTreeMap::new();
+                        sf_fields.insert("Enabled".into(), ShadowValue::from_bool(*enabled));
+                        sf_fields.insert("Inverted".into(), ShadowValue::from_bool(false));
+                        sf_fields.insert(
+                            "Boundary".into(),
+                            ShadowValue::sequence(
+                                boundary
+                                    .iter()
+                                    .map(|&p| ShadowValue::from_vec3(p, true))
+                                    .collect(),
+                            ),
+                        );
+                        props.insert(
+                            "SpatialFilter".into(),
+                            ShadowValue::Structure(Structure {
+                                type_name: "netDxf.Objects.DxfSpatialFilter".into(),
+                                fields: sf_fields,
+                            }),
+                        );
+                    }
+                }
                 props.insert(
                     "Position".into(),
                     ShadowValue::from_vec3(to_v3(ins.position), false),
@@ -1291,6 +1438,18 @@ impl ShadowSession {
                     "ShowArrowhead".into(),
                     ShadowValue::from_bool(ld.show_arrowhead),
                 );
+                props.insert(
+                    "PathType".into(),
+                    ShadowValue::from_string(format!("{:?}", ld.path_type)),
+                );
+                props.insert("HasHookline".into(), ShadowValue::from_bool(ld.has_hookline));
+                let style_canon = lookup.canonical_dimension_style(&ld.style);
+                props.insert(
+                    "Style".into(),
+                    ShadowValue::reference(ObjectId::new(format!(
+                        "O:DimensionStyle:{style_canon}"
+                    ))),
+                );
                 "netDxf.Entities.Leader"
             }
             EntityObject::Ray(r) => {
@@ -1381,14 +1540,43 @@ impl ShadowSession {
                     "DefinitionName".into(),
                     ShadowValue::from_string(img.definition_name.clone()),
                 );
-                props.insert(
-                    "FileName".into(),
-                    ShadowValue::from_string(img.definition_name.clone()),
-                );
+                let (file_name, px_w, px_h) = lookup
+                    .image_defs
+                    .get(&img.definition_name.to_ascii_lowercase())
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        (
+                            img.definition_name.clone(),
+                            img.image_size.x.max(1.0),
+                            img.image_size.y.max(1.0),
+                        )
+                    });
+                props.insert("FileName".into(), ShadowValue::from_string(file_name));
+                props.insert("PixelWidth".into(), ShadowValue::from_f64(px_w));
+                props.insert("PixelHeight".into(), ShadowValue::from_f64(px_h));
                 props.insert("Brightness".into(), ShadowValue::from_f64(img.brightness as f64));
                 props.insert("Contrast".into(), ShadowValue::from_f64(img.contrast as f64));
                 props.insert("Fade".into(), ShadowValue::from_f64(img.fade as f64));
-                props.insert("ShowImage".into(), ShadowValue::from_bool(true));
+                props.insert(
+                    "ShowImage".into(),
+                    ShadowValue::from_bool(
+                        img.display_options.contains(ImageDisplayFlags::SHOW_IMAGE)
+                            || img.display_options.is_empty(),
+                    ),
+                );
+                props.insert("Clipping".into(), ShadowValue::from_bool(img.clipping));
+                props.insert(
+                    "ClipOutside".into(),
+                    ShadowValue::from_bool(img.clip_mode_inverted),
+                );
+                if let Some(ref cb) = img.clipping_boundary {
+                    let verts: Vec<ShadowValue> = cb
+                        .vertexes
+                        .iter()
+                        .map(|&v| ShadowValue::from_vec3(Vec3::xy(v.x, v.y), true))
+                        .collect();
+                    props.insert("ClippingBoundary".into(), ShadowValue::sequence(verts));
+                }
                 "netDxf.Entities.Image"
             }
             EntityObject::Viewport(vp) => {
@@ -1436,6 +1624,312 @@ impl ShadowSession {
                     );
                 }
                 "netDxf.Entities.Viewport"
+            }
+            EntityObject::Helix(hx) => {
+                props.insert(
+                    "AxisBasePoint".into(),
+                    ShadowValue::from_vec3(to_v3(hx.axis_base_point), false),
+                );
+                props.insert(
+                    "StartPoint".into(),
+                    ShadowValue::from_vec3(to_v3(hx.start_point), false),
+                );
+                props.insert(
+                    "AxisVector".into(),
+                    ShadowValue::from_vec3(to_v3(hx.axis_vector), false),
+                );
+                props.insert("BaseRadius".into(), ShadowValue::from_f64(hx.radius));
+                props.insert("TopRadius".into(), ShadowValue::from_f64(hx.radius));
+                props.insert("Turns".into(), ShadowValue::from_f64(hx.turns));
+                props.insert("TurnHeight".into(), ShadowValue::from_f64(hx.turn_height));
+                props.insert(
+                    "Height".into(),
+                    ShadowValue::from_f64(hx.turns * hx.turn_height),
+                );
+                props.insert(
+                    "Handedness".into(),
+                    ShadowValue::from_string(if hx.handedness {
+                        "CounterClockwise"
+                    } else {
+                        "Clockwise"
+                    }),
+                );
+                if let Some(ref sp) = hx.spline {
+                    let cps: Vec<ShadowValue> = sp
+                        .control_points
+                        .iter()
+                        .map(|&p| ShadowValue::from_vec3(to_v3(p), false))
+                        .collect();
+                    let wts: Vec<ShadowValue> = sp
+                        .weights
+                        .iter()
+                        .map(|&w| ShadowValue::from_f64(w))
+                        .collect();
+                    let kts: Vec<ShadowValue> = sp
+                        .knots
+                        .iter()
+                        .map(|&k| ShadowValue::from_f64(k))
+                        .collect();
+                    props.insert("ControlPoints".into(), ShadowValue::sequence(cps));
+                    props.insert("Weights".into(), ShadowValue::sequence(wts));
+                    props.insert("Knots".into(), ShadowValue::sequence(kts));
+                    props.insert("Degree".into(), ShadowValue::from_f64(sp.degree as f64));
+                }
+                "netDxf.Entities.Helix"
+            }
+            EntityObject::PolygonMesh(pm) => {
+                let verts: Vec<ShadowValue> = pm
+                    .vertexes
+                    .iter()
+                    .map(|&v| ShadowValue::from_vec3(to_v3(v), false))
+                    .collect();
+                props.insert("Vertexes".into(), ShadowValue::sequence(verts));
+                props.insert("M".into(), ShadowValue::from_f64(pm.m as f64));
+                props.insert("N".into(), ShadowValue::from_f64(pm.n as f64));
+                props.insert(
+                    "IsClosedInM".into(),
+                    ShadowValue::from_bool(pm.is_closed_in_m),
+                );
+                props.insert(
+                    "IsClosedInN".into(),
+                    ShadowValue::from_bool(pm.is_closed_in_n),
+                );
+                "netDxf.Entities.PolygonMesh"
+            }
+            EntityObject::Underlay(u) => {
+                props.insert(
+                    "Position".into(),
+                    ShadowValue::from_vec3(to_v3(u.position), false),
+                );
+                props.insert(
+                    "Scale".into(),
+                    ShadowValue::from_vec3(Vec3::new(u.scale.x, u.scale.y, u.scale_z_value), false),
+                );
+                props.insert("Rotation".into(), ShadowValue::from_f64(u.rotation));
+                props.insert("Contrast".into(), ShadowValue::from_f64(u.contrast as f64));
+                props.insert("Fade".into(), ShadowValue::from_f64(u.fade as f64));
+                if let Some(ref cb) = u.clipping_boundary {
+                    let verts: Vec<ShadowValue> = cb
+                        .vertexes
+                        .iter()
+                        .map(|&v| ShadowValue::from_vec3(Vec3::xy(v.x, v.y), true))
+                        .collect();
+                    props.insert("ClippingBoundary".into(), ShadowValue::sequence(verts));
+                }
+                "netDxf.Entities.Underlay"
+            }
+            EntityObject::MLine(ml) => {
+                let verts: Vec<ShadowValue> = ml
+                    .vertexes
+                    .iter()
+                    .map(|v| {
+                        let mut vf = BTreeMap::new();
+                        vf.insert(
+                            "Position".into(),
+                            ShadowValue::from_vec3(
+                                Vec3::new(v.position.x, v.position.y, ml.elevation),
+                                false,
+                            ),
+                        );
+                        ShadowValue::Structure(Structure {
+                            type_name: "netDxf.Entities.MLineVertex".into(),
+                            fields: vf,
+                        })
+                    })
+                    .collect();
+                props.insert("Vertexes".into(), ShadowValue::sequence(verts));
+                props.insert("Elevation".into(), ShadowValue::from_f64(ml.elevation));
+                props.insert("Scale".into(), ShadowValue::from_f64(ml.scale));
+                props.insert(
+                    "IsClosed".into(),
+                    ShadowValue::from_bool(ml.flags.contains(MLineFlags::CLOSED)),
+                );
+                props.insert(
+                    "Justification".into(),
+                    ShadowValue::from_string(format!("{:?}", ml.justification)),
+                );
+                let mut st_fields = BTreeMap::new();
+                if let Some((offsets, fill_on, fill_argb)) =
+                    lookup.mline_styles.get(&ml.style.to_ascii_lowercase())
+                {
+                    let elems: Vec<ShadowValue> = offsets
+                        .iter()
+                        .map(|&o| {
+                            let mut ef = BTreeMap::new();
+                            ef.insert("Offset".into(), ShadowValue::from_f64(o));
+                            ShadowValue::Structure(Structure {
+                                type_name: "netDxf.Objects.MLineStyleElement".into(),
+                                fields: ef,
+                            })
+                        })
+                        .collect();
+                    st_fields.insert("Elements".into(), ShadowValue::sequence(elems));
+                    st_fields.insert("FillOn".into(), ShadowValue::from_bool(*fill_on));
+                    st_fields.insert(
+                        "FillColorArgb".into(),
+                        ShadowValue::from_f64(*fill_argb as f64),
+                    );
+                }
+                props.insert(
+                    "Style".into(),
+                    ShadowValue::Structure(Structure {
+                        type_name: "netDxf.Objects.MLineStyle".into(),
+                        fields: st_fields,
+                    }),
+                );
+                "netDxf.Entities.MLine"
+            }
+            EntityObject::Tolerance(tol) => {
+                props.insert(
+                    "Position".into(),
+                    ShadowValue::from_vec3(to_v3(tol.position), false),
+                );
+                props.insert("Rotation".into(), ShadowValue::from_f64(tol.rotation));
+                props.insert("TextHeight".into(), ShadowValue::from_f64(tol.text_height));
+                let (s, c) = tol.rotation.to_radians().sin_cos();
+                props.insert(
+                    "XAxisVector".into(),
+                    ShadowValue::from_vec3(Vec3::new(c, s, 0.0), false),
+                );
+                let val = if !tol.raw_string.is_empty() {
+                    tol.raw_string.clone()
+                } else {
+                    let mut parts = Vec::new();
+                    if let Some(ref e1) = tol.entry1 {
+                        parts.push(format!("%%v{:?}%%v", e1.geometric_symbol));
+                    }
+                    if !tol.datum_identifier.is_empty() {
+                        parts.push(format!("%%v{}%%v", tol.datum_identifier));
+                    }
+                    parts.join("\n")
+                };
+                props.insert("Value".into(), ShadowValue::from_string(val));
+                "netDxf.Entities.Tolerance"
+            }
+            EntityObject::MultiLeader(ml) => {
+                props.insert(
+                    "ArrowheadSize".into(),
+                    ShadowValue::from_f64(ml.arrowhead_size),
+                );
+                props.insert("Text".into(), ShadowValue::from_string(ml.text.clone()));
+                props.insert(
+                    "TextPosition".into(),
+                    ShadowValue::from_vec3(to_v3(ml.text_location), false),
+                );
+                props.insert("TextHeight".into(), ShadowValue::from_f64(ml.text_height));
+                props.insert(
+                    "TextRotation".into(),
+                    ShadowValue::from_f64(ml.text_rotation),
+                );
+                let leader_vals: Vec<ShadowValue> = ml
+                    .leaders
+                    .iter()
+                    .map(|node| {
+                        let mut nf = BTreeMap::new();
+                        nf.insert(
+                            "LandingPoint".into(),
+                            ShadowValue::from_vec3(to_v3(node.last_leader_line_point), false),
+                        );
+                        nf.insert(
+                            "DoglegDirection".into(),
+                            ShadowValue::from_vec3(to_v3(node.dogleg_vector), false),
+                        );
+                        nf.insert(
+                            "DoglegLength".into(),
+                            ShadowValue::from_f64(node.dogleg_length),
+                        );
+                        let lines: Vec<ShadowValue> = node
+                            .leader_lines
+                            .iter()
+                            .map(|ln| {
+                                let mut lf = BTreeMap::new();
+                                lf.insert(
+                                    "Vertexes".into(),
+                                    ShadowValue::sequence(
+                                        ln.points
+                                            .iter()
+                                            .map(|&p| ShadowValue::from_vec3(to_v3(p), false))
+                                            .collect(),
+                                    ),
+                                );
+                                ShadowValue::Structure(Structure {
+                                    type_name: "netDxf.Entities.MLeaderLine".into(),
+                                    fields: lf,
+                                })
+                            })
+                            .collect();
+                        nf.insert("Lines".into(), ShadowValue::sequence(lines));
+                        ShadowValue::Structure(Structure {
+                            type_name: "netDxf.Entities.MLeaderNode".into(),
+                            fields: nf,
+                        })
+                    })
+                    .collect();
+                props.insert("Leaders".into(), ShadowValue::sequence(leader_vals));
+                "netDxf.Entities.MultiLeader"
+            }
+            EntityObject::Shape(sh) => {
+                props.insert("Name".into(), ShadowValue::from_string(sh.name.clone()));
+                props.insert("Style".into(), ShadowValue::from_string(sh.style.clone()));
+                props.insert(
+                    "Position".into(),
+                    ShadowValue::from_vec3(to_v3(sh.position), false),
+                );
+                props.insert("Size".into(), ShadowValue::from_f64(sh.size));
+                props.insert("Height".into(), ShadowValue::from_f64(sh.size));
+                props.insert("Rotation".into(), ShadowValue::from_f64(sh.rotation));
+                props.insert("ObliqueAngle".into(), ShadowValue::from_f64(sh.oblique_angle));
+                props.insert("WidthFactor".into(), ShadowValue::from_f64(sh.width_factor));
+                "netDxf.Entities.Shape"
+            }
+            EntityObject::Table(tbl) => {
+                props.insert(
+                    "Position".into(),
+                    ShadowValue::from_vec3(to_v3(tbl.insertion_point), false),
+                );
+                props.insert(
+                    "HorizontalDirection".into(),
+                    ShadowValue::from_vec3(to_v3(tbl.horizontal_direction), false),
+                );
+                if !tbl.block_name.is_empty() {
+                    let bcanon = lookup.canonical_block(&tbl.block_name);
+                    props.insert(
+                        "Block".into(),
+                        ShadowValue::reference(ObjectId::new(format!("O:Block:{bcanon}"))),
+                    );
+                }
+                props.insert(
+                    "RowHeights".into(),
+                    ShadowValue::sequence(
+                        tbl.row_heights
+                            .iter()
+                            .map(|&h| ShadowValue::from_f64(h))
+                            .collect(),
+                    ),
+                );
+                props.insert(
+                    "ColumnWidths".into(),
+                    ShadowValue::sequence(
+                        tbl.column_widths
+                            .iter()
+                            .map(|&w| ShadowValue::from_f64(w))
+                            .collect(),
+                    ),
+                );
+                let cell_vals: Vec<ShadowValue> = tbl
+                    .cells
+                    .iter()
+                    .map(|c| {
+                        let mut cf = BTreeMap::new();
+                        cf.insert("Text".into(), ShadowValue::from_string(c.text.clone()));
+                        ShadowValue::Structure(Structure {
+                            type_name: "netDxf.Entities.StoredTableCell".into(),
+                            fields: cf,
+                        })
+                    })
+                    .collect();
+                props.insert("Cells".into(), ShadowValue::sequence(cell_vals));
+                "netDxf.Entities.StoredTable"
             }
             _ => "netDxf.Entities.EntityObject",
         };

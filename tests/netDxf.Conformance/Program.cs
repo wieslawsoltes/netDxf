@@ -232,6 +232,7 @@ internal static partial class Program
         RegisterSectionProducerTests();
         RunAppIdXDataLifecycleTests();
         RegisterTransparencyStoredTests();
+        RegisterFormatAuditFixesTests();
         File.WriteAllText(Path.Combine(ArtifactDirectory, "results.json"),
             JsonSerializer.Serialize(Results, new JsonSerializerOptions { WriteIndented = true }));
         if (Results.Count == 0)

@@ -1,3 +1,4 @@
+using System.Buffers;
 using global::SkiaSharp;
 
 namespace netDxf.Shadow.Rendering.SkiaSharp;
@@ -34,29 +35,42 @@ public sealed partial class SkiaTextLayoutEngine
         using var font = new SKFont(key.Font.Typeface, key.Height)
         { LinearMetrics = true, Subpixel = true, Hinting = SKFontHinting.None, Edging = SKFontEdging.Antialias };
         var shape = key.Font.Shaper.Shape(content, font);
-        var glyphs = new ushort[shape.Codepoints.Length];
-        for (var i = 0; i < glyphs.Length; i++) glyphs[i] = checked((ushort)shape.Codepoints[i]);
-        var rectangles = new SKRect[glyphs.Length];
-        font.GetGlyphWidths(glyphs, Span<float>.Empty, rectangles);
+        var glyphCount = shape.Codepoints.Length;
+        ushort[]? rentedGlyphs = glyphCount > 128 ? ArrayPool<ushort>.Shared.Rent(glyphCount) : null;
+        SKRect[]? rentedRects = glyphCount > 128 ? ArrayPool<SKRect>.Shared.Rent(glyphCount) : null;
+        Span<ushort> smallGlyphs = glyphCount <= 128 ? stackalloc ushort[glyphCount] : Span<ushort>.Empty;
+        Span<SKRect> smallRects = glyphCount <= 128 ? stackalloc SKRect[glyphCount] : Span<SKRect>.Empty;
+        Span<ushort> glyphs = rentedGlyphs is not null ? rentedGlyphs.AsSpan(0, glyphCount) : smallGlyphs;
+        Span<SKRect> rectangles = rentedRects is not null ? rentedRects.AsSpan(0, glyphCount) : smallRects;
         var bounds = Bounds2.Empty;
-        for (var i = 0; i < rectangles.Length; i++)
-        {
-            var r = rectangles[i]; var p = shape.Points[i];
-            if (!r.IsEmpty) bounds = bounds.Include(new(r.Left + p.X, r.Top + p.Y)).Include(new(r.Right + p.X, r.Bottom + p.Y));
-        }
-        var metrics = font.Metrics;
         SKTextBlob? blob = null;
-        if (glyphs.Length > 0)
+        var metrics = font.Metrics;
+        try
         {
-            using var builder = new SKTextBlobBuilder();
-            var run = builder.AllocateRawPositionedRun(font, glyphs.Length, null);
-            glyphs.AsSpan().CopyTo(run.Glyphs);
-            shape.Points.AsSpan().CopyTo(run.Positions);
-            blob = builder.Build();
+            for (var i = 0; i < glyphCount; i++) glyphs[i] = checked((ushort)shape.Codepoints[i]);
+            font.GetGlyphWidths(glyphs, Span<float>.Empty, rectangles);
+            for (var i = 0; i < glyphCount; i++)
+            {
+                var r = rectangles[i]; var p = shape.Points[i];
+                if (!r.IsEmpty) bounds = bounds.Include(new(r.Left + p.X, r.Top + p.Y)).Include(new(r.Right + p.X, r.Bottom + p.Y));
+            }
+            if (glyphCount > 0)
+            {
+                using var builder = new SKTextBlobBuilder();
+                var run = builder.AllocateRawPositionedRun(font, glyphCount, null);
+                glyphs.CopyTo(run.Glyphs);
+                shape.Points.AsSpan().CopyTo(run.Positions);
+                blob = builder.Build();
+            }
+        }
+        finally
+        {
+            if (rentedGlyphs is not null) ArrayPool<ushort>.Shared.Return(rentedGlyphs);
+            if (rentedRects is not null) ArrayPool<SKRect>.Shared.Return(rentedRects);
         }
         var result = new ShapedRun(key,
             new(Math.Max(0, shape.Width), Math.Max(0, -metrics.Ascent), Math.Max(0, metrics.Descent), bounds),
-            blob, Math.Max(content.Length, glyphs.Length));
+            blob, Math.Max(content.Length, glyphCount));
         shapeCompilations++;
         // A single unusually long run is still rendered in full, with temporary ownership.
         if (result.Units > MaximumShapedUnits) return new(result, true);

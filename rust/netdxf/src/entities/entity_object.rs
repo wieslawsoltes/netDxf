@@ -63,6 +63,8 @@ pub struct EntityCommon {
     pub normal: Vector3,
     pub color_name: String,
     pub shadow_mode: EntityShadowMode,
+    pub plot_style_handle: Option<String>,
+    pub material_handle: Option<String>,
     pub proxy_graphics: Option<Vec<u8>>,
     pub reactors: Vec<String>,
 }
@@ -83,6 +85,8 @@ impl EntityCommon {
             normal: Vector3::UNIT_Z,
             color_name: String::new(),
             shadow_mode: EntityShadowMode::CastAndReceive,
+            plot_style_handle: None,
+            material_handle: None,
             proxy_graphics: None,
             reactors: Vec::new(),
         }
@@ -400,4 +404,15 @@ pub enum EntityShadowMode {
     Cast = 1,
     Receive = 2,
     Ignore = 3,
+}
+
+impl EntityShadowMode {
+    pub const fn from_i16(value: i16) -> Self {
+        match value {
+            1 => Self::Cast,
+            2 => Self::Receive,
+            3 => Self::Ignore,
+            _ => Self::CastAndReceive,
+        }
+    }
 }

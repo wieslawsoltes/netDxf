@@ -46,7 +46,11 @@ impl PaperItemProjection {
                     contours: loops,
                     fill_rule: region.fill_rule,
                     argb: region.argb,
-                    gradient: region.gradient.clone(),
+                    gradient: region.gradient.as_ref().map(|g| {
+                        let mut tg = g.clone();
+                        tg.frame = matrix * g.frame;
+                        tg
+                    }),
                 });
             }
         }

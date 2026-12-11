@@ -1,24 +1,29 @@
-use std::io::{BufReader, Cursor, Read, Seek, Write};
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 
-use encoding_rs::WINDOWS_1252;
-
+use crate::aci_color::AciColor;
+use crate::blocks::{Block, BlockTypeFlags};
 use crate::dxf_document::DxfDocument;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::*;
 use crate::error::Result;
 use crate::header::DxfVersion;
+use crate::io::binary_code_value_reader::{BinaryCodeValueReader, BINARY_DXF_SENTINEL};
+use crate::io::binary_code_value_writer::BinaryCodeValueWriter;
 use crate::io::code_value_reader::ICodeValueReader;
 use crate::io::code_value_writer::ICodeValueWriter;
+use crate::io::dxf_encoding::resolve_dxf_encoding;
 use crate::io::text_code_value_reader::TextCodeValueReader;
 use crate::io::text_code_value_writer::TextCodeValueWriter;
-use crate::tables::TableObject;
+use crate::math_helper::MathHelper;
+use crate::tables::*;
 use crate::vector2::Vector2;
 use crate::vector3::Vector3;
 
-/// AutoCAD R12 (`AC1009`) DXF reader and writer (`netDxf.IO.DxfR12Codec`).
+/// R12 (`AC1009`) DXF reader and writer (`netDxf.IO.DxfR12Codec`).
 ///
-/// Supports reading and exporting R12-compatible DXF drawings without subclass markers (`100`)
-/// or modern `OBJECTS` / `CLASSES` sections, converting `Polyline2D` to R12 `POLYLINE`/`VERTEX`/`SEQEND`.
+/// Supports reading and exporting R12-compatible ASCII and Binary DXF drawings without
+/// subclass markers (`100`) or modern `OBJECTS` / `CLASSES` sections, converting `Polyline2D`
+/// to R12 `POLYLINE`/`VERTEX`/`SEQEND`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DxfR12Codec {
     pub code_page: String,
@@ -48,26 +53,7 @@ impl DxfR12Codec {
     }
 
     pub fn resolve_encoding(code_page: &str) -> &'static encoding_rs::Encoding {
-        let upper = code_page.trim().to_ascii_uppercase();
-        let label = match upper.as_str() {
-            "ANSI_1250" => "windows-1250",
-            "ANSI_1251" => "windows-1251",
-            "ANSI_1252" | "DOS437" | "DOS850" => "windows-1252",
-            "ANSI_1253" => "windows-1253",
-            "ANSI_1254" => "windows-1254",
-            "ANSI_1255" => "windows-1255",
-            "ANSI_1256" => "windows-1256",
-            "ANSI_1257" => "windows-1257",
-            "ANSI_1258" => "windows-1258",
-            "ANSI_874" => "windows-874",
-            "ANSI_932" => "shift_jis",
-            "ANSI_936" => "gbk",
-            "ANSI_949" => "euc-kr",
-            "ANSI_950" => "big5",
-            "UTF-8" | "UTF8" => "utf-8",
-            other => other,
-        };
-        encoding_rs::Encoding::for_label(label.as_bytes()).unwrap_or(WINDOWS_1252)
+        resolve_dxf_encoding(code_page)
     }
 
     pub fn save(doc: &DxfDocument, path: impl AsRef<std::path::Path>) -> Result<()> {
@@ -87,15 +73,43 @@ impl DxfR12Codec {
     }
 
     pub fn write_to_bytes_with_code_page(doc: &DxfDocument, code_page: &str) -> Result<Vec<u8>> {
-        let mut utf8_buf = Vec::with_capacity(8192);
-        Self::write_with_code_page(doc, &mut utf8_buf, code_page)?;
-        let enc = Self::resolve_encoding(code_page);
-        if enc == encoding_rs::UTF_8 {
-            return Ok(utf8_buf);
+        let mut buf = Vec::with_capacity(8192);
+        Self::write_with_code_page(doc, &mut buf, code_page)?;
+        Ok(buf)
+    }
+
+    /// Exports a `DxfDocument` as an R12 (`AC1009`) Binary DXF byte buffer using legacy 8-bit group codes.
+    pub fn write_to_bytes_binary(doc: &DxfDocument) -> Result<Vec<u8>> {
+        let mut buf = Vec::with_capacity(8192);
+        Self::write_stream(doc, &mut buf, true)?;
+        Ok(buf)
+    }
+
+    /// Exports a `DxfDocument` as an R12 (`AC1009`) ASCII or Binary DXF stream.
+    pub fn write_stream<W: Write>(doc: &DxfDocument, writer: W, is_binary: bool) -> Result<()> {
+        Self::write_stream_with_code_page(doc, writer, &doc.drawing_variables.dwg_code_page, is_binary)
+    }
+
+    pub fn write_stream_with_code_page<W: Write>(
+        doc: &DxfDocument,
+        writer: W,
+        code_page: &str,
+        is_binary: bool,
+    ) -> Result<()> {
+        let cp = if code_page.trim().is_empty() {
+            "ANSI_1252"
+        } else {
+            code_page.trim()
+        };
+        if is_binary {
+            let mut bw = BinaryCodeValueWriter::with_code_page(writer, true, cp, false)?;
+            Self::write_r12_document(doc, &mut bw, cp)?;
+            bw.flush()
+        } else {
+            let mut tw = TextCodeValueWriter::with_code_page(writer, cp, false);
+            Self::write_r12_document(doc, &mut tw, cp)?;
+            tw.flush()
         }
-        let text = String::from_utf8_lossy(&utf8_buf);
-        let (encoded, _, _) = enc.encode(&text);
-        Ok(encoded.into_owned())
     }
 
     pub fn read_entities(bytes: &[u8]) -> Result<Vec<EntityObject>> {
@@ -103,12 +117,12 @@ impl DxfR12Codec {
         Ok(doc.entities.iter().cloned().collect())
     }
 
-    /// Exports a `DxfDocument` as an AutoCAD R12 (`AC1009`) ASCII DXF byte buffer.
+    /// Exports a `DxfDocument` as an R12 (`AC1009`) ASCII DXF byte buffer.
     pub fn write_to_bytes(doc: &DxfDocument) -> Result<Vec<u8>> {
         Self::write_to_bytes_with_code_page(doc, &doc.drawing_variables.dwg_code_page)
     }
 
-    /// Exports a `DxfDocument` as an AutoCAD R12 (`AC1009`) ASCII DXF stream.
+    /// Exports a `DxfDocument` as an R12 (`AC1009`) ASCII DXF stream.
     pub fn write<W: Write>(doc: &DxfDocument, writer: W) -> Result<()> {
         Self::write_with_code_page(doc, writer, &doc.drawing_variables.dwg_code_page)
     }
@@ -118,12 +132,15 @@ impl DxfR12Codec {
         writer: W,
         code_page: &str,
     ) -> Result<()> {
-        let mut w = TextCodeValueWriter::new(writer);
-        let cp = if code_page.trim().is_empty() {
-            "ANSI_1252"
-        } else {
-            code_page.trim()
-        };
+        Self::write_stream_with_code_page(doc, writer, code_page, false)
+    }
+
+    fn write_r12_document(
+        doc: &DxfDocument,
+        w: &mut dyn ICodeValueWriter,
+        cp: &str,
+    ) -> Result<()> {
+        let hv = &doc.drawing_variables;
         // HEADER
         w.write_str(0, DxfObjectCode::BEGIN_SECTION)?;
         w.write_str(2, DxfObjectCode::HEADER_SECTION)?;
@@ -132,14 +149,75 @@ impl DxfR12Codec {
         w.write_str(9, "$DWGCODEPAGE")?;
         w.write_str(3, cp)?;
         w.write_str(9, "$INSBASE")?;
-        w.write_f64(10, doc.drawing_variables.ins_base.x)?;
-        w.write_f64(20, doc.drawing_variables.ins_base.y)?;
-        w.write_f64(30, doc.drawing_variables.ins_base.z)?;
+        w.write_f64(10, hv.ins_base.x)?;
+        w.write_f64(20, hv.ins_base.y)?;
+        w.write_f64(30, hv.ins_base.z)?;
+        w.write_str(9, "$LTSCALE")?;
+        w.write_f64(40, hv.lt_scale)?;
+        w.write_str(9, "$CECOLOR")?;
+        w.write_i16(62, hv.ce_color.index)?;
+        w.write_str(9, "$CELTYPE")?;
+        w.write_str(6, &hv.ce_ltype)?;
+        w.write_str(9, "$CLAYER")?;
+        w.write_str(8, &hv.c_layer)?;
+        w.write_str(9, "$TEXTSTYLE")?;
+        w.write_str(7, &hv.text_style)?;
+        w.write_str(9, "$DIMSTYLE")?;
+        w.write_str(2, &hv.dim_style)?;
+        w.write_str(9, "$PDMODE")?;
+        w.write_i16(70, hv.pd_mode as i16)?;
+        w.write_str(9, "$PDSIZE")?;
+        w.write_f64(40, hv.pd_size)?;
         w.write_str(0, DxfObjectCode::END_SECTION)?;
 
-        // TABLES (LTYPE, LAYER, STYLE)
+        // TABLES (VPORT, LTYPE, LAYER, STYLE, VIEW, UCS, APPID, DIMSTYLE)
         w.write_str(0, DxfObjectCode::BEGIN_SECTION)?;
         w.write_str(2, DxfObjectCode::TABLES_SECTION)?;
+
+        // VPORT
+        w.write_str(0, DxfObjectCode::TABLE)?;
+        w.write_str(2, DxfObjectCode::VPORT_TABLE)?;
+        w.write_i16(70, doc.vports.len() as i16)?;
+        for vp in doc.vports.iter() {
+            w.write_str(0, DxfObjectCode::VPORT)?;
+            w.write_str(2, vp.name())?;
+            w.write_i16(70, vp.flags)?;
+            w.write_f64(10, vp.lower_left_corner.x)?;
+            w.write_f64(20, vp.lower_left_corner.y)?;
+            w.write_f64(11, vp.upper_right_corner.x)?;
+            w.write_f64(21, vp.upper_right_corner.y)?;
+            w.write_f64(12, vp.view_center.x)?;
+            w.write_f64(22, vp.view_center.y)?;
+            w.write_f64(16, vp.direction.x)?;
+            w.write_f64(26, vp.direction.y)?;
+            w.write_f64(36, vp.direction.z)?;
+            w.write_f64(17, vp.target.x)?;
+            w.write_f64(27, vp.target.y)?;
+            w.write_f64(37, vp.target.z)?;
+            w.write_f64(40, vp.view_height)?;
+            w.write_f64(41, vp.view_aspect_ratio)?;
+        }
+        w.write_str(0, DxfObjectCode::END_TABLE)?;
+
+        // LTYPE
+        w.write_str(0, DxfObjectCode::TABLE)?;
+        w.write_str(2, DxfObjectCode::LINETYPE_TABLE)?;
+        w.write_i16(70, doc.linetypes.len() as i16)?;
+        for lt in doc.linetypes.iter() {
+            w.write_str(0, DxfObjectCode::LINETYPE)?;
+            w.write_str(2, lt.name())?;
+            w.write_i16(70, 0)?;
+            w.write_str(3, &lt.description)?;
+            w.write_i16(72, 65)?;
+            w.write_i16(73, lt.segments.len() as i16)?;
+            w.write_f64(40, lt.length())?;
+            for seg in &lt.segments {
+                w.write_f64(49, seg.length())?;
+            }
+        }
+        w.write_str(0, DxfObjectCode::END_TABLE)?;
+
+        // LAYER
         w.write_str(0, DxfObjectCode::TABLE)?;
         w.write_str(2, DxfObjectCode::LAYER_TABLE)?;
         w.write_i16(70, doc.layers.len() as i16)?;
@@ -156,6 +234,111 @@ impl DxfR12Codec {
             w.write_str(6, &layer.linetype)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
+
+        // STYLE
+        w.write_str(0, DxfObjectCode::TABLE)?;
+        w.write_str(2, DxfObjectCode::TEXT_STYLE_TABLE)?;
+        w.write_i16(70, doc.text_styles.len() as i16)?;
+        for ts in doc.text_styles.iter() {
+            w.write_str(0, DxfObjectCode::TEXT_STYLE)?;
+            w.write_str(2, ts.name())?;
+            w.write_i16(70, ts.flags.bits())?;
+            w.write_f64(40, ts.height)?;
+            w.write_f64(41, ts.width_factor)?;
+            w.write_f64(50, ts.oblique_angle)?;
+            let mut gen = 0i16;
+            if ts.is_backward {
+                gen |= 2;
+            }
+            if ts.is_upside_down {
+                gen |= 4;
+            }
+            w.write_i16(71, gen)?;
+            w.write_f64(42, ts.last_height)?;
+            w.write_str(3, &ts.font_file)?;
+            w.write_str(4, &ts.big_font)?;
+        }
+        w.write_str(0, DxfObjectCode::END_TABLE)?;
+
+        // VIEW
+        w.write_str(0, DxfObjectCode::TABLE)?;
+        w.write_str(2, DxfObjectCode::VIEW_TABLE)?;
+        w.write_i16(70, doc.views.len() as i16)?;
+        for v in doc.views.iter() {
+            w.write_str(0, DxfObjectCode::VIEW)?;
+            w.write_str(2, v.name())?;
+            w.write_i16(70, v.flags)?;
+            w.write_f64(40, v.height)?;
+            w.write_f64(10, v.target.x)?;
+            w.write_f64(20, v.target.y)?;
+            w.write_f64(41, v.width)?;
+            w.write_f64(11, v.camera.x)?;
+            w.write_f64(21, v.camera.y)?;
+            w.write_f64(31, v.camera.z)?;
+            w.write_f64(12, v.target.x)?;
+            w.write_f64(22, v.target.y)?;
+            w.write_f64(32, v.target.z)?;
+            w.write_f64(42, v.lens_length)?;
+            w.write_f64(43, v.front_clipping_plane)?;
+            w.write_f64(44, v.back_clipping_plane)?;
+            w.write_f64(50, v.rotation)?;
+        }
+        w.write_str(0, DxfObjectCode::END_TABLE)?;
+
+        // UCS
+        w.write_str(0, DxfObjectCode::TABLE)?;
+        w.write_str(2, DxfObjectCode::UCS_TABLE)?;
+        w.write_i16(70, doc.ucss.len() as i16)?;
+        for u in doc.ucss.iter() {
+            w.write_str(0, DxfObjectCode::UCS)?;
+            w.write_str(2, u.name())?;
+            w.write_i16(70, u.flags)?;
+            w.write_f64(10, u.origin.x)?;
+            w.write_f64(20, u.origin.y)?;
+            w.write_f64(30, u.origin.z)?;
+            w.write_f64(11, u.x_axis.x)?;
+            w.write_f64(21, u.x_axis.y)?;
+            w.write_f64(31, u.x_axis.z)?;
+            w.write_f64(12, u.y_axis.x)?;
+            w.write_f64(22, u.y_axis.y)?;
+            w.write_f64(32, u.y_axis.z)?;
+        }
+        w.write_str(0, DxfObjectCode::END_TABLE)?;
+
+        // APPID
+        w.write_str(0, DxfObjectCode::TABLE)?;
+        w.write_str(2, DxfObjectCode::APPLICATION_ID_TABLE)?;
+        w.write_i16(70, doc.application_registries.len() as i16)?;
+        for app in doc.application_registries.iter() {
+            w.write_str(0, DxfObjectCode::APP_ID)?;
+            w.write_str(2, app.name())?;
+            w.write_i16(70, 0)?;
+        }
+        w.write_str(0, DxfObjectCode::END_TABLE)?;
+
+        // DIMSTYLE
+        w.write_str(0, DxfObjectCode::TABLE)?;
+        w.write_str(2, DxfObjectCode::DIMENSION_STYLE_TABLE)?;
+        w.write_i16(70, doc.dimension_styles.len() as i16)?;
+        for ds in doc.dimension_styles.iter() {
+            w.write_str(0, DxfObjectCode::DIM_STYLE)?;
+            w.write_str(2, ds.name())?;
+            w.write_i16(70, 0)?;
+            w.write_f64(40, ds.dim_scale_overall)?;
+            w.write_f64(41, ds.arrow_size)?;
+            w.write_f64(42, ds.ext_line_offset)?;
+            w.write_f64(43, ds.dim_baseline_spacing)?;
+            w.write_f64(44, ds.ext_line_extend)?;
+            w.write_f64(140, ds.text_height)?;
+            w.write_f64(141, ds.center_mark_size)?;
+            w.write_f64(144, ds.dim_scale_linear)?;
+            w.write_f64(147, ds.text_offset)?;
+            w.write_i16(176, ds.dim_line_color.index)?;
+            w.write_i16(177, ds.ext_line_color.index)?;
+            w.write_i16(178, ds.text_color.index)?;
+        }
+        w.write_str(0, DxfObjectCode::END_TABLE)?;
+
         w.write_str(0, DxfObjectCode::END_SECTION)?;
 
         // BLOCKS
@@ -168,13 +351,20 @@ impl DxfR12Codec {
             w.write_str(0, DxfObjectCode::BEGIN_BLOCK)?;
             w.write_str(8, &blk.layer)?;
             w.write_str(2, blk.name())?;
-            w.write_i16(70, blk.flags.bits())?;
+            let mut flags = blk.flags.bits();
+            if !blk.attribute_definitions.is_empty() {
+                flags |= BlockTypeFlags::NON_CONSTANT_ATTRIBUTE_DEFINITIONS.bits();
+            }
+            w.write_i16(70, flags)?;
             w.write_f64(10, blk.origin.x)?;
             w.write_f64(20, blk.origin.y)?;
             w.write_f64(30, blk.origin.z)?;
             w.write_str(3, blk.name())?;
             for ent in &blk.entities {
-                Self::write_r12_entity(ent, &mut w)?;
+                Self::write_r12_entity(ent, w)?;
+            }
+            for attdef in blk.attribute_definitions.values() {
+                Self::write_r12_attdef(attdef, w)?;
             }
             w.write_str(0, DxfObjectCode::END_BLOCK)?;
             w.write_str(8, &blk.layer)?;
@@ -185,18 +375,121 @@ impl DxfR12Codec {
         w.write_str(0, DxfObjectCode::BEGIN_SECTION)?;
         w.write_str(2, DxfObjectCode::ENTITIES_SECTION)?;
         for ent in doc.entities.iter() {
-            Self::write_r12_entity(ent, &mut w)?;
+            Self::write_r12_entity(ent, w)?;
+        }
+        // Active paper space entities (67 = 1)
+        if let Some(ps) = doc.blocks.get(Block::PAPER_SPACE_NAME) {
+            for ent in &ps.entities {
+                Self::write_r12_entity(ent, w)?;
+            }
         }
         w.write_str(0, DxfObjectCode::END_SECTION)?;
         w.write_str(0, DxfObjectCode::END_OF_FILE)?;
-        w.flush()
+        Ok(())
     }
 
     fn write_r12_common(c: &EntityCommon, w: &mut dyn ICodeValueWriter) -> Result<()> {
+        if c.is_paper_space {
+            w.write_i16(67, 1)?;
+        }
         w.write_str(8, &c.layer)?;
+        if !c.linetype.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) && !c.linetype.is_empty() {
+            w.write_str(6, &c.linetype)?;
+        }
         if !c.color.is_by_layer() {
             w.write_i16(62, c.color.index)?;
         }
+        if (c.linetype_scale - 1.0).abs() > f64::EPSILON {
+            w.write_f64(48, c.linetype_scale)?;
+        }
+        Ok(())
+    }
+
+    fn write_r12_normal(normal: Vector3, w: &mut dyn ICodeValueWriter) -> Result<()> {
+        if !normal.equals_with(Vector3::UNIT_Z, 1e-12) {
+            w.write_f64(210, normal.x)?;
+            w.write_f64(220, normal.y)?;
+            w.write_f64(230, normal.z)?;
+        }
+        Ok(())
+    }
+
+    fn write_r12_attdef(attdef: &AttributeDefinition, w: &mut dyn ICodeValueWriter) -> Result<()> {
+        w.write_str(0, DxfObjectCode::ATTRIBUTE_DEFINITION)?;
+        w.write_str(8, &attdef.layer)?;
+        if !attdef.linetype.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) && !attdef.linetype.is_empty() {
+            w.write_str(6, &attdef.linetype)?;
+        }
+        if !attdef.color.is_by_layer() {
+            w.write_i16(62, attdef.color.index)?;
+        }
+        let (ocs, elev) = MathHelper::transform_wcs_to_ocs(attdef.position, attdef.normal);
+        w.write_f64(10, ocs.x)?;
+        w.write_f64(20, ocs.y)?;
+        w.write_f64(30, elev)?;
+        w.write_f64(40, attdef.height)?;
+        w.write_str(1, &attdef.value)?;
+        w.write_str(3, &attdef.prompt)?;
+        w.write_str(2, &attdef.tag)?;
+        w.write_i16(70, attdef.flags.bits())?;
+        if attdef.rotation != 0.0 {
+            w.write_f64(50, attdef.rotation)?;
+        }
+        if (attdef.width_factor - 1.0).abs() > f64::EPSILON {
+            w.write_f64(41, attdef.width_factor)?;
+        }
+        if attdef.oblique_angle != 0.0 {
+            w.write_f64(51, attdef.oblique_angle)?;
+        }
+        w.write_str(7, &attdef.style)?;
+        let (h_align, v_align) = attdef.alignment.to_dxf_codes();
+        if h_align != 0 || v_align != 0 {
+            w.write_i16(72, h_align)?;
+            w.write_f64(11, ocs.x)?;
+            w.write_f64(21, ocs.y)?;
+            w.write_f64(31, elev)?;
+            w.write_i16(74, v_align)?;
+        }
+        Self::write_r12_normal(attdef.normal, w)?;
+        Ok(())
+    }
+
+    fn write_r12_attrib(attrib: &Attribute, w: &mut dyn ICodeValueWriter) -> Result<()> {
+        w.write_str(0, DxfObjectCode::ATTRIBUTE)?;
+        w.write_str(8, &attrib.layer)?;
+        if !attrib.linetype.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) && !attrib.linetype.is_empty() {
+            w.write_str(6, &attrib.linetype)?;
+        }
+        if !attrib.color.is_by_layer() {
+            w.write_i16(62, attrib.color.index)?;
+        }
+        let (ocs, elev) = MathHelper::transform_wcs_to_ocs(attrib.position, attrib.normal);
+        w.write_f64(10, ocs.x)?;
+        w.write_f64(20, ocs.y)?;
+        w.write_f64(30, elev)?;
+        w.write_f64(40, attrib.height)?;
+        w.write_str(1, &attrib.value)?;
+        w.write_str(2, &attrib.tag)?;
+        w.write_i16(70, attrib.flags.bits())?;
+        if attrib.rotation != 0.0 {
+            w.write_f64(50, attrib.rotation)?;
+        }
+        if (attrib.width_factor - 1.0).abs() > f64::EPSILON {
+            w.write_f64(41, attrib.width_factor)?;
+        }
+        if attrib.oblique_angle != 0.0 {
+            w.write_f64(51, attrib.oblique_angle)?;
+        }
+        w.write_str(7, &attrib.style)?;
+        let (h_align, v_align) = attrib.alignment.to_dxf_codes();
+        if h_align != 0 || v_align != 0 {
+            w.write_i16(72, h_align)?;
+            w.write_f64(11, ocs.x)?;
+            w.write_f64(21, ocs.y)?;
+            w.write_f64(31, elev)?;
+            w.write_i16(74, v_align)?;
+        }
+        Self::write_r12_normal(attrib.normal, w)?;
         Ok(())
     }
 
@@ -208,46 +501,139 @@ impl DxfR12Codec {
                 w.write_f64(10, p.position.x)?;
                 w.write_f64(20, p.position.y)?;
                 w.write_f64(30, p.position.z)?;
+                if p.thickness != 0.0 {
+                    w.write_f64(39, p.thickness)?;
+                }
+                Self::write_r12_normal(p.common.normal, w)?;
+                if p.rotation != 0.0 {
+                    w.write_f64(50, p.rotation)?;
+                }
             }
             EntityObject::Line(l) => {
                 w.write_str(0, DxfObjectCode::LINE)?;
                 Self::write_r12_common(&l.common, w)?;
+                if l.thickness != 0.0 {
+                    w.write_f64(39, l.thickness)?;
+                }
                 w.write_f64(10, l.start_point.x)?;
                 w.write_f64(20, l.start_point.y)?;
                 w.write_f64(30, l.start_point.z)?;
                 w.write_f64(11, l.end_point.x)?;
                 w.write_f64(21, l.end_point.y)?;
                 w.write_f64(31, l.end_point.z)?;
+                Self::write_r12_normal(l.common.normal, w)?;
             }
             EntityObject::Circle(c) => {
                 w.write_str(0, DxfObjectCode::CIRCLE)?;
                 Self::write_r12_common(&c.common, w)?;
-                w.write_f64(10, c.center.x)?;
-                w.write_f64(20, c.center.y)?;
-                w.write_f64(30, c.center.z)?;
+                if c.thickness != 0.0 {
+                    w.write_f64(39, c.thickness)?;
+                }
+                let (ocs, elev) = MathHelper::transform_wcs_to_ocs(c.center, c.common.normal);
+                w.write_f64(10, ocs.x)?;
+                w.write_f64(20, ocs.y)?;
+                w.write_f64(30, elev)?;
                 w.write_f64(40, c.radius)?;
+                Self::write_r12_normal(c.common.normal, w)?;
             }
             EntityObject::Arc(a) => {
                 w.write_str(0, DxfObjectCode::ARC)?;
                 Self::write_r12_common(&a.common, w)?;
-                w.write_f64(10, a.center.x)?;
-                w.write_f64(20, a.center.y)?;
-                w.write_f64(30, a.center.z)?;
+                if a.thickness != 0.0 {
+                    w.write_f64(39, a.thickness)?;
+                }
+                let (ocs, elev) = MathHelper::transform_wcs_to_ocs(a.center, a.common.normal);
+                w.write_f64(10, ocs.x)?;
+                w.write_f64(20, ocs.y)?;
+                w.write_f64(30, elev)?;
                 w.write_f64(40, a.radius)?;
                 w.write_f64(50, a.start_angle)?;
                 w.write_f64(51, a.end_angle)?;
+                Self::write_r12_normal(a.common.normal, w)?;
             }
             EntityObject::Text(t) => {
                 w.write_str(0, DxfObjectCode::TEXT)?;
                 Self::write_r12_common(&t.common, w)?;
-                w.write_f64(10, t.position.x)?;
-                w.write_f64(20, t.position.y)?;
-                w.write_f64(30, t.position.z)?;
+                if t.thickness != 0.0 {
+                    w.write_f64(39, t.thickness)?;
+                }
+                let (ocs, elev) = MathHelper::transform_wcs_to_ocs(t.position, t.common.normal);
+                w.write_f64(10, ocs.x)?;
+                w.write_f64(20, ocs.y)?;
+                w.write_f64(30, elev)?;
                 w.write_f64(40, t.height)?;
                 w.write_str(1, &t.value)?;
                 if t.rotation != 0.0 {
                     w.write_f64(50, t.rotation)?;
                 }
+                if (t.width_factor - 1.0).abs() > f64::EPSILON {
+                    w.write_f64(41, t.width_factor)?;
+                }
+                if t.oblique_angle != 0.0 {
+                    w.write_f64(51, t.oblique_angle)?;
+                }
+                if !t.style.is_empty() {
+                    w.write_str(7, &t.style)?;
+                }
+                let mut gen = 0i16;
+                if t.is_backward {
+                    gen |= 2;
+                }
+                if t.is_upside_down {
+                    gen |= 4;
+                }
+                if gen != 0 {
+                    w.write_i16(71, gen)?;
+                }
+                let (h_align, v_align) = t.alignment.to_dxf_codes();
+                if h_align != 0 || v_align != 0 {
+                    w.write_i16(72, h_align)?;
+                    w.write_f64(11, ocs.x)?;
+                    w.write_f64(21, ocs.y)?;
+                    w.write_f64(31, elev)?;
+                    w.write_i16(73, v_align)?;
+                }
+                Self::write_r12_normal(t.common.normal, w)?;
+            }
+            EntityObject::Solid(s) => {
+                w.write_str(0, DxfObjectCode::SOLID)?;
+                Self::write_r12_common(&s.common, w)?;
+                if s.thickness != 0.0 {
+                    w.write_f64(39, s.thickness)?;
+                }
+                w.write_f64(10, s.first_vertex.x)?;
+                w.write_f64(20, s.first_vertex.y)?;
+                w.write_f64(30, s.elevation)?;
+                w.write_f64(11, s.second_vertex.x)?;
+                w.write_f64(21, s.second_vertex.y)?;
+                w.write_f64(31, s.elevation)?;
+                w.write_f64(12, s.third_vertex.x)?;
+                w.write_f64(22, s.third_vertex.y)?;
+                w.write_f64(32, s.elevation)?;
+                w.write_f64(13, s.fourth_vertex.x)?;
+                w.write_f64(23, s.fourth_vertex.y)?;
+                w.write_f64(33, s.elevation)?;
+                Self::write_r12_normal(s.common.normal, w)?;
+            }
+            EntityObject::Trace(tr) => {
+                w.write_str(0, DxfObjectCode::TRACE)?;
+                Self::write_r12_common(&tr.common, w)?;
+                if tr.thickness != 0.0 {
+                    w.write_f64(39, tr.thickness)?;
+                }
+                w.write_f64(10, tr.first_vertex.x)?;
+                w.write_f64(20, tr.first_vertex.y)?;
+                w.write_f64(30, tr.elevation)?;
+                w.write_f64(11, tr.second_vertex.x)?;
+                w.write_f64(21, tr.second_vertex.y)?;
+                w.write_f64(31, tr.elevation)?;
+                w.write_f64(12, tr.third_vertex.x)?;
+                w.write_f64(22, tr.third_vertex.y)?;
+                w.write_f64(32, tr.elevation)?;
+                w.write_f64(13, tr.fourth_vertex.x)?;
+                w.write_f64(23, tr.fourth_vertex.y)?;
+                w.write_f64(33, tr.elevation)?;
+                Self::write_r12_normal(tr.common.normal, w)?;
             }
             EntityObject::Face3D(f) => {
                 w.write_str(0, DxfObjectCode::FACE_3D)?;
@@ -266,6 +652,29 @@ impl DxfR12Codec {
                 w.write_f64(33, f.fourth_vertex.z)?;
                 w.write_i16(70, f.edge_flags.bits())?;
             }
+            EntityObject::Shape(s) => {
+                w.write_str(0, DxfObjectCode::SHAPE)?;
+                Self::write_r12_common(&s.common, w)?;
+                if s.thickness != 0.0 {
+                    w.write_f64(39, s.thickness)?;
+                }
+                let (ocs, elev) = MathHelper::transform_wcs_to_ocs(s.position, s.common.normal);
+                w.write_f64(10, ocs.x)?;
+                w.write_f64(20, ocs.y)?;
+                w.write_f64(30, elev)?;
+                w.write_f64(40, s.size)?;
+                w.write_str(2, &s.name)?;
+                if s.rotation != 0.0 {
+                    w.write_f64(50, s.rotation)?;
+                }
+                if (s.width_factor - 1.0).abs() > f64::EPSILON {
+                    w.write_f64(41, s.width_factor)?;
+                }
+                if s.oblique_angle != 0.0 {
+                    w.write_f64(51, s.oblique_angle)?;
+                }
+                Self::write_r12_normal(s.common.normal, w)?;
+            }
             EntityObject::Polyline2D(pl) => {
                 w.write_str(0, DxfObjectCode::POLYLINE)?;
                 Self::write_r12_common(&pl.common, w)?;
@@ -273,13 +682,27 @@ impl DxfR12Codec {
                 w.write_f64(10, 0.0)?;
                 w.write_f64(20, 0.0)?;
                 w.write_f64(30, pl.elevation)?;
-                w.write_i16(70, if pl.is_closed { 1 } else { 0 })?;
+                if pl.thickness != 0.0 {
+                    w.write_f64(39, pl.thickness)?;
+                }
+                let mut flags = if pl.is_closed { 1i16 } else { 0 };
+                if pl.linetype_generation {
+                    flags |= 128;
+                }
+                w.write_i16(70, flags)?;
+                Self::write_r12_normal(pl.common.normal, w)?;
                 for v in &pl.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     w.write_str(8, &pl.common.layer)?;
                     w.write_f64(10, v.position.x)?;
                     w.write_f64(20, v.position.y)?;
                     w.write_f64(30, pl.elevation)?;
+                    if v.start_width != 0.0 {
+                        w.write_f64(40, v.start_width)?;
+                    }
+                    if v.end_width != 0.0 {
+                        w.write_f64(41, v.end_width)?;
+                    }
                     if v.bulge != 0.0 {
                         w.write_f64(42, v.bulge)?;
                     }
@@ -303,39 +726,262 @@ impl DxfR12Codec {
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
                 w.write_str(8, &pl.common.layer)?;
             }
+            EntityObject::PolyfaceMesh(pf) => {
+                w.write_str(0, DxfObjectCode::POLYLINE)?;
+                Self::write_r12_common(&pf.common, w)?;
+                w.write_i16(66, 1)?;
+                w.write_i16(70, 64)?;
+                w.write_i16(71, pf.vertexes.len() as i16)?;
+                w.write_i16(72, pf.faces.len() as i16)?;
+                for v in &pf.vertexes {
+                    w.write_str(0, DxfObjectCode::VERTEX)?;
+                    w.write_str(8, &pf.common.layer)?;
+                    w.write_f64(10, v.x)?;
+                    w.write_f64(20, v.y)?;
+                    w.write_f64(30, v.z)?;
+                    w.write_i16(70, 192)?;
+                }
+                for face in &pf.faces {
+                    w.write_str(0, DxfObjectCode::VERTEX)?;
+                    let layer = face.face_layer.as_deref().unwrap_or(&pf.common.layer);
+                    w.write_str(8, layer)?;
+                    if let Some(col) = face.face_color {
+                        if !col.is_by_layer() {
+                            w.write_i16(62, col.index)?;
+                        }
+                    }
+                    w.write_f64(10, 0.0)?;
+                    w.write_f64(20, 0.0)?;
+                    w.write_f64(30, 0.0)?;
+                    w.write_i16(70, 128)?;
+                    for (i, &vi) in face.vertex_indexes.iter().take(4).enumerate() {
+                        w.write_i16(71 + i as i16, vi)?;
+                    }
+                }
+                w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
+                w.write_str(8, &pf.common.layer)?;
+            }
+            EntityObject::PolygonMesh(pm) => {
+                w.write_str(0, DxfObjectCode::POLYLINE)?;
+                Self::write_r12_common(&pm.common, w)?;
+                w.write_i16(66, 1)?;
+                let mut flags = 16i16;
+                if pm.is_closed_in_m {
+                    flags |= 1;
+                }
+                if pm.is_closed_in_n {
+                    flags |= 32;
+                }
+                w.write_i16(70, flags)?;
+                w.write_i16(71, pm.m)?;
+                w.write_i16(72, pm.n)?;
+                w.write_i16(73, pm.density_m)?;
+                w.write_i16(74, pm.density_n)?;
+                w.write_i16(75, pm.smooth_type as i16)?;
+                for v in &pm.vertexes {
+                    w.write_str(0, DxfObjectCode::VERTEX)?;
+                    w.write_str(8, &pm.common.layer)?;
+                    w.write_f64(10, v.x)?;
+                    w.write_f64(20, v.y)?;
+                    w.write_f64(30, v.z)?;
+                    w.write_i16(70, 64)?;
+                }
+                w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
+                w.write_str(8, &pm.common.layer)?;
+            }
             EntityObject::Insert(ins) => {
                 w.write_str(0, DxfObjectCode::INSERT)?;
                 Self::write_r12_common(&ins.common, w)?;
+                if !ins.attributes.is_empty() {
+                    w.write_i16(66, 1)?;
+                }
                 w.write_str(2, &ins.block_name)?;
-                w.write_f64(10, ins.position.x)?;
-                w.write_f64(20, ins.position.y)?;
-                w.write_f64(30, ins.position.z)?;
+                let (ocs, elev) = MathHelper::transform_wcs_to_ocs(ins.position, ins.common.normal);
+                w.write_f64(10, ocs.x)?;
+                w.write_f64(20, ocs.y)?;
+                w.write_f64(30, elev)?;
                 w.write_f64(41, ins.scale.x)?;
                 w.write_f64(42, ins.scale.y)?;
                 w.write_f64(43, ins.scale.z)?;
                 w.write_f64(50, ins.rotation)?;
+                if ins.column_count > 1 || ins.row_count > 1 {
+                    w.write_i16(70, ins.column_count)?;
+                    w.write_i16(71, ins.row_count)?;
+                    w.write_f64(44, ins.column_spacing)?;
+                    w.write_f64(45, ins.row_spacing)?;
+                }
+                Self::write_r12_normal(ins.common.normal, w)?;
+                if !ins.attributes.is_empty() {
+                    for attr in &ins.attributes {
+                        Self::write_r12_attrib(attr, w)?;
+                    }
+                    w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
+                    w.write_str(8, &ins.common.layer)?;
+                }
+            }
+            EntityObject::Dimension(d) => {
+                w.write_str(0, DxfObjectCode::DIMENSION)?;
+                Self::write_r12_common(&d.common, w)?;
+                if !d.block_name.is_empty() {
+                    w.write_str(2, &d.block_name)?;
+                }
+                w.write_f64(10, d.definition_point.x)?;
+                w.write_f64(20, d.definition_point.y)?;
+                w.write_f64(30, d.definition_point.z)?;
+                w.write_f64(11, d.text_reference_point.x)?;
+                w.write_f64(21, d.text_reference_point.y)?;
+                w.write_f64(31, d.elevation)?;
+                let mut dim_type_code = (d.dimension_type as i16) & 0x0F;
+                if dim_type_code == 8 {
+                    dim_type_code = 1; // R12 fallback
+                }
+                if d.text_position_manually_set_flag {
+                    dim_type_code |= 128;
+                }
+                w.write_i16(70, dim_type_code)?;
+                if let Some(ref ut) = d.user_text {
+                    w.write_str(1, ut)?;
+                }
+                if !d.style.is_empty() {
+                    w.write_str(3, &d.style)?;
+                }
+                w.write_f64(13, d.first_reference_point.x)?;
+                w.write_f64(23, d.first_reference_point.y)?;
+                w.write_f64(33, d.first_reference_point.z)?;
+                w.write_f64(14, d.second_reference_point.x)?;
+                w.write_f64(24, d.second_reference_point.y)?;
+                w.write_f64(34, d.second_reference_point.z)?;
+                if d.rotation != 0.0 {
+                    w.write_f64(50, d.rotation)?;
+                }
+                Self::write_r12_normal(d.common.normal, w)?;
+            }
+            EntityObject::Viewport(vp) => {
+                w.write_str(0, DxfObjectCode::VIEWPORT)?;
+                Self::write_r12_common(&vp.common, w)?;
+                w.write_f64(10, vp.center.x)?;
+                w.write_f64(20, vp.center.y)?;
+                w.write_f64(30, vp.center.z)?;
+                w.write_f64(40, vp.width)?;
+                w.write_f64(41, vp.height)?;
+                w.write_i16(68, vp.stacking)?;
+                w.write_i16(69, vp.id)?;
             }
             _ => {}
         }
         Ok(())
     }
 
-    /// Reads an AutoCAD R12 (`AC1009`) ASCII DXF byte slice into a `DxfDocument` (upgraded to `AutoCad2000` by default).
+    /// Reads an R12 (`AC1009`) ASCII or Binary DXF byte slice into a `DxfDocument` (upgraded to `AutoCad2000` by default).
     pub fn read_from_bytes(bytes: &[u8]) -> Result<DxfDocument> {
         Self::read(Cursor::new(bytes))
     }
 
-    /// Reads an AutoCAD R12 (`AC1009`) ASCII DXF stream into a `DxfDocument`.
-    pub fn read<R: Read + Seek>(stream: R) -> Result<DxfDocument> {
-        let mut reader = TextCodeValueReader::new(BufReader::new(stream), WINDOWS_1252);
-        reader.set_skip_comments(true);
+    /// Reads an R12 (`AC1009`) ASCII or Binary DXF stream into a `DxfDocument`.
+    pub fn read<R: Read + Seek>(mut stream: R) -> Result<DxfDocument> {
+        let start = stream.stream_position()?;
+        let mut sentinel = [0u8; 22];
+        let is_binary = match stream.read_exact(&mut sentinel) {
+            Ok(()) => &sentinel == BINARY_DXF_SENTINEL,
+            Err(_) => false,
+        };
+        stream.seek(SeekFrom::Start(start))?;
+
+        let legacy = if is_binary {
+            BinaryCodeValueReader::<BufReader<&mut R>>::detect_legacy_group_codes(&mut stream)?
+        } else {
+            false
+        };
+
+        // Quick probe for $DWGCODEPAGE
+        let code_page = {
+            let mut cp_found: Option<String> = None;
+            let buf = BufReader::new(&mut stream);
+            let mut probe_res = |r: &mut dyn ICodeValueReader| {
+                r.set_skip_comments(true);
+                let mut in_header = false;
+                let mut expect_sec = false;
+                while r.next().unwrap_or(false) {
+                    let c = r.code();
+                    if expect_sec {
+                        expect_sec = false;
+                        in_header = c == 2
+                            && r.value()
+                                .as_str()
+                                .eq_ignore_ascii_case(DxfObjectCode::HEADER_SECTION);
+                        continue;
+                    }
+                    if c == 0 {
+                        let s = r.value().as_str();
+                        if s.eq_ignore_ascii_case(DxfObjectCode::BEGIN_SECTION) {
+                            expect_sec = true;
+                        } else if (s.eq_ignore_ascii_case(DxfObjectCode::END_SECTION) && in_header)
+                            || s.eq_ignore_ascii_case(DxfObjectCode::END_OF_FILE)
+                        {
+                            break;
+                        }
+                    } else if in_header
+                        && c == 9
+                        && r.value().as_str().eq_ignore_ascii_case("$DWGCODEPAGE")
+                        && r.next().unwrap_or(false)
+                        && r.code() == 3
+                    {
+                        cp_found = Some(r.value().as_str().to_string());
+                        break;
+                    }
+                }
+            };
+            if is_binary {
+                if let Ok(mut br) = BinaryCodeValueReader::new(buf, encoding_rs::WINDOWS_1252, legacy)
+                {
+                    br.set_lenient(true);
+                    probe_res(&mut br);
+                }
+            } else {
+                let mut tr = TextCodeValueReader::new(buf, encoding_rs::WINDOWS_1252);
+                tr.set_lenient(true);
+                probe_res(&mut tr);
+            }
+            cp_found
+        };
+        stream.seek(SeekFrom::Start(start))?;
+
+        let enc = code_page
+            .as_deref()
+            .map(resolve_dxf_encoding)
+            .unwrap_or(encoding_rs::WINDOWS_1252);
+        let buf = BufReader::new(stream);
+        if is_binary {
+            let mut reader = BinaryCodeValueReader::new(buf, enc, legacy)?;
+            reader.set_code_page(code_page.clone());
+            reader.set_lenient(true);
+            reader.set_decode_escapes(true);
+            reader.set_skip_comments(true);
+            Self::read_r12_stream(&mut reader, code_page)
+        } else {
+            let mut reader = TextCodeValueReader::new(buf, enc);
+            reader.set_code_page(code_page.clone());
+            reader.set_lenient(true);
+            reader.set_decode_escapes(true);
+            reader.set_skip_comments(true);
+            Self::read_r12_stream(&mut reader, code_page)
+        }
+    }
+
+    fn read_r12_stream(
+        reader: &mut dyn ICodeValueReader,
+        code_page: Option<String>,
+    ) -> Result<DxfDocument> {
         let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2000);
-        let mut in_entities = false;
+        if let Some(cp) = code_page {
+            doc.drawing_variables.dwg_code_page = cp;
+        }
 
         if !reader.next()? {
             return Ok(doc);
         }
 
+        let mut section = String::new();
         while !reader.is_eof() {
             if reader.code() == 0 {
                 let name = reader.value().as_str().to_ascii_uppercase();
@@ -343,152 +989,75 @@ impl DxfR12Codec {
                     DxfObjectCode::END_OF_FILE => break,
                     DxfObjectCode::BEGIN_SECTION => {
                         if reader.next()? && reader.code() == 2 {
-                            in_entities = reader
-                                .value()
-                                .as_str()
-                                .eq_ignore_ascii_case(DxfObjectCode::ENTITIES_SECTION);
+                            section = reader.value().as_str().to_ascii_uppercase();
                         }
                     }
-                    DxfObjectCode::END_SECTION => in_entities = false,
-                    DxfObjectCode::LINE if in_entities => {
-                        let mut line = Line::new(Vector3::ZERO, Vector3::ZERO);
-                        while reader.next()? && reader.code() != 0 {
-                            match reader.code() {
-                                8 => line.common.layer = reader.value().as_str().to_string(),
-                                10 => line.start_point.x = reader.value().as_f64(),
-                                20 => line.start_point.y = reader.value().as_f64(),
-                                30 => line.start_point.z = reader.value().as_f64(),
-                                11 => line.end_point.x = reader.value().as_f64(),
-                                21 => line.end_point.y = reader.value().as_f64(),
-                                31 => line.end_point.z = reader.value().as_f64(),
-                                _ => {}
-                            }
-                        }
-                        doc.add_entity(line);
+                    DxfObjectCode::END_SECTION => {
+                        section.clear();
+                    }
+                    _ if section == DxfObjectCode::HEADER_SECTION => {}
+                    DxfObjectCode::TABLE if section == DxfObjectCode::TABLES_SECTION => {
+                        Self::read_r12_table(reader, &mut doc)?;
                         continue;
                     }
-                    DxfObjectCode::CIRCLE if in_entities => {
-                        let mut c = Circle::new(Vector3::ZERO, 1.0);
-                        while reader.next()? && reader.code() != 0 {
-                            match reader.code() {
-                                8 => c.common.layer = reader.value().as_str().to_string(),
-                                10 => c.center.x = reader.value().as_f64(),
-                                20 => c.center.y = reader.value().as_f64(),
-                                30 => c.center.z = reader.value().as_f64(),
-                                40 => c.radius = reader.value().as_f64(),
-                                _ => {}
-                            }
-                        }
-                        doc.add_entity(c);
+                    DxfObjectCode::BEGIN_BLOCK if section == DxfObjectCode::BLOCKS_SECTION => {
+                        Self::read_r12_block(reader, &mut doc)?;
                         continue;
                     }
-                    DxfObjectCode::ARC if in_entities => {
-                        let mut a = Arc::new(Vector3::ZERO, 1.0, 0.0, 90.0);
-                        while reader.next()? && reader.code() != 0 {
-                            match reader.code() {
-                                8 => a.common.layer = reader.value().as_str().to_string(),
-                                10 => a.center.x = reader.value().as_f64(),
-                                20 => a.center.y = reader.value().as_f64(),
-                                30 => a.center.z = reader.value().as_f64(),
-                                40 => a.radius = reader.value().as_f64(),
-                                50 => a.start_angle = reader.value().as_f64(),
-                                51 => a.end_angle = reader.value().as_f64(),
-                                _ => {}
-                            }
-                        }
-                        doc.add_entity(a);
-                        continue;
-                    }
-                    DxfObjectCode::POINT if in_entities => {
-                        let mut p = Point::new(Vector3::ZERO);
-                        while reader.next()? && reader.code() != 0 {
-                            match reader.code() {
-                                8 => p.common.layer = reader.value().as_str().to_string(),
-                                10 => p.position.x = reader.value().as_f64(),
-                                20 => p.position.y = reader.value().as_f64(),
-                                30 => p.position.z = reader.value().as_f64(),
-                                _ => {}
-                            }
-                        }
-                        doc.add_entity(p);
-                        continue;
-                    }
-                    DxfObjectCode::TEXT if in_entities => {
-                        let mut t = Text::new("", Vector3::ZERO, 1.0);
-                        while reader.next()? && reader.code() != 0 {
-                            match reader.code() {
-                                8 => t.common.layer = reader.value().as_str().to_string(),
-                                1 => t.value = reader.value().as_str().to_string(),
-                                10 => t.position.x = reader.value().as_f64(),
-                                20 => t.position.y = reader.value().as_f64(),
-                                30 => t.position.z = reader.value().as_f64(),
-                                40 => t.height = reader.value().as_f64(),
-                                50 => t.rotation = reader.value().as_f64(),
-                                _ => {}
-                            }
-                        }
-                        doc.add_entity(t);
-                        continue;
-                    }
-                    DxfObjectCode::POLYLINE if in_entities => {
-                        let mut layer = "0".to_string();
-                        let mut flags: i16 = 0;
-                        let mut elevation = 0.0;
-                        while reader.next()? && reader.code() != 0 {
-                            match reader.code() {
-                                8 => layer = reader.value().as_str().to_string(),
-                                30 => elevation = reader.value().as_f64(),
-                                70 => flags = reader.value().as_i16(),
-                                _ => {}
-                            }
-                        }
-                        let is_3d = (flags & 8) != 0;
-                        let is_closed = (flags & 1) != 0;
-                        let mut verts_2d = Vec::new();
-                        let mut verts_3d = Vec::new();
-                        while !reader.is_eof() && reader.code() == 0 {
-                            let sub = reader.value().as_str().to_ascii_uppercase();
-                            if sub == DxfObjectCode::END_SEQUENCE {
-                                while reader.next()? && reader.code() != 0 {}
-                                break;
-                            } else if sub == DxfObjectCode::VERTEX {
-                                let mut vx = 0.0;
-                                let mut vy = 0.0;
-                                let mut vz = elevation;
-                                let mut bulge = 0.0;
-                                while reader.next()? && reader.code() != 0 {
-                                    match reader.code() {
-                                        10 => vx = reader.value().as_f64(),
-                                        20 => vy = reader.value().as_f64(),
-                                        30 => vz = reader.value().as_f64(),
-                                        42 => bulge = reader.value().as_f64(),
-                                        _ => {}
-                                    }
-                                }
-                                if is_3d {
-                                    verts_3d.push(Vector3::new(vx, vy, vz));
+                    _ if section == DxfObjectCode::ENTITIES_SECTION => {
+                        if let Some(ent) = Self::read_r12_entity(reader)? {
+                            if ent.common().is_paper_space {
+                                if let Some(ps) = doc.blocks.get_mut(Block::PAPER_SPACE_NAME) {
+                                    ps.entities.push(ent);
                                 } else {
-                                    verts_2d.push(Polyline2DVertex {
-                                        position: Vector2::new(vx, vy),
-                                        bulge,
-                                        ..Polyline2DVertex::new(vx, vy)
-                                    });
+                                    doc.add_entity(ent);
                                 }
                             } else {
-                                break;
+                                doc.add_entity(ent);
+                            }
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if section == DxfObjectCode::HEADER_SECTION && reader.code() == 9 {
+                let var = reader.value().as_str().to_ascii_uppercase();
+                match var.as_str() {
+                    "$DWGCODEPAGE" => {
+                        if reader.next()? && reader.code() == 3 {
+                            doc.drawing_variables.dwg_code_page =
+                                reader.value().as_str().to_string();
+                        }
+                    }
+                    "$INSBASE" => {
+                        while reader.next()? && reader.code() != 9 && reader.code() != 0 {
+                            match reader.code() {
+                                10 => doc.drawing_variables.ins_base.x = reader.value().as_f64(),
+                                20 => doc.drawing_variables.ins_base.y = reader.value().as_f64(),
+                                30 => doc.drawing_variables.ins_base.z = reader.value().as_f64(),
+                                _ => {}
                             }
                         }
-                        if is_3d {
-                            let mut pl = Polyline3D::new(verts_3d, is_closed);
-                            pl.common.layer = layer;
-                            doc.add_entity(pl);
-                        } else {
-                            let mut pl = Polyline2D::new(verts_2d, is_closed);
-                            pl.common.layer = layer;
-                            pl.elevation = elevation;
-                            doc.add_entity(pl);
-                        }
                         continue;
+                    }
+                    "$LTSCALE" => {
+                        if reader.next()? && reader.code() == 40 {
+                            doc.drawing_variables.lt_scale = reader.value().as_f64();
+                        }
+                    }
+                    "$CLAYER" => {
+                        if reader.next()? && reader.code() == 8 {
+                            doc.drawing_variables.c_layer = reader.value().as_str().to_string();
+                        }
+                    }
+                    "$CELTYPE" => {
+                        if reader.next()? && reader.code() == 6 {
+                            doc.drawing_variables.ce_ltype = reader.value().as_str().to_string();
+                        }
+                    }
+                    "$CECOLOR" if reader.next()? && reader.code() == 62 => {
+                        doc.drawing_variables.ce_color =
+                            AciColor::from_cad_index(reader.value().as_i16());
                     }
                     _ => {}
                 }
@@ -498,5 +1067,851 @@ impl DxfR12Codec {
             }
         }
         Ok(doc)
+    }
+
+    fn read_r12_table(reader: &mut dyn ICodeValueReader, doc: &mut DxfDocument) -> Result<()> {
+        let mut table_name = String::new();
+        while reader.next()? && reader.code() != 0 {
+            if reader.code() == 2 {
+                table_name = reader.value().as_str().to_ascii_uppercase();
+            }
+        }
+        while !reader.is_eof() && reader.code() == 0 {
+            let rec = reader.value().as_str().to_ascii_uppercase();
+            if rec == DxfObjectCode::END_TABLE || rec == DxfObjectCode::END_SECTION {
+                if rec == DxfObjectCode::END_TABLE {
+                    let _ = reader.next()?;
+                }
+                break;
+            }
+            match table_name.as_str() {
+                DxfObjectCode::LAYER_TABLE if rec == DxfObjectCode::LAYER => {
+                    let mut name = String::new();
+                    let mut flags = 0i16;
+                    let mut color = 7i16;
+                    let mut lt = Linetype::CONTINUOUS_NAME.to_string();
+                    while reader.next()? && reader.code() != 0 {
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            70 => flags = reader.value().as_i16(),
+                            62 => color = reader.value().as_i16(),
+                            6 => lt = reader.value().as_str().to_string(),
+                            _ => {}
+                        }
+                    }
+                    if let Ok(mut layer) = Layer::new(name) {
+                        layer.is_visible = color >= 0;
+                        layer.color = AciColor::from_cad_index(color.abs());
+                        let lf = LayerFlags::from_bits_truncate(flags);
+                        layer.is_frozen = lf.contains(LayerFlags::FROZEN);
+                        layer.is_frozen_in_new_viewports =
+                            lf.contains(LayerFlags::FROZEN_IN_NEW_VIEWPORTS);
+                        layer.is_locked = lf.contains(LayerFlags::LOCKED);
+                        layer.linetype = lt;
+                        doc.layers.add(layer);
+                    }
+                    continue;
+                }
+                DxfObjectCode::LINETYPE_TABLE if rec == DxfObjectCode::LINETYPE => {
+                    let mut name = String::new();
+                    let mut desc = String::new();
+                    let mut segs = Vec::new();
+                    while reader.next()? && reader.code() != 0 {
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            3 => desc = reader.value().as_str().to_string(),
+                            49 => segs.push(LinetypeSegment::Simple {
+                                length: reader.value().as_f64(),
+                            }),
+                            _ => {}
+                        }
+                    }
+                    if let Ok(mut lt) = Linetype::new(name) {
+                        lt.description = desc;
+                        lt.segments = segs;
+                        doc.linetypes.add(lt);
+                    }
+                    continue;
+                }
+                DxfObjectCode::TEXT_STYLE_TABLE if rec == DxfObjectCode::TEXT_STYLE => {
+                    let mut name = String::new();
+                    let mut font = TextStyle::DEFAULT_FONT.to_string();
+                    let mut big = String::new();
+                    let mut height = 0.0;
+                    let mut width = 1.0;
+                    let mut oblique = 0.0;
+                    let mut flags = 0i16;
+                    let mut gen = 0i16;
+                    let mut last_h = 0.2;
+                    while reader.next()? && reader.code() != 0 {
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            3 => font = reader.value().as_str().to_string(),
+                            4 => big = reader.value().as_str().to_string(),
+                            40 => height = reader.value().as_f64(),
+                            41 => width = reader.value().as_f64(),
+                            42 => last_h = reader.value().as_f64(),
+                            50 => oblique = reader.value().as_f64(),
+                            70 => flags = reader.value().as_i16(),
+                            71 => gen = reader.value().as_i16(),
+                            _ => {}
+                        }
+                    }
+                    if let Ok(mut ts) = TextStyle::new(name, font) {
+                        ts.big_font = big;
+                        ts.height = height;
+                        ts.width_factor = width;
+                        ts.oblique_angle = oblique;
+                        ts.last_height = last_h;
+                        ts.flags = TextStyleFlags::from_bits_truncate(flags);
+                        ts.is_vertical = ts.flags.contains(TextStyleFlags::VERTICAL);
+                        ts.is_backward = (gen & 2) != 0;
+                        ts.is_upside_down = (gen & 4) != 0;
+                        doc.text_styles.add(ts);
+                    }
+                    continue;
+                }
+                DxfObjectCode::UCS_TABLE if rec == DxfObjectCode::UCS => {
+                    let mut name = String::new();
+                    let mut origin = Vector3::ZERO;
+                    let mut x = Vector3::UNIT_X;
+                    let mut y = Vector3::UNIT_Y;
+                    while reader.next()? && reader.code() != 0 {
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            10 => origin.x = reader.value().as_f64(),
+                            20 => origin.y = reader.value().as_f64(),
+                            30 => origin.z = reader.value().as_f64(),
+                            11 => x.x = reader.value().as_f64(),
+                            21 => x.y = reader.value().as_f64(),
+                            31 => x.z = reader.value().as_f64(),
+                            12 => y.x = reader.value().as_f64(),
+                            22 => y.y = reader.value().as_f64(),
+                            32 => y.z = reader.value().as_f64(),
+                            _ => {}
+                        }
+                    }
+                    if let Ok(u) = UCS::from_origin_axes(name, origin, x, y) {
+                        doc.ucss.add(u);
+                    }
+                    continue;
+                }
+                DxfObjectCode::APPLICATION_ID_TABLE if rec == DxfObjectCode::APP_ID => {
+                    let mut name = String::new();
+                    while reader.next()? && reader.code() != 0 {
+                        if reader.code() == 2 {
+                            name = reader.value().as_str().to_string();
+                        }
+                    }
+                    if let Ok(app) = ApplicationRegistry::new(name) {
+                        doc.application_registries.add(app);
+                    }
+                    continue;
+                }
+                _ => {
+                    while reader.next()? && reader.code() != 0 {}
+                    continue;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_r12_block(reader: &mut dyn ICodeValueReader, doc: &mut DxfDocument) -> Result<()> {
+        let mut name = String::new();
+        let mut layer = Layer::DEFAULT_NAME.to_string();
+        let mut origin = Vector3::ZERO;
+        let mut flags = 0i16;
+        while reader.next()? && reader.code() != 0 {
+            match reader.code() {
+                2 => name = reader.value().as_str().to_string(),
+                8 => layer = reader.value().as_str().to_string(),
+                10 => origin.x = reader.value().as_f64(),
+                20 => origin.y = reader.value().as_f64(),
+                30 => origin.z = reader.value().as_f64(),
+                70 => flags = reader.value().as_i16(),
+                _ => {}
+            }
+        }
+        let mut blk = Block::new_unchecked(
+            if name.is_empty() { "*UNNAMED".to_string() } else { name },
+            false,
+        );
+        blk.layer = layer;
+        blk.origin = origin;
+        blk.flags = BlockTypeFlags::from_bits_truncate(flags);
+
+        while !reader.is_eof() && reader.code() == 0 {
+            let sub = reader.value().as_str().to_ascii_uppercase();
+            if sub == DxfObjectCode::END_BLOCK {
+                while reader.next()? && reader.code() != 0 {}
+                break;
+            }
+            if sub == DxfObjectCode::END_SECTION {
+                break;
+            }
+            if sub == DxfObjectCode::ATTRIBUTE_DEFINITION {
+                let attdef = Self::read_r12_attdef(reader)?;
+                blk.add_attribute_definition(attdef);
+                continue;
+            }
+            if let Some(ent) = Self::read_r12_entity(reader)? {
+                blk.entities.push(ent);
+                continue;
+            }
+            if !reader.next()? {
+                break;
+            }
+        }
+        doc.blocks.add(blk);
+        Ok(())
+    }
+
+    fn apply_r12_common(c: &mut EntityCommon, code: i16, reader: &dyn ICodeValueReader) -> bool {
+        match code {
+            8 => {
+                c.layer = reader.value().as_str().to_string();
+                true
+            }
+            6 => {
+                c.linetype = reader.value().as_str().to_string();
+                true
+            }
+            62 => {
+                c.color = AciColor::from_cad_index(reader.value().as_i16());
+                true
+            }
+            48 => {
+                c.linetype_scale = reader.value().as_f64();
+                true
+            }
+            67 => {
+                c.is_paper_space = reader.value().as_i16() != 0;
+                true
+            }
+            210 => {
+                c.normal.x = reader.value().as_f64();
+                true
+            }
+            220 => {
+                c.normal.y = reader.value().as_f64();
+                true
+            }
+            230 => {
+                c.normal.z = reader.value().as_f64();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn read_r12_attdef(reader: &mut dyn ICodeValueReader) -> Result<AttributeDefinition> {
+        let mut attdef = AttributeDefinition::new("");
+        let mut first = Vector3::ZERO;
+        let mut second = Vector3::ZERO;
+        let mut h_align = 0i16;
+        let mut v_align = 0i16;
+        while reader.next()? && reader.code() != 0 {
+            match reader.code() {
+                8 => attdef.layer = reader.value().as_str().to_string(),
+                6 => attdef.linetype = reader.value().as_str().to_string(),
+                62 => attdef.color = AciColor::from_cad_index(reader.value().as_i16()),
+                1 => attdef.value = reader.value().as_str().to_string(),
+                2 => attdef.tag = reader.value().as_str().to_string(),
+                3 => attdef.prompt = reader.value().as_str().to_string(),
+                7 => attdef.style = reader.value().as_str().to_string(),
+                10 => first.x = reader.value().as_f64(),
+                20 => first.y = reader.value().as_f64(),
+                30 => first.z = reader.value().as_f64(),
+                11 => second.x = reader.value().as_f64(),
+                21 => second.y = reader.value().as_f64(),
+                31 => second.z = reader.value().as_f64(),
+                40 => attdef.height = reader.value().as_f64(),
+                41 => attdef.width_factor = reader.value().as_f64(),
+                50 => attdef.rotation = reader.value().as_f64(),
+                51 => attdef.oblique_angle = reader.value().as_f64(),
+                70 => attdef.flags = AttributeFlags::from_bits_truncate(reader.value().as_i16()),
+                72 => h_align = reader.value().as_i16(),
+                74 => v_align = reader.value().as_i16(),
+                210 => attdef.normal.x = reader.value().as_f64(),
+                220 => attdef.normal.y = reader.value().as_f64(),
+                230 => attdef.normal.z = reader.value().as_f64(),
+                _ => {}
+            }
+        }
+        attdef.alignment = TextAlignment::from_dxf_codes(h_align, v_align);
+        let ocs = if attdef.alignment == TextAlignment::BaselineLeft {
+            first
+        } else {
+            second
+        };
+        attdef.position =
+            MathHelper::transform_ocs_to_wcs(Vector2::new(ocs.x, ocs.y), attdef.normal, ocs.z);
+        Ok(attdef)
+    }
+
+    fn read_r12_attrib(reader: &mut dyn ICodeValueReader) -> Result<Attribute> {
+        let mut attr = Attribute::new("", "");
+        let mut first = Vector3::ZERO;
+        let mut second = Vector3::ZERO;
+        let mut h_align = 0i16;
+        let mut v_align = 0i16;
+        while reader.next()? && reader.code() != 0 {
+            match reader.code() {
+                8 => attr.layer = reader.value().as_str().to_string(),
+                6 => attr.linetype = reader.value().as_str().to_string(),
+                62 => attr.color = AciColor::from_cad_index(reader.value().as_i16()),
+                1 => attr.value = reader.value().as_str().to_string(),
+                2 => attr.tag = reader.value().as_str().to_string(),
+                7 => attr.style = reader.value().as_str().to_string(),
+                10 => first.x = reader.value().as_f64(),
+                20 => first.y = reader.value().as_f64(),
+                30 => first.z = reader.value().as_f64(),
+                11 => second.x = reader.value().as_f64(),
+                21 => second.y = reader.value().as_f64(),
+                31 => second.z = reader.value().as_f64(),
+                40 => attr.height = reader.value().as_f64(),
+                41 => attr.width_factor = reader.value().as_f64(),
+                50 => attr.rotation = reader.value().as_f64(),
+                51 => attr.oblique_angle = reader.value().as_f64(),
+                70 => attr.flags = AttributeFlags::from_bits_truncate(reader.value().as_i16()),
+                72 => h_align = reader.value().as_i16(),
+                74 => v_align = reader.value().as_i16(),
+                210 => attr.normal.x = reader.value().as_f64(),
+                220 => attr.normal.y = reader.value().as_f64(),
+                230 => attr.normal.z = reader.value().as_f64(),
+                _ => {}
+            }
+        }
+        attr.alignment = TextAlignment::from_dxf_codes(h_align, v_align);
+        let ocs = if attr.alignment == TextAlignment::BaselineLeft {
+            first
+        } else {
+            second
+        };
+        attr.position =
+            MathHelper::transform_ocs_to_wcs(Vector2::new(ocs.x, ocs.y), attr.normal, ocs.z);
+        Ok(attr)
+    }
+
+    fn read_r12_entity(reader: &mut dyn ICodeValueReader) -> Result<Option<EntityObject>> {
+        let name = reader.value().as_str().to_ascii_uppercase();
+        match name.as_str() {
+            DxfObjectCode::LINE => {
+                let mut line = Line::new(Vector3::ZERO, Vector3::ZERO);
+                while reader.next()? && reader.code() != 0 {
+                    let c = reader.code();
+                    if Self::apply_r12_common(&mut line.common, c, reader) {
+                        continue;
+                    }
+                    match c {
+                        10 => line.start_point.x = reader.value().as_f64(),
+                        20 => line.start_point.y = reader.value().as_f64(),
+                        30 => line.start_point.z = reader.value().as_f64(),
+                        11 => line.end_point.x = reader.value().as_f64(),
+                        21 => line.end_point.y = reader.value().as_f64(),
+                        31 => line.end_point.z = reader.value().as_f64(),
+                        39 => line.thickness = reader.value().as_f64(),
+                        _ => {}
+                    }
+                }
+                Ok(Some(line.into()))
+            }
+            DxfObjectCode::CIRCLE => {
+                let mut c = Circle::new(Vector3::ZERO, 1.0);
+                let mut ocs = Vector3::ZERO;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut c.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        10 => ocs.x = reader.value().as_f64(),
+                        20 => ocs.y = reader.value().as_f64(),
+                        30 => ocs.z = reader.value().as_f64(),
+                        39 => c.thickness = reader.value().as_f64(),
+                        40 => c.radius = reader.value().as_f64(),
+                        _ => {}
+                    }
+                }
+                c.center = MathHelper::transform_ocs_to_wcs(
+                    Vector2::new(ocs.x, ocs.y),
+                    c.common.normal,
+                    ocs.z,
+                );
+                Ok(Some(c.into()))
+            }
+            DxfObjectCode::ARC => {
+                let mut a = Arc::new(Vector3::ZERO, 1.0, 0.0, 90.0);
+                let mut ocs = Vector3::ZERO;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut a.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        10 => ocs.x = reader.value().as_f64(),
+                        20 => ocs.y = reader.value().as_f64(),
+                        30 => ocs.z = reader.value().as_f64(),
+                        39 => a.thickness = reader.value().as_f64(),
+                        40 => a.radius = reader.value().as_f64(),
+                        50 => a.start_angle = reader.value().as_f64(),
+                        51 => a.end_angle = reader.value().as_f64(),
+                        _ => {}
+                    }
+                }
+                a.center = MathHelper::transform_ocs_to_wcs(
+                    Vector2::new(ocs.x, ocs.y),
+                    a.common.normal,
+                    ocs.z,
+                );
+                Ok(Some(a.into()))
+            }
+            DxfObjectCode::POINT => {
+                let mut p = Point::new(Vector3::ZERO);
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut p.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        10 => p.position.x = reader.value().as_f64(),
+                        20 => p.position.y = reader.value().as_f64(),
+                        30 => p.position.z = reader.value().as_f64(),
+                        39 => p.thickness = reader.value().as_f64(),
+                        50 => p.rotation = reader.value().as_f64(),
+                        _ => {}
+                    }
+                }
+                Ok(Some(p.into()))
+            }
+            DxfObjectCode::TEXT => {
+                let mut t = Text::new("", Vector3::ZERO, 1.0);
+                let mut first = Vector3::ZERO;
+                let mut second = Vector3::ZERO;
+                let mut h_align = 0i16;
+                let mut v_align = 0i16;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut t.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        1 => t.value = reader.value().as_str().to_string(),
+                        7 => t.style = reader.value().as_str().to_string(),
+                        10 => first.x = reader.value().as_f64(),
+                        20 => first.y = reader.value().as_f64(),
+                        30 => first.z = reader.value().as_f64(),
+                        11 => second.x = reader.value().as_f64(),
+                        21 => second.y = reader.value().as_f64(),
+                        31 => second.z = reader.value().as_f64(),
+                        39 => t.thickness = reader.value().as_f64(),
+                        40 => t.height = reader.value().as_f64(),
+                        41 => t.width_factor = reader.value().as_f64(),
+                        50 => t.rotation = reader.value().as_f64(),
+                        51 => t.oblique_angle = reader.value().as_f64(),
+                        71 => {
+                            let gen = reader.value().as_i16();
+                            t.is_backward = (gen & 2) != 0;
+                            t.is_upside_down = (gen & 4) != 0;
+                        }
+                        72 => h_align = reader.value().as_i16(),
+                        73 => v_align = reader.value().as_i16(),
+                        _ => {}
+                    }
+                }
+                t.alignment = TextAlignment::from_dxf_codes(h_align, v_align);
+                let ocs = if matches!(
+                    t.alignment,
+                    TextAlignment::BaselineLeft | TextAlignment::Aligned | TextAlignment::Fit
+                ) {
+                    first
+                } else {
+                    second
+                };
+                t.position = MathHelper::transform_ocs_to_wcs(
+                    Vector2::new(ocs.x, ocs.y),
+                    t.common.normal,
+                    ocs.z,
+                );
+                Ok(Some(t.into()))
+            }
+            DxfObjectCode::SOLID => {
+                let mut s = Solid::new(Vector2::ZERO, Vector2::ZERO, Vector2::ZERO, Vector2::ZERO);
+                let mut has_fourth = false;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut s.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        10 => s.first_vertex.x = reader.value().as_f64(),
+                        20 => s.first_vertex.y = reader.value().as_f64(),
+                        30 => s.elevation = reader.value().as_f64(),
+                        11 => s.second_vertex.x = reader.value().as_f64(),
+                        21 => s.second_vertex.y = reader.value().as_f64(),
+                        12 => s.third_vertex.x = reader.value().as_f64(),
+                        22 => s.third_vertex.y = reader.value().as_f64(),
+                        13 => {
+                            s.fourth_vertex.x = reader.value().as_f64();
+                            has_fourth = true;
+                        }
+                        23 => {
+                            s.fourth_vertex.y = reader.value().as_f64();
+                            has_fourth = true;
+                        }
+                        39 => s.thickness = reader.value().as_f64(),
+                        _ => {}
+                    }
+                }
+                if !has_fourth {
+                    s.fourth_vertex = s.third_vertex;
+                }
+                Ok(Some(s.into()))
+            }
+            DxfObjectCode::TRACE => {
+                let mut tr = Trace::new(Vector2::ZERO, Vector2::ZERO, Vector2::ZERO, Vector2::ZERO);
+                let mut has_fourth = false;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut tr.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        10 => tr.first_vertex.x = reader.value().as_f64(),
+                        20 => tr.first_vertex.y = reader.value().as_f64(),
+                        30 => tr.elevation = reader.value().as_f64(),
+                        11 => tr.second_vertex.x = reader.value().as_f64(),
+                        21 => tr.second_vertex.y = reader.value().as_f64(),
+                        12 => tr.third_vertex.x = reader.value().as_f64(),
+                        22 => tr.third_vertex.y = reader.value().as_f64(),
+                        13 => {
+                            tr.fourth_vertex.x = reader.value().as_f64();
+                            has_fourth = true;
+                        }
+                        23 => {
+                            tr.fourth_vertex.y = reader.value().as_f64();
+                            has_fourth = true;
+                        }
+                        39 => tr.thickness = reader.value().as_f64(),
+                        _ => {}
+                    }
+                }
+                if !has_fourth {
+                    tr.fourth_vertex = tr.third_vertex;
+                }
+                Ok(Some(tr.into()))
+            }
+            DxfObjectCode::FACE_3D => {
+                let mut f = Face3D::new(Vector3::ZERO, Vector3::ZERO, Vector3::ZERO, Vector3::ZERO);
+                let mut has_fourth = false;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut f.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        10 => f.first_vertex.x = reader.value().as_f64(),
+                        20 => f.first_vertex.y = reader.value().as_f64(),
+                        30 => f.first_vertex.z = reader.value().as_f64(),
+                        11 => f.second_vertex.x = reader.value().as_f64(),
+                        21 => f.second_vertex.y = reader.value().as_f64(),
+                        31 => f.second_vertex.z = reader.value().as_f64(),
+                        12 => f.third_vertex.x = reader.value().as_f64(),
+                        22 => f.third_vertex.y = reader.value().as_f64(),
+                        32 => f.third_vertex.z = reader.value().as_f64(),
+                        13 => {
+                            f.fourth_vertex.x = reader.value().as_f64();
+                            has_fourth = true;
+                        }
+                        23 => {
+                            f.fourth_vertex.y = reader.value().as_f64();
+                            has_fourth = true;
+                        }
+                        33 => {
+                            f.fourth_vertex.z = reader.value().as_f64();
+                            has_fourth = true;
+                        }
+                        70 => {
+                            f.edge_flags =
+                                Face3DEdgeFlags::from_bits_truncate(reader.value().as_i16());
+                        }
+                        _ => {}
+                    }
+                }
+                if !has_fourth {
+                    f.fourth_vertex = f.third_vertex;
+                }
+                Ok(Some(f.into()))
+            }
+            DxfObjectCode::SHAPE => {
+                let mut s = Shape::new("", "", Vector3::ZERO, 1.0);
+                let mut ocs = Vector3::ZERO;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut s.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        2 => s.name = reader.value().as_str().to_string(),
+                        10 => ocs.x = reader.value().as_f64(),
+                        20 => ocs.y = reader.value().as_f64(),
+                        30 => ocs.z = reader.value().as_f64(),
+                        39 => s.thickness = reader.value().as_f64(),
+                        40 => s.size = reader.value().as_f64(),
+                        41 => s.width_factor = reader.value().as_f64(),
+                        50 => s.rotation = reader.value().as_f64(),
+                        51 => s.oblique_angle = reader.value().as_f64(),
+                        _ => {}
+                    }
+                }
+                s.position = MathHelper::transform_ocs_to_wcs(
+                    Vector2::new(ocs.x, ocs.y),
+                    s.common.normal,
+                    ocs.z,
+                );
+                Ok(Some(s.into()))
+            }
+            DxfObjectCode::INSERT => {
+                let mut ins = Insert::with_position("", Vector3::ZERO);
+                let mut ocs = Vector3::ZERO;
+                let mut has_attribs = false;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut ins.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        2 => ins.block_name = reader.value().as_str().to_string(),
+                        10 => ocs.x = reader.value().as_f64(),
+                        20 => ocs.y = reader.value().as_f64(),
+                        30 => ocs.z = reader.value().as_f64(),
+                        41 => ins.scale.x = reader.value().as_f64(),
+                        42 => ins.scale.y = reader.value().as_f64(),
+                        43 => ins.scale.z = reader.value().as_f64(),
+                        44 => ins.column_spacing = reader.value().as_f64(),
+                        45 => ins.row_spacing = reader.value().as_f64(),
+                        50 => ins.rotation = reader.value().as_f64(),
+                        66 => has_attribs = reader.value().as_i16() != 0,
+                        70 => ins.column_count = reader.value().as_i16().max(1),
+                        71 => ins.row_count = reader.value().as_i16().max(1),
+                        _ => {}
+                    }
+                }
+                ins.position = MathHelper::transform_ocs_to_wcs(
+                    Vector2::new(ocs.x, ocs.y),
+                    ins.common.normal,
+                    ocs.z,
+                );
+                if has_attribs {
+                    while !reader.is_eof() && reader.code() == 0 {
+                        let sub = reader.value().as_str().to_ascii_uppercase();
+                        if sub == DxfObjectCode::END_SEQUENCE {
+                            while reader.next()? && reader.code() != 0 {}
+                            break;
+                        } else if sub == DxfObjectCode::ATTRIBUTE {
+                            ins.attributes.push(Self::read_r12_attrib(reader)?);
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                Ok(Some(ins.into()))
+            }
+            DxfObjectCode::POLYLINE => {
+                let mut common = EntityCommon::new(EntityType::Polyline2D, DxfObjectCode::POLYLINE);
+                let mut flags: i16 = 0;
+                let mut elevation = 0.0;
+                let mut thickness = 0.0;
+                let mut def_start_w = 0.0;
+                let mut def_end_w = 0.0;
+                let mut m_count = 0i16;
+                let mut n_count = 0i16;
+                let mut density_m = PolygonMesh::DEFAULT_SURF_U;
+                let mut density_n = PolygonMesh::DEFAULT_SURF_V;
+                let mut smooth_type = 0i16;
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        30 => elevation = reader.value().as_f64(),
+                        39 => thickness = reader.value().as_f64(),
+                        40 => def_start_w = reader.value().as_f64(),
+                        41 => def_end_w = reader.value().as_f64(),
+                        70 => flags = reader.value().as_i16(),
+                        71 => m_count = reader.value().as_i16(),
+                        72 => n_count = reader.value().as_i16(),
+                        73 => density_m = reader.value().as_i16(),
+                        74 => density_n = reader.value().as_i16(),
+                        75 => smooth_type = reader.value().as_i16(),
+                        _ => {}
+                    }
+                }
+                let is_polyface = (flags & 64) != 0;
+                let is_polygon_mesh = (flags & 16) != 0;
+                let is_3d = (flags & 8) != 0;
+                let is_closed = (flags & 1) != 0;
+                let mut verts_2d = Vec::new();
+                let mut verts_3d = Vec::new();
+                let mut faces = Vec::new();
+                while !reader.is_eof() && reader.code() == 0 {
+                    let sub = reader.value().as_str().to_ascii_uppercase();
+                    if sub == DxfObjectCode::END_SEQUENCE {
+                        while reader.next()? && reader.code() != 0 {}
+                        break;
+                    } else if sub == DxfObjectCode::VERTEX {
+                        let mut vx = 0.0;
+                        let mut vy = 0.0;
+                        let mut vz = elevation;
+                        let mut sw = def_start_w;
+                        let mut ew = def_end_w;
+                        let mut bulge = 0.0;
+                        let mut vflags = 0i16;
+                        let mut vlayer: Option<String> = None;
+                        let mut vcolor: Option<AciColor> = None;
+                        let mut fi = [0i16; 4];
+                        while reader.next()? && reader.code() != 0 {
+                            match reader.code() {
+                                8 => vlayer = Some(reader.value().as_str().to_string()),
+                                62 => {
+                                    vcolor = Some(AciColor::from_cad_index(reader.value().as_i16()))
+                                }
+                                10 => vx = reader.value().as_f64(),
+                                20 => vy = reader.value().as_f64(),
+                                30 => vz = reader.value().as_f64(),
+                                40 => sw = reader.value().as_f64(),
+                                41 => ew = reader.value().as_f64(),
+                                42 => bulge = reader.value().as_f64(),
+                                70 => vflags = reader.value().as_i16(),
+                                71 => fi[0] = reader.value().as_i16(),
+                                72 => fi[1] = reader.value().as_i16(),
+                                73 => fi[2] = reader.value().as_i16(),
+                                74 => fi[3] = reader.value().as_i16(),
+                                _ => {}
+                            }
+                        }
+                        if is_polyface {
+                            if (vflags & 128) != 0 && (vflags & 64) == 0 {
+                                let indices: Vec<i16> = fi.into_iter().filter(|&i| i != 0).collect();
+                                if !indices.is_empty() {
+                                    let mut face = PolyfaceMeshFace::new(indices);
+                                    face.face_layer = vlayer;
+                                    face.face_color = vcolor;
+                                    faces.push(face);
+                                }
+                            } else {
+                                verts_3d.push(Vector3::new(vx, vy, vz));
+                            }
+                        } else if is_polygon_mesh || is_3d {
+                            verts_3d.push(Vector3::new(vx, vy, vz));
+                        } else {
+                            let mut v = Polyline2DVertex::with_bulge(vx, vy, bulge);
+                            v.start_width = sw;
+                            v.end_width = ew;
+                            verts_2d.push(v);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if is_polyface {
+                    let mut pf = PolyfaceMesh::new(verts_3d, faces);
+                    common.entity_type = EntityType::PolyfaceMesh;
+                    pf.common = common;
+                    Ok(Some(pf.into()))
+                } else if is_polygon_mesh {
+                    let mut pm = PolygonMesh::new(m_count, n_count, verts_3d);
+                    common.entity_type = EntityType::PolygonMesh;
+                    pm.common = common;
+                    pm.is_closed_in_m = (flags & 1) != 0;
+                    pm.is_closed_in_n = (flags & 32) != 0;
+                    pm.density_m = density_m;
+                    pm.density_n = density_n;
+                    pm.smooth_type = match smooth_type {
+                        5 => PolylineSmoothType::Quadratic,
+                        6 => PolylineSmoothType::Cubic,
+                        8 => PolylineSmoothType::Bezier,
+                        _ => PolylineSmoothType::NoSmooth,
+                    };
+                    Ok(Some(pm.into()))
+                } else if is_3d {
+                    let mut pl = Polyline3D::new(verts_3d, is_closed);
+                    common.entity_type = EntityType::Polyline3D;
+                    pl.common = common;
+                    Ok(Some(pl.into()))
+                } else {
+                    let mut pl = Polyline2D::new(verts_2d, is_closed);
+                    pl.common = common;
+                    pl.elevation = elevation;
+                    pl.thickness = thickness;
+                    pl.linetype_generation = (flags & 128) != 0;
+                    Ok(Some(pl.into()))
+                }
+            }
+            DxfObjectCode::DIMENSION => {
+                let mut d = Dimension::linear(Vector2::ZERO, Vector2::ZERO, 0.0, 0.0);
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut d.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        1 => {
+                            let s = reader.value().as_str();
+                            if !s.is_empty() {
+                                d.user_text = Some(s.to_string());
+                            }
+                        }
+                        2 => d.block_name = reader.value().as_str().to_string(),
+                        3 => d.style = reader.value().as_str().to_string(),
+                        10 => d.definition_point.x = reader.value().as_f64(),
+                        20 => d.definition_point.y = reader.value().as_f64(),
+                        30 => d.definition_point.z = reader.value().as_f64(),
+                        11 => d.text_reference_point.x = reader.value().as_f64(),
+                        21 => d.text_reference_point.y = reader.value().as_f64(),
+                        31 => d.elevation = reader.value().as_f64(),
+                        13 => d.first_reference_point.x = reader.value().as_f64(),
+                        23 => d.first_reference_point.y = reader.value().as_f64(),
+                        33 => d.first_reference_point.z = reader.value().as_f64(),
+                        14 => d.second_reference_point.x = reader.value().as_f64(),
+                        24 => d.second_reference_point.y = reader.value().as_f64(),
+                        34 => d.second_reference_point.z = reader.value().as_f64(),
+                        50 => d.rotation = reader.value().as_f64(),
+                        70 => {
+                            let raw = reader.value().as_i16();
+                            if let Some(dt) = DimensionType::from_i16(raw) {
+                                d.dimension_type = dt;
+                            }
+                            d.text_position_manually_set_flag = (raw & 128) != 0;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(Some(d.into()))
+            }
+            DxfObjectCode::VIEWPORT => {
+                let mut vp = Viewport::new();
+                while reader.next()? && reader.code() != 0 {
+                    let code = reader.code();
+                    if Self::apply_r12_common(&mut vp.common, code, reader) {
+                        continue;
+                    }
+                    match code {
+                        10 => vp.center.x = reader.value().as_f64(),
+                        20 => vp.center.y = reader.value().as_f64(),
+                        30 => vp.center.z = reader.value().as_f64(),
+                        40 => vp.width = reader.value().as_f64(),
+                        41 => vp.height = reader.value().as_f64(),
+                        68 => vp.stacking = reader.value().as_i16(),
+                        69 => vp.id = reader.value().as_i16(),
+                        _ => {}
+                    }
+                }
+                Ok(Some(vp.into()))
+            }
+            _ => Ok(None),
+        }
     }
 }

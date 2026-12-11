@@ -516,17 +516,16 @@ namespace netDxf.IO
             int codePage = 1252;
             if (name != null)
             {
-                // R13 producers also use DOS names such as dos932. Resolve only numeric
-                // ANSI_/DOS aliases, never arbitrary runtime encoding names or silent fallbacks.
-                int prefixLength = name.StartsWith("ANSI_", StringComparison.OrdinalIgnoreCase) ? 5 :
-                    name.StartsWith("DOS", StringComparison.OrdinalIgnoreCase) ? 3 : -1;
-                if (prefixLength < 0 || !int.TryParse(name.Substring(prefixLength), NumberStyles.None,
-                    CultureInfo.InvariantCulture, out codePage))
-                    throw new NotSupportedException("The legacy raw DXF profile requires ANSI_<codepage>, DOS<codepage>, or absent/default 1252.");
+                // Resolve standard DXF codepage names and numeric ANSI_/DOS aliases,
+                // never arbitrary runtime encoding names or silent fallbacks.
+                if (!DxfCodePageHelper.TryResolveCodePage(name, out codePage) ||
+                    (version <= DxfVersion.AutoCad12 &&
+                     (string.Equals(name, "UTF-8", StringComparison.OrdinalIgnoreCase) ||
+                      string.Equals(name, "UTF8", StringComparison.OrdinalIgnoreCase) ||
+                      string.Equals(name, "UTF_8", StringComparison.OrdinalIgnoreCase))))
+                    throw new NotSupportedException("The legacy raw DXF profile requires a recognized DXF codepage name, ANSI_<codepage>, DOS<codepage>, or absent/default 1252.");
             }
-#if !NET4X && !NETSTANDARD
-            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-#endif
+            DxfCodePageHelper.EnsureCodePagesRegistered();
             Encoding encoding = Encoding.GetEncoding(codePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
             byte[] ascii = encoding.GetBytes("0\r\nA\0");
             byte[] expected = { 48, 13, 10, 65, 0 };

@@ -29,6 +29,7 @@ namespace netDxf.IO
                 this.chunk.Write(73, filter.BackClippingDistance.HasValue ? (short)1 : (short)0);
                 if (filter.BackClippingDistance.HasValue) this.chunk.Write(41, filter.BackClippingDistance.Value);
                 this.WriteContainerMatrix(filter.InverseInsertTransform); this.WriteContainerMatrix(filter.ClipBoundaryTransform);
+                if (filter.IsInverted) this.chunk.Write(290, true);
             }
             else return false;
             return true;

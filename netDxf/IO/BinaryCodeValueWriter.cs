@@ -379,7 +379,14 @@ namespace netDxf.IO
 
         public void WriteString(string value)
         {
-            this.writer.Write(value.ToCharArray());
+            if (!string.IsNullOrEmpty(value))
+            {
+                if (value.IndexOf('\0') >= 0)
+                {
+                    value = value.Replace("\0", string.Empty);
+                }
+                this.writer.Write(value.ToCharArray());
+            }
             this.writer.Write('\0'); // strings always end with a 0 byte (char NULL)
         }
 

@@ -1,7 +1,7 @@
 use netdxf_shadow_rendering::{ITextLayoutEngine, RichTextStyle, TextRunMetrics};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::RwLock;
 
 /// ProGPU text shaping and layout cache statistics (full API parity with `SkiaTextCacheStatistics`).
@@ -31,9 +31,10 @@ impl ProGpuTextCacheStatistics {
     }
 }
 
-type RunCacheKey = (String, String, u64, bool, bool);
+type StyleBucketKey = (u64, u8);
+type RunCacheMap = HashMap<StyleBucketKey, HashMap<String, HashMap<String, TextRunMetrics>>>;
 
-/// ProGPU text measurement and layout engine with bounded thread-safe glyph metrics cache.
+/// ProGPU text measurement and layout engine with bounded thread-safe zero-alloc-hit glyph cache.
 #[derive(Debug, Default)]
 pub struct ProGpuTextLayoutEngine {
     hits: AtomicI64,
@@ -41,7 +42,8 @@ pub struct ProGpuTextLayoutEngine {
     layout_compilations: AtomicI64,
     shared_layout_hits: AtomicI64,
     revision: AtomicI64,
-    cache: RwLock<HashMap<RunCacheKey, TextRunMetrics>>,
+    entry_count: AtomicUsize,
+    cache: RwLock<RunCacheMap>,
 }
 
 impl ProGpuTextLayoutEngine {
@@ -82,7 +84,7 @@ impl ProGpuTextLayoutEngine {
     }
 
     pub fn statistics(&self) -> ProGpuTextCacheStatistics {
-        let entries = self.cache.read().map(|c| c.len()).unwrap_or(0);
+        let entries = self.entry_count.load(Ordering::Relaxed);
         let hits = self.hits.load(Ordering::Relaxed);
         let misses = self.misses.load(Ordering::Relaxed);
         ProGpuTextCacheStatistics {
@@ -104,6 +106,7 @@ impl ProGpuTextLayoutEngine {
         if let Ok(mut c) = self.cache.write() {
             c.clear();
         }
+        self.entry_count.store(0, Ordering::Relaxed);
         self.hits.store(0, Ordering::Relaxed);
         self.misses.store(0, Ordering::Relaxed);
         self.layout_compilations.store(0, Ordering::Relaxed);
@@ -113,26 +116,34 @@ impl ProGpuTextLayoutEngine {
 
 impl ITextLayoutEngine for ProGpuTextLayoutEngine {
     fn measure_run(&self, text: &str, style: &RichTextStyle) -> TextRunMetrics {
-        let key = (
-            text.to_string(),
-            style.font.clone(),
-            style.height.to_bits(),
-            style.bold,
-            style.italic,
-        );
+        let flags = ((style.bold as u8) << 1) | (style.italic as u8);
+        let bucket_key = (style.height.to_bits(), flags);
         if let Ok(guard) = self.cache.read() {
-            if let Some(&cached) = guard.get(&key) {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return cached;
+            if let Some(by_font) = guard.get(&bucket_key) {
+                if let Some(by_text) = by_font.get(style.font.as_str()) {
+                    if let Some(&cached) = by_text.get(text) {
+                        self.hits.fetch_add(1, Ordering::Relaxed);
+                        return cached;
+                    }
+                }
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         let metrics = measure_run_impl(text, style);
         if let Ok(mut guard) = self.cache.write() {
-            if guard.len() >= 16_384 {
+            if self.entry_count.load(Ordering::Relaxed) >= 16_384 {
                 guard.clear();
+                self.entry_count.store(0, Ordering::Relaxed);
             }
-            guard.insert(key, metrics);
+            let prev = guard
+                .entry(bucket_key)
+                .or_default()
+                .entry(style.font.clone())
+                .or_default()
+                .insert(text.to_string(), metrics);
+            if prev.is_none() {
+                self.entry_count.fetch_add(1, Ordering::Relaxed);
+            }
         }
         metrics
     }

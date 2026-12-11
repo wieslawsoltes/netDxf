@@ -22,6 +22,9 @@ namespace netDxf.Entities
         internal string ColorName;
         internal EntityShadowMode? ShadowMode;
         internal byte[] ProxyGraphics;
+        internal string MaterialHandle;
+        internal short? PlotStyleNameType;
+        internal string PlotStyleNameHandle;
         internal void SetShadowMode(EntityShadowMode? value)
         {
             if (value.HasValue && (value.Value < EntityShadowMode.CastAndReceive || value.Value > EntityShadowMode.Ignore))
@@ -40,6 +43,9 @@ namespace netDxf.Entities
             target.ColorName = this.ColorName;
             target.ShadowMode = this.ShadowMode;
             target.SetProxyGraphics(this.ProxyGraphics);
+            target.MaterialHandle = this.MaterialHandle;
+            target.PlotStyleNameType = this.PlotStyleNameType;
+            target.PlotStyleNameHandle = this.PlotStyleNameHandle;
         }
     }
 
@@ -78,6 +84,15 @@ namespace netDxf.Entities
 
         /// <summary>Removes the optional proxy graphics cache and its byte-count field.</summary>
         public void ClearProxyGraphics() { this.CommonData.ProxyGraphics = null; }
+
+        /// <summary>Gets or sets the optional stored material object handle (group 347, DXF 2007 and later).</summary>
+        public string MaterialHandle { get { return this.CommonData.MaterialHandle; } set { this.CommonData.MaterialHandle = value; } }
+
+        /// <summary>Gets or sets the optional plot style name type (group 380: 0 = ByLayer, 1 = ByBlock, 2 = ByDictionaryDefault, 3 = ByObjectId).</summary>
+        public short? PlotStyleNameType { get { return this.CommonData.PlotStyleNameType; } set { this.CommonData.PlotStyleNameType = value; } }
+
+        /// <summary>Gets or sets the optional plot style name object handle (group 390).</summary>
+        public string PlotStyleNameHandle { get { return this.CommonData.PlotStyleNameHandle; } set { this.CommonData.PlotStyleNameHandle = value; } }
 
         /// <summary>Copies optional common entity metadata, including independent proxy bytes, to a clone.</summary>
         /// <param name="copy">The detached entity receiving the common metadata.</param>

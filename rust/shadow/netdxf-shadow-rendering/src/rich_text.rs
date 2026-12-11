@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use std::collections::BTreeMap;
 
+pub const DECORATION_UNDERLINE: u8 = 1 << 0;
+pub const DECORATION_OVERLINE: u8 = 1 << 1;
+pub const DECORATION_STRIKETHROUGH: u8 = 1 << 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum TextDecoration {
     #[default]
@@ -33,6 +37,46 @@ pub struct RichTextStyle {
     pub vertical_alignment: String,
     pub paragraph: Option<RichTextParagraphStyle>,
     pub decoration: TextDecoration,
+    #[serde(default)]
+    pub decoration_flags: u8,
+}
+
+impl RichTextStyle {
+    #[inline]
+    pub fn has_underline(&self) -> bool {
+        (self.decoration_flags & DECORATION_UNDERLINE) != 0
+            || self.decoration == TextDecoration::Underline
+    }
+
+    #[inline]
+    pub fn has_overline(&self) -> bool {
+        (self.decoration_flags & DECORATION_OVERLINE) != 0
+            || self.decoration == TextDecoration::Overline
+    }
+
+    #[inline]
+    pub fn has_strikethrough(&self) -> bool {
+        (self.decoration_flags & DECORATION_STRIKETHROUGH) != 0
+            || self.decoration == TextDecoration::StrikeThrough
+    }
+
+    #[inline]
+    pub fn set_decoration_flag(&mut self, flag: u8, on: bool) {
+        if on {
+            self.decoration_flags |= flag;
+        } else {
+            self.decoration_flags &= !flag;
+        }
+        self.decoration = if (self.decoration_flags & DECORATION_UNDERLINE) != 0 {
+            TextDecoration::Underline
+        } else if (self.decoration_flags & DECORATION_OVERLINE) != 0 {
+            TextDecoration::Overline
+        } else if (self.decoration_flags & DECORATION_STRIKETHROUGH) != 0 {
+            TextDecoration::StrikeThrough
+        } else {
+            TextDecoration::None
+        };
+    }
 }
 
 impl Default for RichTextStyle {
@@ -51,6 +95,7 @@ impl Default for RichTextStyle {
             vertical_alignment: "Bottom".into(),
             paragraph: None,
             decoration: TextDecoration::None,
+            decoration_flags: 0,
         }
     }
 }
@@ -187,22 +232,32 @@ impl RichText {
                         }
                         'L' => {
                             flush(&mut buf, &cur_style, &mut inlines);
-                            cur_style.decoration = TextDecoration::Underline;
+                            cur_style.set_decoration_flag(DECORATION_UNDERLINE, true);
                             i += 2;
                         }
-                        'l' | 'o' | 'k' => {
+                        'l' => {
                             flush(&mut buf, &cur_style, &mut inlines);
-                            cur_style.decoration = TextDecoration::None;
+                            cur_style.set_decoration_flag(DECORATION_UNDERLINE, false);
                             i += 2;
                         }
                         'O' => {
                             flush(&mut buf, &cur_style, &mut inlines);
-                            cur_style.decoration = TextDecoration::Overline;
+                            cur_style.set_decoration_flag(DECORATION_OVERLINE, true);
+                            i += 2;
+                        }
+                        'o' => {
+                            flush(&mut buf, &cur_style, &mut inlines);
+                            cur_style.set_decoration_flag(DECORATION_OVERLINE, false);
                             i += 2;
                         }
                         'K' => {
                             flush(&mut buf, &cur_style, &mut inlines);
-                            cur_style.decoration = TextDecoration::StrikeThrough;
+                            cur_style.set_decoration_flag(DECORATION_STRIKETHROUGH, true);
+                            i += 2;
+                        }
+                        'k' => {
+                            flush(&mut buf, &cur_style, &mut inlines);
+                            cur_style.set_decoration_flag(DECORATION_STRIKETHROUGH, false);
                             i += 2;
                         }
                         'U' | 'u' if i + 6 < chars.len() && chars[i + 2] == '+' => {
@@ -219,13 +274,30 @@ impl RichText {
                             i += 2;
                         }
                         'S' => {
+                            flush(&mut buf, &cur_style, &mut inlines);
                             let start = i + 2;
                             let mut end = start;
                             while end < chars.len() && chars[end] != ';' {
                                 end += 1;
                             }
-                            for &ch in &chars[start..end] {
-                                buf.push(if ch == '^' { ' ' } else { ch });
+                            let arg: String = chars[start..end].iter().collect();
+                            if let Some((pos, sep)) = arg
+                                .char_indices()
+                                .find(|&(_, ch)| ch == '/' || ch == '#' || ch == '^')
+                            {
+                                let upper = arg[..pos].to_string();
+                                let lower = arg[pos + sep.len_utf8()..].to_string();
+                                inlines.push(RichTextInline {
+                                    text: upper,
+                                    lower: Some(lower),
+                                    stack_separator: Some(sep),
+                                    source_start: start,
+                                    source_length: end.saturating_sub(start),
+                                    style: cur_style.clone(),
+                                    ..Default::default()
+                                });
+                            } else if !arg.is_empty() {
+                                buf.push_str(&arg);
                             }
                             i = if end < chars.len() { end + 1 } else { end };
                         }
@@ -268,6 +340,7 @@ impl RichText {
                                     if let Some(&font) = parts.first() {
                                         if !font.is_empty() {
                                             cur_style.font = font.to_string();
+                                            cur_style.font_family = font.to_string();
                                         }
                                     }
                                     for part in parts.iter().skip(1) {
@@ -293,6 +366,49 @@ impl RichText {
                                     if let Ok(q) = arg.parse::<f64>() {
                                         cur_style.oblique_degrees = q;
                                     }
+                                }
+                                'T' => {
+                                    if let Ok(t) = arg.parse::<f64>() {
+                                        if t.is_finite() && t > 0.0 {
+                                            cur_style.tracking = t.clamp(0.75, 4.0);
+                                        }
+                                    }
+                                }
+                                'A' => {
+                                    cur_style.vertical_alignment = match arg.trim() {
+                                        "0" => "Bottom".into(),
+                                        "1" => "Center".into(),
+                                        "2" => "Top".into(),
+                                        _ => cur_style.vertical_alignment.clone(),
+                                    };
+                                }
+                                'p' => {
+                                    let mut ps = cur_style.paragraph.clone().unwrap_or_default();
+                                    for tok in arg.split(',') {
+                                        let t = tok.trim();
+                                        if let Some(rest) = t.strip_prefix('i') {
+                                            if let Ok(v) = rest.parse::<f64>() {
+                                                ps.first_line_indent = v;
+                                            }
+                                        } else if let Some(rest) = t.strip_prefix('l') {
+                                            if let Ok(v) = rest.parse::<f64>() {
+                                                ps.left_indent = v;
+                                            }
+                                        } else if let Some(rest) = t.strip_prefix('r') {
+                                            if let Ok(v) = rest.parse::<f64>() {
+                                                ps.right_indent = v;
+                                            }
+                                        } else if let Some(rest) = t.strip_prefix('q') {
+                                            ps.alignment = match rest {
+                                                "c" => ParagraphAlignment::Center,
+                                                "r" => ParagraphAlignment::Right,
+                                                "j" => ParagraphAlignment::Justified,
+                                                "d" => ParagraphAlignment::Distributed,
+                                                _ => ParagraphAlignment::Left,
+                                            };
+                                        }
+                                    }
+                                    cur_style.paragraph = Some(ps);
                                 }
                                 _ => {}
                             }

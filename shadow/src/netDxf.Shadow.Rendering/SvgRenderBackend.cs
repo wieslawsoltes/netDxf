@@ -38,7 +38,9 @@ public sealed partial class SvgRenderBackend : IRenderBackend
                 var selected = frame.Selection?.Contains(item.Key) == true; var color = selected ? frame.SelectionColor : item.Style.Argb;
                 foreach (var region in item.Regions)
                 {
-                    var regionColor = selected ? color : RenderPaint.Resolve(region.Argb, color);
+                    var regionColor = region.Argb == CadRegion.BackgroundMaskArgb
+                        ? frame.Background
+                        : (selected ? color : RenderPaint.Resolve(region.Argb, color));
                     var fill = Writer.Color(regionColor);
                     if (!selected && region.Gradient is { } gradient) fill = "url(#" + writer.Gradient(gradient) + ")";
                     writer.Path(region.Contours, fill, null, region.FillRule, regionColor, 0);

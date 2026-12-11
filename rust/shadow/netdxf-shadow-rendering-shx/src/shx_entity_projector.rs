@@ -127,18 +127,31 @@ impl IEntityProjector for ShxEntityProjector {
                 .map(|s| s.code);
             if let Some(code) = shape_code {
                 if let Some(glyph) = ShxGlyphCompiler::compile(font, code, &exec_opts) {
+                    let sample_opts = netdxf_shadow_geometry::SamplingOptions {
+                        tolerance: 0.05,
+                        ..Default::default()
+                    };
                     for c in glyph.contours {
-                        let curves: Vec<Curve3> = c
-                            .curves
-                            .into_iter()
-                            .filter_map(|cv| match cv {
-                                Curve3::Line(l) => Some(Curve3::Line(LineCurve {
-                                    a: map_pt(l.a.x, l.a.y, 0.0, 0.0),
-                                    b: map_pt(l.b.x, l.b.y, 0.0, 0.0),
-                                })),
-                                _ => None,
-                            })
-                            .collect();
+                        let mut curves = Vec::new();
+                        for cv in c.curves {
+                            match cv {
+                                Curve3::Line(l) => {
+                                    curves.push(Curve3::Line(LineCurve {
+                                        a: map_pt(l.a.x, l.a.y, 0.0, 0.0),
+                                        b: map_pt(l.b.x, l.b.y, 0.0, 0.0),
+                                    }));
+                                }
+                                other => {
+                                    let pts = netdxf_shadow_geometry::CurveSampler::sample(&other, &sample_opts);
+                                    for w in pts.windows(2) {
+                                        curves.push(Curve3::Line(LineCurve {
+                                            a: map_pt(w[0].x, w[0].y, 0.0, 0.0),
+                                            b: map_pt(w[1].x, w[1].y, 0.0, 0.0),
+                                        }));
+                                    }
+                                }
+                            }
+                        }
                         if !curves.is_empty() {
                             out_contours.push(CadContour {
                                 curves,
@@ -165,18 +178,37 @@ impl IEntityProjector for ShxEntityProjector {
                 }
                 let code = ch as u32;
                 if let Some(glyph) = ShxGlyphCompiler::compile(font, code, &exec_opts) {
+                    let sample_opts = netdxf_shadow_geometry::SamplingOptions {
+                        tolerance: 0.05,
+                        ..Default::default()
+                    };
                     for c in glyph.contours {
                         let mut curves = Vec::with_capacity(c.curves.len());
                         for cv in c.curves {
                             if total_curves >= self.options.maximum_curves.max(1_000) {
                                 break;
                             }
-                            if let Curve3::Line(l) = cv {
-                                curves.push(Curve3::Line(LineCurve {
-                                    a: map_pt(l.a.x, l.a.y, cursor_x, cursor_y),
-                                    b: map_pt(l.b.x, l.b.y, cursor_x, cursor_y),
-                                }));
-                                total_curves += 1;
+                            match cv {
+                                Curve3::Line(l) => {
+                                    curves.push(Curve3::Line(LineCurve {
+                                        a: map_pt(l.a.x, l.a.y, cursor_x, cursor_y),
+                                        b: map_pt(l.b.x, l.b.y, cursor_x, cursor_y),
+                                    }));
+                                    total_curves += 1;
+                                }
+                                other => {
+                                    let pts = netdxf_shadow_geometry::CurveSampler::sample(&other, &sample_opts);
+                                    for w in pts.windows(2) {
+                                        if total_curves >= self.options.maximum_curves.max(1_000) {
+                                            break;
+                                        }
+                                        curves.push(Curve3::Line(LineCurve {
+                                            a: map_pt(w[0].x, w[0].y, cursor_x, cursor_y),
+                                            b: map_pt(w[1].x, w[1].y, cursor_x, cursor_y),
+                                        }));
+                                        total_curves += 1;
+                                    }
+                                }
                             }
                         }
                         if !curves.is_empty() {

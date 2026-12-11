@@ -122,7 +122,7 @@ namespace netDxf
             {
                 if (text.BackgroundFill != null)
                 {
-                    this.Minimum(DxfVersion.AutoCad2007, "MTEXT_BACKGROUND_PROFILE", text, "BackgroundFill", "Stored MTEXT background data");
+                    this.Minimum(DxfVersion.AutoCad2004, "MTEXT_BACKGROUND_PROFILE", text, "BackgroundFill", "Stored MTEXT background data");
                     if ((text.BackgroundFill.Flags & MTextBackgroundFillFlags.TextFrame) != 0)
                         this.Minimum(DxfVersion.AutoCad2018, "MTEXT_FRAME_PROFILE", text, "BackgroundFill.Flags", "MTEXT text frames");
                 }
@@ -187,7 +187,7 @@ namespace netDxf
                 else if (item is DxfSun) this.Minimum(DxfVersion.AutoCad2007, "SUN_PROFILE", item, "StoredVersion", "Typed SUN data");
                 else if (item is DxfMLeaderStyle) this.Minimum(DxfVersion.AutoCad2007, "MLEADERSTYLE_PROFILE", item, "Properties", "Typed MLEADERSTYLE data");
                 else if (item is DxfSectionSettings) this.Minimum(DxfVersion.AutoCad2007, "SECTIONSETTINGS_PROFILE", item, "TypeSettings", "Typed SECTIONSETTINGS data");
-                else if (item is DxfSortentsTable) this.Minimum(DxfVersion.AutoCad2004, "SORTENTSTABLE_PROFILE", item, "Entries", "SORTENTSTABLE data");
+                else if (item is DxfSortentsTable) this.Minimum(DxfVersion.AutoCad2000, "SORTENTSTABLE_PROFILE", item, "Entries", "SORTENTSTABLE data");
                 else if (item is DxfPlotSettingsObject page && page.Settings.ShadePlotObject != null)
                     this.Minimum(DxfVersion.AutoCad2007, "PLOT_SHADE_REFERENCE_PROFILE", item, "Settings.ShadePlotObject", "A page-setup shade-plot reference");
             }

@@ -42,6 +42,12 @@ namespace netDxf.Entities
         private double radius;
         private double startAngle;
         private double endAngle;
+        private bool isPartial;
+        private double arcStartParameter;
+        private double arcEndParameter;
+        private bool hasLeader;
+        private Vector3? leaderPoint1;
+        private Vector3? leaderPoint2;
 
         #endregion
 
@@ -279,6 +285,60 @@ namespace netDxf.Entities
             get { return this.radius * this.ArcAngle * MathHelper.DegToRad; }
         }
 
+        /// <summary>
+        /// Gets or sets whether this dimension measures a partial arc segment (group code 70).
+        /// </summary>
+        public bool IsPartial
+        {
+            get { return this.isPartial; }
+            set { this.isPartial = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the start parameter for a partial arc length dimension (group code 41).
+        /// </summary>
+        public double ArcStartParameter
+        {
+            get { return this.arcStartParameter; }
+            set { this.arcStartParameter = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the end parameter for a partial arc length dimension (group code 42).
+        /// </summary>
+        public double ArcEndParameter
+        {
+            get { return this.arcEndParameter; }
+            set { this.arcEndParameter = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets whether this arc length dimension has a leader (group code 71).
+        /// </summary>
+        public bool HasLeader
+        {
+            get { return this.hasLeader; }
+            set { this.hasLeader = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the first leader point in WCS (group codes 16, 26, 36).
+        /// </summary>
+        public Vector3? LeaderPoint1
+        {
+            get { return this.leaderPoint1; }
+            set { this.leaderPoint1 = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the second leader point in WCS (group codes 17, 27, 37).
+        /// </summary>
+        public Vector3? LeaderPoint2
+        {
+            get { return this.leaderPoint2; }
+            set { this.leaderPoint2 = value; }
+        }
+
         #endregion
 
         #region public method
@@ -413,6 +473,15 @@ namespace netDxf.Entities
             v = transformation * v + translation;
             v = transWO * v;
             this.defPoint = new Vector2(v.X, v.Y);
+
+            if (this.leaderPoint1.HasValue)
+            {
+                this.leaderPoint1 = transformation * this.leaderPoint1.Value + translation;
+            }
+            if (this.leaderPoint2.HasValue)
+            {
+                this.leaderPoint2 = transformation * this.leaderPoint2.Value + translation;
+            }
             
             this.SetDimensionLinePosition(this.defPoint);
         }
@@ -498,12 +567,18 @@ namespace netDxf.Entities
                 LineSpacingFactor = this.LineSpacingFactor,
                 UserText = this.UserText,
                 Elevation = this.Elevation,
-                //Angular3PointDimension properties
+                //ArcLengthDimension properties
                 CenterPoint = this.center,
                 Radius = this.radius,
                 StartAngle = this.startAngle,
                 EndAngle = this.endAngle,
-                Offset = this.offset
+                Offset = this.offset,
+                IsPartial = this.isPartial,
+                ArcStartParameter = this.arcStartParameter,
+                ArcEndParameter = this.arcEndParameter,
+                HasLeader = this.hasLeader,
+                LeaderPoint1 = this.leaderPoint1,
+                LeaderPoint2 = this.leaderPoint2
             };
 
             foreach (DimensionStyleOverride styleOverride in this.StyleOverrides.Values)

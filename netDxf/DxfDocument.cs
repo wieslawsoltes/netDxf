@@ -198,7 +198,13 @@ namespace netDxf
             get { return this.numHandles; }
             set
             {
-                this.DrawingVariables.HandleSeed = value.ToString("X");
+                string currentSeed = this.DrawingVariables.HandleSeed;
+                if (string.IsNullOrEmpty(currentSeed) ||
+                    !ulong.TryParse(currentSeed, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out ulong parsedSeed) ||
+                    parsedSeed <= (ulong) Math.Max(value, 0L))
+                {
+                    this.DrawingVariables.HandleSeed = value.ToString("X");
+                }
                 this.numHandles = value;
             }
         }

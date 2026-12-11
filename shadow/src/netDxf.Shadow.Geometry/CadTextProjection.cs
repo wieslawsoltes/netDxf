@@ -38,11 +38,35 @@ public static class CadTextProjection
         var multiline = entity.Type == "MText";
         var style = entity["Style"]; var normal = entity["Normal"].Vector(Vec3.UnitZ);
         var rotation = entity["Rotation"].Number();
+        var origin = entity["Position"].Vector();
+        var height = entity["Height"].Number(1);
+        var widthFactor = entity["WidthFactor"].Number(1);
+        var alignment = entity[multiline ? "AttachmentPoint" : "Alignment"].Text;
+        var contentText = entity["Value"].Text;
         var axes = Affine3.ObjectCoordinates(normal) * Affine3.RotateZ(rotation * Degrees);
-        var x = axes.X * entity["WidthFactor"].Number(1) * (entity["IsBackward"].Boolean() ? -1 : 1);
+        if (!multiline && (string.Equals(alignment, "Aligned", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(alignment, "Fit", StringComparison.OrdinalIgnoreCase)))
+        {
+            var alignPt = entity["AlignmentPoint"].Vector(origin);
+            var span = alignPt - origin;
+            var spanLen = span.Length;
+            var naturalWidth = Math.Max(1e-6, Math.Max(1, contentText.Length) * height * 0.6 * Math.Max(1e-3, widthFactor));
+            if (spanLen > 1e-6)
+            {
+                var dir = span / spanLen;
+                var basis = Affine3.ObjectCoordinates(normal);
+                var alignAngle = Math.Atan2(Vec3.Dot(dir, basis.Y), Vec3.Dot(dir, basis.X));
+                axes = basis * Affine3.RotateZ(alignAngle);
+                if (string.Equals(alignment, "Aligned", StringComparison.OrdinalIgnoreCase))
+                    height *= Math.Clamp(spanLen / naturalWidth, 0.1, 10.0);
+                else
+                    widthFactor = Math.Clamp(widthFactor * (spanLen / naturalWidth), 0.05, 20.0);
+            }
+        }
+        var x = axes.X * widthFactor * (entity["IsBackward"].Boolean() ? -1 : 1);
         var y = (axes.Y + axes.X * Math.Tan(entity["ObliqueAngle"].Number() * Degrees)) * (entity["IsUpsideDown"].Boolean() ? -1 : 1);
-        var text = new CadText(entity["Value"].Text, entity["Position"].Vector(), x, y, entity["Height"].Number(1),
-            Family(style), entity[multiline ? "AttachmentPoint" : "Alignment"].Text, multiline,
+        var text = new CadText(contentText, origin, x, y, height,
+            Family(style), alignment, multiline,
             entity["RectangleWidth"].Number(entity["Width"].Number()))
         {
             LineSpacing = multiline ? new(entity["LineSpacingFactor"].Number(1), entity["LineSpacingStyle"].Text is "Exact" or "Exactly") : null

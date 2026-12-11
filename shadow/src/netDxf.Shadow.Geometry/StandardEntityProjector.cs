@@ -25,8 +25,29 @@ public sealed partial class StandardEntityProjector : IEntityProjector
                 geometry = new([], Image: new(preview["Reference"].Text, corners)); return true;
             case "Line": geometry = Curve(new LineCurve(entity["StartPoint"].Vector(), entity["EndPoint"].Vector())); return true;
             case "Point":
-                var point = entity["Position"].Vector();
-                geometry = Curve(new LineCurve(point, point)); return true;
+                geometry = ProjectPoint(entity, basis); return true;
+            case "Ray":
+            case "XLine":
+                geometry = ProjectRayOrXLine(entity, entity.Type == "XLine"); return true;
+            case "Wipeout":
+                geometry = ProjectWipeout(entity, basis); return true;
+            case "Underlay":
+            case "PdfUnderlay":
+            case "DgnUnderlay":
+            case "DwfUnderlay":
+                geometry = ProjectUnderlay(entity, basis); return true;
+            case "MLine":
+                geometry = ProjectMLine(entity, basis); return true;
+            case "Tolerance":
+                geometry = ProjectTolerance(entity, basis); return true;
+            case "MultiLeader":
+            case "MLeader":
+                geometry = ProjectMultiLeader(entity, basis); return true;
+            case "PolygonMesh":
+                geometry = ProjectPolygonMesh(entity); return true;
+            case "StoredTable":
+            case "Table":
+                geometry = ProjectStoredTable(entity, basis); return !geometry.Contours.IsDefaultOrEmpty || geometry.Text is not null || !geometry.Components.IsDefaultOrEmpty;
             case "Circle":
             case "Arc":
                 var radius = entity["Radius"].Number();
@@ -45,9 +66,10 @@ public sealed partial class StandardEntityProjector : IEntityProjector
                     ? Math.Tau : PositiveSweep(ellipseStart, Parameter(entity["EndAngle"].Number()));
                 geometry = Curve(new EllipseCurve(entity["Center"].Vector(), rotated.X * major, rotated.Y * minor, ellipseStart, ellipseSweep)); return true;
             case "Polyline3D":
-            case "Leader":
                 var vertices3 = entity["Vertexes"].Items.Select(Position).ToArray();
                 geometry = Polyline(vertices3, entity["IsClosed"].Boolean()); return true;
+            case "Leader":
+                geometry = ProjectLeader(entity, basis); return true;
             case "Spline":
             case "Helix":
                 var controls = entity["ControlPoints"].Items.Select(v => v.Vector()).ToImmutableArray();
@@ -68,11 +90,11 @@ public sealed partial class StandardEntityProjector : IEntityProjector
             case "Attribute":
             case "AttributeDefinition":
                 var source = CadTextProjection.ReadDisplay(entity);
-                geometry = new([], Text: source.Text);
+                var bgRegions = source.HasBackground ? BuildMTextBackgroundRegions(entity, source.Text) : [];
+                geometry = new([], Text: source.Text) { Regions = bgRegions };
                 var issues = new List<string>();
                 if (source.Style["FontFile"].Text.EndsWith(".shx", StringComparison.OrdinalIgnoreCase)) issues.Add("SHX text requires an external font projector; the default backend substitutes a system font.");
                 if (source.DrawingDirection == 3 || source.DrawingDirection == 5 && source.Style["IsVertical"].Boolean()) issues.Add("Vertical text requires an external vertical-font projector.");
-                if (source.HasBackground) issues.Add("The stored text background is not rendered by this projector.");
                 diagnostic = issues.Count == 0 ? null : string.Join(" ", issues);
                 return true;
             case "Face3D":

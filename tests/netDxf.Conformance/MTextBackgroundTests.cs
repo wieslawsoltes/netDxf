@@ -37,7 +37,7 @@ internal static partial class Program
                     int c = scenario;
                     Run($"mtext/background/invalid/{v}/{b}/{c}", () => MTextBackgroundInvalid(v, b, c));
                 }
-                if (version >= DxfVersion.AutoCad2007)
+                if (version >= DxfVersion.AutoCad2004)
                 {
                     Run($"mtext/background/authored-roundtrip/{v}/{b}", () => MTextBackgroundAuthoredRoundTrip(v, b));
                     Run($"mtext/background/model-roundtrip/{v}/{b}", () => MTextBackgroundModelRoundTrip(v, b));
@@ -157,7 +157,7 @@ internal static partial class Program
         var text = ReadBackgroundFixture(v, b, new (short, object)[] { (90, f) });
         EqualBackground(new MTextBackgroundFill { Flags = (MTextBackgroundFillFlags)f, ScaleFactor = null, ColorIndex = null }, text.BackgroundFill);
         // Reading retains a field even when this conservative writer profile would reject its target version.
-        if (v < DxfVersion.AutoCad2007 || ((f & 16) != 0 && v < DxfVersion.AutoCad2018)) return;
+        if (v < DxfVersion.AutoCad2004 || ((f & 16) != 0 && v < DxfVersion.AutoCad2018)) return;
         var doc = new DxfDocument(v); doc.Entities.Add((MText)text.Clone());
         using var output = new MemoryStream(); Check(doc.Save(output, b), "Flag-only background failed to save.");
         var tags = BackgroundTags(output.ToArray(), b).ToArray();
@@ -194,7 +194,7 @@ internal static partial class Program
                 var text = new MText("gated", Vector3.Zero, 2) { BackgroundFill = frame ? MTextBackgroundFill.CreateTextFrame() : ExpectedBackground() };
                 if (nested) { var block = new Block("Masked"); block.Entities.Add(text); doc.Entities.Add(new Insert(block)); }
                 else doc.Entities.Add(text);
-                bool allowed = v >= DxfVersion.AutoCad2007 && (!frame || v >= DxfVersion.AutoCad2018);
+                bool allowed = v >= DxfVersion.AutoCad2004 && (!frame || v >= DxfVersion.AutoCad2018);
                 using var stream = new MemoryStream(); byte[] prefix = { 10, 20, 30 }; stream.Write(prefix); long position = stream.Position;
                 int layoutCount = doc.Layouts.Count;
                 if (allowed) Check(doc.Save(stream, b), "Supported background version was rejected.");
@@ -235,7 +235,11 @@ internal static partial class Program
         var tags = BackgroundTags(output.ToArray(), !b).ToArray(); Equal(6, tags.Length, "Background tag count");
         foreach (var expected in CompleteBackground)
         {
-            var actual = tags.Single(t => t.Code == expected.Code); Equal(expected.Value, actual.Value, "Exact emitted background value");
+            var actual = tags.Single(t => t.Code == expected.Code);
+            object expectedWire = v < DxfVersion.AutoCad2007 && expected.Value is string s
+                ? string.Concat(s.Select(c => c > 127 ? "\\U+" + ((int)c).ToString("X4") : c.ToString()))
+                : expected.Value;
+            Equal(expectedWire, actual.Value, "Exact emitted background value");
         }
         output.Position = 0; DxfDocument loaded = DxfDocument.Load(output) ?? throw new InvalidOperationException("Background reload failed.");
         EqualBackground(ExpectedBackground(), loaded.Entities.MTexts.Single().BackgroundFill);

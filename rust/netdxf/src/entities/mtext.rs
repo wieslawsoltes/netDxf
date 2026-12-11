@@ -162,6 +162,27 @@ impl MText {
                                     }
                                 }
                             }
+                            'M' | 'm' => {
+                                chars.next();
+                                if chars.peek() == Some(&'+') {
+                                    chars.next();
+                                    let mut seq = String::from("\\M+");
+                                    if let Some(idx_ch) = chars.next() {
+                                        seq.push(idx_ch);
+                                        for _ in 0..4 {
+                                            if let Some(&hc) = chars.peek() {
+                                                if hc.is_ascii_hexdigit() {
+                                                    seq.push(hc);
+                                                    chars.next();
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    out.push_str(&crate::io::decode_dxf_escapes(&seq));
+                                }
+                            }
                             _ => {
                                 for ch in chars.by_ref() {
                                     if ch == ';' {
@@ -186,6 +207,31 @@ impl MText {
                         Some('p' | 'P') => {
                             chars.next();
                             out.push('±');
+                        }
+                        Some('o' | 'O' | 'u' | 'U') => {
+                            chars.next();
+                        }
+                        Some('%') => {
+                            chars.next();
+                            out.push('%');
+                        }
+                        Some(d) if d.is_ascii_digit() => {
+                            let mut num = String::with_capacity(3);
+                            for _ in 0..3 {
+                                if let Some(&dc) = chars.peek() {
+                                    if dc.is_ascii_digit() {
+                                        num.push(dc);
+                                        chars.next();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Ok(code) = num.parse::<u32>() {
+                                if let Some(ch) = char::from_u32(code) {
+                                    out.push(ch);
+                                }
+                            }
                         }
                         _ => out.push_str("%%"),
                     }

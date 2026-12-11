@@ -262,6 +262,42 @@ impl DxfObjectDatabase {
         Ok(handle)
     }
 
+    /// Inserts or replaces a database record loaded from a DXF stream without requiring
+    /// its owner handle to already be registered (since DXF `OBJECTS` records may appear
+    /// before their owning dictionary).
+    pub(crate) fn upsert_loaded(&mut self, mut record: DxfDatabaseRecord) -> String {
+        let handle = normalize_handle(&record.handle);
+        let handle = if handle.is_empty() || is_null_handle(&handle) {
+            self.allocate_handle()
+        } else {
+            if let Ok(num) = u64::from_str_radix(&handle, 16) {
+                if num >= self.next_handle {
+                    self.next_handle = num.saturating_add(1);
+                }
+            }
+            handle
+        };
+        record.handle = handle.clone();
+        record.owner_handle = record
+            .owner_handle
+            .take()
+            .map(|h| normalize_handle(&h))
+            .filter(|h| !h.is_empty() && !is_null_handle(h));
+        record.extension_dictionary = record
+            .extension_dictionary
+            .take()
+            .map(|h| normalize_handle(&h))
+            .filter(|h| !h.is_empty() && !is_null_handle(h));
+        record.persistent_reactors = record
+            .persistent_reactors
+            .into_iter()
+            .map(|h| normalize_handle(&h))
+            .filter(|h| !h.is_empty() && !is_null_handle(h))
+            .collect();
+        self.objects.insert(handle.clone(), record);
+        handle
+    }
+
     /// Adds a named entry to a registered dictionary, updating the target's owner handle.
     pub fn add_dictionary_entry(
         &mut self,
@@ -635,9 +671,9 @@ impl DxfObjectDatabase {
             rec.owner_handle = if old_h == &source_key {
                 Some(dest_key.clone())
             } else {
-                rec.owner_handle.as_deref().map(&resolve_handle)
+                rec.owner_handle.as_deref().map(resolve_handle)
             };
-            rec.extension_dictionary = rec.extension_dictionary.as_deref().map(&resolve_handle);
+            rec.extension_dictionary = rec.extension_dictionary.as_deref().map(resolve_handle);
             rec.persistent_reactors = rec
                 .persistent_reactors
                 .iter()

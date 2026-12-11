@@ -32,16 +32,32 @@ namespace netDxf.IO
 {
     internal sealed partial class DxfReader
     {
-        private static bool IsBinary(Stream stream)
+        private static bool TryDetectBinary(Stream stream, out bool legacyGroupCodes)
         {
+            legacyGroupCodes = false;
             const string signature = "AutoCAD Binary DXF\r\n\u001a\0";
             using (BinaryReader reader = new BinaryReader(stream, Encoding.ASCII, true))
             {
-                byte[] bytes = reader.ReadBytes(signature.Length);
-                if (bytes.Length != signature.Length) return false;
+                byte[] bytes = reader.ReadBytes(signature.Length + 3);
+                if (bytes.Length < signature.Length) return false;
                 for (int i = 0; i < signature.Length; i++)
                 {
                     if (bytes[i] != (byte)signature[i]) return false;
+                }
+                // R13+ binary DXF uses 16-bit group codes (group 0 starts with 0x00 0x00).
+                // Pre-R13 (R12) binary DXF uses 8-bit group codes (group 0 is 0x00 followed
+                // by a non-zero ASCII character, or 0xFF followed by a 16-bit code >= 255).
+                if (bytes.Length >= signature.Length + 2 && bytes[signature.Length] == 0 && bytes[signature.Length + 1] != 0)
+                {
+                    legacyGroupCodes = true;
+                }
+                else if (bytes.Length >= signature.Length + 3 && bytes[signature.Length] == 255)
+                {
+                    short extendedCode = (short)(bytes[signature.Length + 1] | (bytes[signature.Length + 2] << 8));
+                    if (extendedCode >= 255)
+                    {
+                        legacyGroupCodes = true;
+                    }
                 }
                 return true;
             }
@@ -68,13 +84,13 @@ namespace netDxf.IO
 
             try
             {
-                isBinary = IsBinary(stream);
+                isBinary = TryDetectBinary(stream, out bool legacyGroupCodes);
                 stream.Position = startPosition;
                 if (isBinary)
                 {
                     using (BinaryReader reader = new BinaryReader(stream, Encoding.ASCII, true))
                     {
-                        return ProbeStringHeaderVariable(new BinaryCodeValueReader(reader, Encoding.ASCII), headerVariable);
+                        return ProbeStringHeaderVariable(new BinaryCodeValueReader(reader, Encoding.ASCII, legacyGroupCodes), headerVariable);
                     }
                 }
                 using (StreamReader reader = new StreamReader(stream, Encoding.UTF8, true, 1024, true))

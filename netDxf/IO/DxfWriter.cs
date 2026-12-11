@@ -1561,12 +1561,21 @@ namespace netDxf.IO
 
             this.WriteTrueColor(layer.Color);
 
+            if (layer.ColorName != null && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2004)
+            {
+                this.chunk.Write(430, this.EncodeDatabaseString(layer.ColorName).Replace("\0", "\\U+0000").Replace("\r", "\\U+000D").Replace("\n", "\\U+000A"));
+            }
+
             this.chunk.Write(6, this.EncodeNonAsciiCharacters(layer.Linetype.Name));
 
             this.chunk.Write(290, layer.Plot);
             this.chunk.Write(370, (short) layer.Lineweight);
             // Hard pointer ID/handle of PlotStyleName object
-            this.chunk.Write(390, "0");
+            this.chunk.Write(390, string.IsNullOrEmpty(layer.PlotStyleNameHandle) ? "0" : layer.PlotStyleNameHandle);
+            if (!string.IsNullOrEmpty(layer.MaterialHandle) && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2007)
+            {
+                this.chunk.Write(347, layer.MaterialHandle);
+            }
 
             // description is stored in XData
             this.WriteLayerXData(layer);
@@ -2447,6 +2456,13 @@ namespace netDxf.IO
         private void WriteSpline(Spline spline, bool writeXData = true)
         {
             this.chunk.Write(100, SubclassMarker.Spline);
+
+            if (!(spline is Helix) && !Vector3.Equals(spline.Normal, Vector3.UnitZ))
+            {
+                this.chunk.Write(210, spline.Normal.X);
+                this.chunk.Write(220, spline.Normal.Y);
+                this.chunk.Write(230, spline.Normal.Z);
+            }
 
             // CreationMethod is an ordinal API enum, not a DXF bit mask.
             // Compose flags with OR so closure cannot carry into periodicity.
@@ -4048,6 +4064,36 @@ namespace netDxf.IO
             this.chunk.Write(25, wcsPoints[2].Y);
             this.chunk.Write(35, wcsPoints[2].Z);
 
+            if (dim.LeaderPoint1.HasValue)
+            {
+                this.chunk.Write(16, dim.LeaderPoint1.Value.X);
+                this.chunk.Write(26, dim.LeaderPoint1.Value.Y);
+                this.chunk.Write(36, dim.LeaderPoint1.Value.Z);
+            }
+
+            if (dim.LeaderPoint2.HasValue)
+            {
+                this.chunk.Write(17, dim.LeaderPoint2.Value.X);
+                this.chunk.Write(27, dim.LeaderPoint2.Value.Y);
+                this.chunk.Write(37, dim.LeaderPoint2.Value.Z);
+            }
+
+            if (dim.IsPartial)
+            {
+                this.chunk.Write(70, (short) 1);
+            }
+
+            if (dim.IsPartial || !MathHelper.IsZero(dim.ArcStartParameter) || !MathHelper.IsZero(dim.ArcEndParameter))
+            {
+                this.chunk.Write(41, dim.ArcStartParameter);
+                this.chunk.Write(42, dim.ArcEndParameter);
+            }
+
+            if (dim.HasLeader)
+            {
+                this.chunk.Write(71, (short) 1);
+            }
+
             //this.chunk.Write(40, 0.0);
 
             this.WriteDimensionStyleXData(dim.XData,
@@ -4627,6 +4673,7 @@ namespace netDxf.IO
             this.chunk.Write(112, vp.UcsYAxis.X);
             this.chunk.Write(122, vp.UcsYAxis.Y);
             this.chunk.Write(132, vp.UcsYAxis.Z);
+            this.chunk.Write(146, vp.Elevation);
 
             this.WriteSunReference(vp);
             this.WriteXData(vp.XData);

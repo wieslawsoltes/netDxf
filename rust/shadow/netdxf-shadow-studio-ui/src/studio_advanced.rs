@@ -887,9 +887,10 @@ impl StudioController {
 
     pub fn select_all_visible(&mut self) {
         let scene = self.active_doc_mut().render_scene();
-        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(scene.items.len());
+        let mut ids = Vec::with_capacity(scene.items.len());
         for item in &scene.items {
-            if !ids.contains(&item.entity) {
+            if seen.insert(&item.entity) {
                 ids.push(item.entity.clone());
             }
         }

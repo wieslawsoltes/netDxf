@@ -70,60 +70,143 @@ impl CadSceneBuilder {
     /// (honoring `root_entities`, `root_block`, and `layout -> AssociatedBlock -> Entities`
     /// in original DXF draw order, with fallback to `snapshot.entity_ids`).
     fn resolve_root_entities(snapshot: &ShadowSnapshot, options: &SceneOptions) -> Vec<ObjectId> {
-        if !options.root_entities.is_empty() {
-            return options.root_entities.clone();
-        }
-        if let Some(ref blk_name) = options.root_block {
+        let ids = if !options.root_entities.is_empty() {
+            options.root_entities.clone()
+        } else if let Some(ref blk_name) = options.root_block {
             let blk_id = ObjectId::new(format!("O:Block:{blk_name}"));
             let blk = snapshot.read(blk_id);
             if blk.exists() {
-                return blk
-                    .field("Entities")
+                blk.field("Entities")
                     .items()
                     .iter()
                     .filter_map(|r| r.id().cloned())
-                    .collect();
+                    .collect()
+            } else {
+                Vec::new()
             }
+        } else {
+            // Look up layout by name (case-insensitive)
+            let target_layout = if options.layout.is_empty() {
+                "Model"
+            } else {
+                options.layout.as_str()
+            };
+            let doc = snapshot.document();
+            let mut resolved = None;
+            for layout_ref in doc.field("Layouts").items() {
+                if layout_ref.field("Name").text().eq_ignore_ascii_case(target_layout) {
+                    let assoc = layout_ref.field("AssociatedBlock");
+                    if assoc.exists() {
+                        let list: Vec<ObjectId> = assoc
+                            .field("Entities")
+                            .items()
+                            .iter()
+                            .filter_map(|r| r.id().cloned())
+                            .collect();
+                        if !list.is_empty() || !target_layout.eq_ignore_ascii_case("Model") {
+                            resolved = Some(list);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(list) = resolved {
+                list
+            } else if target_layout.eq_ignore_ascii_case("Model") {
+                let mb = snapshot.read(ObjectId::new("O:Block:*Model_Space"));
+                let list: Vec<ObjectId> = if mb.exists() {
+                    mb.field("Entities")
+                        .items()
+                        .iter()
+                        .filter_map(|r| r.id().cloned())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !list.is_empty() {
+                    list
+                } else {
+                    snapshot.entity_ids.iter().cloned().collect()
+                }
+            } else {
+                snapshot.entity_ids.iter().cloned().collect()
+            }
+        };
+
+        Self::apply_sortents_order(snapshot, options, ids)
+    }
+
+    /// Applies `ACAD_SORTENTS` (`SORTENTSTABLE`) draw-order sorting when captured on the document
+    /// or layout block, preserving original order for any entity absent from the sort table.
+    fn apply_sortents_order(
+        snapshot: &ShadowSnapshot,
+        options: &SceneOptions,
+        mut ids: Vec<ObjectId>,
+    ) -> Vec<ObjectId> {
+        if ids.len() <= 1 {
+            return ids;
         }
-        // Look up layout by name (case-insensitive)
         let target_layout = if options.layout.is_empty() {
             "Model"
         } else {
             options.layout.as_str()
         };
+        let mut rank: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let doc = snapshot.document();
+        // Check layout block DrawOrder / SortOrder list, or document-level SortentsTable entries
         for layout_ref in doc.field("Layouts").items() {
             if layout_ref.field("Name").text().eq_ignore_ascii_case(target_layout) {
                 let assoc = layout_ref.field("AssociatedBlock");
-                if assoc.exists() {
-                    let ids: Vec<ObjectId> = assoc
-                        .field("Entities")
-                        .items()
-                        .iter()
-                        .filter_map(|r| r.id().cloned())
-                        .collect();
-                    if !ids.is_empty() || !target_layout.eq_ignore_ascii_case("Model") {
-                        return ids;
+                for (pos, entry) in assoc.field("DrawOrder").items().iter().enumerate() {
+                    if let Some(id) = entry.id() {
+                        rank.insert(id.as_str().to_string(), pos as u64);
+                    } else if entry.field("Entity").exists() {
+                        if let Some(id) = entry.field("Entity").id() {
+                            let order = entry.field("SortOrder").number(pos as f64) as u64;
+                            rank.insert(id.as_str().to_string(), order);
+                        }
+                    } else {
+                        let h = entry.text();
+                        if !h.is_empty() {
+                            rank.insert(h.to_ascii_uppercase(), pos as u64);
+                        }
                     }
                 }
+                break;
             }
         }
-        // Direct lookup for O:Block:*Model_Space if present
-        if target_layout.eq_ignore_ascii_case("Model") {
-            let mb = snapshot.read(ObjectId::new("O:Block:*Model_Space"));
-            if mb.exists() {
-                let ids: Vec<ObjectId> = mb
-                    .field("Entities")
-                    .items()
-                    .iter()
-                    .filter_map(|r| r.id().cloned())
-                    .collect();
-                if !ids.is_empty() {
-                    return ids;
+        if rank.is_empty() {
+            for (pos, entry) in doc.field("DrawOrder").items().iter().enumerate() {
+                let h_field = entry.field("EntityHandle");
+                let h = h_field.text();
+                if !h.is_empty() {
+                    let order = entry.field("SortHandle").number(pos as f64) as u64;
+                    rank.insert(h.to_ascii_uppercase(), order);
+                } else if let Some(id) = entry.id() {
+                    rank.insert(id.as_str().to_string(), pos as u64);
                 }
             }
         }
-        snapshot.entity_ids.iter().cloned().collect()
+        if rank.is_empty() {
+            return ids;
+        }
+        let mut indexed: Vec<(usize, u64, ObjectId)> = ids
+            .drain(..)
+            .enumerate()
+            .map(|(orig, id)| {
+                let r = rank
+                    .get(id.as_str())
+                    .copied()
+                    .or_else(|| {
+                        let handle = snapshot.read(id.clone()).field("Handle").text().to_ascii_uppercase();
+                        if handle.is_empty() { None } else { rank.get(&handle).copied() }
+                    })
+                    .unwrap_or(u64::MAX);
+                (orig, r, id)
+            })
+            .collect();
+        indexed.sort_by_key(|&(orig, r, _)| (r, orig));
+        indexed.into_iter().map(|(_, _, id)| id).collect()
     }
 
     fn resolve_color_from_struct(color_reader: &ShadowReader<'_>, fallback_argb: u32) -> Option<u32> {
@@ -240,6 +323,12 @@ impl CadSceneBuilder {
             let alpha = ((1.0 - clamped / 100.0) * 255.0).round().clamp(16.0, 255.0) as u32;
             argb = (alpha << 24) | (argb & 0x00FF_FFFF);
         }
+        // Locked-layer fade: attenuate alpha by 50% (matching CAD standard LAYLOCKFADECTL=50)
+        if layer_obj.exists() && layer_obj.field("IsLocked").boolean(false) {
+            let cur_a = ((argb >> 24) & 0xFF).max(1);
+            let faded_a = cur_a.div_ceil(2).max(64);
+            argb = (faded_a << 24) | (argb & 0x00FF_FFFF);
+        }
 
         // Lineweight resolution (-1 ByLayer, -2 ByBlock, -3 Default 0.25mm, >=0 hundredths mm)
         let ent_lw = reader.field("Lineweight").number(-1.0) as i16;
@@ -332,6 +421,7 @@ impl CadSceneBuilder {
                 None,
                 &[],
                 "",
+                &[],
                 &mut active_blocks,
                 0,
                 doc_lt_scale,
@@ -394,6 +484,9 @@ impl CadSceneBuilder {
         for pt in &mut geom.points {
             *pt = transform.point(*pt);
         }
+        for comp in &mut geom.components {
+            Self::transform_geometry(&mut comp.geometry, transform);
+        }
     }
 
     fn compute_geometry_bounds(geom: &CadGeometry) -> Bounds2 {
@@ -451,6 +544,7 @@ impl CadSceneBuilder {
         parent_style: Option<&CadStyle>,
         insert_path: &[ObjectId],
         key_prefix: &str,
+        clip_polygons: &[Vec<Vec3>],
         active_blocks: &mut Vec<ObjectId>,
         depth: usize,
         doc_lt_scale: f64,
@@ -502,6 +596,30 @@ impl CadSceneBuilder {
             let mut next_path = insert_path.to_vec();
             next_path.push(entity_id.clone());
 
+            // Read optional Insert XCLIP / SPATIAL_FILTER clip boundary polygon
+            let mut insert_clip_local: Option<Vec<Vec3>> = None;
+            let sf = reader.field("SpatialFilter");
+            if sf.exists() && sf.field("Enabled").boolean(true) && !sf.field("Inverted").boolean(false) {
+                let raw_pts: Vec<Vec3> = sf
+                    .field("Boundary")
+                    .items()
+                    .iter()
+                    .map(|p| p.vector(Vec3::ZERO))
+                    .collect();
+                if raw_pts.len() == 2 {
+                    let a = raw_pts[0];
+                    let b = raw_pts[1];
+                    insert_clip_local = Some(vec![
+                        Vec3::xy(a.x, a.y),
+                        Vec3::xy(b.x, a.y),
+                        Vec3::xy(b.x, b.y),
+                        Vec3::xy(a.x, b.y),
+                    ]);
+                } else if raw_pts.len() >= 3 {
+                    insert_clip_local = Some(raw_pts);
+                }
+            }
+
             if let Some(block_id) = block_reader.id() {
                 if !active_blocks.contains(block_id) {
                     active_blocks.push(block_id.clone());
@@ -519,6 +637,12 @@ impl CadSceneBuilder {
                                 * Affine3::scale(scale)
                                 * Affine3::move_by(-block_origin);
                             let combined = transform * local;
+                            let mut child_clips = clip_polygons.to_vec();
+                            if let Some(ref clip_local) = insert_clip_local {
+                                let clip_world: Vec<Vec3> =
+                                    clip_local.iter().map(|&p| combined.point(p)).collect();
+                                child_clips.push(clip_world);
+                            }
                             let cell_prefix = if rows > 1 || cols > 1 {
                                 if key_prefix.is_empty() {
                                     format!("{}[{r},{c}]/", entity_id.as_str())
@@ -539,6 +663,7 @@ impl CadSceneBuilder {
                                         Some(&style),
                                         &next_path,
                                         &cell_prefix,
+                                        &child_clips,
                                         active_blocks,
                                         depth + 1,
                                         doc_lt_scale,
@@ -563,6 +688,7 @@ impl CadSceneBuilder {
                                         Some(&style),
                                         &next_path,
                                         &cell_prefix,
+                                        &child_clips,
                                         active_blocks,
                                         depth + 1,
                                         doc_lt_scale,
@@ -595,6 +721,7 @@ impl CadSceneBuilder {
                         Some(&style),
                         &next_path,
                         &attr_prefix,
+                        clip_polygons,
                         active_blocks,
                         depth + 1,
                         doc_lt_scale,
@@ -608,8 +735,8 @@ impl CadSceneBuilder {
             return;
         }
 
-        // 2. Dimension anonymous block expansion (`*D...`) — exact AutoCAD dimension geometry & text!
-        if ty == "Dimension" || ty.ends_with("Dimension") {
+        // 2. Dimension (`*D...`) & Table (`*T...`) anonymous block expansion
+        if ty == "Dimension" || ty.ends_with("Dimension") || ty == "Table" || ty == "StoredTable" {
             let block_reader = reader.field("Block");
             if let Some(block_id) = block_reader.id() {
                 if !active_blocks.contains(block_id) {
@@ -632,6 +759,7 @@ impl CadSceneBuilder {
                                     Some(&style),
                                     &next_path,
                                     &dim_prefix,
+                                    clip_polygons,
                                     active_blocks,
                                     depth + 1,
                                     doc_lt_scale,
@@ -649,30 +777,122 @@ impl CadSceneBuilder {
             }
         }
 
-        // 3. Standard / custom projector pipeline
+        // 3. Standard / custom projector pipeline (with recursive `geom.components` expansion)
         for projector in self.projectors.iter().rev() {
             if let Some(mut geom) = projector.project(snapshot, entity_id) {
                 Self::transform_geometry(&mut geom, transform);
-                let bounds = Self::compute_geometry_bounds(&geom);
-                *scene_bounds = scene_bounds.union(bounds);
+                let has_primary = !geom.contours.is_empty()
+                    || !geom.regions.is_empty()
+                    || !geom.stroke_groups.is_empty()
+                    || !geom.texts.is_empty()
+                    || !geom.images.is_empty()
+                    || !geom.points.is_empty();
                 let key = if key_prefix.is_empty() {
                     entity_id.as_str().to_string()
                 } else {
                     format!("{key_prefix}{}", entity_id.as_str())
                 };
-                occurrences.push(CadOccurrence {
-                    key,
-                    entity: entity_id.clone(),
-                    insert_path: insert_path.to_vec(),
-                    transform,
-                    style,
-                    geometry: geom,
-                    bounds,
-                    components: Vec::new(),
-                });
+                if has_primary {
+                    let bounds = Self::compute_geometry_bounds(&geom);
+                    *scene_bounds = scene_bounds.union(bounds);
+                    occurrences.push(CadOccurrence {
+                        key: key.clone(),
+                        entity: entity_id.clone(),
+                        insert_path: insert_path.to_vec(),
+                        transform,
+                        style: style.clone(),
+                        geometry: geom,
+                        bounds,
+                        components: Vec::new(),
+                        clip_polygons: clip_polygons.to_vec(),
+                    });
+                } else if !geom.components.is_empty() {
+                    let comps = std::mem::take(&mut geom.components);
+                    Self::emit_components(
+                        comps,
+                        entity_id,
+                        insert_path,
+                        transform,
+                        &style,
+                        &key,
+                        clip_polygons,
+                        options,
+                        occurrences,
+                        scene_bounds,
+                    );
+                }
                 self.cache_stats.projections += 1;
                 self.build_stats.roots_projected += 1;
                 break;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_components(
+        components: Vec<CadComponent>,
+        entity_id: &ObjectId,
+        insert_path: &[ObjectId],
+        transform: Affine3,
+        parent_style: &CadStyle,
+        key_prefix: &str,
+        clip_polygons: &[Vec<Vec3>],
+        options: &SceneOptions,
+        occurrences: &mut Vec<CadOccurrence>,
+        scene_bounds: &mut Bounds2,
+    ) {
+        for (idx, mut comp) in components.into_iter().enumerate() {
+            if occurrences.len() >= options.maximum_occurrences {
+                break;
+            }
+            let comp_style = comp
+                .style
+                .as_ref()
+                .map(|cs| cs.resolve(parent_style))
+                .unwrap_or_else(|| parent_style.clone());
+            if !comp_style.visible && !options.include_invisible {
+                continue;
+            }
+            let comp_key = if comp.key.is_empty() {
+                format!("{key_prefix}/c{idx}")
+            } else {
+                format!("{key_prefix}/{}", comp.key)
+            };
+            let sub_comps = std::mem::take(&mut comp.geometry.components);
+            let has_primary = !comp.geometry.contours.is_empty()
+                || !comp.geometry.regions.is_empty()
+                || !comp.geometry.stroke_groups.is_empty()
+                || !comp.geometry.texts.is_empty()
+                || !comp.geometry.images.is_empty()
+                || !comp.geometry.points.is_empty();
+            if has_primary {
+                let bounds = Self::compute_geometry_bounds(&comp.geometry);
+                *scene_bounds = scene_bounds.union(bounds);
+                occurrences.push(CadOccurrence {
+                    key: comp_key.clone(),
+                    entity: entity_id.clone(),
+                    insert_path: insert_path.to_vec(),
+                    transform,
+                    style: comp_style.clone(),
+                    geometry: comp.geometry,
+                    bounds,
+                    components: Vec::new(),
+                    clip_polygons: clip_polygons.to_vec(),
+                });
+            }
+            if !sub_comps.is_empty() {
+                Self::emit_components(
+                    sub_comps,
+                    entity_id,
+                    insert_path,
+                    transform,
+                    &comp_style,
+                    &comp_key,
+                    clip_polygons,
+                    options,
+                    occurrences,
+                    scene_bounds,
+                );
             }
         }
     }

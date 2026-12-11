@@ -71,14 +71,14 @@ namespace netDxf.IO
         {
             return new[] { "AcDbSequenceEnd", "AcDbVertex", "AcDb2dVertex", "AcDb3dPolylineVertex", "AcDbPolygonMeshVertex",
                 "AcDbPolyFaceMeshVertex", "AcDbFaceRecord", "AcDbAttribute", "AcDbAttributeDefinition", "AcDbBlockBegin", "AcDbBlockEnd",
-                "AcDbBlockReference", "AcDbMInsertBlock", "AcDbDimension", "AcDbModelerGeometry", "AcDbSurface", "AcDbProxyEntity" }
+                "AcDbBlockReference", "AcDbMInsertBlock", "AcDbDimension" }
                 .Any(excluded => string.Equals(name, excluded, StringComparison.OrdinalIgnoreCase));
         }
         private DxfOpaqueEntity ReadOpaqueEntity(bool isBlockEntity)
         {
             string name = this.chunk.ReadString();
             if (new[] { "VERTEX", "ATTRIB", "SEQEND", "BLOCK", "ENDBLK", "SECTION", "ENDSEC", "EOF", "TABLE", "ENDTAB", "CLASS",
-                "ACAD_PROXY_ENTITY", "ACAD_PROXY_OBJECT", "ACAD_ZOMBIE_ENTITY", "SURFACE", "PLANESURFACE", "EXTRUDEDSURFACE", "LOFTEDSURFACE", "REVOLVEDSURFACE", "SWEPTSURFACE" }
+                "ACAD_PROXY_OBJECT" }
                 .Any(excluded => string.Equals(name, excluded, StringComparison.OrdinalIgnoreCase)))
                 throw new NotSupportedException("Unsupported standalone, aggregate or proxy entity: " + name);
             SourceRecordIdentity source = this.CurrentSourceRecord;

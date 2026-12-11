@@ -176,3 +176,103 @@ fn progpu_text_layout_engine_caches_metrics() {
     assert_eq!(stats.hits, 1);
     assert_eq!(stats.entries, 1);
 }
+
+#[test]
+fn progpu_and_skia_render_gradients_item_filled_and_concave_even_odd_regions() {
+    use netdxf_shadow::Affine3;
+    use netdxf_shadow_geometry::CadGradient;
+
+    let grad = CadGradient {
+        kind: "Spherical".to_string(),
+        color1: 0xFFFF_CC00,
+        color2: 0xFF00_66FF,
+        shift: 0.0,
+        frame: Affine3 {
+            x: Vec3::new(60.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 60.0, 0.0),
+            z: Vec3::new(0.0, 0.0, 1.0),
+            translation: Vec3::xy(10.0, 10.0),
+        },
+    };
+
+    // Concave outer polygon with inner hole (EvenOdd) + gradient + item.filled solid triangle
+    let mut item = RenderItem {
+        key: "grad-hole".to_string(),
+        entity: ObjectId::new("gh1"),
+        paint: RenderPaint {
+            argb: 0xFFEF_4444,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        filled: true,
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+        ..RenderItem::default()
+    };
+    item.contours.push(RenderContour {
+        points: vec![
+            Vec3::xy(75.0, 10.0),
+            Vec3::xy(95.0, 10.0),
+            Vec3::xy(85.0, 70.0),
+        ],
+        closed: true,
+    });
+    item.regions.push(RenderRegion {
+        contours: vec![
+            RenderContour {
+                points: vec![
+                    Vec3::xy(10.0, 10.0),
+                    Vec3::xy(70.0, 10.0),
+                    Vec3::xy(70.0, 70.0),
+                    Vec3::xy(10.0, 70.0),
+                ],
+                closed: true,
+            },
+            RenderContour {
+                points: vec![
+                    Vec3::xy(25.0, 25.0),
+                    Vec3::xy(55.0, 25.0),
+                    Vec3::xy(55.0, 55.0),
+                    Vec3::xy(25.0, 55.0),
+                ],
+                closed: true,
+            },
+        ],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: None,
+        gradient: Some(grad),
+    });
+
+    let scene = RenderScene {
+        document_id: "grad-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+    };
+    let frame = sample_frame(&scene);
+
+    let p_img = ProGpuRenderBackend::new().render(&scene, &frame).expect("progpu");
+    let s_img = SkiaRenderBackend::new().render(&scene, &frame).expect("skia");
+
+    // Verify center of the EvenOdd hole stays background color in both backends
+    let cx = (frame.viewport.world_to_screen(Vec3::xy(40.0, 40.0)).x as u32).min(p_img.width - 1);
+    let cy = (frame.viewport.world_to_screen(Vec3::xy(40.0, 40.0)).y as u32).min(p_img.height - 1);
+    let idx = ((cy * p_img.width + cx) * 4) as usize;
+    assert_eq!(&p_img.bytes[idx..idx + 3], &[0x20, 0x27, 0x2F], "ProGPU EvenOdd hole must stay background");
+    assert_eq!(&s_img.bytes[idx..idx + 3], &[0x20, 0x27, 0x2F], "Skia EvenOdd hole must stay background");
+
+    // Verify gradient ring pixel (18, 40) is non-background in both backends
+    let gx = (frame.viewport.world_to_screen(Vec3::xy(18.0, 40.0)).x as u32).min(p_img.width - 1);
+    let gy = (frame.viewport.world_to_screen(Vec3::xy(18.0, 40.0)).y as u32).min(p_img.height - 1);
+    let gidx = ((gy * p_img.width + gx) * 4) as usize;
+    assert_ne!(&p_img.bytes[gidx..gidx + 3], &[0x20, 0x27, 0x2F], "ProGPU gradient ring must render");
+    assert_ne!(&s_img.bytes[gidx..gidx + 3], &[0x20, 0x27, 0x2F], "Skia gradient ring must render");
+
+    // Verify item.filled triangle interior (85, 30) is red in both backends
+    let tx = (frame.viewport.world_to_screen(Vec3::xy(85.0, 30.0)).x as u32).min(p_img.width - 1);
+    let ty = (frame.viewport.world_to_screen(Vec3::xy(85.0, 30.0)).y as u32).min(p_img.height - 1);
+    let tidx = ((ty * p_img.width + tx) * 4) as usize;
+    assert_eq!(&p_img.bytes[tidx..tidx + 3], &[0xEF, 0x44, 0x44], "ProGPU item.filled triangle must fill red");
+    assert_eq!(&s_img.bytes[tidx..tidx + 3], &[0xEF, 0x44, 0x44], "Skia item.filled triangle must fill red");
+}

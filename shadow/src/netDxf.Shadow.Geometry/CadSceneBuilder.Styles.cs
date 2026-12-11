@@ -18,6 +18,8 @@ public sealed partial class CadSceneBuilder
         var transparency = entity["Transparency"];
         var alpha = transparency["IsByBlock"].Boolean() ? (parent?.Argb >> 24 ?? 255u) :
             (uint)Math.Round(255 * (1 - Math.Clamp((transparency["IsByLayer"].Boolean() ? layer["Transparency"] : transparency)["Value"].Number(), 0, 90) / 100));
+        if (layer["IsLocked"].Boolean())
+            alpha = Math.Max(64u, (alpha + 1u) / 2u);
         argb = (argb & 0xffffffu) | alpha << 24;
         var weight = entity["Lineweight"];
         if (weight.Text == "ByLayer") weight = layer["Lineweight"];

@@ -61,6 +61,9 @@ pub struct Viewport {
     pub frozen_layers: Vec<String>,
     pub elevation: f64,
     pub ucs_origin: Vector3,
+    pub ucs_x_axis_dir: Vector3,
+    pub ucs_y_axis_dir: Vector3,
+    pub ucs_orthographic_type: i16,
     pub clipping_boundary: Option<String>,
     pub sun: Option<String>,
 }
@@ -93,14 +96,17 @@ impl Viewport {
             frozen_layers: Vec::new(),
             elevation: 0.0,
             ucs_origin: Vector3::ZERO,
+            ucs_x_axis_dir: Vector3::UNIT_X,
+            ucs_y_axis_dir: Vector3::UNIT_Y,
+            ucs_orthographic_type: 0,
             clipping_boundary: None,
             sun: None,
         }
     }
 
     #[inline] pub fn snap_base(&self) -> Vector2 { self.snap_base_point }
-    #[inline] pub fn ucs_x_axis(&self) -> Vector3 { Vector3::UNIT_X }
-    #[inline] pub fn ucs_y_axis(&self) -> Vector3 { Vector3::UNIT_Y }
+    #[inline] pub fn ucs_x_axis(&self) -> Vector3 { self.ucs_x_axis_dir }
+    #[inline] pub fn ucs_y_axis(&self) -> Vector3 { self.ucs_y_axis_dir }
 
     pub fn transform_by(&mut self, transformation: crate::matrix3::Matrix3, translation: Vector3) {
         self.center = transformation * self.center + translation;

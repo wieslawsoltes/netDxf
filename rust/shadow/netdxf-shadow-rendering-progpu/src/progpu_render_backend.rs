@@ -1,11 +1,11 @@
 use crate::progpu_text_layout_engine::ProGpuTextLayoutEngine;
 use netdxf_shadow::Vec3;
-use netdxf_shadow_geometry::CadFillRule;
+use netdxf_shadow_geometry::{CadFillRule, CadGradient};
 use netdxf_shadow_rendering::{
-    IRasterRenderBackend, IRenderBackend, RenderContour, RenderFrame, RenderImage, RenderItem,
-    RenderScene, Viewport,
+    GradientPlan, IRasterRenderBackend, IRenderBackend, RenderContour, RenderFrame, RenderImage,
+    RenderItem, RenderScene, Viewport,
 };
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 
 /// Safe screen-space raster extent limit for ProGPU's GPU path coverage atlas.
 ///
@@ -79,6 +79,7 @@ pub struct ProGpuFillBatch {
     pub clip_rect: Option<(f64, f64, f64, f64)>,
     pub contours: Vec<Vec<(f64, f64)>>,
     pub was_viewport_clipped: bool,
+    pub gradient: Option<CadGradient>,
 }
 
 /// Analytic dot instance coalesced into ProGPU's analytic ellipse batch.
@@ -209,21 +210,26 @@ impl ProGpuRenderBackend {
         let h = (frame.viewport.height.max(1.0) as usize).min(4096);
         let bg = frame.background_argb;
         let bg_a = ((bg >> 24) & 0xFF) as u8;
-        let bg_r = ((bg >> 16) & 0xFF) as u8;
-        let bg_g = ((bg >> 8) & 0xFF) as u8;
-        let bg_b = (bg & 0xFF) as u8;
+        let bg_px = [
+            ((bg >> 16) & 0xFF) as u8,
+            ((bg >> 8) & 0xFF) as u8,
+            (bg & 0xFF) as u8,
+            if bg_a == 0 { 255 } else { bg_a },
+        ];
         let mut buf = vec![0u8; w * h * 4];
         for px in buf.chunks_exact_mut(4) {
-            px[0] = bg_r;
-            px[1] = bg_g;
-            px[2] = bg_b;
-            px[3] = if bg_a == 0 { 255 } else { bg_a };
+            px.copy_from_slice(&bg_px);
         }
 
-        // 1. Resolved raster images (with clip support)
+        // 1. Resolved raster images (with clip support and per-frame image memoization)
+        type CachedRgbaImage = (u32, u32, Vec<u8>);
+        let mut resolved_images: HashMap<&str, Option<CachedRgbaImage>> = HashMap::new();
         for item in &scene.items {
             if let Some(ref img) = item.image {
-                if let Some((iw, ih, rgba)) = self.resolve_image(img) {
+                let entry = resolved_images
+                    .entry(img.as_str())
+                    .or_insert_with(|| self.resolve_image(img));
+                if let Some((iw, ih, ref rgba)) = *entry {
                     if iw > 0 && ih > 0 && !item.bounds.is_empty() {
                         let clip_rect = item_clip_screen_rect(item, frame.viewport);
                         let p0 = frame
@@ -236,7 +242,7 @@ impl ProGpuRenderBackend {
                             &mut buf,
                             w,
                             h,
-                            &rgba,
+                            rgba,
                             iw as usize,
                             ih as usize,
                             p0.x,
@@ -253,15 +259,29 @@ impl ProGpuRenderBackend {
         // 2. Compile batched ProGPU scene and rasterize fills, strokes, dots, and text rules
         let batches = self.compile_batches(scene, frame);
         for fill in &batches.fills {
-            fill_contours_rgba(
-                &mut buf,
-                w,
-                h,
-                &fill.contours,
-                fill.fill_rule,
-                fill.argb,
-                fill.clip_rect,
-            );
+            if let Some(ref grad) = fill.gradient {
+                fill_contours_gradient_rgba(
+                    &mut buf,
+                    w,
+                    h,
+                    &fill.contours,
+                    fill.fill_rule,
+                    grad,
+                    ((fill.argb >> 24) & 0xFF) as u8,
+                    frame.viewport,
+                    fill.clip_rect,
+                );
+            } else {
+                fill_contours_aet_rgba(
+                    &mut buf,
+                    w,
+                    h,
+                    &fill.contours,
+                    fill.fill_rule,
+                    fill.argb,
+                    fill.clip_rect,
+                );
+            }
         }
         for stroke in &batches.strokes {
             let sw = stroke.stroke_width.clamp(1.0, 12.0);
@@ -270,7 +290,7 @@ impl ProGpuRenderBackend {
                     continue;
                 }
                 for pair in pts.windows(2) {
-                    draw_line_rgba(
+                    draw_line_clipped_rgba(
                         &mut buf,
                         w,
                         h,
@@ -286,7 +306,7 @@ impl ProGpuRenderBackend {
                 if *closed && pts.len() > 2 {
                     let last = pts[pts.len() - 1];
                     let first = pts[0];
-                    draw_line_rgba(
+                    draw_line_clipped_rgba(
                         &mut buf,
                         w,
                         h,
@@ -305,7 +325,7 @@ impl ProGpuRenderBackend {
             draw_disc_rgba(&mut buf, w, h, dot.x, dot.y, dot.radius, dot.argb, dot.clip_rect);
         }
         for rule in &batches.text_rules {
-            draw_line_rgba(
+            draw_line_clipped_rgba(
                 &mut buf,
                 w,
                 h,
@@ -348,8 +368,8 @@ impl IRasterRenderBackend for ProGpuRenderBackend {
 
 /// Sutherland-Hodgman polygon clip against an axis-aligned rectangle `(min_x, min_y, max_x, max_y)`.
 ///
-/// Guarantees filled polygons projected to screen space stay strictly bounded within the viewport
-/// (always `<= PROGPU_MAX_PATH_RASTER_EXTENT`), eliminating ProGPU oversized-path atlas skips.
+/// Fast-paths polygons completely inside or outside the rectangle, and ping-pongs two buffers
+/// instead of allocating 5 intermediate `Vec`s.
 pub fn clip_polygon_to_rect(
     points: &[(f64, f64)],
     min_x: f64,
@@ -360,33 +380,54 @@ pub fn clip_polygon_to_rect(
     if points.len() < 3 {
         return Vec::new();
     }
-    let mut poly = points.to_vec();
-    poly = clip_edge(&poly, |p| p.0 >= min_x, |a, b| intersect_x(a, b, min_x));
-    if poly.len() < 3 {
+    let mut pmin_x = f64::INFINITY;
+    let mut pmax_x = f64::NEG_INFINITY;
+    let mut pmin_y = f64::INFINITY;
+    let mut pmax_y = f64::NEG_INFINITY;
+    for &(x, y) in points {
+        pmin_x = pmin_x.min(x);
+        pmax_x = pmax_x.max(x);
+        pmin_y = pmin_y.min(y);
+        pmax_y = pmax_y.max(y);
+    }
+    if pmax_x < min_x || pmin_x > max_x || pmax_y < min_y || pmin_y > max_y {
         return Vec::new();
     }
-    poly = clip_edge(&poly, |p| p.0 <= max_x, |a, b| intersect_x(a, b, max_x));
-    if poly.len() < 3 {
+    if pmin_x >= min_x && pmax_x <= max_x && pmin_y >= min_y && pmax_y <= max_y {
+        return points.to_vec();
+    }
+
+    let mut a = Vec::with_capacity(points.len() + 4);
+    let mut b = Vec::with_capacity(points.len() + 4);
+    a.extend_from_slice(points);
+
+    clip_edge_into(&a, &mut b, |p| p.0 >= min_x, |u, v| intersect_x(u, v, min_x));
+    if b.len() < 3 {
         return Vec::new();
     }
-    poly = clip_edge(&poly, |p| p.1 >= min_y, |a, b| intersect_y(a, b, min_y));
-    if poly.len() < 3 {
+    clip_edge_into(&b, &mut a, |p| p.0 <= max_x, |u, v| intersect_x(u, v, max_x));
+    if a.len() < 3 {
         return Vec::new();
     }
-    poly = clip_edge(&poly, |p| p.1 <= max_y, |a, b| intersect_y(a, b, max_y));
-    if poly.len() < 3 {
+    clip_edge_into(&a, &mut b, |p| p.1 >= min_y, |u, v| intersect_y(u, v, min_y));
+    if b.len() < 3 {
+        return Vec::new();
+    }
+    clip_edge_into(&b, &mut a, |p| p.1 <= max_y, |u, v| intersect_y(u, v, max_y));
+    if a.len() < 3 {
         Vec::new()
     } else {
-        poly
+        a
     }
 }
 
-fn clip_edge(
+fn clip_edge_into(
     input: &[(f64, f64)],
+    out: &mut Vec<(f64, f64)>,
     inside: impl Fn((f64, f64)) -> bool,
     intersect: impl Fn((f64, f64), (f64, f64)) -> (f64, f64),
-) -> Vec<(f64, f64)> {
-    let mut out = Vec::with_capacity(input.len() + 2);
+) {
+    out.clear();
     let mut prev = input[input.len() - 1];
     let mut prev_in = inside(prev);
     for &cur in input {
@@ -402,7 +443,6 @@ fn clip_edge(
         prev = cur;
         prev_in = cur_in;
     }
-    out
 }
 
 #[inline]
@@ -427,17 +467,45 @@ fn intersect_y(a: (f64, f64), b: (f64, f64), y: f64) -> (f64, f64) {
     }
 }
 
+/// Intersects all active clip bounds on `item` into a single screen-space clip rectangle.
 fn item_clip_screen_rect(item: &RenderItem, vp: Viewport) -> Option<(f64, f64, f64, f64)> {
-    let clip = item.clips.first().or(item.clip.as_ref())?;
-    if clip.bounds.is_empty() {
-        return None;
+    let mut acc: Option<(f64, f64, f64, f64)> = None;
+    let iter = if !item.clips.is_empty() {
+        item.clips.as_slice()
+    } else if let Some(ref c) = item.clip {
+        std::slice::from_ref(c)
+    } else {
+        &[]
+    };
+    for clip in iter {
+        if clip.bounds.is_empty() {
+            continue;
+        }
+        let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
+        let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
+        let r = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
+        acc = Some(match acc {
+            Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
+            None => r,
+        });
     }
-    let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
-    let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
-    Some((c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y)))
+    acc
 }
 
-type StrokeBatchMap = BTreeMap<(Option<ClipKey>, u32, u32), Vec<(Vec<(f64, f64)>, bool)>>;
+#[inline]
+fn resolve_argb_alpha(local: Option<u32>, inherited: u32) -> u32 {
+    let Some(c) = local else {
+        return inherited;
+    };
+    let la = (c >> 24) & 0xFF;
+    let ia = (inherited >> 24) & 0xFF;
+    let la_eff = if la == 0 { 255 } else { la };
+    let ia_eff = if ia == 0 { 255 } else { ia };
+    let a = ((la_eff * ia_eff + 127) / 255).min(255);
+    (c & 0x00FF_FFFF) | (a << 24)
+}
+
+type StrokeBatchMap = HashMap<(Option<ClipKey>, u32, u32), Vec<(Vec<(f64, f64)>, bool)>>;
 
 fn compile_scene_batches(
     scene: &RenderScene,
@@ -450,7 +518,13 @@ fn compile_scene_batches(
     let mut out = ProGpuSceneBatch::default();
     out.stats.total_items = scene.items.len();
 
-    let mut stroke_map: StrokeBatchMap = BTreeMap::new();
+    let sel_set: HashSet<&str> = if selection.is_empty() {
+        HashSet::new()
+    } else {
+        selection.iter().map(String::as_str).collect()
+    };
+
+    let mut stroke_map: StrokeBatchMap = HashMap::new();
 
     for item in &scene.items {
         if !item.bounds.is_empty() {
@@ -467,9 +541,8 @@ fn compile_scene_batches(
         }
         out.stats.visible_items += 1;
 
-        let is_selected = !selection.is_empty()
-            && (selection.iter().any(|s| s == &item.key)
-                || selection.iter().any(|s| s == &item.entity.to_string()));
+        let is_selected = !sel_set.is_empty()
+            && (sel_set.contains(item.key.as_str()) || sel_set.contains(item.entity.as_str()));
         let base_argb = if is_selected && selection_color != 0 {
             selection_color
         } else {
@@ -489,66 +562,35 @@ fn compile_scene_batches(
             if region.contours.is_empty() {
                 continue;
             }
-            let fill_argb = region.argb.unwrap_or(base_argb);
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            let mut projected: Vec<Vec<(f64, f64)>> = Vec::with_capacity(region.contours.len());
-            for c in &region.contours {
-                if c.points.len() < 3 {
-                    continue;
-                }
-                let mut pts = Vec::with_capacity(c.points.len());
-                for &pt in &c.points {
-                    let s = vp.world_to_screen(pt);
-                    if s.x.is_finite() && s.y.is_finite() {
-                        min_x = min_x.min(s.x);
-                        min_y = min_y.min(s.y);
-                        max_x = max_x.max(s.x);
-                        max_y = max_y.max(s.y);
-                        pts.push((s.x, s.y));
-                    }
-                }
-                if pts.len() >= 3 {
-                    projected.push(pts);
-                }
-            }
-            if projected.is_empty() {
-                continue;
-            }
-            let oversized = (max_x - min_x) > PROGPU_MAX_PATH_RASTER_EXTENT
-                || (max_y - min_y) > PROGPU_MAX_PATH_RASTER_EXTENT;
-            let contours = if oversized {
-                out.stats.oversized_fills_clipped += 1;
-                let (cx0, cy0, cx1, cy1) = clip_rect.unwrap_or((-4.0, -4.0, w + 4.0, h + 4.0));
-                let cx0 = cx0.max(-4.0);
-                let cy0 = cy0.max(-4.0);
-                let cx1 = cx1.min(w + 4.0);
-                let cy1 = cy1.min(h + 4.0);
-                projected
-                    .into_iter()
-                    .filter_map(|poly| {
-                        let clipped = clip_polygon_to_rect(&poly, cx0, cy0, cx1, cy1);
-                        if clipped.len() >= 3 {
-                            Some(clipped)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            } else {
-                projected
-            };
-            if !contours.is_empty() {
-                out.fills.push(ProGpuFillBatch {
-                    argb: fill_argb,
-                    fill_rule: region.fill_rule,
-                    clip_rect,
-                    contours,
-                    was_viewport_clipped: oversized,
-                });
-            }
+            let fill_argb = resolve_argb_alpha(region.argb, base_argb);
+            push_fill_contours(
+                &region.contours,
+                region.fill_rule,
+                fill_argb,
+                region.gradient.clone(),
+                vp,
+                w,
+                h,
+                clip_rect,
+                &mut out.fills,
+                &mut out.stats,
+            );
+        }
+
+        // 1b. `item.filled == true` (SOLID, TRACE, 3DFACE, arrowheads)
+        if item.filled && !item.contours.is_empty() {
+            push_fill_contours(
+                &item.contours,
+                CadFillRule::EvenOdd,
+                base_argb,
+                None,
+                vp,
+                w,
+                h,
+                clip_rect,
+                &mut out.fills,
+                &mut out.stats,
+            );
         }
 
         // 2. Contours & strokes (with analytic dash splitting when visible)
@@ -594,7 +636,7 @@ fn compile_scene_batches(
             let g_argb = if is_selected && selection_color != 0 {
                 selection_color
             } else {
-                grp.argb.unwrap_or(item.paint.argb)
+                resolve_argb_alpha(grp.argb, item.paint.argb)
             };
             for c in &grp.contours {
                 push_contour_into_batches(
@@ -629,7 +671,7 @@ fn compile_scene_batches(
                 let run_argb = if is_selected && selection_color != 0 {
                     selection_color
                 } else {
-                    run.style.argb.unwrap_or(item.paint.argb)
+                    resolve_argb_alpha(run.style.argb, item.paint.argb)
                 };
                 out.text_runs.push(ProGpuTextRunBatch {
                     text: run.text.clone(),
@@ -650,7 +692,7 @@ fn compile_scene_batches(
                 let r_argb = if is_selected && selection_color != 0 {
                     selection_color
                 } else {
-                    rule.color.unwrap_or(item.paint.argb)
+                    resolve_argb_alpha(rule.color, item.paint.argb)
                 };
                 let rw = rule.thickness * y_scale * vp.zoom;
                 out.text_rules.push(ProGpuTextRuleBatch {
@@ -682,6 +724,81 @@ fn compile_scene_batches(
     out.stats.text_runs = out.text_runs.len();
     out.stats.text_rules = out.text_rules.len();
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_fill_contours(
+    src_contours: &[RenderContour],
+    fill_rule: CadFillRule,
+    fill_argb: u32,
+    gradient: Option<CadGradient>,
+    vp: Viewport,
+    w: f64,
+    h: f64,
+    clip_rect: Option<(f64, f64, f64, f64)>,
+    out_fills: &mut Vec<ProGpuFillBatch>,
+    stats: &mut ProGpuBatchStatistics,
+) {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut projected: Vec<Vec<(f64, f64)>> = Vec::with_capacity(src_contours.len());
+    for c in src_contours {
+        if c.points.len() < 3 {
+            continue;
+        }
+        let mut pts = Vec::with_capacity(c.points.len());
+        for &pt in &c.points {
+            let s = vp.world_to_screen(pt);
+            if s.x.is_finite() && s.y.is_finite() {
+                min_x = min_x.min(s.x);
+                min_y = min_y.min(s.y);
+                max_x = max_x.max(s.x);
+                max_y = max_y.max(s.y);
+                pts.push((s.x, s.y));
+            }
+        }
+        if pts.len() >= 3 {
+            projected.push(pts);
+        }
+    }
+    if projected.is_empty() {
+        return;
+    }
+    let oversized = (max_x - min_x) > PROGPU_MAX_PATH_RASTER_EXTENT
+        || (max_y - min_y) > PROGPU_MAX_PATH_RASTER_EXTENT;
+    let contours = if oversized {
+        stats.oversized_fills_clipped += 1;
+        let (cx0, cy0, cx1, cy1) = clip_rect.unwrap_or((-4.0, -4.0, w + 4.0, h + 4.0));
+        let cx0 = cx0.max(-4.0);
+        let cy0 = cy0.max(-4.0);
+        let cx1 = cx1.min(w + 4.0);
+        let cy1 = cy1.min(h + 4.0);
+        projected
+            .into_iter()
+            .filter_map(|poly| {
+                let clipped = clip_polygon_to_rect(&poly, cx0, cy0, cx1, cy1);
+                if clipped.len() >= 3 {
+                    Some(clipped)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    } else {
+        projected
+    };
+    if !contours.is_empty() {
+        out_fills.push(ProGpuFillBatch {
+            argb: fill_argb,
+            fill_rule,
+            clip_rect,
+            contours,
+            was_viewport_clipped: oversized,
+            gradient,
+        });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -742,36 +859,77 @@ fn argb_to_rgba(argb: u32) -> (u8, u8, u8, u8) {
 }
 
 #[inline]
-fn in_clip(x: i32, y: i32, clip_rect: Option<(f64, f64, f64, f64)>) -> bool {
-    if let Some((x0, y0, x1, y1)) = clip_rect {
-        let xf = f64::from(x);
-        let yf = f64::from(y);
-        xf >= x0 && xf <= x1 && yf >= y0 && yf <= y1
-    } else {
-        true
-    }
+fn div255(v: u32) -> u8 {
+    ((v + 1 + (v >> 8)) >> 8) as u8
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
-fn blend_pixel(buf: &mut [u8], w: usize, h: usize, x: i32, y: i32, r: u8, g: u8, b: u8, a: u8) {
-    if x < 0 || y < 0 || x as usize >= w || y as usize >= h || a == 0 {
-        return;
+fn effective_clip_bounds(
+    w: usize,
+    h: usize,
+    clip_rect: Option<(f64, f64, f64, f64)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (0i32, 0i32, w as i32 - 1, h as i32 - 1);
+    if let Some((cx0, cy0, cx1, cy1)) = clip_rect {
+        x0 = x0.max(cx0.ceil() as i32);
+        y0 = y0.max(cy0.ceil() as i32);
+        x1 = x1.min(cx1.floor() as i32);
+        y1 = y1.min(cy1.floor() as i32);
     }
-    let idx = (y as usize * w + x as usize) * 4;
-    if a == 255 {
-        buf[idx] = r;
-        buf[idx + 1] = g;
-        buf[idx + 2] = b;
-        buf[idx + 3] = 255;
+    if x0 <= x1 && y0 <= y1 {
+        Some((x0, y0, x1, y1))
     } else {
-        let alpha = u32::from(a);
-        let inv = 255 - alpha;
-        buf[idx] = ((u32::from(r) * alpha + u32::from(buf[idx]) * inv) / 255) as u8;
-        buf[idx + 1] = ((u32::from(g) * alpha + u32::from(buf[idx + 1]) * inv) / 255) as u8;
-        buf[idx + 2] = ((u32::from(b) * alpha + u32::from(buf[idx + 2]) * inv) / 255) as u8;
-        buf[idx + 3] = 255;
+        None
     }
+}
+
+/// Liang-Barsky parametric line clipping against `(min_x, min_y, max_x, max_y)`.
+#[allow(clippy::too_many_arguments)]
+fn clip_line_liang_barsky(
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+) -> Option<(f64, f64, f64, f64)> {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let mut t0 = 0.0_f64;
+    let mut t1 = 1.0_f64;
+    let checks = [
+        (-dx, x0 - min_x),
+        (dx, max_x - x0),
+        (-dy, y0 - min_y),
+        (dy, max_y - y0),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((x0 + t0 * dx, y0 + t0 * dy, x0 + t1 * dx, y0 + t1 * dy))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -788,43 +946,57 @@ fn blit_rgba_nearest(
     y1: f64,
     clip_rect: Option<(f64, f64, f64, f64)>,
 ) {
-    let min_x = x0.min(x1).floor().max(0.0) as i32;
-    let max_x = x0.max(x1).ceil().min(dw as f64 - 1.0) as i32;
-    let min_y = y0.min(y1).floor().max(0.0) as i32;
-    let max_y = y0.max(y1).ceil().min(dh as f64 - 1.0) as i32;
+    let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(dw, dh, clip_rect) else {
+        return;
+    };
+    let min_x = (x0.min(x1).floor() as i32).max(cx0);
+    let max_x = (x0.max(x1).ceil() as i32).min(cx1);
+    let min_y = (y0.min(y1).floor() as i32).max(cy0);
+    let max_y = (y0.max(y1).ceil() as i32).min(cy1);
+    if min_x > max_x || min_y > max_y || sw == 0 || sh == 0 {
+        return;
+    }
     let span_x = (x1 - x0).abs().max(1.0);
     let span_y = (y1 - y0).abs().max(1.0);
     let origin_x = x0.min(x1);
     let origin_y = y0.min(y1);
+    let inv_span_x = (sw as f64) / span_x;
+    let inv_span_y = (sh as f64) / span_y;
+
     for py in min_y..=max_y {
-        let v = ((f64::from(py) - origin_y) / span_y).clamp(0.0, 0.999_999);
-        let sy = (v * sh as f64) as usize;
+        let sy = (((f64::from(py) - origin_y) * inv_span_y) as isize).clamp(0, sh as isize - 1)
+            as usize;
+        let src_row = sy * sw;
+        let dst_row = py as usize * dw;
         for px in min_x..=max_x {
-            if !in_clip(px, py, clip_rect) {
-                continue;
-            }
-            let u = ((f64::from(px) - origin_x) / span_x).clamp(0.0, 0.999_999);
-            let sx = (u * sw as f64) as usize;
-            let s_idx = (sy * sw + sx) * 4;
+            let sx = (((f64::from(px) - origin_x) * inv_span_x) as isize)
+                .clamp(0, sw as isize - 1) as usize;
+            let s_idx = (src_row + sx) * 4;
             if s_idx + 3 < src.len() {
-                blend_pixel(
-                    dst,
-                    dw,
-                    dh,
-                    px,
-                    py,
-                    src[s_idx],
-                    src[s_idx + 1],
-                    src[s_idx + 2],
-                    src[s_idx + 3],
-                );
+                let sa = src[s_idx + 3];
+                if sa == 0 {
+                    continue;
+                }
+                let d_idx = (dst_row + px as usize) * 4;
+                if sa == 255 {
+                    dst[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
+                } else {
+                    let alpha = u32::from(sa);
+                    let inv = 255 - alpha;
+                    dst[d_idx] = div255(u32::from(src[s_idx]) * alpha + u32::from(dst[d_idx]) * inv);
+                    dst[d_idx + 1] =
+                        div255(u32::from(src[s_idx + 1]) * alpha + u32::from(dst[d_idx + 1]) * inv);
+                    dst[d_idx + 2] =
+                        div255(u32::from(src[s_idx + 2]) * alpha + u32::from(dst[d_idx + 2]) * inv);
+                    dst[d_idx + 3] = 255;
+                }
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_line_rgba(
+fn draw_line_clipped_rgba(
     buf: &mut [u8],
     w: usize,
     h: usize,
@@ -839,22 +1011,119 @@ fn draw_line_rgba(
     if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
         return;
     }
-    let (r, g, b, a) = argb_to_rgba(argb);
-    let dx = x1 - x0;
-    let dy = y1 - y0;
-    let steps = dx.abs().max(dy.abs()).ceil().clamp(1.0, 16_384.0) as usize;
+    let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
+        return;
+    };
     let half = ((width - 1.0) * 0.5).round().max(0.0) as i32;
-    for s in 0..=steps {
-        let t = s as f64 / steps as f64;
-        let cx = (x0 + dx * t).round() as i32;
-        let cy = (y0 + dy * t).round() as i32;
-        for oy in -half..=half {
-            for ox in -half..=half {
-                let px = cx + ox;
-                let py = cy + oy;
-                if in_clip(px, py, clip_rect) {
-                    blend_pixel(buf, w, h, px, py, r, g, b, a);
+    let pad = f64::from(half) + 1.0;
+    let Some((lx0, ly0, lx1, ly1)) = clip_line_liang_barsky(
+        x0,
+        y0,
+        x1,
+        y1,
+        f64::from(cx0) - pad,
+        f64::from(cy0) - pad,
+        f64::from(cx1) + pad,
+        f64::from(cy1) + pad,
+    ) else {
+        return;
+    };
+
+    let (r, g, b, a) = argb_to_rgba(argb);
+    if a == 0 {
+        return;
+    }
+    let mut ix0 = lx0.round() as i32;
+    let mut iy0 = ly0.round() as i32;
+    let ix1 = lx1.round() as i32;
+    let iy1 = ly1.round() as i32;
+
+    let dx = (ix1 - ix0).abs();
+    let sx = if ix0 < ix1 { 1 } else { -1 };
+    let dy = -(iy1 - iy0).abs();
+    let sy = if iy0 < iy1 { 1 } else { -1 };
+    let mut err = dx + dy;
+
+    if a == 255 {
+        let px_bytes = [r, g, b, 255];
+        if half == 0 {
+            loop {
+                if ix0 >= cx0 && ix0 <= cx1 && iy0 >= cy0 && iy0 <= cy1 {
+                    let idx = (iy0 as usize * w + ix0 as usize) * 4;
+                    buf[idx..idx + 4].copy_from_slice(&px_bytes);
                 }
+                if ix0 == ix1 && iy0 == iy1 {
+                    break;
+                }
+                let e2 = 2 * err;
+                if e2 >= dy {
+                    err += dy;
+                    ix0 += sx;
+                }
+                if e2 <= dx {
+                    err += dx;
+                    iy0 += sy;
+                }
+            }
+        } else {
+            loop {
+                let y_lo = (iy0 - half).max(cy0);
+                let y_hi = (iy0 + half).min(cy1);
+                let x_lo = (ix0 - half).max(cx0);
+                let x_hi = (ix0 + half).min(cx1);
+                for py in y_lo..=y_hi {
+                    let row = py as usize * w;
+                    for px in x_lo..=x_hi {
+                        let idx = (row + px as usize) * 4;
+                        buf[idx..idx + 4].copy_from_slice(&px_bytes);
+                    }
+                }
+                if ix0 == ix1 && iy0 == iy1 {
+                    break;
+                }
+                let e2 = 2 * err;
+                if e2 >= dy {
+                    err += dy;
+                    ix0 += sx;
+                }
+                if e2 <= dx {
+                    err += dx;
+                    iy0 += sy;
+                }
+            }
+        }
+    } else {
+        let alpha = u32::from(a);
+        let inv = 255 - alpha;
+        let ra = u32::from(r) * alpha;
+        let ga = u32::from(g) * alpha;
+        let ba = u32::from(b) * alpha;
+        loop {
+            let y_lo = (iy0 - half).max(cy0);
+            let y_hi = (iy0 + half).min(cy1);
+            let x_lo = (ix0 - half).max(cx0);
+            let x_hi = (ix0 + half).min(cx1);
+            for py in y_lo..=y_hi {
+                let row = py as usize * w;
+                for px in x_lo..=x_hi {
+                    let idx = (row + px as usize) * 4;
+                    buf[idx] = div255(ra + u32::from(buf[idx]) * inv);
+                    buf[idx + 1] = div255(ga + u32::from(buf[idx + 1]) * inv);
+                    buf[idx + 2] = div255(ba + u32::from(buf[idx + 2]) * inv);
+                    buf[idx + 3] = 255;
+                }
+            }
+            if ix0 == ix1 && iy0 == iy1 {
+                break;
+            }
+            let e2 = 2 * err;
+            if e2 >= dy {
+                err += dy;
+                ix0 += sx;
+            }
+            if e2 <= dx {
+                err += dx;
+                iy0 += sy;
             }
         }
     }
@@ -874,25 +1143,113 @@ fn draw_disc_rgba(
     if !(cx.is_finite() && cy.is_finite() && radius.is_finite()) {
         return;
     }
+    let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
+        return;
+    };
     let (r, g, b, a) = argb_to_rgba(argb);
+    if a == 0 {
+        return;
+    }
     let rad = radius.ceil().max(1.0) as i32;
     let r2 = radius * radius;
     let icx = cx.round() as i32;
     let icy = cy.round() as i32;
-    for oy in -rad..=rad {
-        for ox in -rad..=rad {
-            if f64::from(ox * ox + oy * oy) <= r2 {
-                let px = icx + ox;
-                let py = icy + oy;
-                if in_clip(px, py, clip_rect) {
-                    blend_pixel(buf, w, h, px, py, r, g, b, a);
+    let y_lo = (icy - rad).max(cy0);
+    let y_hi = (icy + rad).min(cy1);
+    let x_lo = (icx - rad).max(cx0);
+    let x_hi = (icx + rad).min(cx1);
+    if x_lo > x_hi || y_lo > y_hi {
+        return;
+    }
+
+    if a == 255 {
+        let px_bytes = [r, g, b, 255];
+        for py in y_lo..=y_hi {
+            let oy = py - icy;
+            let oy2 = f64::from(oy * oy);
+            let row = py as usize * w;
+            for px in x_lo..=x_hi {
+                let ox = px - icx;
+                if f64::from(ox * ox) + oy2 <= r2 {
+                    let idx = (row + px as usize) * 4;
+                    buf[idx..idx + 4].copy_from_slice(&px_bytes);
+                }
+            }
+        }
+    } else {
+        let alpha = u32::from(a);
+        let inv = 255 - alpha;
+        let ra = u32::from(r) * alpha;
+        let ga = u32::from(g) * alpha;
+        let ba = u32::from(b) * alpha;
+        for py in y_lo..=y_hi {
+            let oy = py - icy;
+            let oy2 = f64::from(oy * oy);
+            let row = py as usize * w;
+            for px in x_lo..=x_hi {
+                let ox = px - icx;
+                if f64::from(ox * ox) + oy2 <= r2 {
+                    let idx = (row + px as usize) * 4;
+                    buf[idx] = div255(ra + u32::from(buf[idx]) * inv);
+                    buf[idx + 1] = div255(ga + u32::from(buf[idx + 1]) * inv);
+                    buf[idx + 2] = div255(ba + u32::from(buf[idx + 2]) * inv);
+                    buf[idx + 3] = 255;
                 }
             }
         }
     }
 }
 
-fn fill_contours_rgba(
+struct AetEdge {
+    y_start: i32,
+    y_end: i32,
+    x: f64,
+    inv_slope: f64,
+    dir: i32,
+}
+
+fn build_aet_edges(contours: &[Vec<(f64, f64)>], cy0: i32, cy1: i32) -> Vec<AetEdge> {
+    let mut edges = Vec::new();
+    for poly in contours {
+        let n = poly.len();
+        if n < 3 {
+            continue;
+        }
+        for i in 0..n {
+            let (x0, y0) = poly[i];
+            let (x1, y1) = poly[(i + 1) % n];
+            let dy = y1 - y0;
+            if dy.abs() < 1e-12 {
+                continue;
+            }
+            let (ymin, ymax, xmin, inv_slope, dir) = if y0 < y1 {
+                (y0, y1, x0, (x1 - x0) / dy, 1)
+            } else {
+                (y1, y0, x1, (x0 - x1) / (y0 - y1), -1)
+            };
+            let ys = (ymin - 0.5).ceil() as i32;
+            let ye = (ymax - 0.5).floor() as i32;
+            if ys > ye || ye < cy0 || ys > cy1 {
+                continue;
+            }
+            let clamped_ys = ys.max(cy0);
+            let clamped_ye = ye.min(cy1);
+            let x_at_start = xmin + (f64::from(clamped_ys) + 0.5 - ymin) * inv_slope;
+            edges.push(AetEdge {
+                y_start: clamped_ys,
+                y_end: clamped_ye,
+                x: x_at_start,
+                inv_slope,
+                dir,
+            });
+        }
+    }
+    edges.sort_by_key(|e| e.y_start);
+    edges
+}
+
+/// Active Edge Table (AET) scanline rasterizer with hoisted opaque/translucent span blending.
+fn fill_contours_aet_rgba(
     buf: &mut [u8],
     w: usize,
     h: usize,
@@ -901,71 +1258,255 @@ fn fill_contours_rgba(
     argb: u32,
     clip_rect: Option<(f64, f64, f64, f64)>,
 ) {
+    let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
+        return;
+    };
     let (r, g, b, a) = argb_to_rgba(argb);
-    let mut min_y = f64::INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for poly in contours {
-        for &(_, y) in poly {
-            min_y = min_y.min(y);
-            max_y = max_y.max(y);
-        }
-    }
-    if !min_y.is_finite() || !max_y.is_finite() {
+    if a == 0 {
         return;
     }
-    let y_start = (min_y.floor() as i32).max(0);
-    let y_end = (max_y.ceil() as i32).min(h as i32 - 1);
-    if y_start > y_end {
+    let edges = build_aet_edges(contours, cy0, cy1);
+    if edges.is_empty() {
         return;
     }
 
-    let mut crossings: Vec<(f64, i32)> = Vec::new();
-    for py in y_start..=y_end {
-        let sy = f64::from(py) + 0.5;
-        crossings.clear();
-        for poly in contours {
-            if poly.len() < 3 {
-                continue;
-            }
-            for i in 0..poly.len() {
-                let (x0, y0) = poly[i];
-                let (x1, y1) = poly[(i + 1) % poly.len()];
-                if (y0 <= sy && y1 > sy) || (y1 <= sy && y0 > sy) {
-                    let t = (sy - y0) / (y1 - y0);
-                    let x = x0 + t * (x1 - x0);
-                    let dir = if y1 > y0 { 1 } else { -1 };
-                    crossings.push((x, dir));
-                }
-            }
+    let y_first = edges[0].y_start;
+    let y_last = edges.iter().map(|e| e.y_end).max().unwrap_or(y_first);
+    let mut active: Vec<(f64, f64, i32, i32)> = Vec::new(); // (x, inv_slope, y_end, dir)
+    let mut next_edge = 0usize;
+
+    let opaque = a == 255;
+    let px_bytes = [r, g, b, 255];
+    let alpha = u32::from(a);
+    let inv = 255 - alpha;
+    let ra = u32::from(r) * alpha;
+    let ga = u32::from(g) * alpha;
+    let ba = u32::from(b) * alpha;
+
+    for py in y_first..=y_last {
+        while next_edge < edges.len() && edges[next_edge].y_start <= py {
+            let e = &edges[next_edge];
+            active.push((e.x, e.inv_slope, e.y_end, e.dir));
+            next_edge += 1;
         }
-        crossings.sort_by(|a, b| a.0.total_cmp(&b.0));
+        active.retain(|e| e.2 >= py);
+        if active.len() < 2 {
+            for e in &mut active {
+                e.0 += e.1;
+            }
+            continue;
+        }
+        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let row = py as usize * w;
         match fill_rule {
             CadFillRule::EvenOdd => {
-                for pair in crossings.chunks_exact(2) {
-                    let x0 = (pair[0].0.floor() as i32).max(0);
-                    let x1 = (pair[1].0.ceil() as i32).min(w as i32 - 1);
-                    for px in x0..=x1 {
-                        if in_clip(px, py, clip_rect) {
-                            blend_pixel(buf, w, h, px, py, r, g, b, a);
-                        }
+                for pair in active.chunks_exact(2) {
+                    let x0 = (pair[0].0.floor() as i32).max(cx0);
+                    let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                    if x0 <= x1 {
+                        fill_span(buf, row, x0, x1, opaque, px_bytes, ra, ga, ba, inv);
                     }
                 }
             }
             CadFillRule::NonZero => {
                 let mut winding = 0i32;
-                for pair in crossings.windows(2) {
-                    winding += pair[0].1;
+                for pair in active.windows(2) {
+                    winding += pair[0].3;
                     if winding != 0 {
-                        let x0 = (pair[0].0.floor() as i32).max(0);
-                        let x1 = (pair[1].0.ceil() as i32).min(w as i32 - 1);
-                        for px in x0..=x1 {
-                            if in_clip(px, py, clip_rect) {
-                                blend_pixel(buf, w, h, px, py, r, g, b, a);
-                            }
+                        let x0 = (pair[0].0.floor() as i32).max(cx0);
+                        let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                        if x0 <= x1 {
+                            fill_span(buf, row, x0, x1, opaque, px_bytes, ra, ga, ba, inv);
                         }
                     }
                 }
             }
+        }
+        for e in &mut active {
+            e.0 += e.1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_contours_gradient_rgba(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    contours: &[Vec<(f64, f64)>],
+    fill_rule: CadFillRule,
+    gradient: &CadGradient,
+    alpha: u8,
+    vp: Viewport,
+    clip_rect: Option<(f64, f64, f64, f64)>,
+) {
+    let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
+        return;
+    };
+    let edges = build_aet_edges(contours, cy0, cy1);
+    if edges.is_empty() {
+        return;
+    }
+    let eff_alpha = if alpha == 0 { 255 } else { alpha };
+    let plan = GradientPlan::from_cad_gradient(gradient, eff_alpha);
+    let inv_frame = gradient.frame.try_inverse(1e-9).unwrap_or_default();
+
+    let y_first = edges[0].y_start;
+    let y_last = edges.iter().map(|e| e.y_end).max().unwrap_or(y_first);
+    let mut active: Vec<(f64, f64, i32, i32)> = Vec::new();
+    let mut next_edge = 0usize;
+
+    for py in y_first..=y_last {
+        while next_edge < edges.len() && edges[next_edge].y_start <= py {
+            let e = &edges[next_edge];
+            active.push((e.x, e.inv_slope, e.y_end, e.dir));
+            next_edge += 1;
+        }
+        active.retain(|e| e.2 >= py);
+        if active.len() < 2 {
+            for e in &mut active {
+                e.0 += e.1;
+            }
+            continue;
+        }
+        active.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let row = py as usize * w;
+        let fy = f64::from(py) + 0.5;
+        let mut paint_span = |x0: i32, x1: i32| {
+            for px in x0..=x1 {
+                let world = vp.screen_to_world(Vec3::xy(f64::from(px) + 0.5, fy));
+                let local = inv_frame.point(world);
+                let t = sample_gradient_t(&plan, local);
+                let c = sample_gradient_color(&plan, t);
+                let (r, g, b, a) = argb_to_rgba(c);
+                let idx = (row + px as usize) * 4;
+                if a == 255 {
+                    buf[idx] = r;
+                    buf[idx + 1] = g;
+                    buf[idx + 2] = b;
+                    buf[idx + 3] = 255;
+                } else if a > 0 {
+                    let aa = u32::from(a);
+                    let inv = 255 - aa;
+                    buf[idx] = div255(u32::from(r) * aa + u32::from(buf[idx]) * inv);
+                    buf[idx + 1] = div255(u32::from(g) * aa + u32::from(buf[idx + 1]) * inv);
+                    buf[idx + 2] = div255(u32::from(b) * aa + u32::from(buf[idx + 2]) * inv);
+                    buf[idx + 3] = 255;
+                }
+            }
+        };
+
+        match fill_rule {
+            CadFillRule::EvenOdd => {
+                for pair in active.chunks_exact(2) {
+                    let x0 = (pair[0].0.floor() as i32).max(cx0);
+                    let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                    if x0 <= x1 {
+                        paint_span(x0, x1);
+                    }
+                }
+            }
+            CadFillRule::NonZero => {
+                let mut winding = 0i32;
+                for pair in active.windows(2) {
+                    winding += pair[0].3;
+                    if winding != 0 {
+                        let x0 = (pair[0].0.floor() as i32).max(cx0);
+                        let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                        if x0 <= x1 {
+                            paint_span(x0, x1);
+                        }
+                    }
+                }
+            }
+        }
+        for e in &mut active {
+            e.0 += e.1;
+        }
+    }
+}
+
+#[inline]
+fn sample_gradient_t(plan: &GradientPlan, local: Vec3) -> f64 {
+    if plan.radial {
+        let dx = local.x - plan.start.x;
+        let dy = local.y - plan.start.y;
+        (dx.hypot(dy) / plan.radius.max(1e-6)).clamp(0.0, 1.0)
+    } else {
+        let vx = plan.end.x - plan.start.x;
+        let vy = plan.end.y - plan.start.y;
+        let denom = vx * vx + vy * vy;
+        if denom <= 1e-12 {
+            0.0
+        } else {
+            (((local.x - plan.start.x) * vx + (local.y - plan.start.y) * vy) / denom)
+                .clamp(0.0, 1.0)
+        }
+    }
+}
+
+#[inline]
+fn sample_gradient_color(plan: &GradientPlan, t: f64) -> u32 {
+    if plan.colors.is_empty() {
+        return plan.color1;
+    }
+    if plan.colors.len() == 1 || t <= plan.positions[0] {
+        return plan.colors[0];
+    }
+    let last = plan.colors.len() - 1;
+    if t >= plan.positions[last] {
+        return plan.colors[last];
+    }
+    for i in 0..last {
+        let p0 = plan.positions[i];
+        let p1 = plan.positions[i + 1];
+        if t >= p0 && t <= p1 {
+            let f = if (p1 - p0).abs() < 1e-9 {
+                0.0
+            } else {
+                (t - p0) / (p1 - p0)
+            };
+            let c0 = plan.colors[i];
+            let c1 = plan.colors[i + 1];
+            let lerp = |shift: u32| -> u32 {
+                let a = ((c0 >> shift) & 0xFF) as f64;
+                let b = ((c1 >> shift) & 0xFF) as f64;
+                ((a + (b - a) * f).round().clamp(0.0, 255.0) as u32) << shift
+            };
+            return lerp(24) | lerp(16) | lerp(8) | lerp(0);
+        }
+    }
+    plan.colors[last]
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_span(
+    buf: &mut [u8],
+    row: usize,
+    x0: i32,
+    x1: i32,
+    opaque: bool,
+    px_bytes: [u8; 4],
+    ra: u32,
+    ga: u32,
+    ba: u32,
+    inv: u32,
+) {
+    let start = (row + x0 as usize) * 4;
+    let end = (row + x1 as usize + 1) * 4;
+    if opaque {
+        for chunk in buf[start..end].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&px_bytes);
+        }
+    } else {
+        for chunk in buf[start..end].chunks_exact_mut(4) {
+            chunk[0] = div255(ra + u32::from(chunk[0]) * inv);
+            chunk[1] = div255(ga + u32::from(chunk[1]) * inv);
+            chunk[2] = div255(ba + u32::from(chunk[2]) * inv);
+            chunk[3] = 255;
         }
     }
 }
