@@ -35,7 +35,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 type RolloverSummary = (String, String, u32, String);
-type RolloverCacheKey = (String, i64, netdxf_shadow::ObjectId);
+type RolloverCacheKey = (String, i64, String, u64, netdxf_shadow::ObjectId);
 
 /// Custom hardware-accelerated FerroUI CAD Viewport control (ProGPU + Skia parity).
 ///
@@ -110,16 +110,18 @@ impl CadViewportControl {
             .is_some_and(|h| h.dock_control.is_dragging_dock())
     }
 
-    fn activate_bound_doc_if_needed(&self, state: &StudioAppState) {
+    fn activate_bound_doc_if_needed(&self, state: &StudioAppState) -> bool {
         let Some(target_id) = self.doc_id.borrow().clone() else {
-            return;
+            return false;
         };
         if let Ok(mut ctrl) = state.controller.try_borrow_mut()
             && ctrl.active_doc().id != target_id
             && let Some(idx) = ctrl.documents.iter().position(|d| d.id == target_id)
         {
             ctrl.switch_document(idx);
+            return true;
         }
+        false
     }
 
     fn sync_os_cursor(&self) {
@@ -186,7 +188,7 @@ impl InputElementImpl for CadViewportControl {
         if Self::is_dock_dragging(&state) {
             return;
         }
-        this.activate_bound_doc_if_needed(&state);
+        let doc_switched = this.activate_bound_doc_if_needed(&state);
         let _ = this.focus();
         let pos = e.get_position(Some(this));
         let mb = e.properties().pointer_update_kind.get_mouse_button();
@@ -259,13 +261,15 @@ impl InputElementImpl for CadViewportControl {
         if focus_props {
             state.sync_dock_active_palette();
         }
-        let pure_pan = btn == CadMouseButton::Middle
-            || (btn == CadMouseButton::Left
-                && state
-                    .controller
-                    .try_borrow()
-                    .map(|c| c.active_tool == ActiveTool::Pan)
-                    .unwrap_or(false));
+        let pure_pan = !mid_double_click
+            && !doc_switched
+            && (btn == CadMouseButton::Middle
+                || (btn == CadMouseButton::Left
+                    && state
+                        .controller
+                        .try_borrow()
+                        .map(|c| c.active_tool == ActiveTool::Pan)
+                        .unwrap_or(false)));
         e.set_handled(true);
         this.sync_os_cursor();
         if pure_pan && open_modal.is_none() && !focus_props && next_osnap_menu != Some(Some((pos.x, pos.y))) {
@@ -466,19 +470,37 @@ impl VisualImpl for CadViewportControl {
             let roll = if let Some(ref eid) = f.hover_highlight_id {
                 let doc_id = &f.scene.document_id;
                 let rev = f.scene.revision;
+                let layout = &f.scene.layout;
+                let scene_gen = f.scene.scene_generation;
                 let mut cache_slot = this.rollover_cache.borrow_mut();
-                let hit = cache_slot.as_ref().and_then(|((cdoc, crev, ceid), val)| {
-                    if *crev == rev && cdoc == doc_id && ceid == eid {
-                        Some(val.clone())
-                    } else {
-                        None
-                    }
-                });
+                let hit = cache_slot
+                    .as_ref()
+                    .and_then(|((cdoc, crev, clayout, cgen, ceid), val)| {
+                        if *crev == rev
+                            && *cgen == scene_gen
+                            && cdoc == doc_id
+                            && clayout == layout
+                            && ceid == eid
+                        {
+                            Some(val.clone())
+                        } else {
+                            None
+                        }
+                    });
                 if let Some(cached) = hit {
                     cached
                 } else {
                     let computed = ctrl.rollover_entity_summary(eid).map(Rc::new);
-                    *cache_slot = Some(((doc_id.clone(), rev, eid.clone()), computed.clone()));
+                    *cache_slot = Some((
+                        (
+                            doc_id.clone(),
+                            rev,
+                            layout.clone(),
+                            scene_gen,
+                            eid.clone(),
+                        ),
+                        computed.clone(),
+                    ));
                     computed
                 }
             } else {

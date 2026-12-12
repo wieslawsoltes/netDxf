@@ -54,6 +54,7 @@ fn sample_scene() -> RenderScene {
         items: vec![item],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+        scene_generation: 0,
     }
 }
 
@@ -251,6 +252,7 @@ fn progpu_and_skia_render_gradients_item_filled_and_concave_even_odd_regions() {
         items: vec![item],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+        scene_generation: 0,
     };
     let frame = sample_frame(&scene);
 
@@ -325,6 +327,7 @@ fn round4_progpu_screen_space_stroke_width_inverted_clip_and_text_raster() {
         items: vec![item],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
     };
     let mut frame_lo = sample_frame(&scene);
     frame_lo.viewport.zoom = 1.0;
@@ -378,6 +381,7 @@ fn round4_progpu_screen_space_stroke_width_inverted_clip_and_text_raster() {
             Vec3::xy(70.0, 70.0),
             Vec3::xy(30.0, 70.0),
         ],
+        contours: Vec::new(),
         inverted: true,
     });
     let inv_scene = RenderScene {
@@ -387,6 +391,7 @@ fn round4_progpu_screen_space_stroke_width_inverted_clip_and_text_raster() {
         items: vec![clipped_fill],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
     };
     let inv_frame = sample_frame(&inv_scene);
     let p_img = progpu.render(&inv_scene, &inv_frame).expect("progpu inv");
@@ -441,6 +446,7 @@ fn round4_progpu_screen_space_stroke_width_inverted_clip_and_text_raster() {
         items: vec![text_item],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+        scene_generation: 0,
     };
     let text_frame = sample_frame(&text_scene);
     let t_img = progpu.render(&text_scene, &text_frame).expect("progpu text");
@@ -494,6 +500,7 @@ fn round4_skia_renders_cad_image_quad_with_clip_outside_and_filter() {
         items: vec![img_item],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(0.0, 0.0, 100.0, 80.0),
+        scene_generation: 0,
     };
     struct StaticImgResolver;
     impl netdxf_shadow_rendering_skia::ISkiaImageResolver for StaticImgResolver {
@@ -521,4 +528,487 @@ fn round4_skia_renders_cad_image_quad_with_clip_outside_and_filter() {
         .filter(|px| px[0] != 0x20 || px[1] != 0x27 || px[2] != 0x2F)
         .count();
     assert!(non_bg > 100, "Skia backend should draw cad_image quad, got {non_bg} px");
+}
+
+#[test]
+fn progpu_and_skia_preserve_transparent_background_and_fade_to_transparent_gradient() {
+    use netdxf_shadow::Affine3;
+    use netdxf_shadow_geometry::CadGradient;
+
+    let grad = CadGradient {
+        kind: "Linear".to_string(),
+        color1: 0xFFFF_0000,
+        color2: 0x00FF_0000,
+        shift: 0.0,
+        frame: Affine3 {
+            x: Vec3::new(50.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 100.0, 0.0),
+            z: Vec3::new(0.0, 0.0, 1.0),
+            translation: Vec3::xy(0.0, 0.0),
+        },
+    };
+    let mut grad_item = RenderItem {
+        key: "fade-grad".to_string(),
+        entity: ObjectId::new("fg1"),
+        paint: RenderPaint {
+            argb: 0xFFFF_FFFF,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        ..RenderItem::default()
+    };
+    grad_item.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(0.0, 0.0),
+                Vec3::xy(100.0, 0.0),
+                Vec3::xy(100.0, 100.0),
+                Vec3::xy(0.0, 100.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: None,
+        gradient: Some(grad),
+        is_background_mask: false,
+    });
+    // Legacy 24-bit non-zero RGB stroke should still be promoted to opaque
+    let mut rgb24_item = RenderItem {
+        key: "rgb24".to_string(),
+        entity: ObjectId::new("r24"),
+        paint: RenderPaint {
+            argb: 0x0000_FF00,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(10.0, 10.0, 90.0, 10.0),
+        ..RenderItem::default()
+    };
+    rgb24_item.contours.push(RenderContour {
+        points: vec![Vec3::xy(10.0, 10.0), Vec3::xy(90.0, 10.0)],
+        closed: false,
+    });
+
+    let scene = RenderScene {
+        document_id: "trans-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![grad_item, rgb24_item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
+    };
+    let mut frame = sample_frame(&scene);
+    frame.background_argb = 0x0000_0000;
+    frame.background = 0x0000_0000;
+
+    let p_img = ProGpuRenderBackend::new().render(&scene, &frame).expect("progpu");
+    let s_img = SkiaRenderBackend::new().render(&scene, &frame).expect("skia");
+
+    // Top-left corner outside geometry must stay fully transparent [0, 0, 0, 0]
+    assert_eq!(&p_img.bytes[0..4], &[0, 0, 0, 0]);
+    assert_eq!(&s_img.bytes[0..4], &[0, 0, 0, 0]);
+
+    // Right half of fade-to-transparent gradient (x=80, y=50, t=1.0 clamped) must stay fully transparent
+    let rx = (frame.viewport.world_to_screen(Vec3::xy(80.0, 50.0)).x as u32).min(p_img.width - 1);
+    let ry = (frame.viewport.world_to_screen(Vec3::xy(80.0, 50.0)).y as u32).min(p_img.height - 1);
+    let ridx = ((ry * p_img.width + rx) * 4) as usize;
+    assert_eq!(p_img.bytes[ridx + 3], 0, "ProGPU fade-to-transparent stop must stay alpha=0");
+    assert_eq!(s_img.bytes[ridx + 3], 0, "Skia fade-to-transparent stop must stay alpha=0");
+
+    // Legacy 24-bit green line at (50, 10) must be visible opaque green
+    let gx = (frame.viewport.world_to_screen(Vec3::xy(50.0, 10.0)).x as u32).min(p_img.width - 1);
+    let gy = (frame.viewport.world_to_screen(Vec3::xy(50.0, 10.0)).y as u32).min(p_img.height - 1);
+    let gidx = ((gy * p_img.width + gx) * 4) as usize;
+    assert_eq!(&p_img.bytes[gidx..gidx + 4], &[0x00, 0xFF, 0x00, 0xFF]);
+    assert_eq!(&s_img.bytes[gidx..gidx + 4], &[0x00, 0xFF, 0x00, 0xFF]);
+}
+
+#[test]
+fn progpu_and_skia_background_mask_uses_live_opaque_background_argb() {
+    let mut red_bg_fill = RenderItem {
+        key: "red-under".to_string(),
+        entity: ObjectId::new("ru1"),
+        paint: RenderPaint {
+            argb: 0xFFFF_0000,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        ..RenderItem::default()
+    };
+    red_bg_fill.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(0.0, 0.0),
+                Vec3::xy(100.0, 0.0),
+                Vec3::xy(100.0, 100.0),
+                Vec3::xy(0.0, 100.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: Some(0xFFFF_0000),
+        gradient: None,
+        is_background_mask: false,
+    });
+
+    // Translucent item (locked layer alpha=0x80) with stale compile-time #181A1F background mask
+    let mut mask_item = RenderItem {
+        key: "wipeout".to_string(),
+        entity: ObjectId::new("w1"),
+        paint: RenderPaint {
+            argb: 0x80FF_FFFF,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(20.0, 20.0, 80.0, 80.0),
+        ..RenderItem::default()
+    };
+    mask_item.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(20.0, 20.0),
+                Vec3::xy(80.0, 20.0),
+                Vec3::xy(80.0, 80.0),
+                Vec3::xy(20.0, 80.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: Some(0xFF18_1A1F),
+        gradient: None,
+        is_background_mask: true,
+    });
+
+    let scene = RenderScene {
+        document_id: "mask-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![red_bg_fill, mask_item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
+    };
+    let mut frame = sample_frame(&scene);
+    frame.background_argb = 0xFF33_4455;
+    frame.background = 0xFF33_4455;
+
+    let p_img = ProGpuRenderBackend::new().render(&scene, &frame).expect("progpu");
+    let s_img = SkiaRenderBackend::new().render(&scene, &frame).expect("skia");
+
+    let cx = (frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).x as u32).min(p_img.width - 1);
+    let cy = (frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).y as u32).min(p_img.height - 1);
+    let idx = ((cy * p_img.width + cx) * 4) as usize;
+    assert_eq!(
+        &p_img.bytes[idx..idx + 4],
+        &[0x33, 0x44, 0x55, 0xFF],
+        "ProGPU mask must paint opaque live background_argb"
+    );
+    assert_eq!(
+        &s_img.bytes[idx..idx + 4],
+        &[0x33, 0x44, 0x55, 0xFF],
+        "Skia mask must paint opaque live background_argb"
+    );
+}
+
+#[test]
+fn progpu_rasterize_obeys_painters_order_and_deterministic_stroke_batches() {
+    // Item 0: red horizontal stroke across y=50
+    let mut early_stroke = RenderItem {
+        key: "early-stroke".to_string(),
+        entity: ObjectId::new("es1"),
+        paint: RenderPaint {
+            argb: 0xFFFF_0000,
+            lineweight: 2.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 45.0, 100.0, 55.0),
+        ..RenderItem::default()
+    };
+    early_stroke.contours.push(RenderContour {
+        points: vec![Vec3::xy(0.0, 50.0), Vec3::xy(100.0, 50.0)],
+        closed: false,
+    });
+
+    // Item 1: opaque green square covering (20..80, 20..80) on TOP of early_stroke
+    let mut middle_fill = RenderItem {
+        key: "middle-fill".to_string(),
+        entity: ObjectId::new("mf1"),
+        paint: RenderPaint {
+            argb: 0xFF00_FF00,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(20.0, 20.0, 80.0, 80.0),
+        ..RenderItem::default()
+    };
+    middle_fill.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(20.0, 20.0),
+                Vec3::xy(80.0, 20.0),
+                Vec3::xy(80.0, 80.0),
+                Vec3::xy(20.0, 80.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: Some(0xFF00_FF00),
+        gradient: None,
+        is_background_mask: false,
+    });
+
+    // Item 2: blue vertical stroke across x=50 on TOP of middle_fill
+    let mut late_stroke = RenderItem {
+        key: "late-stroke".to_string(),
+        entity: ObjectId::new("ls1"),
+        paint: RenderPaint {
+            argb: 0xFF00_00FF,
+            lineweight: 2.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(45.0, 0.0, 55.0, 100.0),
+        ..RenderItem::default()
+    };
+    late_stroke.contours.push(RenderContour {
+        points: vec![Vec3::xy(50.0, 0.0), Vec3::xy(50.0, 100.0)],
+        closed: false,
+    });
+
+    let scene = RenderScene {
+        document_id: "order-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![early_stroke, middle_fill, late_stroke],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
+    };
+    let frame = sample_frame(&scene);
+    let progpu = ProGpuRenderBackend::new();
+
+    // compile_batches stroke ordering must be deterministic (first-seen insertion order)
+    let b1 = progpu.compile_batches(&scene, &frame);
+    let b2 = progpu.compile_batches(&scene, &frame);
+    assert_eq!(b1.strokes.len(), 2);
+    assert_eq!(b1.strokes[0].argb, 0xFFFF_0000);
+    assert_eq!(b1.strokes[1].argb, 0xFF00_00FF);
+    assert_eq!(b1.strokes, b2.strokes);
+
+    let p_img = progpu.render(&scene, &frame).expect("progpu");
+    let s_img = SkiaRenderBackend::new().render(&scene, &frame).expect("skia");
+
+    // At (30, 50), middle_fill must cover early_stroke -> green!
+    let gx = (frame.viewport.world_to_screen(Vec3::xy(30.0, 50.0)).x as u32).min(p_img.width - 1);
+    let gy = (frame.viewport.world_to_screen(Vec3::xy(30.0, 50.0)).y as u32).min(p_img.height - 1);
+    let gidx = ((gy * p_img.width + gx) * 4) as usize;
+    assert_eq!(&p_img.bytes[gidx..gidx + 3], &[0x00, 0xFF, 0x00]);
+    assert_eq!(&s_img.bytes[gidx..gidx + 3], &[0x00, 0xFF, 0x00]);
+
+    // At (50, 50), late_stroke must cover middle_fill -> blue!
+    let bx = (frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).x as u32).min(p_img.width - 1);
+    let by = (frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).y as u32).min(p_img.height - 1);
+    let bidx = ((by * p_img.width + bx) * 4) as usize;
+    assert_eq!(&p_img.bytes[bidx..bidx + 3], &[0x00, 0x00, 0xFF]);
+    assert_eq!(&s_img.bytes[bidx..bidx + 3], &[0x00, 0x00, 0xFF]);
+}
+
+#[test]
+fn text_layout_engines_respect_width_factor_tracking_and_engine_id() {
+    use netdxf_shadow_rendering_skia::SkiaTextLayoutEngine;
+
+    let p_engine = ProGpuTextLayoutEngine::new();
+    let s_engine = SkiaTextLayoutEngine::new();
+    assert_eq!(p_engine.engine_id(), "progpu");
+    assert_eq!(s_engine.engine_id(), "skia");
+
+    let base = RichTextStyle {
+        height: 10.0,
+        width_factor: 1.0,
+        tracking: 1.0,
+        ..RichTextStyle::default()
+    };
+    let wide = RichTextStyle {
+        height: 10.0,
+        width_factor: 2.0,
+        tracking: 1.5,
+        ..RichTextStyle::default()
+    };
+
+    let pm1 = p_engine.measure_run("ABCD", &base);
+    let pm2 = p_engine.measure_run("ABCD", &wide);
+    assert!(
+        (pm2.width - pm1.width * 3.0).abs() < 1e-6,
+        "ProGPU text width must scale by width_factor * tracking"
+    );
+    assert_eq!(p_engine.statistics().misses, 2);
+
+    let sm1 = s_engine.measure_run("ABCD", &base);
+    let sm2 = s_engine.measure_run("ABCD", &wide);
+    assert!(
+        (sm2.width - sm1.width * 3.0).abs() < 1e-6,
+        "Skia text width must scale by width_factor * tracking"
+    );
+    assert_eq!(s_engine.statistics().misses, 2);
+}
+
+#[test]
+fn progpu_and_skia_support_multi_contour_even_odd_render_clip() {
+    use netdxf_shadow_rendering::RenderClip;
+
+    let mut item = RenderItem {
+        key: "multi-clip".to_string(),
+        entity: ObjectId::new("mc1"),
+        paint: RenderPaint {
+            argb: 0xFF22_C55E,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        ..RenderItem::default()
+    };
+    item.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(0.0, 0.0),
+                Vec3::xy(100.0, 0.0),
+                Vec3::xy(100.0, 100.0),
+                Vec3::xy(0.0, 100.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: Some(0xFF22_C55E),
+        gradient: None,
+        is_background_mask: false,
+    });
+    // Multi-contour clip (outer 10..90, inner hole 35..65) with empty bounds
+    item.clips.push(RenderClip {
+        bounds: Bounds2::EMPTY,
+        polygon: Vec::new(),
+        contours: vec![
+            RenderContour {
+                points: vec![
+                    Vec3::xy(10.0, 10.0),
+                    Vec3::xy(90.0, 10.0),
+                    Vec3::xy(90.0, 90.0),
+                    Vec3::xy(10.0, 90.0),
+                ],
+                closed: true,
+            },
+            RenderContour {
+                points: vec![
+                    Vec3::xy(35.0, 35.0),
+                    Vec3::xy(65.0, 35.0),
+                    Vec3::xy(65.0, 65.0),
+                    Vec3::xy(35.0, 65.0),
+                ],
+                closed: true,
+            },
+        ],
+        inverted: false,
+    });
+
+    let scene = RenderScene {
+        document_id: "mc-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
+    };
+    let frame = sample_frame(&scene);
+    let p_img = ProGpuRenderBackend::new().render(&scene, &frame).expect("progpu");
+    let s_img = SkiaRenderBackend::new().render(&scene, &frame).expect("skia");
+
+    // Center (50, 50) is inside inner hole -> background
+    let cx = (frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).x as u32).min(p_img.width - 1);
+    let cy = (frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).y as u32).min(p_img.height - 1);
+    let cidx = ((cy * p_img.width + cx) * 4) as usize;
+    assert_eq!(&p_img.bytes[cidx..cidx + 3], &[0x20, 0x27, 0x2F]);
+    assert_eq!(&s_img.bytes[cidx..cidx + 3], &[0x20, 0x27, 0x2F]);
+
+    // Ring point (20, 50) is inside outer and outside hole -> green
+    let rx = (frame.viewport.world_to_screen(Vec3::xy(20.0, 50.0)).x as u32).min(p_img.width - 1);
+    let ry = (frame.viewport.world_to_screen(Vec3::xy(20.0, 50.0)).y as u32).min(p_img.height - 1);
+    let ridx = ((ry * p_img.width + rx) * 4) as usize;
+    assert_eq!(&p_img.bytes[ridx..ridx + 3], &[0x22, 0xC5, 0x5E]);
+    assert_eq!(&s_img.bytes[ridx..ridx + 3], &[0x22, 0xC5, 0x5E]);
+}
+
+#[test]
+fn nonzero_translucent_overlap_has_no_double_blended_interior_seam() {
+    let mut item = RenderItem {
+        key: "nz-overlap".to_string(),
+        entity: ObjectId::new("nz1"),
+        paint: RenderPaint {
+            argb: 0x80FF_0000,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        ..RenderItem::default()
+    };
+    // Two overlapping CW rectangles with NonZero fill rule -> interior seam at x=40 and x=60
+    item.regions.push(RenderRegion {
+        contours: vec![
+            RenderContour {
+                points: vec![
+                    Vec3::xy(10.0, 20.0),
+                    Vec3::xy(60.0, 20.0),
+                    Vec3::xy(60.0, 80.0),
+                    Vec3::xy(10.0, 80.0),
+                ],
+                closed: true,
+            },
+            RenderContour {
+                points: vec![
+                    Vec3::xy(40.0, 20.0),
+                    Vec3::xy(90.0, 20.0),
+                    Vec3::xy(90.0, 80.0),
+                    Vec3::xy(40.0, 80.0),
+                ],
+                closed: true,
+            },
+        ],
+        fill_rule: CadFillRule::NonZero,
+        argb: Some(0x80FF_0000),
+        gradient: None,
+        is_background_mask: false,
+    });
+    let scene = RenderScene {
+        document_id: "nz-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
+    };
+    let frame = sample_frame(&scene);
+    let p_img = ProGpuRenderBackend::new().render(&scene, &frame).expect("progpu");
+    let s_img = SkiaRenderBackend::new().render(&scene, &frame).expect("skia");
+
+    let sy = (frame.viewport.world_to_screen(Vec3::xy(50.0, 50.0)).y as u32).min(p_img.height - 1);
+    let x_left = (frame.viewport.world_to_screen(Vec3::xy(20.0, 50.0)).x as u32).min(p_img.width - 1);
+    let x_right = (frame.viewport.world_to_screen(Vec3::xy(80.0, 50.0)).x as u32).min(p_img.width - 1);
+    let ref_idx = ((sy * p_img.width + x_left) * 4) as usize;
+    let p_ref = &p_img.bytes[ref_idx..ref_idx + 4];
+    let s_ref = &s_img.bytes[ref_idx..ref_idx + 4];
+    for px in x_left..=x_right {
+        let idx = ((sy * p_img.width + px) * 4) as usize;
+        assert_eq!(
+            &p_img.bytes[idx..idx + 4],
+            p_ref,
+            "ProGPU translucent NonZero fill must have uniform pixels across interior seams (x={px})"
+        );
+        assert_eq!(
+            &s_img.bytes[idx..idx + 4],
+            s_ref,
+            "Skia translucent NonZero fill must have uniform pixels across interior seams (x={px})"
+        );
+    }
 }

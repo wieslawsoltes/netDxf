@@ -67,7 +67,15 @@ pub struct RenderItem {
     pub projection: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+static NEXT_RENDER_SCENE_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+/// Returns a globally unique monotonic generation id for each compiled [`RenderScene`].
+pub fn next_render_scene_generation() -> u64 {
+    NEXT_RENDER_SCENE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RenderScene {
     pub document_id: String,
     pub revision: i64,
@@ -75,6 +83,21 @@ pub struct RenderScene {
     pub items: Vec<RenderItem>,
     pub diagnostics: Vec<String>,
     pub bounds: Bounds2,
+    /// Monotonic compile generation distinguishing scenes that share `(document_id, revision, layout)`
+    /// after projection/scale/font/REGEN recompilation without a snapshot edit.
+    #[serde(skip)]
+    pub scene_generation: u64,
+}
+
+impl PartialEq for RenderScene {
+    fn eq(&self, other: &Self) -> bool {
+        self.document_id == other.document_id
+            && self.revision == other.revision
+            && self.layout == other.layout
+            && self.items == other.items
+            && self.diagnostics == other.diagnostics
+            && self.bounds == other.bounds
+    }
 }
 
 impl RenderScene {

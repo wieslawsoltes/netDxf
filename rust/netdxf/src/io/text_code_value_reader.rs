@@ -20,6 +20,7 @@ pub struct TextCodeValueReader<R: BufRead> {
     code5_is_string: bool,
     skip_comments: bool,
     lenient: bool,
+    raw_fallback: bool,
     decode_escapes: bool,
     eof: bool,
     raw_buf: Vec<u8>,
@@ -37,6 +38,7 @@ impl<R: BufRead> TextCodeValueReader<R> {
             code5_is_string: false,
             skip_comments: false,
             lenient: false,
+            raw_fallback: false,
             decode_escapes: false,
             eof: false,
             raw_buf: Vec::with_capacity(256),
@@ -223,13 +225,23 @@ impl<R: BufRead> TextCodeValueReader<R> {
         if code == 5 && self.code5_is_string {
             return Ok(CodeValue::String(self.maybe_decode_escapes(code, s)));
         }
-        match DxfGroupCode::try_get_value_type(code) {
-            Some(DxfTagValueType::String) | None => {
+        match self.parse_typed_value(code, &s) {
+            Ok(v) => Ok(v),
+            Err(_) if self.raw_fallback => {
                 Ok(CodeValue::String(self.maybe_decode_escapes(code, s)))
             }
-            Some(DxfTagValueType::Handle) => Ok(CodeValue::String(self.parse_handle(code, &s)?)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn parse_typed_value(&self, code: i16, s: &str) -> Result<CodeValue> {
+        match DxfGroupCode::try_get_value_type(code) {
+            Some(DxfTagValueType::String) | None => {
+                Ok(CodeValue::String(self.maybe_decode_escapes(code, s.to_string())))
+            }
+            Some(DxfTagValueType::Handle) => Ok(CodeValue::String(self.parse_handle(code, s)?)),
             Some(DxfTagValueType::Double) => {
-                let trimmed = Self::trim_ascii_ws(&s);
+                let trimmed = Self::trim_ascii_ws(s);
                 let v = Self::parse_f64_tolerant(trimmed).ok_or_else(|| DxfError::Parse {
                     line: self.line_number,
                     message: format!("invalid f64 value '{s}' for group code {code}"),
@@ -242,11 +254,11 @@ impl<R: BufRead> TextCodeValueReader<R> {
                 }
                 Ok(CodeValue::Double(v))
             }
-            Some(DxfTagValueType::Int16) => Ok(CodeValue::Int16(self.parse_i16_value(code, &s)?)),
-            Some(DxfTagValueType::Int32) => Ok(CodeValue::Int32(self.parse_i32_value(code, &s)?)),
-            Some(DxfTagValueType::Int64) => Ok(CodeValue::Int64(self.parse_i64_value(code, &s)?)),
+            Some(DxfTagValueType::Int16) => Ok(CodeValue::Int16(self.parse_i16_value(code, s)?)),
+            Some(DxfTagValueType::Int32) => Ok(CodeValue::Int32(self.parse_i32_value(code, s)?)),
+            Some(DxfTagValueType::Int64) => Ok(CodeValue::Int64(self.parse_i64_value(code, s)?)),
             Some(DxfTagValueType::Boolean) => {
-                let n = self.parse_i16_value(code, &s).map_err(|_| DxfError::Parse {
+                let n = self.parse_i16_value(code, s).map_err(|_| DxfError::Parse {
                     line: self.line_number,
                     message: format!("invalid boolean value '{s}' for group code {code}"),
                 })?;
@@ -261,7 +273,7 @@ impl<R: BufRead> TextCodeValueReader<R> {
                 }
             }
             Some(DxfTagValueType::BinaryData) => {
-                let bytes = decode_hex(&s).ok_or_else(|| DxfError::Parse {
+                let bytes = decode_hex(s).ok_or_else(|| DxfError::Parse {
                     line: self.line_number,
                     message: format!("invalid hex binary chunk for group code {code}"),
                 })?;
@@ -298,6 +310,10 @@ impl<R: BufRead> ICodeValueReader for TextCodeValueReader<R> {
 
     fn set_skip_comments(&mut self, value: bool) {
         self.skip_comments = value;
+    }
+
+    fn set_raw_fallback(&mut self, value: bool) {
+        self.raw_fallback = value;
     }
 
     fn next(&mut self) -> Result<bool> {

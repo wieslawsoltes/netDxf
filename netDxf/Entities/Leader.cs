@@ -980,7 +980,7 @@ namespace netDxf.Entities
         public override void TransformBy(Matrix3 transformation, Vector3 translation)
         {
             Vector3 newNormal = transformation * this.Normal;
-            if (Vector3.Equals(Vector3.Zero, newNormal))
+            if (Vector3.Equals(Vector3.Zero, newNormal, 0.0))
             {
                 newNormal = this.Normal;
             }
@@ -1007,9 +1007,16 @@ namespace netDxf.Entities
             newDirection = transformation * newDirection;
             newDirection = transWO * newDirection;
             Vector2 transformedDir = new Vector2(newDirection.X, newDirection.Y);
-            if (!Vector2.Equals(Vector2.Zero, transformedDir))
+            if (!Vector2.Equals(Vector2.Zero, transformedDir, 0.0))
             {
-                this.Direction = transformedDir;
+                double maxComp = Math.Max(Math.Abs(transformedDir.X), Math.Abs(transformedDir.Y));
+                if (maxComp > 0.0 && !double.IsInfinity(maxComp))
+                {
+                    double dx = transformedDir.X / maxComp;
+                    double dy = transformedDir.Y / maxComp;
+                    double len = Math.Sqrt(dx * dx + dy * dy);
+                    this.direction = new Vector2(dx / len, dy / len);
+                }
             }
 
             if (this.blockOffset.HasValue)

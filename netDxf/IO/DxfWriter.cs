@@ -2050,7 +2050,7 @@ namespace netDxf.IO
             double w = br.Width;
             double h = br.Height;
             double max = w >= h ? w : h;
-            if (max <= MathHelper.Epsilon)
+            if (max <= 0.0)
             {
                 max = 1.0;
             }
@@ -2547,7 +2547,7 @@ namespace netDxf.IO
         {
             this.chunk.Write(100, SubclassMarker.Spline);
 
-            if (!(spline is Helix) && spline.HasPlanarNormal && !Vector3.Equals(spline.Normal, Vector3.UnitZ))
+            if (!(spline is Helix) && spline.HasPlanarNormal && !Vector3.Equals(spline.Normal, Vector3.UnitZ, 1e-12))
             {
                 this.chunk.Write(210, spline.Normal.X);
                 this.chunk.Write(220, spline.Normal.Y);
@@ -2881,7 +2881,7 @@ namespace netDxf.IO
         {
             this.chunk.Write(100, SubclassMarker.Text);
 
-            if (!MathHelper.IsZero(text.Thickness))
+            if (text.Thickness != 0.0)
             {
                 this.chunk.Write(39, text.Thickness);
             }
@@ -3414,7 +3414,7 @@ namespace netDxf.IO
                     flags |= DimensionTypeFlags.OrdinateType;
                 }
             }
-            else if (!MathHelper.IsZero(dim.HorizontalDirection))
+            else if (dim.HorizontalDirection != 0.0)
             {
                 this.chunk.Write(51, dim.HorizontalDirection);
             }
@@ -4013,7 +4013,7 @@ namespace netDxf.IO
             this.chunk.Write(24, wcsPoints[1].Y);
             this.chunk.Write(34, wcsPoints[1].Z);
 
-            if (!MathHelper.IsZero(dim.ObliqueAngle))
+            if (dim.ObliqueAngle != 0.0)
             {
                 this.chunk.Write(52, dim.ObliqueAngle);
             }
@@ -4038,7 +4038,7 @@ namespace netDxf.IO
 
             this.chunk.Write(50, dim.Rotation);
 
-            if (!MathHelper.IsZero(dim.ObliqueAngle))
+            if (dim.ObliqueAngle != 0.0)
             {
                 this.chunk.Write(52, dim.ObliqueAngle);
             }
@@ -4190,7 +4190,7 @@ namespace netDxf.IO
                 this.chunk.Write(70, (short) 1);
             }
 
-            if (dim.IsPartial || !MathHelper.IsZero(dim.ArcStartParameter) || !MathHelper.IsZero(dim.ArcEndParameter))
+            if (dim.IsPartial || dim.ArcStartParameter != 0.0 || dim.ArcEndParameter != 0.0)
             {
                 this.chunk.Write(41, dim.ArcStartParameter);
                 this.chunk.Write(42, dim.ArcEndParameter);
@@ -4418,7 +4418,7 @@ namespace netDxf.IO
 
             this.chunk.Write(100, SubclassMarker.Text);
 
-            if (!MathHelper.IsZero(def.Thickness))
+            if (def.Thickness != 0.0)
             {
                 this.chunk.Write(39, def.Thickness);
             }
@@ -4606,7 +4606,7 @@ namespace netDxf.IO
 
             this.chunk.Write(100, SubclassMarker.Text);
 
-            if (!MathHelper.IsZero(attrib.Thickness))
+            if (attrib.Thickness != 0.0)
             {
                 this.chunk.Write(39, attrib.Thickness);
             }

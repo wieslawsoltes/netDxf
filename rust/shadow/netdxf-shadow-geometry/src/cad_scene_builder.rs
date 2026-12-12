@@ -794,10 +794,34 @@ impl CadSceneBuilder {
         }
         for txt in &geom.texts {
             let h = txt.height.max(1e-3);
-            let approx_w = (txt.content.chars().count().min(80) as f64) * h * 0.6 * txt.width_factor;
-            bounds = bounds.include(txt.origin);
-            bounds = bounds.include(txt.origin + txt.x_axis * approx_w);
-            bounds = bounds.include(txt.origin + txt.y_axis * h);
+            let approx_w = if txt.width > 1e-6 {
+                txt.width
+            } else {
+                (txt.content.chars().count().clamp(1, 80) as f64)
+                    * h
+                    * 0.6
+                    * txt.width_factor.max(0.1)
+            };
+            let al = txt.alignment.to_ascii_lowercase();
+            let (x0, x1) = if al.contains("center") {
+                (-approx_w * 0.5, approx_w * 0.5)
+            } else if al.contains("right") {
+                (-approx_w, 0.0)
+            } else {
+                (0.0, approx_w)
+            };
+            let (y0, y1) = if al.contains("top") {
+                (-h, 0.0)
+            } else if al.contains("middle") {
+                (-h * 0.5, h * 0.5)
+            } else {
+                (0.0, h)
+            };
+            for x in [x0, x1] {
+                for y in [y0, y1] {
+                    bounds = bounds.include(txt.origin + txt.x_axis * x + txt.y_axis * y);
+                }
+            }
         }
         bounds
     }
@@ -897,10 +921,11 @@ impl CadSceneBuilder {
                     .field("Inverted")
                     .boolean(sf.field("IsInverted").boolean(false));
                 let xclip_frame_field = snapshot.document().field("XClipFrame");
-                let xclip_frame_on = xclip_frame_field.exists()
-                    && xclip_frame_field.number(0.0).round() as i32 != 0;
-                let display_boundary =
-                    sf.field("DisplayBoundary").boolean(false) || xclip_frame_on;
+                let display_boundary = if xclip_frame_field.exists() {
+                    xclip_frame_field.number(0.0).round() as i32 != 0
+                } else {
+                    sf.field("DisplayBoundary").boolean(false)
+                };
                 let sf_origin = sf.field("Origin").vector(Vec3::ZERO);
                 let sf_raw_n = sf.field("Normal").vector(Vec3::UNIT_Z);
                 let sf_normal = if sf_raw_n.length() > 1e-12 {
@@ -949,14 +974,17 @@ impl CadSceneBuilder {
                     active_blocks.push(block_id.clone());
                     let children = block_reader.field("Entities").items();
 
-                    for r in 0..rows {
-                        if occurrences.len() >= max_occ {
+                    let max_cells = max_occ;
+                    let mut cell_iters = 0usize;
+                    'minsert_cells: for r in 0..rows {
+                        if occurrences.len() >= max_occ || cell_iters >= max_cells {
                             break;
                         }
                         for c in 0..cols {
-                            if occurrences.len() >= max_occ {
-                                break;
+                            if occurrences.len() >= max_occ || cell_iters >= max_cells {
+                                break 'minsert_cells;
                             }
+                            cell_iters += 1;
                             let grid_offset_ocs =
                                 Vec3::xy(c as f64 * col_sp, r as f64 * row_sp);
                             let grid_offset_world =
@@ -1189,12 +1217,18 @@ impl CadSceneBuilder {
                     let basis = Affine3::object_coordinates(normal);
                     let pos = reader.field("Position").vector(Vec3::ZERO);
                     let h_dir_raw = reader.field("HorizontalDirection").vector(basis.x);
-                    let x_dir = if h_dir_raw.length() > 1e-12 {
+                    let mut x_dir = if h_dir_raw.length() > 1e-12 {
                         h_dir_raw.normalized()
                     } else {
                         basis.x
                     };
-                    let y_dir = Vec3::cross(basis.z, x_dir).normalized();
+                    let raw_y = Vec3::cross(basis.z, x_dir);
+                    let y_dir = if raw_y.length() > 1e-9 {
+                        raw_y.normalized()
+                    } else {
+                        x_dir = basis.x;
+                        basis.y
+                    };
                     let cell_basis = Affine3::new(x_dir, y_dir, basis.z, Vec3::ZERO);
 
                     let mut row_y = Vec::with_capacity(nrows + 1);

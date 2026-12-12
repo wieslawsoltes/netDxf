@@ -201,6 +201,8 @@ impl Polyline2D {
                 self.vertex_flags.resize(self.vertexes.len(), 0);
             }
             self.vertex_flags[index] |= VertexTypeFlags::CURVE_FIT_TANGENT_DEFINED.bits();
+        } else if let Some(flags) = self.vertex_flags.get_mut(index) {
+            *flags &= !VertexTypeFlags::CURVE_FIT_TANGENT_DEFINED.bits();
         }
         true
     }
@@ -227,6 +229,9 @@ impl Polyline2D {
             || self.smooth_type != PolylineSmoothType::NoSmooth
             || self.is_curve_fit
             || self.is_spline_fit
+            || self.vertex_tangents.iter().any(Option::is_some)
+            || self.vertex_flags.iter().any(|&f| f != 0)
+            || !self.spline_control_vertexes.is_empty()
     }
 
     #[inline]
@@ -366,6 +371,9 @@ impl Polyline2D {
         if !self.vertex_tangents.is_empty() {
             self.vertex_tangents.resize(n, None);
             self.vertex_tangents.reverse();
+            for angle in self.vertex_tangents.iter_mut().flatten() {
+                *angle = MathHelper::normalize_angle(*angle + 180.0);
+            }
         }
         if !self.vertex_flags.is_empty() {
             self.vertex_flags.resize(n, 0);
@@ -400,6 +408,18 @@ impl Polyline2D {
                 v.end_width *= planar_scale;
             }
             elev_sum += elev;
+        }
+        for angle in self.vertex_tangents.iter_mut().flatten() {
+            let rad = *angle * MathHelper::DEG_TO_RAD;
+            let dir_old_ocs = Vector2::new(rad.cos(), rad.sin());
+            let dir_wcs = transformation
+                * MathHelper::transform_ocs_to_wcs(dir_old_ocs, old_normal, 0.0);
+            let (dir_new_ocs, _) = MathHelper::transform_wcs_to_ocs(dir_wcs, new_normal);
+            if dir_new_ocs.modulus() > f64::EPSILON {
+                *angle = MathHelper::normalize_angle(
+                    dir_new_ocs.y.atan2(dir_new_ocs.x) * MathHelper::RAD_TO_DEG,
+                );
+            }
         }
         for v in &mut self.spline_control_vertexes {
             let wcs = transformation

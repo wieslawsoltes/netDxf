@@ -1628,8 +1628,8 @@ impl IEntityProjector for StandardEntityProjector {
                     let img_w = reader.field("PixelWidth").number(1.0).max(1.0);
                     let img_h = reader.field("PixelHeight").number(1.0).max(1.0);
                     let to_world = |pt: Vec3| {
-                        let tx = (pt.x + 0.5) / img_w;
-                        let ty = 1.0 - (pt.y + 0.5) / img_h;
+                        let tx = pt.x / img_w;
+                        let ty = pt.y / img_h;
                         pos + du * tx + dv * ty
                     };
                     if raw_clip.len() == 2 {
@@ -2464,7 +2464,7 @@ impl IEntityProjector for StandardEntityProjector {
                     };
                     let th = (reader.field("TextHeight").number(2.5) * content_scale).max(0.25);
                     let tw = reader.field("TextWidth").number(0.0).max(0.0);
-                    let rot = reader.field("TextRotation").number(0.0).to_radians();
+                    let rot = reader.field("TextRotation").number(0.0);
                     let tf = Affine3::rotate_z(rot);
                     let alignment = if primary_dogleg_sign < 0.0 {
                         "MiddleRight"
@@ -2579,12 +2579,35 @@ impl IEntityProjector for StandardEntityProjector {
                         });
                     }
                 }
+                let contours = if images.is_empty() {
+                    vec![
+                        CadContour {
+                            curves,
+                            closed: true,
+                            restart_linetype_at_curves: false,
+                        },
+                        CadContour {
+                            curves: vec![Curve3::Line(LineCurve {
+                                a: corners[0],
+                                b: corners[2],
+                            })],
+                            closed: false,
+                            restart_linetype_at_curves: false,
+                        },
+                        CadContour {
+                            curves: vec![Curve3::Line(LineCurve {
+                                a: corners[1],
+                                b: corners[3],
+                            })],
+                            closed: false,
+                            restart_linetype_at_curves: false,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
                 Some(CadGeometry {
-                    contours: vec![CadContour {
-                        curves,
-                        closed: true,
-                        restart_linetype_at_curves: false,
-                    }],
+                    contours,
                     images,
                     ..Default::default()
                 })
@@ -2662,12 +2685,18 @@ impl IEntityProjector for StandardEntityProjector {
                 let basis = Self::entity_ocs_basis(&reader);
                 let pos = reader.field("Position").vector(Vec3::ZERO);
                 let h_dir_raw = reader.field("HorizontalDirection").vector(basis.x);
-                let x_dir = if h_dir_raw.length() > 1e-12 {
+                let mut x_dir = if h_dir_raw.length() > 1e-12 {
                     h_dir_raw.normalized()
                 } else {
                     basis.x
                 };
-                let y_dir = Vec3::cross(basis.z, x_dir).normalized();
+                let raw_y = Vec3::cross(basis.z, x_dir);
+                let y_dir = if raw_y.length() > 1e-9 {
+                    raw_y.normalized()
+                } else {
+                    x_dir = basis.x;
+                    basis.y
+                };
                 let row_heights: Vec<f64> = reader
                     .field("RowHeights")
                     .items()
@@ -2825,10 +2854,12 @@ impl IEntityProjector for StandardEntityProjector {
 
                             let val = cell.field("Text").text().to_string();
                             if !val.trim().is_empty() {
-                                let th = cell
-                                    .field("TextHeight")
-                                    .number(rh * 0.45)
-                                    .clamp(0.25, rh * 0.85);
+                                let raw_th = cell.field("TextHeight").number(0.0);
+                                let th = if raw_th.is_finite() && raw_th > 1e-6 {
+                                    raw_th.clamp(0.25, rh * 0.85)
+                                } else {
+                                    (rh * 0.45).clamp(0.25, rh * 0.85)
+                                };
                                 let align_field = cell.field("Alignment");
                                 let align_name = resolve_table_cell_alignment(&align_field);
                                 let pad_x = (cw * 0.08).min(th * 0.6);
@@ -2892,6 +2923,7 @@ impl IEntityProjector for StandardEntityProjector {
                 let mut out_texts = Vec::new();
                 let t = &src.text;
                 let mut total_box_w_override: Option<f64> = None;
+                let mut bg_origin_offset = Vec3::ZERO;
 
                 if entity_type == "MText" {
                     let cols_r = reader.field("Columns");
@@ -2953,14 +2985,15 @@ impl IEntityProjector for StandardEntityProjector {
                         } else {
                             t.height
                         };
-                        let flow_dir = if cols_r.exists() && cols_r.field("FlowReversed").boolean(false) {
-                            -1.0
-                        } else {
-                            1.0
-                        };
+                        let flow_reversed = cols_r.exists() && cols_r.field("FlowReversed").boolean(false);
+                        let flow_dir = if flow_reversed { -1.0 } else { 1.0 };
                         let step = (col_w + gutter) * flow_dir;
-                        total_box_w_override =
-                            Some(cols.len() as f64 * col_w + (cols.len() - 1) as f64 * gutter);
+                        let col_span_w = cols.len() as f64 * col_w + (cols.len() - 1) as f64 * gutter;
+                        total_box_w_override = Some(col_span_w);
+                        if flow_reversed {
+                            bg_origin_offset =
+                                t.x_axis * (-((cols.len() - 1) as f64) * (col_w + gutter));
+                        }
                         for (ci, content) in cols.into_iter().enumerate() {
                             let mut ct = t.clone();
                             ct.content = content;
@@ -3012,10 +3045,11 @@ impl IEntityProjector for StandardEntityProjector {
                         -margin
                     };
                     let y1 = y0 + box_h + margin * 2.0;
-                    let p0 = t.origin + t.x_axis * x0 + t.y_axis * y0;
-                    let p1 = t.origin + t.x_axis * x1 + t.y_axis * y0;
-                    let p2 = t.origin + t.x_axis * x1 + t.y_axis * y1;
-                    let p3 = t.origin + t.x_axis * x0 + t.y_axis * y1;
+                    let bg_origin = t.origin + bg_origin_offset;
+                    let p0 = bg_origin + t.x_axis * x0 + t.y_axis * y0;
+                    let p1 = bg_origin + t.x_axis * x1 + t.y_axis * y0;
+                    let p2 = bg_origin + t.x_axis * x1 + t.y_axis * y1;
+                    let p3 = bg_origin + t.x_axis * x0 + t.y_axis * y1;
                     let box_contour = CadContour {
                         curves: vec![
                             Curve3::Line(LineCurve { a: p0, b: p1 }),

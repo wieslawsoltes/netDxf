@@ -996,6 +996,7 @@ impl Studio {
                 &netdxf_shadow_rendering::PaperSpaceOptions::default(),
             );
         }
+        scene.scene_generation = netdxf_shadow_rendering::next_render_scene_generation();
         scene
     }
 

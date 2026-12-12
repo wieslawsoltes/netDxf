@@ -149,7 +149,13 @@ impl HatchIslandResolver {
             let Some(probe) = interior_probe_point(&polys[i]) else {
                 continue;
             };
+            if !probe.x.is_finite() || !probe.y.is_finite() {
+                continue;
+            }
             let area_i = areas[i];
+            if !area_i.is_finite() {
+                continue;
+            }
             let mut depth = 0usize;
             let candidates = spatial.query_point(probe, probe_tol);
             for j in candidates {
@@ -157,6 +163,9 @@ impl HatchIslandResolver {
                     continue;
                 }
                 let area_j = areas[j];
+                if !area_j.is_finite() {
+                    continue;
+                }
                 // Only strictly larger-area loops can contain loop `i` (break identical-area ties by lower index).
                 if area_j < area_i - 1e-9 || ((area_j - area_i).abs() <= 1e-9 && j >= i) {
                     continue;
@@ -241,31 +250,39 @@ pub(crate) fn signed_polygon_area_2d(poly: &[Vec3]) -> f64 {
     for i in 0..n {
         let a = poly[i];
         let b = poly[(i + 1) % n];
+        if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+            continue;
+        }
         sum += a.x * b.y - b.x * a.y;
     }
     0.5 * sum
 }
 
 /// Finds a point strictly inside a simple 2D polygon using horizontal scanline-slab
-/// intersection midpoints, falling back to the area centroid and finally the first vertex
+/// intersection midpoints, falling back to the area centroid and finally the first finite vertex
 /// for degenerate polygons.
 pub(crate) fn interior_probe_point(poly: &[Vec3]) -> Option<Vec3> {
     if poly.is_empty() {
         return None;
     }
+    let first_finite = poly.iter().copied().find(|p| p.x.is_finite() && p.y.is_finite());
     if poly.len() < 3 {
-        return Some(poly[0]);
+        return first_finite;
     }
 
-    // Collect distinct sorted Y coordinates of vertices.
-    let mut ys: Vec<f64> = poly.iter().map(|p| p.y).filter(|y| y.is_finite()).collect();
+    // Collect distinct sorted Y coordinates of finite vertices.
+    let mut ys: Vec<f64> = poly
+        .iter()
+        .filter(|p| p.x.is_finite() && p.y.is_finite())
+        .map(|p| p.y)
+        .collect();
     if ys.len() < 2 {
-        return Some(poly[0]);
+        return first_finite;
     }
     ys.sort_by(|a, b| a.total_cmp(b));
     ys.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
     if ys.len() < 2 {
-        return Some(poly[0]);
+        return first_finite;
     }
 
     // Check slabs between consecutive distinct Y values; pick the widest interior horizontal chord
@@ -289,9 +306,15 @@ pub(crate) fn interior_probe_point(poly: &[Vec3]) -> Option<Vec3> {
         for i in 0..n {
             let a = poly[i];
             let b = poly[(i + 1) % n];
+            if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+                continue;
+            }
             if (a.y > y_mid) != (b.y > y_mid) {
                 let t = (y_mid - a.y) / (b.y - a.y);
-                crossings.push(a.x + t * (b.x - a.x));
+                let x_hit = a.x + t * (b.x - a.x);
+                if x_hit.is_finite() {
+                    crossings.push(x_hit);
+                }
             }
         }
         if crossings.len() >= 2 {
@@ -300,7 +323,7 @@ pub(crate) fn interior_probe_point(poly: &[Vec3]) -> Option<Vec3> {
                 let span = pair[1] - pair[0];
                 if span > best_span {
                     let cand = Vec3::xy(0.5 * (pair[0] + pair[1]), y_mid);
-                    if point_in_polygon_2d(cand, poly) {
+                    if cand.x.is_finite() && cand.y.is_finite() && point_in_polygon_2d(cand, poly) {
                         best_span = span;
                         best_pt = Some(cand);
                     }
@@ -313,14 +336,17 @@ pub(crate) fn interior_probe_point(poly: &[Vec3]) -> Option<Vec3> {
         return Some(pt);
     }
 
-    // Fallback: area centroid if inside polygon, otherwise first vertex.
+    // Fallback: area centroid if inside polygon, otherwise first finite vertex.
     let area2 = signed_polygon_area_2d(poly) * 2.0;
-    if area2.abs() > 1e-12 {
+    if area2.is_finite() && area2.abs() > 1e-12 {
         let mut cx = 0.0;
         let mut cy = 0.0;
         for i in 0..n {
             let a = poly[i];
             let b = poly[(i + 1) % n];
+            if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+                continue;
+            }
             let cross = a.x * b.y - b.x * a.y;
             cx += (a.x + b.x) * cross;
             cy += (a.y + b.y) * cross;
@@ -331,11 +357,11 @@ pub(crate) fn interior_probe_point(poly: &[Vec3]) -> Option<Vec3> {
             return Some(centroid);
         }
     }
-    Some(poly[0])
+    first_finite
 }
 
 fn point_in_polygon_2d(pt: Vec3, poly: &[Vec3]) -> bool {
-    if poly.len() < 3 {
+    if poly.len() < 3 || !pt.x.is_finite() || !pt.y.is_finite() {
         return false;
     }
     let mut inside = false;
@@ -343,7 +369,11 @@ fn point_in_polygon_2d(pt: Vec3, poly: &[Vec3]) -> bool {
     for i in 0..poly.len() {
         let pi = poly[i];
         let pj = poly[j];
-        if ((pi.y > pt.y) != (pj.y > pt.y))
+        if pi.x.is_finite()
+            && pi.y.is_finite()
+            && pj.x.is_finite()
+            && pj.y.is_finite()
+            && ((pi.y > pt.y) != (pj.y > pt.y))
             && (pt.x < (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x)
         {
             inside = !inside;

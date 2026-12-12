@@ -3446,6 +3446,13 @@ fn round5_p2_dicts_opaque_mleader_table_field_dimstyle_classes_binary_codes() {
             .object_database
             .register(DxfDatabaseObjectPayload::Dictionary(grp_dict), Some(&root_h), Some("1D01"))
             .expect("register custom group dict");
+        doc.object_database
+            .register(
+                DxfDatabaseObjectPayload::Placeholder(netdxf::objects::DxfPlaceholder::default()),
+                Some(&grp_dict_h),
+                Some("F001"),
+            )
+            .expect("register custom group entry target");
         doc.object_database.root_mut().entries.push(DxfDictionaryEntry {
             name: "ACAD_GROUP".to_string(),
             target_handle: grp_dict_h.clone(),
@@ -4368,4 +4375,417 @@ fn round6_text_dim_dict_typed_objects_and_track_d_leftovers() {
             other => panic!("expected VisualStyle, got {other:?}"),
         }
     }
+}
+
+#[test]
+fn round7_r12_block_skip_capacity_guards_and_handle_cleanup() {
+    // 1. R12 block with unsupported entity must skip its body and read subsequent entities
+    let r12_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1009\n0\nENDSEC\n",
+        "0\nSECTION\n2\nBLOCKS\n",
+        "0\nBLOCK\n8\n0\n2\nBLK_SKIP\n70\n0\n10\n0.0\n20\n0.0\n30\n0.0\n",
+        "0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n30\n0.0\n11\n5.0\n21\n0.0\n31\n0.0\n",
+        "0\nUNSUPPORTED_CUSTOM_ENT\n8\n0\n10\n1.0\n20\n2.0\n1\nSKIP_ME\n",
+        "0\nCIRCLE\n8\n0\n10\n3.0\n20\n4.0\n30\n0.0\n40\n2.0\n",
+        "0\nENDBLK\n8\n0\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n",
+    );
+    let r12_doc = DxfDocument::load_from_bytes(r12_dxf.as_bytes()).expect("load r12 block");
+    let blk = r12_doc.blocks.get("BLK_SKIP").expect("BLK_SKIP");
+    assert_eq!(
+        blk.entities.len(),
+        2,
+        "entities after unsupported R12 block entity must not be dropped"
+    );
+
+    // 2. Untrusted MESH huge face vertex count must not OOM
+    let malicious_mesh_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nMESH\n5\n201\n100\nAcDbEntity\n8\n0\n100\nAcDbSubDMesh\n",
+        "71\n2\n72\n0\n91\n0\n92\n3\n",
+        "10\n0.0\n20\n0.0\n30\n0.0\n10\n1.0\n20\n0.0\n30\n0.0\n10\n0.0\n20\n1.0\n30\n0.0\n",
+        "93\n4\n90\n2147483647\n90\n3\n90\n0\n90\n1\n90\n2\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let mesh_doc =
+        DxfDocument::load_from_bytes(malicious_mesh_dxf.as_bytes()).expect("load malicious mesh");
+    let mesh = mesh_doc.entities.meshes().next().expect("mesh");
+    assert_eq!(mesh.vertexes.len(), 3);
+    assert_eq!(mesh.faces.len(), 1);
+    assert_eq!(mesh.faces[0], vec![0, 1, 2]);
+
+    // 2 & 15. MINSERT 32767x32767 safety + paper-space propagation & handle clearing
+    let mut blk_ins = Block::new_unchecked("TINY", false);
+    let mut blk_line = Line::new(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+    blk_line.common.object.handle = Some("ABC1".to_string());
+    blk_ins.add_entity(blk_line);
+    let mut ins_small = Insert::new("TINY");
+    ins_small.common.is_paper_space = true;
+    ins_small.row_count = 2;
+    ins_small.column_count = 2;
+    let exploded_small = ins_small.explode(&blk_ins);
+    assert_eq!(exploded_small.len(), 4);
+    for e in &exploded_small {
+        assert!(e.common().is_paper_space, "Insert::explode must propagate is_paper_space");
+        assert_eq!(e.common().object.handle, None, "Insert::explode must clear cloned handles");
+    }
+    let mut ins_huge = Insert::new("TINY");
+    ins_huge.row_count = i16::MAX;
+    ins_huge.column_count = i16::MAX;
+    let empty_blk = Block::new_unchecked("EMPTY", false);
+    assert!(ins_huge.explode(&empty_blk).is_empty());
+
+    // 3. Fallback handle collision ("D", "1A", "17") & deleted collection cleanup
+    let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+    let mut l1 = Line::new(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+    l1.common.object.handle = Some("D".to_string());
+    let mut l2 = Line::new(Vector3::ZERO, Vector3::new(0.0, 1.0, 0.0));
+    l2.common.object.handle = Some("1A".to_string());
+    let mut l3 = Line::new(Vector3::ZERO, Vector3::new(0.0, 0.0, 1.0));
+    l3.common.object.handle = Some("17".to_string());
+    doc.add_entity(l1);
+    doc.add_entity(l2);
+    doc.add_entity(l3);
+    let grp = netdxf::objects::Group::new("TempGrp").expect("group");
+    doc.groups.add(grp);
+    let idef = ImageDefinition::new("TempImg", "temp.png", 10, 10).expect("idef");
+    doc.image_definitions.add(idef);
+
+    let saved1 = doc.save_to_bytes(false).expect("save collision doc");
+    let mut reloaded1 = DxfDocument::load_from_bytes(&saved1).expect("reload collision doc");
+    assert_ne!(
+        reloaded1.object_database.root_entry_handle("ACAD_GROUP"),
+        Some("D"),
+        "ACAD_GROUP must not collide with existing handle D"
+    );
+    assert_ne!(
+        reloaded1.object_database.root_entry_handle("ACAD_LAYOUT"),
+        Some("1A"),
+        "ACAD_LAYOUT must not collide with existing handle 1A"
+    );
+    assert_ne!(
+        reloaded1.object_database.root_entry_handle("ACAD_MLINESTYLE"),
+        Some("17"),
+        "ACAD_MLINESTYLE must not collide with existing handle 17"
+    );
+
+    // Delete group and all image definitions -> save -> must not emit dangling entries
+    reloaded1.groups.remove("TempGrp").expect("remove TempGrp");
+    reloaded1.image_definitions.remove("TempImg").expect("remove TempImg");
+    let saved2 = reloaded1.save_to_bytes(false).expect("save cleaned doc");
+    let reloaded2 = DxfDocument::load_from_bytes(&saved2).expect("reload cleaned doc");
+    assert!(reloaded2.groups.get("TempGrp").is_none());
+    let grp_dict_h = reloaded2.object_database.root_entry_handle("ACAD_GROUP").expect("ACAD_GROUP");
+    if let DxfDatabaseObjectPayload::Dictionary(d) =
+        &reloaded2.object_database.get(grp_dict_h).expect("grp dict").payload
+    {
+        assert!(
+            !d.entries.iter().any(|e| e.name.eq_ignore_ascii_case("TempGrp")),
+            "deleted group must not leave dangling ACAD_GROUP entry"
+        );
+    }
+    assert_eq!(
+        reloaded2.object_database.root_entry_handle("ACAD_IMAGE_DICT"),
+        None,
+        "emptied image_definitions must omit ACAD_IMAGE_DICT from root dictionary"
+    );
+}
+
+#[test]
+fn round7_deferred_styles_spline_fit_clone_and_subclasses() {
+    use netdxf::objects::{
+        DxfFieldList, DxfGeoData, DxfMLeaderStyle, DxfStoredSunStudy, DxfSun, DxfTableContent,
+        DxfTableStyle,
+    };
+    use netdxf::Matrix3;
+    use std::collections::HashMap;
+
+    // 4. Deferred MLEADERSTYLE & TABLESTYLE with shared "Standard" description + unrelated dict hijack attempt
+    let deferred_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nMLEADERSTYLE\n5\n501\n100\nAcDbMLeaderStyle\n300\nStandard\n45\n2.5\n",
+        "0\nMLEADERSTYLE\n5\n502\n100\nAcDbMLeaderStyle\n300\nStandard\n45\n5.0\n",
+        "0\nTABLESTYLE\n5\n601\n100\nAcDbTableStyle\n3\nStandard\n40\n1.0\n",
+        "0\nTABLESTYLE\n5\n602\n100\nAcDbTableStyle\n3\nStandard\n40\n2.0\n",
+        "0\nDICTIONARY\n5\nC\n330\n0\n100\nAcDbDictionary\n",
+        "3\nACAD_MLEADERSTYLE\n350\n500\n3\nACAD_TABLESTYLE\n350\n600\n3\nUNRELATED_DICT\n350\n700\n",
+        "0\nDICTIONARY\n5\n500\n330\nC\n100\nAcDbDictionary\n3\nStandard\n350\n501\n3\nCustomML\n350\n502\n",
+        "0\nDICTIONARY\n5\n600\n330\nC\n100\nAcDbDictionary\n3\nStandard\n350\n601\n3\nCustomTbl\n350\n602\n",
+        "0\nDICTIONARY\n5\n700\n330\nC\n100\nAcDbDictionary\n3\nHIJACKED_ML\n350\n502\n3\nHIJACKED_TBL\n350\n602\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let d_doc = DxfDocument::load_from_bytes(deferred_dxf.as_bytes()).expect("load deferred");
+    assert!((d_doc.mleader_styles.get("Standard").expect("Standard ML").text_height - 2.5).abs() < 1e-6);
+    assert!((d_doc.mleader_styles.get("CustomML").expect("CustomML").text_height - 5.0).abs() < 1e-6);
+    assert!(d_doc.mleader_styles.get("HIJACKED_ML").is_none());
+    assert!((d_doc.table_styles.get("Standard").expect("Standard Tbl").horizontal_cell_margin - 1.0).abs() < 1e-6);
+    assert!((d_doc.table_styles.get("CustomTbl").expect("CustomTbl").horizontal_cell_margin - 2.0).abs() < 1e-6);
+    assert!(d_doc.table_styles.get("HIJACKED_TBL").is_none());
+
+    // 5. SPLINE_FIT fitted-only (bit 8) PolygonMesh & Polyline3D round-trip + unflagged preservation
+    let fit_only_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nPOLYLINE\n5\n301\n100\nAcDbEntity\n8\n0\n100\nAcDbPolygonMesh\n66\n1\n70\n20\n71\n2\n72\n2\n73\n2\n74\n2\n75\n5\n",
+        "0\nVERTEX\n5\n302\n100\nAcDbEntity\n8\n0\n100\nAcDbVertex\n100\nAcDbPolygonMeshVertex\n10\n0\n20\n0\n30\n0\n70\n72\n",
+        "0\nVERTEX\n5\n303\n100\nAcDbEntity\n8\n0\n100\nAcDbVertex\n100\nAcDbPolygonMeshVertex\n10\n1\n20\n0\n30\n0\n70\n72\n",
+        "0\nVERTEX\n5\n304\n100\nAcDbEntity\n8\n0\n100\nAcDbVertex\n100\nAcDbPolygonMeshVertex\n10\n0\n20\n1\n30\n0\n70\n72\n",
+        "0\nVERTEX\n5\n305\n100\nAcDbEntity\n8\n0\n100\nAcDbVertex\n100\nAcDbPolygonMeshVertex\n10\n1\n20\n1\n30\n0\n70\n72\n",
+        "0\nSEQEND\n5\n306\n100\nAcDbEntity\n8\n0\n",
+        "0\nPOLYLINE\n5\n310\n100\nAcDbEntity\n8\n0\n100\nAcDb3dPolyline\n66\n1\n70\n12\n75\n6\n",
+        "0\nVERTEX\n5\n311\n100\nAcDbEntity\n8\n0\n100\nAcDbVertex\n100\nAcDb3dPolylineVertex\n10\n0\n20\n0\n30\n0\n70\n40\n",
+        "0\nVERTEX\n5\n312\n100\nAcDbEntity\n8\n0\n100\nAcDbVertex\n100\nAcDb3dPolylineVertex\n10\n5\n20\n5\n30\n1\n70\n40\n",
+        "0\nSEQEND\n5\n313\n100\nAcDbEntity\n8\n0\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let mut fit_doc = DxfDocument::load_from_bytes(fit_only_dxf.as_bytes()).expect("load fit-only");
+    let fpm = fit_doc.entities.polygon_meshes().next().expect("fpm");
+    assert!(fpm.vertexes.is_empty());
+    assert_eq!(fpm.spline_fit_vertexes.len(), 4);
+    assert_eq!(fpm.explode().len(), 1);
+    assert!(fpm.bounding_rectangle().is_some());
+    let fpl = fit_doc.entities.polylines3d().next().expect("fpl");
+    assert!(fpl.vertexes.is_empty());
+    assert_eq!(fpl.spline_fit_vertexes.len(), 2);
+    assert_eq!(fpl.explode().len(), 1);
+    assert!(fpl.bounding_rectangle().is_some());
+    let fit_rt_bytes = fit_doc.save_to_bytes(false).expect("resave fit-only");
+    let fit_rt = DxfDocument::load_from_bytes(&fit_rt_bytes).expect("reload fit-only");
+    assert!(fit_rt.entities.polygon_meshes().next().unwrap().vertexes.is_empty());
+    assert_eq!(fit_rt.entities.polygon_meshes().next().unwrap().spline_fit_vertexes.len(), 4);
+    assert!(fit_rt.entities.polylines3d().next().unwrap().vertexes.is_empty());
+    assert_eq!(fit_rt.entities.polylines3d().next().unwrap().spline_fit_vertexes.len(), 2);
+
+    // 6. clone_subtree Opaque/TableContent/FieldList handle remap + DB-only TableStyle/MLeaderStyle/GeoData/Sun/SunStudy
+    let mut db_doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+    let root_h = db_doc.object_database.root_handle().to_string();
+    let sub_h = db_doc
+        .object_database
+        .register(DxfDatabaseObjectPayload::Dictionary(DxfDictionary::new()), Some(&root_h), Some("8100"))
+        .expect("reg sub");
+    db_doc
+        .object_database
+        .add_dictionary_entry(&root_h, "ORIG_SUB", &sub_h, true)
+        .expect("orig_sub");
+    let opaque = DxfOpaqueObject::new(
+        "MY_CUSTOM_OBJ",
+        vec![
+            IoDxfTag::string(5, "8101"),
+            IoDxfTag::string(330, "8100"),
+            IoDxfTag::string(100, "AcDbCustom"),
+            IoDxfTag::string(340, "8100"),
+        ],
+    );
+    db_doc
+        .object_database
+        .register(DxfDatabaseObjectPayload::Opaque(opaque), Some(&sub_h), Some("8101"))
+        .expect("reg opaque");
+    let mut tc_obj = DxfTableContent::new("T", "D");
+    tc_obj.table_style_handle = Some("8101".to_string());
+    db_doc
+        .object_database
+        .register(DxfDatabaseObjectPayload::TableContent(tc_obj), Some(&sub_h), Some("8102"))
+        .expect("reg tc");
+    let mut fl_obj = DxfFieldList::new();
+    fl_obj.field_handles.push("8101".to_string());
+    db_doc
+        .object_database
+        .register(DxfDatabaseObjectPayload::FieldList(fl_obj), Some(&sub_h), Some("8103"))
+        .expect("reg fl");
+    db_doc.object_database.add_dictionary_entry(&sub_h, "OP", "8101", true).expect("op");
+    db_doc.object_database.add_dictionary_entry(&sub_h, "TC", "8102", true).expect("tc");
+    db_doc.object_database.add_dictionary_entry(&sub_h, "FL", "8103", true).expect("fl");
+    let cloned_sub = db_doc
+        .object_database
+        .clone_subtree(&sub_h, &root_h, "CLONED_SUB", &HashMap::new())
+        .expect("clone_subtree");
+    let cloned_dict = match &db_doc.object_database.get(&cloned_sub).unwrap().payload {
+        DxfDatabaseObjectPayload::Dictionary(d) => d.clone(),
+        other => panic!("expected dict, got {other:?}"),
+    };
+    let cloned_op_h = cloned_dict.try_get_value("OP").unwrap().to_string();
+    let cloned_tc_h = cloned_dict.try_get_value("TC").unwrap().to_string();
+    let cloned_fl_h = cloned_dict.try_get_value("FL").unwrap().to_string();
+    assert_ne!(cloned_op_h, "8101");
+    if let DxfDatabaseObjectPayload::Opaque(op) = &db_doc.object_database.get(&cloned_op_h).unwrap().payload {
+        assert_eq!(op.object.handle.as_deref(), Some(cloned_op_h.as_str()));
+        assert_eq!(op.tags[0].value.as_str(), cloned_op_h.as_str());
+        assert_eq!(op.tags[1].value.as_str(), cloned_sub.as_str());
+        assert_eq!(op.tags[3].value.as_str(), cloned_sub.as_str());
+    }
+    if let DxfDatabaseObjectPayload::TableContent(tc) = &db_doc.object_database.get(&cloned_tc_h).unwrap().payload {
+        assert_eq!(tc.table_style_handle.as_deref(), Some(cloned_op_h.as_str()));
+    }
+    if let DxfDatabaseObjectPayload::FieldList(fl) = &db_doc.object_database.get(&cloned_fl_h).unwrap().payload {
+        assert_eq!(fl.field_handles, vec![cloned_op_h.clone()]);
+    }
+    // DB-only TableStyle/MLeaderStyle/GeoData/Sun/SunStudy emission
+    let db_ts = DxfTableStyle::new("DbOnlyTS").expect("db ts");
+    let db_mls = DxfMLeaderStyle::new("DbOnlyMLS").expect("db mls");
+    db_doc.object_database.register(DxfDatabaseObjectPayload::TableStyle(db_ts), Some(&root_h), Some("8201")).expect("ts");
+    db_doc.object_database.register(DxfDatabaseObjectPayload::MLeaderStyle(db_mls), Some(&root_h), Some("8202")).expect("mls");
+    db_doc.object_database.register(DxfDatabaseObjectPayload::GeoData(DxfGeoData::default()), Some(&root_h), Some("8203")).expect("geo");
+    db_doc.object_database.register(DxfDatabaseObjectPayload::Sun(DxfSun::default()), Some(&root_h), Some("8204")).expect("sun");
+    db_doc.object_database.register(DxfDatabaseObjectPayload::SunStudy(DxfStoredSunStudy::default()), Some(&root_h), Some("8205")).expect("ss");
+    let db_ascii = String::from_utf8(db_doc.save_to_bytes(false).expect("save db-only")).expect("utf8");
+    assert!(db_ascii.contains("8201"));
+    assert!(db_ascii.contains("8202"));
+    assert!(db_ascii.contains("8203"));
+    assert!(db_ascii.contains("8204"));
+    assert!(db_ascii.contains("8205"));
+
+    // 7. AcDbRadialDimensionLarge & AcDbAngularDimension subclasses
+    let dim_sub_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nDIMENSION\n5\n401\n100\nAcDbEntity\n8\n0\n100\nAcDbDimension\n2\n*D10\n",
+        "10\n1.0\n20\n2.0\n30\n0.0\n70\n36\n100\nAcDbRadialDimensionLarge\n13\n10.0\n23\n20.0\n33\n0.0\n40\n5.5\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let dim_doc = DxfDocument::load_from_bytes(dim_sub_dxf.as_bytes()).expect("load radial large");
+    let dim_ent = dim_doc.entities.dimensions().next().expect("dim");
+    assert!((dim_ent.first_reference_point.x - 10.0).abs() < 1e-6);
+    assert!((dim_ent.leader_length - 5.5).abs() < 1e-6);
+
+    // 8. TABLECONTENT & FIELDLIST with foreign subclasses round-trip cleanly
+    let sub_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nDICTIONARY\n5\nC\n330\n0\n100\nAcDbDictionary\n",
+        "0\nTABLECONTENT\n5\n701\n330\nC\n100\nAcDbLinkedData\n1\nTCName\n300\nTCDesc\n",
+        "100\nAcDbTableContent\n340\n1A\n90\n7\n100\nAcDbForeignSub\n340\n99\n1\nKeepForeign\n",
+        "0\nFIELDLIST\n5\n702\n330\nC\n100\nAcDbIdSet\n90\n1\n330\nF1\n",
+        "100\nAcDbFieldList\n100\nAcDbForeignFL\n330\nF99\n90\n42\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let mut sub_doc = DxfDocument::load_from_bytes(sub_dxf.as_bytes()).expect("load sub_dxf");
+    let sub_rt_bytes = sub_doc.save_to_bytes(false).expect("resave sub_dxf");
+    let sub_rt = DxfDocument::load_from_bytes(&sub_rt_bytes).expect("reload sub_dxf");
+    if let DxfDatabaseObjectPayload::TableContent(tc) = &sub_rt.object_database.get("701").unwrap().payload {
+        assert_eq!(tc.table_style_handle.as_deref(), Some("1A"));
+        assert!(tc.extra_tags.iter().any(|t| t.code == 340 && t.value.as_str() == "99"));
+    } else {
+        panic!("expected TableContent");
+    }
+    if let DxfDatabaseObjectPayload::FieldList(fl) = &sub_rt.object_database.get("702").unwrap().payload {
+        assert_eq!(fl.field_handles, vec!["F1"]);
+        assert!(fl.extra_tags.iter().any(|t| t.code == 330 && t.value.as_str() == "F99"));
+    } else {
+        panic!("expected FieldList");
+    }
+
+    // 11. Leader::transform_by non-uniform scale plane normal & OCS direction
+    let mut ldr = Leader::new(vec![Vector2::new(0.0, 0.0), Vector2::new(10.0, 0.0)]);
+    ldr.common.normal = Vector3::normalize(Vector3::new(1.0, 1.0, 0.0));
+    ldr.horizontal_direction = Vector3::normalize(Vector3::new(-1.0, 1.0, 0.0));
+    let scale_m = Matrix3::scale(2.0, 1.0, 1.0);
+    ldr.transform_by(scale_m, Vector3::ZERO);
+    let expected_normal = Vector3::normalize(Vector3::new(1.0, 2.0, 0.0));
+    assert!(
+        Vector3::dot_product(ldr.common.normal, expected_normal).abs() > 0.999999,
+        "Leader::transform_by must compute cofactor plane normal under non-uniform scale"
+    );
+    assert!(
+        (ldr.direction.modulus() - 1.0).abs() < 1e-6,
+        "Leader::transform_by must set unit OCS direction"
+    );
+
+    // 12. MLINE_STYLE out-of-order 420/62 no cross-element color bleed
+    let ml_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1032\n0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nMLINESTYLE\n5\n881\n100\nAcDbMlineStyle\n2\nNoBleed\n70\n0\n3\n\n62\n256\n51\n90\n52\n90\n71\n3\n",
+        "49\n1.0\n62\n1\n",
+        "62\n3\n420\n65280\n49\n0.0\n",
+        "49\n-1.0\n420\n255\n62\n5\n",
+        "49\n-2.0\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let ml_doc = DxfDocument::load_from_bytes(ml_dxf.as_bytes()).expect("load ml_dxf");
+    let ml = ml_doc.mline_styles.get("NoBleed").expect("NoBleed");
+    assert_eq!(ml.elements.len(), 4);
+    assert!(!ml.elements[0].color.use_true_color);
+    assert_eq!(ml.elements[0].color.index, 1);
+    assert!(ml.elements[1].color.use_true_color);
+    assert_eq!(ml.elements[1].color.g, 255);
+    assert!(ml.elements[2].color.use_true_color);
+    assert_eq!(ml.elements[2].color.b, 255);
+    assert!(!ml.elements[3].color.use_true_color);
+    assert!(ml.elements[3].color.is_by_layer());
+
+    // 13. DIMDSEP='\0' no NUL injection & DIMADEC=-1 accepted by DimensionStyleOverride::new
+    let mut nul_style = DimensionStyle::default_style();
+    nul_style.decimal_separator = '\0';
+    let lin_dim = Dimension::linear(Vector2::ZERO, Vector2::new(12.5, 0.0), 5.0, 0.0);
+    let nul_blk = DimensionBlock::build(&lin_dim, &nul_style, "*D_NUL");
+    let nul_text = nul_blk
+        .entities
+        .iter()
+        .find_map(|e| match e {
+            EntityObject::MText(m) => Some(m.value.as_str()),
+            EntityObject::Text(t) => Some(t.value.as_str()),
+            _ => None,
+        })
+        .expect("dim text");
+    assert!(!nul_text.contains('\0'), "DIMDSEP=0 must not inject NUL bytes");
+    assert!(nul_text.contains('.'));
+    assert!(DimensionStyleOverride::new(
+        DimensionStyleOverrideType::AngularPrecision,
+        DimensionStyleOverrideValue::Int16(-1),
+    )
+    .is_ok());
+
+    // 9. XRECORD unparseable ASCII round-trip reloads cleanly
+    {
+        use netdxf::objects::DxfXRecord;
+        let mut xdoc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+        let rh = xdoc.object_database.root_handle().to_string();
+        let mut xr = DxfXRecord::new();
+        xr.entries.push(DxfTag::new(10, "NOT_A_DOUBLE"));
+        xr.entries.push(DxfTag::new(40, "NaN"));
+        xr.entries.push(DxfTag::new(70, "BAD_I16"));
+        xr.entries.push(DxfTag::new(290, "BAD_BOOL"));
+        xdoc.object_database
+            .register(DxfDatabaseObjectPayload::XRecord(xr), Some(&rh), Some("9B01"))
+            .expect("reg xr");
+        let ascii = xdoc.save_to_bytes(false).expect("save xr ascii");
+        let reloaded = DxfDocument::load_from_bytes(&ascii).expect("reload xr ascii without parse error");
+        if let DxfDatabaseObjectPayload::XRecord(rxr) = &reloaded.object_database.get("9B01").unwrap().payload {
+            assert_eq!(rxr.entries.len(), 4);
+            assert_eq!(rxr.entries[0].value, "NOT_A_DOUBLE");
+        } else {
+            panic!("expected XRecord");
+        }
+    }
+
+    // 14 & 16. Heavyweight Polyline2D tangent transforms/reverse + Spline control-point flag clear & negative degree guard
+    let mut p2 = Polyline2D::from_points([Vector2::ZERO, Vector2::new(10.0, 0.0)], false);
+    p2.set_vertex_tangent(0, Some(30.0));
+    assert!(p2.uses_heavyweight_format());
+    p2.reverse();
+    assert!((p2.vertex_tangent(1).unwrap() - 210.0).abs() < 1e-6);
+    p2.set_vertex_tangent(1, None);
+    assert_eq!(p2.vertex_flags_at(1) & VertexTypeFlags::CURVE_FIT_TANGENT_DEFINED.bits(), 0);
+    assert!(!p2.uses_heavyweight_format());
+
+    let mut sp = Spline::from_fit_points(vec![Vector3::ZERO, Vector3::new(5.0, 5.0, 0.0)], 3);
+    sp.creation_method = SplineCreationMethod::ControlPoints;
+    sp.control_points = vec![Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0), Vector3::new(2.0, 1.0, 0.0), Vector3::new(3.0, 0.0, 0.0)];
+    sp.knots = Spline::default_clamped_knots(4, 3);
+    let mut sp_doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+    sp_doc.add_entity(sp);
+    let sp_bytes = sp_doc.save_to_bytes(false).expect("save spline");
+    let sp_rt = DxfDocument::load_from_bytes(&sp_bytes).expect("reload spline");
+    let r_sp = sp_rt.entities.splines().next().expect("spline");
+    assert!(!r_sp.flags.contains(SplineTypeFlags::FIT_POINT_CREATION_METHOD));
+    let mut bad_sp = r_sp.clone();
+    bad_sp.degree = -3;
+    assert!(!bad_sp.insert_knot(0.5, 1));
+    assert!(bad_sp.split(0.5).is_none());
+    assert!(bad_sp.trim(0.2, 0.8).is_none());
+    assert!(!bad_sp.elevate_degree());
+    assert!(bad_sp.evaluate_derivatives(0.5, 1).is_none());
 }

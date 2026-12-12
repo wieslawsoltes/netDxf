@@ -62,13 +62,16 @@ impl ClipKey {
     }
 }
 
+/// Screen-space multi-contour polygonal clip `(rings, inverted)` evaluated with EvenOdd parity.
+pub type ScreenClipPolygon = (Vec<Vec<(f64, f64)>>, bool);
+
 /// Batched stroke group ready for single-call ProGPU `draw_strokes` submission.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProGpuStrokeBatch {
     pub argb: u32,
     pub stroke_width: f64,
     pub clip_rect: Option<(f64, f64, f64, f64)>,
-    pub clip_polygons: Vec<(Vec<(f64, f64)>, bool)>,
+    pub clip_polygons: Vec<ScreenClipPolygon>,
     pub polylines: Vec<(Vec<(f64, f64)>, bool)>,
 }
 
@@ -78,7 +81,7 @@ pub struct ProGpuFillBatch {
     pub argb: u32,
     pub fill_rule: CadFillRule,
     pub clip_rect: Option<(f64, f64, f64, f64)>,
-    pub clip_polygons: Vec<(Vec<(f64, f64)>, bool)>,
+    pub clip_polygons: Vec<ScreenClipPolygon>,
     pub contours: Vec<Vec<(f64, f64)>>,
     pub was_viewport_clipped: bool,
     pub gradient: Option<CadGradient>,
@@ -92,7 +95,7 @@ pub struct ProGpuDotInstance {
     pub radius: f64,
     pub argb: u32,
     pub clip_rect: Option<(f64, f64, f64, f64)>,
-    pub clip_polygons: Vec<(Vec<(f64, f64)>, bool)>,
+    pub clip_polygons: Vec<ScreenClipPolygon>,
 }
 
 /// Batched text run ready for ProGPU glyph-run submission.
@@ -114,7 +117,7 @@ pub struct ProGpuTextRunBatch {
     pub oblique_degrees: f64,
     pub argb: u32,
     pub clip_rect: Option<(f64, f64, f64, f64)>,
-    pub clip_polygons: Vec<(Vec<(f64, f64)>, bool)>,
+    pub clip_polygons: Vec<ScreenClipPolygon>,
 }
 
 /// Batched underline/overline text rule segment.
@@ -127,7 +130,7 @@ pub struct ProGpuTextRuleBatch {
     pub thickness: f64,
     pub argb: u32,
     pub clip_rect: Option<(f64, f64, f64, f64)>,
-    pub clip_polygons: Vec<(Vec<(f64, f64)>, bool)>,
+    pub clip_polygons: Vec<ScreenClipPolygon>,
 }
 
 /// Compile-time and per-frame batching telemetry for ProGPU CAD rendering.
@@ -229,27 +232,61 @@ impl ProGpuRenderBackend {
     fn rasterize_rgba8(&self, scene: &RenderScene, frame: &RenderFrame) -> Vec<u8> {
         let w = (frame.viewport.width.max(1.0) as usize).min(4096);
         let h = (frame.viewport.height.max(1.0) as usize).min(4096);
-        let bg = frame.background_argb;
-        let bg_a = ((bg >> 24) & 0xFF) as u8;
-        let bg_px = [
-            ((bg >> 16) & 0xFF) as u8,
-            ((bg >> 8) & 0xFF) as u8,
-            (bg & 0xFF) as u8,
-            if bg_a == 0 { 255 } else { bg_a },
-        ];
+        let wf = w as f64;
+        let hf = h as f64;
+        let (bg_r, bg_g, bg_b, bg_a) = argb_to_rgba(frame.background_argb);
+        let bg_px = [bg_r, bg_g, bg_b, bg_a];
         let mut buf = vec![0u8; w * h * 4];
         fill_rgba_fast(&mut buf, bg_px);
 
-        // 1. Raster images (affine quad + brightness/contrast/fade + alpha opacity + clip polygon +
-        //    item.image_clip + unresolved fallback boundary outline)
-        let img_sel_set: HashSet<&str> = if frame.selection.is_empty() {
+        let sel_set: HashSet<&str> = if frame.selection.is_empty() {
             HashSet::new()
         } else {
             frame.selection.iter().map(String::as_str).collect()
         };
         type CachedRgbaImage = (u32, u32, Vec<u8>);
         let mut resolved_images: HashMap<&str, Option<CachedRgbaImage>> = HashMap::new();
+        let mut item_fills: Vec<ProGpuFillBatch> = Vec::new();
+        let mut item_masks: Vec<ProGpuFillBatch> = Vec::new();
+        let mut item_text_runs: Vec<ProGpuTextRunBatch> = Vec::new();
+        let mut item_text_rules: Vec<ProGpuTextRuleBatch> = Vec::new();
+        let mut scratch_stats = ProGpuBatchStatistics::default();
+        let vp = frame.viewport;
+
+        // Execute all items in exact painter's order matching `SkiaRenderBackend`:
+        // per item: raster image -> non-mask fills -> strokes/dots/stroke_groups -> bg masks -> text.
         for item in &scene.items {
+            if !item.bounds.is_empty() {
+                let s0 = vp.world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.min_y));
+                let s1 = vp.world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.max_y));
+                let sx_min = s0.x.min(s1.x);
+                let sx_max = s0.x.max(s1.x);
+                let sy_min = s0.y.min(s1.y);
+                let sy_max = s0.y.max(s1.y);
+                if sx_max < -16.0 || sx_min > wf + 16.0 || sy_max < -16.0 || sy_min > hf + 16.0 {
+                    continue;
+                }
+            }
+
+            let is_selected = !sel_set.is_empty()
+                && (sel_set.contains(item.key.as_str()) || sel_set.contains(item.entity.as_str()));
+            let base_argb = resolve_argb_alpha(
+                None,
+                if is_selected && frame.selection_color != 0 {
+                    frame.selection_color
+                } else {
+                    item.paint.argb
+                },
+            );
+            let stroke_width = if is_selected {
+                2.4
+            } else {
+                (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0)
+            };
+            let clip_rect = item_clip_screen_rect(item, vp);
+            let clip_polys = item_clip_screen_polygons(item, vp);
+
+            // 1. Raster image (or fallback boundary outline when unresolved)
             let img_name = item
                 .cad_image
                 .as_ref()
@@ -257,11 +294,11 @@ impl ProGpuRenderBackend {
                 .map(|ci| ci.file_name.as_str())
                 .or(item.image.as_deref());
             if let Some(img) = img_name {
-                let mut clip_rect = item_clip_screen_rect(item, frame.viewport);
-                let mut clip_polys = item_clip_screen_polygons(item, frame.viewport);
+                let mut img_clip_rect = clip_rect;
+                let mut img_clip_polys = clip_polys.clone();
                 if let Some(ref ic) = item.image_clip {
-                    clip_rect = combine_clip_screen_rect(clip_rect, ic, frame.viewport);
-                    append_clip_screen_polygon(&mut clip_polys, ic, frame.viewport);
+                    img_clip_rect = combine_clip_screen_rect(img_clip_rect, ic, vp);
+                    append_clip_screen_polygon(&mut img_clip_polys, ic, vp);
                 }
                 let img_alpha = ((resolve_argb_alpha(None, item.paint.argb) >> 24) & 0xFF) as u8;
                 let entry = resolved_images
@@ -280,21 +317,19 @@ impl ProGpuRenderBackend {
                                     iw as usize,
                                     ih as usize,
                                     ci,
-                                    frame.viewport,
+                                    vp,
                                     bg_px,
                                     img_alpha,
-                                    clip_rect,
-                                    &clip_polys,
+                                    img_clip_rect,
+                                    &img_clip_polys,
                                 );
                                 blitted = true;
                             }
                         }
                         if !blitted && !item.bounds.is_empty() {
-                            let p0 = frame
-                                .viewport
+                            let p0 = vp
                                 .world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.max_y));
-                            let p1 = frame
-                                .viewport
+                            let p1 = vp
                                 .world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.min_y));
                             blit_rgba_nearest(
                                 &mut buf,
@@ -308,30 +343,14 @@ impl ProGpuRenderBackend {
                                 p1.x,
                                 p1.y,
                                 img_alpha,
-                                clip_rect,
-                                &clip_polys,
+                                img_clip_rect,
+                                &img_clip_polys,
                             );
                             blitted = true;
                         }
                     }
                 }
                 if !blitted {
-                    let is_selected = !img_sel_set.is_empty()
-                        && (img_sel_set.contains(item.key.as_str())
-                            || img_sel_set.contains(item.entity.as_str()));
-                    let outline_argb = resolve_argb_alpha(
-                        None,
-                        if is_selected && frame.selection_color != 0 {
-                            frame.selection_color
-                        } else {
-                            item.paint.argb
-                        },
-                    );
-                    let outline_w = if is_selected {
-                        2.4
-                    } else {
-                        (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0)
-                    };
                     if let Some(ref ci) = item.cad_image {
                         if ci.corners.len() >= 4 {
                             let outline_pts = if !ci.clip_outside && ci.clip_polygon.len() >= 3 {
@@ -344,11 +363,11 @@ impl ProGpuRenderBackend {
                                 w,
                                 h,
                                 outline_pts,
-                                frame.viewport,
-                                outline_argb,
-                                outline_w,
-                                clip_rect,
-                                &clip_polys,
+                                vp,
+                                base_argb,
+                                stroke_width,
+                                img_clip_rect,
+                                &img_clip_polys,
                             );
                         }
                     } else if !item.bounds.is_empty() {
@@ -364,129 +383,208 @@ impl ProGpuRenderBackend {
                             w,
                             h,
                             &corners,
-                            frame.viewport,
-                            outline_argb,
-                            outline_w,
-                            clip_rect,
-                            &clip_polys,
+                            vp,
+                            base_argb,
+                            stroke_width,
+                            img_clip_rect,
+                            &img_clip_polys,
                         );
                     }
                 }
             }
-        }
 
-        // 2. Compile batched ProGPU scene and rasterize fills, strokes, dots, background masks, text runs, and text rules
-        let batches = self.compile_batches(scene, frame);
-        for fill in &batches.fills {
-            if let Some(ref grad) = fill.gradient {
-                fill_contours_gradient_rgba(
+            // 2. Non-mask filled regions + item.filled contours
+            item_fills.clear();
+            item_masks.clear();
+            for region in &item.regions {
+                if region.contours.is_empty() {
+                    continue;
+                }
+                let is_bg_mask =
+                    region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB);
+                let fill_argb = if is_bg_mask {
+                    resolve_background_mask_argb(frame.background_argb)
+                } else {
+                    resolve_argb_alpha(region.argb, base_argb)
+                };
+                let target = if is_bg_mask {
+                    &mut item_masks
+                } else {
+                    &mut item_fills
+                };
+                push_fill_contours(
+                    &region.contours,
+                    region.fill_rule,
+                    fill_argb,
+                    if is_bg_mask {
+                        None
+                    } else {
+                        region.gradient.clone()
+                    },
+                    vp,
+                    wf,
+                    hf,
+                    clip_rect,
+                    &clip_polys,
+                    target,
+                    &mut scratch_stats,
+                );
+            }
+            if item.filled && !item.contours.is_empty() {
+                push_fill_contours(
+                    &item.contours,
+                    CadFillRule::EvenOdd,
+                    base_argb,
+                    None,
+                    vp,
+                    wf,
+                    hf,
+                    clip_rect,
+                    &clip_polys,
+                    &mut item_fills,
+                    &mut scratch_stats,
+                );
+            }
+            for fill in &item_fills {
+                if let Some(ref grad) = fill.gradient {
+                    fill_contours_gradient_rgba(
+                        &mut buf,
+                        w,
+                        h,
+                        &fill.contours,
+                        fill.fill_rule,
+                        grad,
+                        ((fill.argb >> 24) & 0xFF) as u8,
+                        vp,
+                        fill.clip_rect,
+                        &fill.clip_polygons,
+                    );
+                } else {
+                    fill_contours_aet_rgba(
+                        &mut buf,
+                        w,
+                        h,
+                        &fill.contours,
+                        fill.fill_rule,
+                        fill.argb,
+                        fill.clip_rect,
+                        &fill.clip_polygons,
+                    );
+                }
+            }
+
+            // 3. Contours, strokes, dots, and stroke_groups in deterministic order
+            let sw = stroke_width.clamp(1.0, 12.0);
+            let dot_r = (stroke_width * 0.75).max(1.0);
+            let use_pattern = !item.filled
+                && item.paint.pattern.as_ref().is_some_and(|pat| {
+                    !pat.dashes.is_empty()
+                        && pat.dashes.iter().map(|d| d.abs() * vp.zoom).sum::<f64>() >= 2.5
+                });
+            for c in item.contours.iter().chain(item.strokes.iter()) {
+                if use_pattern {
+                    if let Some(ref pat) = item.paint.pattern {
+                        for styled in pat.apply(c) {
+                            rasterize_contour_rgba(
+                                &mut buf,
+                                w,
+                                h,
+                                &styled,
+                                vp,
+                                base_argb,
+                                sw,
+                                dot_r,
+                                clip_rect,
+                                &clip_polys,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                rasterize_contour_rgba(
                     &mut buf,
                     w,
                     h,
-                    &fill.contours,
-                    fill.fill_rule,
-                    grad,
-                    ((fill.argb >> 24) & 0xFF) as u8,
-                    frame.viewport,
-                    fill.clip_rect,
-                    &fill.clip_polygons,
+                    c,
+                    vp,
+                    base_argb,
+                    sw,
+                    dot_r,
+                    clip_rect,
+                    &clip_polys,
                 );
-            } else {
+            }
+            for grp in &item.stroke_groups {
+                let g_argb = if is_selected && frame.selection_color != 0 {
+                    resolve_argb_alpha(None, frame.selection_color)
+                } else {
+                    resolve_argb_alpha(grp.argb, item.paint.argb)
+                };
+                for c in &grp.contours {
+                    rasterize_contour_rgba(
+                        &mut buf,
+                        w,
+                        h,
+                        c,
+                        vp,
+                        g_argb,
+                        sw,
+                        dot_r,
+                        clip_rect,
+                        &clip_polys,
+                    );
+                }
+            }
+
+            // 4. Background masks (Wipeout / MText masks) render AFTER this item's strokes
+            //    and BEFORE this item's text (and never over later items!)
+            for mask in &item_masks {
                 fill_contours_aet_rgba(
                     &mut buf,
                     w,
                     h,
-                    &fill.contours,
-                    fill.fill_rule,
-                    fill.argb,
-                    fill.clip_rect,
-                    &fill.clip_polygons,
+                    &mask.contours,
+                    mask.fill_rule,
+                    mask.argb,
+                    mask.clip_rect,
+                    &mask.clip_polygons,
                 );
             }
-        }
-        for stroke in &batches.strokes {
-            let sw = stroke.stroke_width.clamp(1.0, 12.0);
-            for (pts, closed) in &stroke.polylines {
-                if pts.len() < 2 {
-                    continue;
+
+            // 5. Text runs & text rules (honoring `item.text_clip`)
+            if item.cad_text.is_some() || item.text.is_some() {
+                item_text_runs.clear();
+                item_text_rules.clear();
+                collect_item_text(
+                    item,
+                    vp,
+                    is_selected,
+                    frame.selection_color,
+                    base_argb,
+                    clip_rect,
+                    &clip_polys,
+                    &mut item_text_runs,
+                    &mut item_text_rules,
+                );
+                for run in &item_text_runs {
+                    draw_vector_text_run_rgba(&mut buf, w, h, run);
                 }
-                for pair in pts.windows(2) {
+                for rule in &item_text_rules {
                     draw_line_clipped_rgba(
                         &mut buf,
                         w,
                         h,
-                        pair[0].0,
-                        pair[0].1,
-                        pair[1].0,
-                        pair[1].1,
-                        stroke.argb,
-                        sw,
-                        stroke.clip_rect,
-                        &stroke.clip_polygons,
-                    );
-                }
-                if *closed && pts.len() > 2 {
-                    let last = pts[pts.len() - 1];
-                    let first = pts[0];
-                    draw_line_clipped_rgba(
-                        &mut buf,
-                        w,
-                        h,
-                        last.0,
-                        last.1,
-                        first.0,
-                        first.1,
-                        stroke.argb,
-                        sw,
-                        stroke.clip_rect,
-                        &stroke.clip_polygons,
+                        rule.x0,
+                        rule.y0,
+                        rule.x1,
+                        rule.y1,
+                        rule.argb,
+                        rule.thickness.clamp(0.75, 4.0),
+                        rule.clip_rect,
+                        &rule.clip_polygons,
                     );
                 }
             }
-        }
-        for dot in &batches.dots {
-            draw_disc_rgba(
-                &mut buf,
-                w,
-                h,
-                dot.x,
-                dot.y,
-                dot.radius,
-                dot.argb,
-                dot.clip_rect,
-                &dot.clip_polygons,
-            );
-        }
-        // Background masks (Wipeout / MText masks) render AFTER strokes and BEFORE text
-        for mask in &batches.mask_fills {
-            fill_contours_aet_rgba(
-                &mut buf,
-                w,
-                h,
-                &mask.contours,
-                mask.fill_rule,
-                mask.argb,
-                mask.clip_rect,
-                &mask.clip_polygons,
-            );
-        }
-        for run in &batches.text_runs {
-            draw_vector_text_run_rgba(&mut buf, w, h, run);
-        }
-        for rule in &batches.text_rules {
-            draw_line_clipped_rgba(
-                &mut buf,
-                w,
-                h,
-                rule.x0,
-                rule.y0,
-                rule.x1,
-                rule.y1,
-                rule.argb,
-                rule.thickness.clamp(0.75, 4.0),
-                rule.clip_rect,
-                &rule.clip_polygons,
-            );
         }
 
         buf
@@ -657,12 +755,34 @@ fn combine_clip_screen_rect(
     clip: &RenderClip,
     vp: Viewport,
 ) -> Option<(f64, f64, f64, f64)> {
-    if clip.inverted || clip.bounds.is_empty() {
+    if clip.inverted {
         return acc;
     }
-    let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
-    let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
-    let r = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
+    let r = if !clip.bounds.is_empty() {
+        let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
+        let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
+        (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y))
+    } else if clip.has_polygon_geometry() {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for c in clip.contours() {
+            for &p in &c.points {
+                let s = vp.world_to_screen(p);
+                min_x = min_x.min(s.x);
+                min_y = min_y.min(s.y);
+                max_x = max_x.max(s.x);
+                max_y = max_y.max(s.y);
+            }
+        }
+        if !min_x.is_finite() || !min_y.is_finite() {
+            return acc;
+        }
+        (min_x, min_y, max_x, max_y)
+    } else {
+        return acc;
+    };
     Some(match acc {
         Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
         None => r,
@@ -670,25 +790,33 @@ fn combine_clip_screen_rect(
 }
 
 fn append_clip_screen_polygon(
-    out: &mut Vec<(Vec<(f64, f64)>, bool)>,
+    out: &mut Vec<ScreenClipPolygon>,
     clip: &RenderClip,
     vp: Viewport,
 ) {
-    if clip.polygon.len() >= 3 {
-        let poly: Vec<(f64, f64)> = clip
-            .polygon
-            .iter()
-            .map(|&p| {
-                let s = vp.world_to_screen(p);
-                (s.x, s.y)
+    if clip.has_polygon_geometry() {
+        let rings: Vec<Vec<(f64, f64)>> = clip
+            .contours()
+            .into_iter()
+            .filter(|c| c.points.len() >= 3)
+            .map(|c| {
+                c.points
+                    .iter()
+                    .map(|&p| {
+                        let s = vp.world_to_screen(p);
+                        (s.x, s.y)
+                    })
+                    .collect()
             })
             .collect();
-        out.push((poly, clip.inverted));
+        if !rings.is_empty() {
+            out.push((rings, clip.inverted));
+        }
     } else if clip.inverted && !clip.bounds.is_empty() {
         let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
         let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
         let (x0, y0, x1, y1) = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
-        out.push((vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true));
+        out.push((vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]], true));
     }
 }
 
@@ -709,7 +837,7 @@ fn item_clip_screen_rect(item: &RenderItem, vp: Viewport) -> Option<(f64, f64, f
 }
 
 /// Collects all polygonal or inverted clip boundaries in screen coordinates.
-fn item_clip_screen_polygons(item: &RenderItem, vp: Viewport) -> Vec<(Vec<(f64, f64)>, bool)> {
+fn item_clip_screen_polygons(item: &RenderItem, vp: Viewport) -> Vec<ScreenClipPolygon> {
     let mut out = Vec::new();
     let iter = if !item.clips.is_empty() {
         item.clips.as_slice()
@@ -724,31 +852,39 @@ fn item_clip_screen_polygons(item: &RenderItem, vp: Viewport) -> Vec<(Vec<(f64, 
     out
 }
 
-fn hash_clip_polygons(polys: &[(Vec<(f64, f64)>, bool)]) -> u64 {
+type QuantizedClipPolys = Vec<(Vec<Vec<(i64, i64)>>, bool)>;
+
+fn quantize_clip_polygons(polys: &[ScreenClipPolygon]) -> QuantizedClipPolys {
     if polys.is_empty() {
-        return 0;
+        return Vec::new();
     }
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for (poly, inv) in polys {
-        h ^= u64::from(*inv) + 1;
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        for &(x, y) in poly {
-            h ^= ((x * 10.0).round() as i64) as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            h ^= ((y * 10.0).round() as i64) as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    h
+    polys
+        .iter()
+        .map(|(rings, inv)| {
+            (
+                rings
+                    .iter()
+                    .map(|poly| {
+                        poly.iter()
+                            .map(|&(x, y)| ((x * 10.0).round() as i64, (y * 10.0).round() as i64))
+                            .collect()
+                    })
+                    .collect(),
+                *inv,
+            )
+        })
+        .collect()
 }
 
 #[inline]
-fn passes_poly_clips(x: f64, y: f64, clip_polys: &[(Vec<(f64, f64)>, bool)]) -> bool {
-    for (poly, inverted) in clip_polys {
-        if poly.len() < 3 {
-            continue;
+fn passes_poly_clips(x: f64, y: f64, clip_polys: &[ScreenClipPolygon]) -> bool {
+    for (rings, inverted) in clip_polys {
+        let mut inside = false;
+        for poly in rings {
+            if poly.len() >= 3 && point_in_poly_2d(x, y, poly) {
+                inside = !inside;
+            }
         }
-        let inside = point_in_poly_2d(x, y, poly);
         if *inverted {
             if inside {
                 return false;
@@ -761,20 +897,38 @@ fn passes_poly_clips(x: f64, y: f64, clip_polys: &[(Vec<(f64, f64)>, bool)]) -> 
 }
 
 #[inline]
-fn resolve_argb_alpha(local: Option<u32>, inherited: u32) -> u32 {
-    let ia = (inherited >> 24) & 0xFF;
-    let ia_eff = if ia == 0 { 255 } else { ia };
-    let Some(c) = local else {
-        return (inherited & 0x00FF_FFFF) | (ia_eff << 24);
-    };
-    let la = (c >> 24) & 0xFF;
-    let la_eff = if la == 0 { 255 } else { la };
-    let a = ((la_eff * ia_eff + 127) / 255).min(255);
-    (c & 0x00FF_FFFF) | (a << 24)
+fn normalize_cad_argb(argb: u32) -> u32 {
+    if (argb & 0xFF00_0000) == 0 && (argb & 0x00FF_FFFF) != 0 {
+        argb | 0xFF00_0000
+    } else {
+        argb
+    }
 }
 
-type StrokeBatchValue = (Vec<(Vec<(f64, f64)>, bool)>, Vec<(Vec<(f64, f64)>, bool)>);
-type StrokeBatchMap = HashMap<(Option<ClipKey>, u64, u32, u32), StrokeBatchValue>;
+#[inline]
+fn resolve_background_mask_argb(background_argb: u32) -> u32 {
+    if background_argb == 0 {
+        0
+    } else {
+        (background_argb & 0x00FF_FFFF) | 0xFF00_0000
+    }
+}
+
+#[inline]
+fn resolve_argb_alpha(local: Option<u32>, inherited: u32) -> u32 {
+    let inh = normalize_cad_argb(inherited);
+    let ia = (inh >> 24) & 0xFF;
+    let Some(c) = local else {
+        return inh;
+    };
+    let loc = normalize_cad_argb(c);
+    let la = (loc >> 24) & 0xFF;
+    let a = ((la * ia + 127) / 255).min(255);
+    (loc & 0x00FF_FFFF) | (a << 24)
+}
+
+type StrokeBatchKey = (Option<ClipKey>, QuantizedClipPolys, u32, u32);
+type StrokeIndexMap = HashMap<StrokeBatchKey, usize>;
 
 fn compile_scene_batches(
     scene: &RenderScene,
@@ -794,7 +948,7 @@ fn compile_scene_batches(
         selection.iter().map(String::as_str).collect()
     };
 
-    let mut stroke_map: StrokeBatchMap = HashMap::new();
+    let mut stroke_index: StrokeIndexMap = HashMap::new();
 
     for item in &scene.items {
         if !item.bounds.is_empty() {
@@ -830,7 +984,7 @@ fn compile_scene_batches(
         let clip_rect = item_clip_screen_rect(item, vp);
         let clip_key = clip_rect.map(|(x0, y0, x1, y1)| ClipKey::from_rect(x0, y0, x1, y1));
         let clip_polys = item_clip_screen_polygons(item, vp);
-        let clip_poly_hash = hash_clip_polygons(&clip_polys);
+        let quantized_clips = quantize_clip_polygons(&clip_polys);
 
         // 1. Filled regions with automatic ProGPU 4092px atlas guard
         //    Background masks (`is_background_mask` / `BACKGROUND_MASK_ARGB`) are routed to
@@ -841,10 +995,7 @@ fn compile_scene_batches(
             }
             let is_bg_mask = region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB);
             let fill_argb = if is_bg_mask {
-                match region.argb {
-                    Some(c) if c != BACKGROUND_MASK_ARGB => resolve_argb_alpha(Some(c), base_argb),
-                    _ => background_argb,
-                }
+                resolve_background_mask_argb(background_argb)
             } else {
                 resolve_argb_alpha(region.argb, base_argb)
             };
@@ -899,12 +1050,13 @@ fn compile_scene_batches(
                                     vp,
                                     clip_key,
                                     clip_rect,
-                                    clip_poly_hash,
+                                    &quantized_clips,
                                     &clip_polys,
                                     base_argb,
                                     width_tenths,
                                     dot_r,
-                                    &mut stroke_map,
+                                    &mut stroke_index,
+                                    &mut out.strokes,
                                     &mut out.dots,
                                     &mut out.stats,
                                 );
@@ -919,12 +1071,13 @@ fn compile_scene_batches(
                 vp,
                 clip_key,
                 clip_rect,
-                clip_poly_hash,
+                &quantized_clips,
                 &clip_polys,
                 base_argb,
                 width_tenths,
                 dot_r,
-                &mut stroke_map,
+                &mut stroke_index,
+                &mut out.strokes,
                 &mut out.dots,
                 &mut out.stats,
             );
@@ -932,7 +1085,7 @@ fn compile_scene_batches(
 
         for grp in &item.stroke_groups {
             let g_argb = if is_selected && selection_color != 0 {
-                selection_color
+                resolve_argb_alpha(None, selection_color)
             } else {
                 resolve_argb_alpha(grp.argb, item.paint.argb)
             };
@@ -942,12 +1095,13 @@ fn compile_scene_batches(
                     vp,
                     clip_key,
                     clip_rect,
-                    clip_poly_hash,
+                    &quantized_clips,
                     &clip_polys,
                     g_argb,
                     width_tenths,
                     dot_r,
-                    &mut stroke_map,
+                    &mut stroke_index,
+                    &mut out.strokes,
                     &mut out.dots,
                     &mut out.stats,
                 );
@@ -955,174 +1109,20 @@ fn compile_scene_batches(
         }
 
         // 3. Text runs & rules (honoring `item.text_clip` + full 2x2 affine & style metadata)
-        let mut text_clip_rect = clip_rect;
-        let mut text_clip_polys = clip_polys.clone();
-        if let Some(ref tc) = item.text_clip {
-            text_clip_rect = combine_clip_screen_rect(text_clip_rect, tc, vp);
-            append_clip_screen_polygon(&mut text_clip_polys, tc, vp);
-        }
-        if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
-            let y_scale = ct.y_axis.length().max(1e-6);
-            let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
-            let x_axis = (ct.x_axis.x / y_scale, -ct.x_axis.y / y_scale);
-            let y_axis = (-ct.y_axis.x / y_scale, ct.y_axis.y / y_scale);
-            for run in &layout.runs {
-                if run.text.is_empty() {
-                    continue;
-                }
-                let font_px = run.style.height * y_scale * vp.zoom;
-                if !font_px.is_finite() || font_px < 1.4 {
-                    continue;
-                }
-                let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
-                let s = vp.world_to_screen(world_base);
-                let run_argb = if is_selected && selection_color != 0 {
-                    selection_color
-                } else {
-                    resolve_argb_alpha(run.style.argb, item.paint.argb)
-                };
-                let wf = if run.style.width_factor.is_finite() && run.style.width_factor > 0.05 {
-                    run.style.width_factor
-                } else {
-                    1.0
-                };
-                let ob_deg = if run.style.oblique_degrees.is_finite() {
-                    run.style.oblique_degrees.clamp(-85.0, 85.0)
-                } else {
-                    0.0
-                };
-                out.text_runs.push(ProGpuTextRunBatch {
-                    text: run.text.clone(),
-                    x: s.x,
-                    y: s.y,
-                    font_px: font_px.clamp(1.5, 256.0),
-                    angle_rad,
-                    x_axis,
-                    y_axis,
-                    font_family: run.style.font_family.clone(),
-                    bold: run.style.bold,
-                    italic: run.style.italic,
-                    width_factor: wf,
-                    oblique_degrees: ob_deg,
-                    argb: run_argb,
-                    clip_rect: text_clip_rect,
-                    clip_polygons: text_clip_polys.clone(),
-                });
-            }
-            for rule in &layout.rules {
-                let p0 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1);
-                let p1 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2);
-                if (p1.x - p0.x).hypot(p1.y - p0.y) < 1.5 {
-                    continue;
-                }
-                let r_argb = if is_selected && selection_color != 0 {
-                    selection_color
-                } else {
-                    resolve_argb_alpha(rule.color, item.paint.argb)
-                };
-                let rw = rule.thickness * y_scale * vp.zoom;
-                out.text_rules.push(ProGpuTextRuleBatch {
-                    x0: p0.x,
-                    y0: p0.y,
-                    x1: p1.x,
-                    y1: p1.y,
-                    thickness: if rw.is_finite() { rw.clamp(0.75, 3.0) } else { 1.0 },
-                    argb: r_argb,
-                    clip_rect: text_clip_rect,
-                    clip_polygons: text_clip_polys.clone(),
-                });
-            }
-        } else if let Some(ref ct) = item.cad_text {
-            if !ct.content.is_empty() {
-                let y_scale = ct.y_axis.length().max(1e-6);
-                let font_px = ct.height * y_scale * vp.zoom;
-                if font_px.is_finite() && font_px >= 1.4 {
-                    let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
-                    let x_axis = (ct.x_axis.x / y_scale, -ct.x_axis.y / y_scale);
-                    let y_axis = (-ct.y_axis.x / y_scale, ct.y_axis.y / y_scale);
-                    let wf = if ct.width_factor.is_finite() && ct.width_factor > 0.05 {
-                        ct.width_factor
-                    } else {
-                        1.0
-                    };
-                    let ob_deg = if ct.oblique_angle.is_finite() {
-                        ct.oblique_angle.clamp(-85.0, 85.0)
-                    } else {
-                        0.0
-                    };
-                    let fam = if !ct.font_family.trim().is_empty() {
-                        ct.font_family.clone()
-                    } else {
-                        ct.font.clone()
-                    };
-                    let s = vp.world_to_screen(ct.origin);
-                    out.text_runs.push(ProGpuTextRunBatch {
-                        text: ct.content.clone(),
-                        x: s.x,
-                        y: s.y,
-                        font_px: font_px.clamp(1.5, 256.0),
-                        angle_rad,
-                        x_axis,
-                        y_axis,
-                        font_family: fam,
-                        bold: false,
-                        italic: false,
-                        width_factor: wf,
-                        oblique_degrees: ob_deg,
-                        argb: base_argb,
-                        clip_rect: text_clip_rect,
-                        clip_polygons: text_clip_polys,
-                    });
-                }
-            }
-        } else if let Some(ref text) = item.text {
-            if !text.trim().is_empty() {
-                let world_base = if !item.bounds.is_empty() {
-                    Vec3::xy(item.bounds.min_x, item.bounds.min_y)
-                } else {
-                    item.source_to_world.point(Vec3::ZERO)
-                };
-                let font_px = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
-                    item.bounds.height() * vp.zoom
-                } else {
-                    (2.5 * vp.zoom).max(10.0)
-                };
-                if font_px.is_finite() && font_px >= 1.4 {
-                    let s = vp.world_to_screen(world_base);
-                    out.text_runs.push(ProGpuTextRunBatch {
-                        text: text.clone(),
-                        x: s.x,
-                        y: s.y,
-                        font_px: font_px.clamp(1.5, 256.0),
-                        angle_rad: 0.0,
-                        x_axis: (1.0, 0.0),
-                        y_axis: (0.0, 1.0),
-                        font_family: String::new(),
-                        bold: false,
-                        italic: false,
-                        width_factor: 1.0,
-                        oblique_degrees: 0.0,
-                        argb: base_argb,
-                        clip_rect: text_clip_rect,
-                        clip_polygons: text_clip_polys,
-                    });
-                }
-            }
+        if item.cad_text.is_some() || item.text.is_some() {
+            collect_item_text(
+                item,
+                vp,
+                is_selected,
+                selection_color,
+                base_argb,
+                clip_rect,
+                &clip_polys,
+                &mut out.text_runs,
+                &mut out.text_rules,
+            );
         }
     }
-
-    out.strokes = stroke_map
-        .into_iter()
-        .map(|((clip_key, _poly_hash, argb, width_tenths), (polylines, clip_polygons))| {
-            ProGpuStrokeBatch {
-                argb,
-                stroke_width: f64::from(width_tenths) * 0.1,
-                clip_rect: clip_key.map(ClipKey::as_rect),
-                clip_polygons,
-                polylines,
-            }
-        })
-        .collect();
 
     out.stats.fill_batches = out.fills.len() + out.mask_fills.len();
     out.stats.stroke_batches = out.strokes.len();
@@ -1130,6 +1130,233 @@ fn compile_scene_batches(
     out.stats.text_runs = out.text_runs.len();
     out.stats.text_rules = out.text_rules.len();
     out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_item_text(
+    item: &RenderItem,
+    vp: Viewport,
+    is_selected: bool,
+    selection_color: u32,
+    base_argb: u32,
+    clip_rect: Option<(f64, f64, f64, f64)>,
+    clip_polys: &[ScreenClipPolygon],
+    text_runs: &mut Vec<ProGpuTextRunBatch>,
+    text_rules: &mut Vec<ProGpuTextRuleBatch>,
+) {
+    let mut text_clip_rect = clip_rect;
+    let mut text_clip_polys = clip_polys.to_vec();
+    if let Some(ref tc) = item.text_clip {
+        text_clip_rect = combine_clip_screen_rect(text_clip_rect, tc, vp);
+        append_clip_screen_polygon(&mut text_clip_polys, tc, vp);
+    }
+    if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
+        let y_scale = ct.y_axis.length().max(1e-6);
+        let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
+        let x_axis = (ct.x_axis.x / y_scale, -ct.x_axis.y / y_scale);
+        let y_axis = (-ct.y_axis.x / y_scale, ct.y_axis.y / y_scale);
+        for run in &layout.runs {
+            if run.text.is_empty() {
+                continue;
+            }
+            let font_px = run.style.height * y_scale * vp.zoom;
+            if !font_px.is_finite() || font_px < 1.4 {
+                continue;
+            }
+            let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
+            let s = vp.world_to_screen(world_base);
+            let run_argb = if is_selected && selection_color != 0 {
+                resolve_argb_alpha(None, selection_color)
+            } else {
+                resolve_argb_alpha(run.style.argb, item.paint.argb)
+            };
+            let wf = if run.style.width_factor.is_finite() && run.style.width_factor > 0.05 {
+                run.style.width_factor
+            } else {
+                1.0
+            };
+            let ob_deg = if run.style.oblique_degrees.is_finite() {
+                run.style.oblique_degrees.clamp(-85.0, 85.0)
+            } else {
+                0.0
+            };
+            text_runs.push(ProGpuTextRunBatch {
+                text: run.text.clone(),
+                x: s.x,
+                y: s.y,
+                font_px: font_px.clamp(1.5, 256.0),
+                angle_rad,
+                x_axis,
+                y_axis,
+                font_family: run.style.font_family.clone(),
+                bold: run.style.bold,
+                italic: run.style.italic,
+                width_factor: wf,
+                oblique_degrees: ob_deg,
+                argb: run_argb,
+                clip_rect: text_clip_rect,
+                clip_polygons: text_clip_polys.clone(),
+            });
+        }
+        for rule in &layout.rules {
+            let p0 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1);
+            let p1 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2);
+            if (p1.x - p0.x).hypot(p1.y - p0.y) < 1.5 {
+                continue;
+            }
+            let r_argb = if is_selected && selection_color != 0 {
+                resolve_argb_alpha(None, selection_color)
+            } else {
+                resolve_argb_alpha(rule.color, item.paint.argb)
+            };
+            let rw = rule.thickness * y_scale * vp.zoom;
+            text_rules.push(ProGpuTextRuleBatch {
+                x0: p0.x,
+                y0: p0.y,
+                x1: p1.x,
+                y1: p1.y,
+                thickness: if rw.is_finite() { rw.clamp(0.75, 3.0) } else { 1.0 },
+                argb: r_argb,
+                clip_rect: text_clip_rect,
+                clip_polygons: text_clip_polys.clone(),
+            });
+        }
+    } else if let Some(ref ct) = item.cad_text {
+        if !ct.content.is_empty() {
+            let y_scale = ct.y_axis.length().max(1e-6);
+            let font_px = ct.height * y_scale * vp.zoom;
+            if font_px.is_finite() && font_px >= 1.4 {
+                let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
+                let x_axis = (ct.x_axis.x / y_scale, -ct.x_axis.y / y_scale);
+                let y_axis = (-ct.y_axis.x / y_scale, ct.y_axis.y / y_scale);
+                let wf = if ct.width_factor.is_finite() && ct.width_factor > 0.05 {
+                    ct.width_factor
+                } else {
+                    1.0
+                };
+                let ob_deg = if ct.oblique_angle.is_finite() {
+                    ct.oblique_angle.clamp(-85.0, 85.0)
+                } else {
+                    0.0
+                };
+                let fam = if !ct.font_family.trim().is_empty() {
+                    ct.font_family.clone()
+                } else {
+                    ct.font.clone()
+                };
+                let s = vp.world_to_screen(ct.origin);
+                text_runs.push(ProGpuTextRunBatch {
+                    text: ct.content.clone(),
+                    x: s.x,
+                    y: s.y,
+                    font_px: font_px.clamp(1.5, 256.0),
+                    angle_rad,
+                    x_axis,
+                    y_axis,
+                    font_family: fam,
+                    bold: false,
+                    italic: false,
+                    width_factor: wf,
+                    oblique_degrees: ob_deg,
+                    argb: base_argb,
+                    clip_rect: text_clip_rect,
+                    clip_polygons: text_clip_polys,
+                });
+            }
+        }
+    } else if let Some(ref text) = item.text {
+        if !text.trim().is_empty() {
+            let world_base = if !item.bounds.is_empty() {
+                Vec3::xy(item.bounds.min_x, item.bounds.min_y)
+            } else {
+                item.source_to_world.point(Vec3::ZERO)
+            };
+            let font_px = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
+                item.bounds.height() * vp.zoom
+            } else {
+                (2.5 * vp.zoom).max(10.0)
+            };
+            if font_px.is_finite() && font_px >= 1.4 {
+                let s = vp.world_to_screen(world_base);
+                text_runs.push(ProGpuTextRunBatch {
+                    text: text.clone(),
+                    x: s.x,
+                    y: s.y,
+                    font_px: font_px.clamp(1.5, 256.0),
+                    angle_rad: 0.0,
+                    x_axis: (1.0, 0.0),
+                    y_axis: (0.0, 1.0),
+                    font_family: String::new(),
+                    bold: false,
+                    italic: false,
+                    width_factor: 1.0,
+                    oblique_degrees: 0.0,
+                    argb: base_argb,
+                    clip_rect: text_clip_rect,
+                    clip_polygons: text_clip_polys,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rasterize_contour_rgba(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    c: &RenderContour,
+    vp: Viewport,
+    argb: u32,
+    sw: f64,
+    dot_r: f64,
+    clip_rect: Option<(f64, f64, f64, f64)>,
+    clip_polygons: &[ScreenClipPolygon],
+) {
+    if c.points.is_empty() {
+        return;
+    }
+    if c.points.len() == 1
+        || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+    {
+        let s = vp.world_to_screen(c.points[0]);
+        draw_disc_rgba(buf, w, h, s.x, s.y, dot_r, argb, clip_rect, clip_polygons);
+        return;
+    }
+    for seg in c.points.windows(2) {
+        let s0 = vp.world_to_screen(seg[0]);
+        let s1 = vp.world_to_screen(seg[1]);
+        draw_line_clipped_rgba(
+            buf,
+            w,
+            h,
+            s0.x,
+            s0.y,
+            s1.x,
+            s1.y,
+            argb,
+            sw,
+            clip_rect,
+            clip_polygons,
+        );
+    }
+    if c.closed && c.points.len() > 2 {
+        let s0 = vp.world_to_screen(*c.points.last().unwrap());
+        let s1 = vp.world_to_screen(c.points[0]);
+        draw_line_clipped_rgba(
+            buf,
+            w,
+            h,
+            s0.x,
+            s0.y,
+            s1.x,
+            s1.y,
+            argb,
+            sw,
+            clip_rect,
+            clip_polygons,
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1142,7 +1369,7 @@ fn push_fill_contours(
     w: f64,
     h: f64,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
     out_fills: &mut Vec<ProGpuFillBatch>,
     stats: &mut ProGpuBatchStatistics,
 ) {
@@ -1215,12 +1442,13 @@ fn push_contour_into_batches(
     vp: Viewport,
     clip_key: Option<ClipKey>,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_poly_hash: u64,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    quantized_clips: &QuantizedClipPolys,
+    clip_polygons: &[ScreenClipPolygon],
     argb: u32,
     width_tenths: u32,
     dot_r: f64,
-    stroke_map: &mut StrokeBatchMap,
+    stroke_index: &mut StrokeIndexMap,
+    strokes: &mut Vec<ProGpuStrokeBatch>,
     dots: &mut Vec<ProGpuDotInstance>,
     stats: &mut ProGpuBatchStatistics,
 ) {
@@ -1253,10 +1481,19 @@ fn push_contour_into_batches(
     if pts.len() >= 2 {
         stats.stroke_polylines += 1;
         stats.stroke_segments += pts.len() - 1 + usize::from(c.closed && pts.len() > 2);
-        let entry = stroke_map
-            .entry((clip_key, clip_poly_hash, argb, width_tenths))
-            .or_insert_with(|| (Vec::new(), clip_polygons.to_vec()));
-        entry.0.push((pts, c.closed));
+        let key = (clip_key, quantized_clips.clone(), argb, width_tenths);
+        let idx = *stroke_index.entry(key).or_insert_with(|| {
+            let next = strokes.len();
+            strokes.push(ProGpuStrokeBatch {
+                argb,
+                stroke_width: f64::from(width_tenths) * 0.1,
+                clip_rect: clip_key.map(ClipKey::as_rect),
+                clip_polygons: clip_polygons.to_vec(),
+                polylines: Vec::new(),
+            });
+            next
+        });
+        strokes[idx].polylines.push((pts, c.closed));
     }
 }
 
@@ -1266,7 +1503,7 @@ fn argb_to_rgba(argb: u32) -> (u8, u8, u8, u8) {
     let r = ((argb >> 16) & 0xFF) as u8;
     let g = ((argb >> 8) & 0xFF) as u8;
     let b = (argb & 0xFF) as u8;
-    (r, g, b, if a == 0 { 255 } else { a })
+    (r, g, b, a)
 }
 
 #[inline]
@@ -1353,7 +1590,7 @@ fn draw_closed_world_outline_rgba(
     argb: u32,
     width: f64,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
 ) {
     if world_pts.len() < 3 {
         return;
@@ -1390,7 +1627,7 @@ fn blit_rgba_affine_quad(
     bg_px: [u8; 4],
     img_alpha: u8,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
 ) {
     if img_alpha == 0 {
         return;
@@ -1562,7 +1799,7 @@ fn blit_rgba_nearest(
     y1: f64,
     img_alpha: u8,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
 ) {
     if img_alpha == 0 {
         return;
@@ -1638,7 +1875,7 @@ fn draw_line_clipped_rgba(
     argb: u32,
     width: f64,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
 ) {
     if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
         return;
@@ -1792,7 +2029,7 @@ fn draw_disc_rgba(
     radius: f64,
     argb: u32,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
 ) {
     if !(cx.is_finite() && cy.is_finite() && radius.is_finite()) {
         return;
@@ -1920,7 +2157,7 @@ fn fill_contours_aet_rgba(
     fill_rule: CadFillRule,
     argb: u32,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
 ) {
     let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
         return;
@@ -1966,51 +2203,107 @@ fn fill_contours_aet_rgba(
         let fy = f64::from(py) + 0.5;
         match fill_rule {
             CadFillRule::EvenOdd => {
+                let mut merged: Option<(i32, i32)> = None;
                 for pair in active.chunks_exact(2) {
-                    let x0 = (pair[0].0.floor() as i32).max(cx0);
-                    let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                    let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
+                    let x1 = ((pair[1].0 - 0.5).floor() as i32).min(cx1);
                     if x0 <= x1 {
-                        fill_span(
-                            buf,
-                            row,
-                            fy,
-                            x0,
-                            x1,
-                            opaque,
-                            px_bytes,
-                            ra,
-                            ga,
-                            ba,
-                            inv,
-                            clip_polygons,
-                        );
+                        match merged {
+                            Some((m0, m1)) if x0 <= m1 + 1 => {
+                                merged = Some((m0, m1.max(x1)));
+                            }
+                            Some((m0, m1)) => {
+                                fill_span(
+                                    buf,
+                                    row,
+                                    fy,
+                                    m0,
+                                    m1,
+                                    opaque,
+                                    px_bytes,
+                                    ra,
+                                    ga,
+                                    ba,
+                                    inv,
+                                    clip_polygons,
+                                );
+                                merged = Some((x0, x1));
+                            }
+                            None => {
+                                merged = Some((x0, x1));
+                            }
+                        }
                     }
+                }
+                if let Some((m0, m1)) = merged {
+                    fill_span(
+                        buf,
+                        row,
+                        fy,
+                        m0,
+                        m1,
+                        opaque,
+                        px_bytes,
+                        ra,
+                        ga,
+                        ba,
+                        inv,
+                        clip_polygons,
+                    );
                 }
             }
             CadFillRule::NonZero => {
                 let mut winding = 0i32;
+                let mut merged: Option<(i32, i32)> = None;
                 for pair in active.windows(2) {
                     winding += pair[0].3;
                     if winding != 0 {
-                        let x0 = (pair[0].0.floor() as i32).max(cx0);
-                        let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                        let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
+                        let x1 = ((pair[1].0 - 0.5).floor() as i32).min(cx1);
                         if x0 <= x1 {
-                            fill_span(
-                                buf,
-                                row,
-                                fy,
-                                x0,
-                                x1,
-                                opaque,
-                                px_bytes,
-                                ra,
-                                ga,
-                                ba,
-                                inv,
-                                clip_polygons,
-                            );
+                            match merged {
+                                Some((m0, m1)) if x0 <= m1 + 1 => {
+                                    merged = Some((m0, m1.max(x1)));
+                                }
+                                Some((m0, m1)) => {
+                                    fill_span(
+                                        buf,
+                                        row,
+                                        fy,
+                                        m0,
+                                        m1,
+                                        opaque,
+                                        px_bytes,
+                                        ra,
+                                        ga,
+                                        ba,
+                                        inv,
+                                        clip_polygons,
+                                    );
+                                    merged = Some((x0, x1));
+                                }
+                                None => {
+                                    merged = Some((x0, x1));
+                                }
+                            }
                         }
                     }
+                }
+                if let Some((m0, m1)) = merged {
+                    fill_span(
+                        buf,
+                        row,
+                        fy,
+                        m0,
+                        m1,
+                        opaque,
+                        px_bytes,
+                        ra,
+                        ga,
+                        ba,
+                        inv,
+                        clip_polygons,
+                    );
                 }
             }
         }
@@ -2031,7 +2324,7 @@ fn fill_contours_gradient_rgba(
     alpha: u8,
     vp: Viewport,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
 ) {
     let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
         return;
@@ -2041,8 +2334,10 @@ fn fill_contours_gradient_rgba(
         return;
     }
     let has_poly = !clip_polygons.is_empty();
-    let eff_alpha = if alpha == 0 { 255 } else { alpha };
-    let plan = GradientPlan::from_cad_gradient(gradient, eff_alpha);
+    if alpha == 0 {
+        return;
+    }
+    let plan = GradientPlan::from_cad_gradient(gradient, alpha);
     let inv_frame = gradient.frame.try_inverse(1e-9).unwrap_or_default();
     // Precompute 256-entry RGBA8 lookup table once per gradient fill
     let mut lut = [[0u8; 4]; 256];
@@ -2105,14 +2400,31 @@ fn fill_contours_gradient_rgba(
                             buf[idx + 2] = b;
                             buf[idx + 3] = 255;
                         } else if a > 0 {
-                            let aa = u32::from(a);
-                            let inv = 255 - aa;
-                            buf[idx] = div255(u32::from(r) * aa + u32::from(buf[idx]) * inv);
-                            buf[idx + 1] =
-                                div255(u32::from(g) * aa + u32::from(buf[idx + 1]) * inv);
-                            buf[idx + 2] =
-                                div255(u32::from(b) * aa + u32::from(buf[idx + 2]) * inv);
-                            buf[idx + 3] = 255;
+                            let da = buf[idx + 3];
+                            if da == 0 {
+                                buf[idx] = r;
+                                buf[idx + 1] = g;
+                                buf[idx + 2] = b;
+                                buf[idx + 3] = a;
+                            } else if da == 255 {
+                                let aa = u32::from(a);
+                                let inv = 255 - aa;
+                                buf[idx] = div255(u32::from(r) * aa + u32::from(buf[idx]) * inv);
+                                buf[idx + 1] =
+                                    div255(u32::from(g) * aa + u32::from(buf[idx + 1]) * inv);
+                                buf[idx + 2] =
+                                    div255(u32::from(b) * aa + u32::from(buf[idx + 2]) * inv);
+                                buf[idx + 3] = 255;
+                            } else {
+                                let aa = u32::from(a);
+                                let inv = 255 - aa;
+                                let d_w = u32::from(div255(u32::from(da) * inv));
+                                let out_a = (aa + d_w).min(255);
+                                buf[idx] = ((u32::from(r) * aa + u32::from(buf[idx]) * d_w + out_a / 2) / out_a).min(255) as u8;
+                                buf[idx + 1] = ((u32::from(g) * aa + u32::from(buf[idx + 1]) * d_w + out_a / 2) / out_a).min(255) as u8;
+                                buf[idx + 2] = ((u32::from(b) * aa + u32::from(buf[idx + 2]) * d_w + out_a / 2) / out_a).min(255) as u8;
+                                buf[idx + 3] = out_a as u8;
+                            }
                         }
                     }
                     t += dt_dx_lin;
@@ -2132,14 +2444,31 @@ fn fill_contours_gradient_rgba(
                             buf[idx + 2] = b;
                             buf[idx + 3] = 255;
                         } else if a > 0 {
-                            let aa = u32::from(a);
-                            let inv = 255 - aa;
-                            buf[idx] = div255(u32::from(r) * aa + u32::from(buf[idx]) * inv);
-                            buf[idx + 1] =
-                                div255(u32::from(g) * aa + u32::from(buf[idx + 1]) * inv);
-                            buf[idx + 2] =
-                                div255(u32::from(b) * aa + u32::from(buf[idx + 2]) * inv);
-                            buf[idx + 3] = 255;
+                            let da = buf[idx + 3];
+                            if da == 0 {
+                                buf[idx] = r;
+                                buf[idx + 1] = g;
+                                buf[idx + 2] = b;
+                                buf[idx + 3] = a;
+                            } else if da == 255 {
+                                let aa = u32::from(a);
+                                let inv = 255 - aa;
+                                buf[idx] = div255(u32::from(r) * aa + u32::from(buf[idx]) * inv);
+                                buf[idx + 1] =
+                                    div255(u32::from(g) * aa + u32::from(buf[idx + 1]) * inv);
+                                buf[idx + 2] =
+                                    div255(u32::from(b) * aa + u32::from(buf[idx + 2]) * inv);
+                                buf[idx + 3] = 255;
+                            } else {
+                                let aa = u32::from(a);
+                                let inv = 255 - aa;
+                                let d_w = u32::from(div255(u32::from(da) * inv));
+                                let out_a = (aa + d_w).min(255);
+                                buf[idx] = ((u32::from(r) * aa + u32::from(buf[idx]) * d_w + out_a / 2) / out_a).min(255) as u8;
+                                buf[idx + 1] = ((u32::from(g) * aa + u32::from(buf[idx + 1]) * d_w + out_a / 2) / out_a).min(255) as u8;
+                                buf[idx + 2] = ((u32::from(b) * aa + u32::from(buf[idx + 2]) * d_w + out_a / 2) / out_a).min(255) as u8;
+                                buf[idx + 3] = out_a as u8;
+                            }
                         }
                     }
                     local = local + dlocal_dx;
@@ -2149,25 +2478,55 @@ fn fill_contours_gradient_rgba(
 
         match fill_rule {
             CadFillRule::EvenOdd => {
+                let mut merged: Option<(i32, i32)> = None;
                 for pair in active.chunks_exact(2) {
-                    let x0 = (pair[0].0.floor() as i32).max(cx0);
-                    let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                    let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
+                    let x1 = ((pair[1].0 - 0.5).floor() as i32).min(cx1);
                     if x0 <= x1 {
-                        paint_span(x0, x1);
+                        match merged {
+                            Some((m0, m1)) if x0 <= m1 + 1 => {
+                                merged = Some((m0, m1.max(x1)));
+                            }
+                            Some((m0, m1)) => {
+                                paint_span(m0, m1);
+                                merged = Some((x0, x1));
+                            }
+                            None => {
+                                merged = Some((x0, x1));
+                            }
+                        }
                     }
+                }
+                if let Some((m0, m1)) = merged {
+                    paint_span(m0, m1);
                 }
             }
             CadFillRule::NonZero => {
                 let mut winding = 0i32;
+                let mut merged: Option<(i32, i32)> = None;
                 for pair in active.windows(2) {
                     winding += pair[0].3;
                     if winding != 0 {
-                        let x0 = (pair[0].0.floor() as i32).max(cx0);
-                        let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                        let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
+                        let x1 = ((pair[1].0 - 0.5).floor() as i32).min(cx1);
                         if x0 <= x1 {
-                            paint_span(x0, x1);
+                            match merged {
+                                Some((m0, m1)) if x0 <= m1 + 1 => {
+                                    merged = Some((m0, m1.max(x1)));
+                                }
+                                Some((m0, m1)) => {
+                                    paint_span(m0, m1);
+                                    merged = Some((x0, x1));
+                                }
+                                None => {
+                                    merged = Some((x0, x1));
+                                }
+                            }
                         }
                     }
+                }
+                if let Some((m0, m1)) = merged {
+                    paint_span(m0, m1);
                 }
             }
         }
@@ -2225,7 +2584,7 @@ fn fill_span(
     ga: u32,
     ba: u32,
     inv: u32,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPolygon],
 ) {
     if clip_polygons.is_empty() {
         let start = (row + x0 as usize) * 4;

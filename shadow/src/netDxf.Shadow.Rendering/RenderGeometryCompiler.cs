@@ -16,7 +16,11 @@ internal static class RenderGeometryCompiler
         var contours = CompileContours(geometry.DisplayContours.IsDefault ? geometry.Contours : geometry.DisplayContours);
         var regions = ImmutableArray.CreateBuilder<RenderRegion>(geometry.Regions.Length);
         foreach (var region in geometry.Regions)
-            regions.Add(new(CompileContours(region.Contours), region.FillRule, region.Gradient) { Argb = region.Argb });
+            regions.Add(new(CompileContours(region.Contours), region.FillRule, region.Gradient)
+            {
+                Argb = region.Argb,
+                IsBackgroundMask = region.IsBackgroundMask || region.Argb == CadRegion.BackgroundMaskArgb
+            });
         var strokes = geometry.Strokes.Select(stroke => new RenderStrokeGroup(CompileContours(stroke.Contours), stroke.Argb)).ToImmutableArray();
         RichTextLayoutResult? textLayout = null;
         if (geometry.Text is { Height: > 0 } text)
@@ -28,22 +32,27 @@ internal static class RenderGeometryCompiler
                     foreach (var y in new[] { rectangle.MinY, rectangle.MaxY })
                         bounds = bounds.Include(text.Origin + text.XAxis * x - text.YAxis * y);
             // Refine MText background mask / text frame bounds from compiled RichTextLayout.LayoutBounds
-            // (retaining the projector heuristic only when layout bounds are absent).
+            // strictly when tagged as a background mask or text frame, preserving authored border scale.
             if (text.Multiline)
             {
                 var layoutBox = !textLayout.LayoutBounds.IsEmpty ? textLayout.LayoutBounds : textLayout.Bounds;
                 if (!layoutBox.IsEmpty)
                 {
                     var hasMask = regions.Count == 1
+                        && (regions[0].IsBackgroundMask || text.HasBackgroundMask)
                         && regions[0].Contours.Length == 1
                         && regions[0].Contours[0].Closed
                         && regions[0].Contours[0].Points.Length == 4;
-                    var hasFrame = contours.Length == 1
+                    var hasFrame = text.HasTextFrame
+                        && contours.Length == 1
                         && contours[0].Closed
                         && contours[0].Points.Length == 4;
                     if (hasMask || hasFrame)
                     {
-                        var margin = Math.Max(text.Height * 0.25, 1e-3);
+                        var scale = text.BackgroundBorderOffsetFactor;
+                        var margin = double.IsFinite(scale) && scale > 1.0
+                            ? Math.Max(text.Height * (scale - 1.0), 1e-3)
+                            : Math.Max(text.Height * 0.25, 1e-3);
                         var x0 = layoutBox.MinX - margin;
                         var x1 = layoutBox.MaxX + margin;
                         var y0 = layoutBox.MinY - margin;

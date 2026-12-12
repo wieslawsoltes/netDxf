@@ -25,6 +25,9 @@ public sealed record CadText(string Content, Vec3 Origin, Vec3 XAxis, Vec3 YAxis
 {
     /// <summary>Null preserves portable legacy spacing; projected MTEXT carries its authored settings.</summary>
     public CadLineSpacing? LineSpacing { get; init; }
+    public bool HasBackgroundMask { get; init; }
+    public bool HasTextFrame { get; init; }
+    public double BackgroundBorderOffsetFactor { get; init; }
 }
 public sealed record CadImage(string FileName, ImmutableArray<Vec3> Corners)
 {

@@ -220,14 +220,37 @@ impl Insert {
         }
     }
 
+    fn clear_exploded_handles(ent: &mut EntityObject) {
+        let common = ent.common_mut();
+        common.object.handle = None;
+        common.object.owner_handle = None;
+        match ent {
+            EntityObject::Insert(ins) => {
+                ins.attribute_sequence_end_handle = None;
+                for attr in &mut ins.attributes {
+                    attr.object.handle = None;
+                    attr.object.owner_handle = None;
+                }
+            }
+            EntityObject::Polyline2D(pl) => pl.end_sequence_handle = None,
+            EntityObject::Polyline3D(pl) => pl.end_sequence_handle = None,
+            EntityObject::PolyfaceMesh(pf) => pf.end_sequence_handle = None,
+            EntityObject::PolygonMesh(pm) => pm.end_sequence_handle = None,
+            EntityObject::Image(img) => img.reactor_handle = None,
+            _ => {}
+        }
+    }
+
     pub fn explode_cell(&self, block: &Block, row: usize, column: usize) -> Vec<EntityObject> {
         let lin = self.get_transformation();
         let grid_pos = self.get_grid_position(row, column);
         let grid_offset = grid_pos - self.position;
         let translation = grid_pos - (lin * block.origin);
-        let mut out = Vec::with_capacity(block.entities.len() + self.attributes.len());
+        let mut out = Vec::with_capacity(block.entities.len().saturating_add(self.attributes.len()));
         for ent in &block.entities {
             let mut cloned = ent.clone();
+            Self::clear_exploded_handles(&mut cloned);
+            cloned.common_mut().is_paper_space |= self.common.is_paper_space;
             cloned.transform_by(lin, translation);
             self.resolve_by_block(cloned.common_mut(), true);
             out.push(cloned);
@@ -276,13 +299,23 @@ impl Insert {
         let scale = Matrix3::scale(self.scale.x, self.scale.y, self.scale.z);
         let lin = ocs_to_wcs * rot * scale;
 
+        const MAX_MINSERT_EXPLODE_CELLS: usize = 65_536;
         let rows = self.row_count.max(1) as usize;
         let cols = self.column_count.max(1) as usize;
-        let mut out =
-            Vec::with_capacity((block.entities.len() + self.attributes.len()) * rows * cols);
+        let per_cell = block.entities.len().saturating_add(self.attributes.len());
+        if per_cell == 0 {
+            return Vec::new();
+        }
+        let total_cells = rows.saturating_mul(cols).min(MAX_MINSERT_EXPLODE_CELLS);
+        let mut out = Vec::with_capacity(total_cells.saturating_mul(per_cell).min(65_536));
 
+        let mut cells_emitted = 0usize;
         for r in 0..rows {
             for c in 0..cols {
+                if cells_emitted >= MAX_MINSERT_EXPLODE_CELLS {
+                    return out;
+                }
+                cells_emitted += 1;
                 let grid_local = Vector3::new(
                     c as f64 * self.column_spacing,
                     r as f64 * self.row_spacing,
@@ -292,6 +325,8 @@ impl Insert {
                 let translation = self.position + grid_offset - (lin * block.origin);
                 for ent in &block.entities {
                     let mut cloned = ent.clone();
+                    Self::clear_exploded_handles(&mut cloned);
+                    cloned.common_mut().is_paper_space |= self.common.is_paper_space;
                     cloned.transform_by(lin, translation);
                     self.resolve_by_block(cloned.common_mut(), true);
                     out.push(cloned);

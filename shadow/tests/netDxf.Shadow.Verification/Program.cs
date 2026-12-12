@@ -43,7 +43,8 @@ internal static class Program
             ("performance/10k lines and snapshot acquisition", PerformanceSmoke),
             ("backport/reader legacy codepage, dimstyle code 5, text width, paper space 67", BackportReaderFixes),
             ("backport/geometry face3d edgeflags, polyfacemesh invisible edges, hatch fallback", BackportGeometryFixes),
-            ("render/extended entities, wipeout/mtext masks, locked fade, skia pan cache", ExtendedRenderingAndSkiaOptimizations)
+            ("render/extended entities, wipeout/mtext masks, locked fade, skia pan cache", ExtendedRenderingAndSkiaOptimizations),
+            ("review/xclip hops, image frame, skia order, spatial NaN, mtext mask & codes", ReviewFixesVerification)
         ];
         var failures = 0;
         foreach (var test in tests)
@@ -522,5 +523,106 @@ internal static class Program
         var px2 = skia.RenderPixels(frame1 with { Viewport = vpPanned }).Bytes;
         Require(px1.Length == 320 * 240 * 4 && px2.Length == 320 * 240 * 4, "SkiaSharp pooled surface & pan-invariant SKPicture must produce full RGBA buffers.");
         Require(!px1.AsSpan().SequenceEqual(px2), "Panned Skia render should visibly translate rendered scene.");
+    }
+
+    private static void ReviewFixesVerification()
+    {
+        // 1. SpatialIndex skips non-finite bounds cleanly without poisoning queries
+        var nanIndex = new SpatialIndex([
+            new Bounds2(double.NaN, 0, 10, 10),
+            new Bounds2(double.NegativeInfinity, 0, 10, 10),
+            new Bounds2(0, 0, 10, 10)
+        ]);
+        var hits = nanIndex.Query(new Bounds2(2, 2, 5, 5));
+        Require(hits.Length == 1 && hits[0] == 2, "SpatialIndex must skip non-finite bounds and still return valid hits.");
+
+        // 2. ProjectImage honors RasterVariables.DisplayFrame == false
+        var imgDoc = new DxfDocument();
+        imgDoc.RasterVariables.DisplayFrame = false;
+        var imgDef = new netDxf.Objects.ImageDefinition("demo.png", 100, 96, 100, 96, netDxf.Units.ImageResolutionUnits.Inches);
+        var img = new netDxf.Entities.Image(imgDef, new Vector3(0, 0, 0), 20, 10);
+        imgDoc.Entities.Add(img);
+        var imgSession = new ShadowSession(imgDoc);
+        var imgScene = new CadSceneBuilder().Build(imgSession.Current);
+        var imgOcc = imgScene.Occurrences.First(o => o.Entity == Id(img));
+        Require(imgOcc.Geometry.Contours.IsEmpty, "Image with RasterVariables.DisplayFrame = false must suppress frame contours.");
+
+        // 3. SnapshotAuxIndex walks 3+ owner hops for DxfSpatialFilter (SPATIAL_FILTER -> ACAD_FILTER -> ACAD_XDICTIONARY -> Insert)
+        var blkDoc = new DxfDocument();
+        var blk = new Block("XCLIP_BLK");
+        blk.Entities.Add(new Line(new Vector2(0, 0), new Vector2(100, 0)));
+        blkDoc.Blocks.Add(blk);
+        var ins = new Insert(blk, new Vector3(0, 0, 0));
+        blkDoc.Entities.Add(ins);
+        var baseSnap = new ShadowSession(blkDoc).Current;
+        var insId = Id(ins);
+        var xdictId = new ObjectId("H:XDICT_TEST");
+        var filterDictId = new ObjectId("H:FDICT_TEST");
+        var sfId = new ObjectId("H:SF_TEST");
+        var xdictObj = new ShadowObject(xdictId, "netDxf.Objects.DxfDictionary", ShadowObjectKind.Object,
+            ImmutableDictionary<string, ShadowValue>.Empty.Add("Owner", new ShadowValue.Reference(insId)), ImmutableHashSet<string>.Empty);
+        var filterDictObj = new ShadowObject(filterDictId, "netDxf.Objects.DxfDictionary", ShadowObjectKind.Object,
+            ImmutableDictionary<string, ShadowValue>.Empty.Add("Owner", new ShadowValue.Reference(xdictId)), ImmutableHashSet<string>.Empty);
+        var sfObj = new ShadowObject(sfId, "netDxf.Objects.DxfSpatialFilter", ShadowObjectKind.Object,
+            ImmutableDictionary<string, ShadowValue>.Empty
+                .Add("Owner", new ShadowValue.Reference(filterDictId))
+                .Add("IsClippingEnabled", ShadowValue.From(true))
+                .Add("Boundary", new ShadowValue.Sequence([ShadowValue.From(new Vec3(0, -10, 0), true), ShadowValue.From(new Vec3(50, 10, 0), true)])),
+            ImmutableHashSet<string>.Empty);
+        var snapWith3Hop = baseSnap with
+        {
+            Objects = baseSnap.Objects.SetItem(xdictId, xdictObj).SetItem(filterDictId, filterDictObj).SetItem(sfId, sfObj)
+        };
+        var clippedScene = new CadSceneBuilder().Build(snapWith3Hop);
+        var clippedOcc = clippedScene.Occurrences.First(o => o.InsertPath.Contains(insId));
+        Require(!clippedOcc.ClipPolygons.IsDefaultOrEmpty, "3-hop DxfSpatialFilter owner chain must attach clip polygon to Insert occurrences.");
+
+        // 4. SkiaRenderBackend RetainedWorldScene preserves CAD painter's order across >= 32 items
+        var painterItems = ImmutableArray.CreateBuilder<RenderItem>();
+        var bounds = new Bounds2(0, 0, 100, 100);
+        // 30 filler lines, then red horizontal (z0), green vertical crossing center (z1), red horizontal crossing center (z2)
+        for (var i = 0; i < 30; i++)
+        {
+            var c = new RenderContour([new Vec3(1, i + 1, 0), new Vec3(5, i + 1, 0)], false);
+            painterItems.Add(new RenderItem($"fill-{i}", new ObjectId($"E:f{i}"), [], CadStyle.Default with { Argb = 0xff404040u, Lineweight = 0.25 },
+                [c], false, null, null, new Bounds2(1, i + 1, 5, i + 1)));
+        }
+        var redStyle = CadStyle.Default with { Argb = 0xffff0000u, Lineweight = 2.0 };
+        var greenStyle = CadStyle.Default with { Argb = 0xff00ff00u, Lineweight = 2.0 };
+        painterItems.Add(new RenderItem("red-bottom", new ObjectId("E:r0"), [], redStyle,
+            [new RenderContour([new Vec3(10, 50, 0), new Vec3(90, 50, 0)], false)], false, null, null, new Bounds2(10, 50, 90, 50)));
+        painterItems.Add(new RenderItem("green-middle", new ObjectId("E:g1"), [], greenStyle,
+            [new RenderContour([new Vec3(50, 10, 0), new Vec3(50, 90, 0)], false)], false, null, null, new Bounds2(50, 10, 50, 90)));
+        painterItems.Add(new RenderItem("red-top", new ObjectId("E:r2"), [], redStyle,
+            [new RenderContour([new Vec3(10, 50, 0), new Vec3(90, 50, 0)], false)], false, null, null, new Bounds2(10, 50, 90, 50)));
+        var painterList = painterItems.ToImmutable();
+        var painterScene = new RenderScene(Guid.NewGuid(), 1, "Model", painterList, bounds,
+            new SpatialIndex(painterList.Select(it => it.Bounds)), []);
+        var pVp = Viewport.Fit(bounds, 100, 100);
+        using var skia = new SkiaRenderBackend();
+        var rgba = skia.RenderPixels(new RenderFrame(painterScene, pVp, Background: 0xff000000u)).Bytes;
+        var centerOff = (50 * 100 + 50) * 4;
+        Require(rgba[centerOff] > 200 && rgba[centerOff + 1] < 40,
+            $"RetainedWorldScene must preserve painter's order (expected red on top at center, got R={rgba[centerOff]}, G={rgba[centerOff + 1]}).");
+
+        // 5. RenderGeometryCompiler preserves authored MText ScaleFactor margin & does not clobber non-mask regions
+        var mtDoc = new DxfDocument();
+        var mtSmall = new MText(@"\pxqc;TEXT", new Vector3(0, 0, 0), 4.0)
+        {
+            BackgroundFill = new MTextBackgroundFill { Flags = MTextBackgroundFillFlags.UseColor | MTextBackgroundFillFlags.UseDrawingWindowColor, ScaleFactor = 1.5 }
+        };
+        var mtWide = new MText(@"\pxqc;TEXT", new Vector3(0, 30, 0), 4.0)
+        {
+            BackgroundFill = new MTextBackgroundFill { Flags = MTextBackgroundFillFlags.UseColor | MTextBackgroundFillFlags.UseDrawingWindowColor, ScaleFactor = 3.0 }
+        };
+        mtDoc.Entities.Add(mtSmall);
+        mtDoc.Entities.Add(mtWide);
+        var mtSnap = new ShadowSession(mtDoc).Current;
+        var mtRender = new RenderCompiler().Compile(mtSnap);
+        var itemSmall = mtRender.Items.First(i => i.Entity == Id(mtSmall));
+        var itemWide = mtRender.Items.First(i => i.Entity == Id(mtWide));
+        var smallW = itemSmall.Regions[0].Contours[0].Points.Max(p => p.X) - itemSmall.Regions[0].Contours[0].Points.Min(p => p.X);
+        var wideW = itemWide.Regions[0].Contours[0].Points.Max(p => p.X) - itemWide.Regions[0].Contours[0].Points.Min(p => p.X);
+        Require(wideW > smallW + 4.0, $"Authored MText ScaleFactor=3.0 must produce a wider mask than 1.5 (small={smallW:F2}, wide={wideW:F2}).");
     }
 }

@@ -1178,10 +1178,10 @@ public sealed partial class StandardEntityProjector
                 var bl = pos + xDir * x0 - yDir * y1;
 
                 var hasCell = cellMap.TryGetValue((r, c), out var cell);
-                var bTop = !hasCell || ReadCellBorderVisible(cell, "BorderTop", 275);
-                var bRight = !hasCell || ReadCellBorderVisible(cell, "BorderRight", 276);
-                var bBottom = !hasCell || ReadCellBorderVisible(cell, "BorderBottom", 277);
-                var bLeft = !hasCell || ReadCellBorderVisible(cell, "BorderLeft", 278);
+                var bTop = !hasCell || ReadCellBorderVisible(cell, "BorderTop", 285);
+                var bRight = !hasCell || ReadCellBorderVisible(cell, "BorderRight", 286);
+                var bBottom = !hasCell || ReadCellBorderVisible(cell, "BorderBottom", 287);
+                var bLeft = !hasCell || ReadCellBorderVisible(cell, "BorderLeft", 288);
                 var commonBorderArgb = hasCell && cell["BorderColorArgb"].Exists ? (uint)cell["BorderColorArgb"].Number(0) : 0u;
                 void EmitBorder(bool visible, Vec3 a, Vec3 b, string fieldName, int tagCode)
                 {
@@ -1214,9 +1214,10 @@ public sealed partial class StandardEntityProjector
                         var cellW = x1 - x0;
                         var cellH = y1 - y0;
                         var rawTh = cell["TextHeight"].Exists
-                            ? cell["TextHeight"].Number(cellH * 0.45)
-                            : ReadCellTagNumber(cell, 140, cellH * 0.45);
-                        var th = Math.Clamp(rawTh, 0.25, Math.Max(0.25, cellH * 0.85));
+                            ? cell["TextHeight"].Number(0)
+                            : ReadCellTagNumber(cell, 140, 0);
+                        var effectiveTh = double.IsFinite(rawTh) && rawTh > 1e-6 ? rawTh : cellH * 0.45;
+                        var th = Math.Clamp(effectiveTh, 0.25, Math.Max(0.25, cellH * 0.85));
                         var pad = Math.Min(cellW, cellH) * 0.1;
                         var (alignStr, ox, oy) = ResolveTableCellAlignment(cell, x0, x1, y0, y1, pad);
                         var origin = pos + xDir * ox - yDir * oy;
@@ -1386,8 +1387,14 @@ public sealed partial class StandardEntityProjector
 
     private static CadGeometry ProjectSingleText(ShadowReader entity, CadTextSource source)
     {
-        var (bgRegions, frameContours) = BuildMTextBackgroundAndFrame(entity, source.Text, source.HasBackground);
-        return new(frameContours, Text: source.Text) { Regions = bgRegions };
+        var (bgRegions, frameContours, borderFactor, hasTextFrame) = BuildMTextBackgroundAndFrame(entity, source.Text, source.HasBackground);
+        var taggedText = source.Text with
+        {
+            HasBackgroundMask = !bgRegions.IsEmpty,
+            HasTextFrame = hasTextFrame,
+            BackgroundBorderOffsetFactor = borderFactor
+        };
+        return new(frameContours, Text: taggedText) { Regions = bgRegions };
     }
 
     private static CadGeometry ProjectMTextWithColumns(ShadowReader entity, CadTextSource source)
@@ -1425,13 +1432,17 @@ public sealed partial class StandardEntityProjector
         var gutter = colsReader.Exists && colsReader["Gutter"].Number(0) > 0
             ? colsReader["Gutter"].Number(0)
             : t.Height;
-        var flowDir = colsReader.Exists && colsReader["FlowReversed"].Boolean(false) ? -1.0 : 1.0;
+        var flowReversed = colsReader.Exists && colsReader["FlowReversed"].Boolean(false);
+        var flowDir = flowReversed ? -1.0 : 1.0;
         var step = (colW + gutter) * flowDir;
 
         var components = ImmutableArray.CreateBuilder<CadComponent>(columnContents.Count + 1);
         var totalSpanW = columnContents.Count * colW + (columnContents.Count - 1) * gutter;
-        var spanText = t with { Width = totalSpanW };
-        var (bgRegions, frameContours) = BuildMTextBackgroundAndFrame(entity, spanText, source.HasBackground);
+        var bgOrigin = flowReversed
+            ? t.Origin + t.XAxis * (-(columnContents.Count - 1) * (colW + gutter))
+            : t.Origin;
+        var spanText = t with { Origin = bgOrigin, Width = totalSpanW };
+        var (bgRegions, frameContours, _, _) = BuildMTextBackgroundAndFrame(entity, spanText, source.HasBackground);
         if (!bgRegions.IsEmpty || !frameContours.IsEmpty)
             components.Add(new("bg", new(frameContours) { Regions = bgRegions }));
         for (var i = 0; i < columnContents.Count; i++)
@@ -1498,17 +1509,17 @@ public sealed partial class StandardEntityProjector
         return cols.Select(c => string.Join("\\P", c)).ToList();
     }
 
-    private static (ImmutableArray<CadRegion> Regions, ImmutableArray<CadContour> FrameContours) BuildMTextBackgroundAndFrame(
+    private static (ImmutableArray<CadRegion> Regions, ImmutableArray<CadContour> FrameContours, double BorderFactor, bool HasTextFrame) BuildMTextBackgroundAndFrame(
         ShadowReader entity, CadText t, bool hasBackground)
     {
-        if (string.IsNullOrWhiteSpace(t.Content)) return ([], []);
+        if (string.IsNullOrWhiteSpace(t.Content)) return ([], [], 0.0, false);
         var bg = entity["BackgroundFill"];
         var flagsText = bg["Flags"].Text;
         var flagsInt = int.TryParse(flagsText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var fi) ? fi : 0;
         var hasTextFrame = flagsText.Contains("TextFrame", StringComparison.OrdinalIgnoreCase)
             || (flagsInt & 16) != 0
             || entity["TextFrame"].Boolean();
-        if (!hasBackground && !hasTextFrame) return ([], []);
+        if (!hasBackground && !hasTextFrame) return ([], [], 0.0, false);
 
         var borderFactor = Math.Clamp(bg["ScaleFactor"].Number(1.5), 1.0, 5.0);
         var stripped = t.Multiline ? StripMTextCodes(t.Content) : t.Content;
@@ -1553,10 +1564,10 @@ public sealed partial class StandardEntityProjector
                         bgArgb = ResolveBasicAciArgb(aci);
                 }
             }
-            regions = [new([boxContour], CadFillRule.EvenOdd) { Argb = bgArgb }];
+            regions = [new([boxContour], CadFillRule.EvenOdd) { Argb = bgArgb, IsBackgroundMask = true }];
         }
         ImmutableArray<CadContour> frames = hasTextFrame ? [boxContour] : [];
-        return (regions, frames);
+        return (regions, frames, borderFactor, hasTextFrame);
     }
 
     private static string StripMTextCodes(string input)
@@ -1569,7 +1580,14 @@ public sealed partial class StandardEntityProjector
             if (ch == '\\' && i + 1 < input.Length)
             {
                 var next = input[i + 1];
-                if (next is 'P' or 'p' or 'N') { sb.Append('\n'); i += 2; continue; }
+                if (next is 'P' or 'N') { sb.Append('\n'); i += 2; continue; }
+                if (next == 'p')
+                {
+                    i += 2;
+                    while (i < input.Length && input[i] != ';') i++;
+                    if (i < input.Length && input[i] == ';') i++;
+                    continue;
+                }
                 if (next == '~') { sb.Append(' '); i += 2; continue; }
                 if (next is '\\' or '{' or '}') { sb.Append(next); i += 2; continue; }
                 if (next is 'L' or 'l' or 'O' or 'o' or 'K' or 'k') { i += 2; continue; }

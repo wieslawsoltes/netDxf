@@ -122,7 +122,14 @@ impl HatchPatternGenerator {
         if bounds.is_empty() {
             return Vec::new();
         }
-        let spacing = pattern.delta.y.abs().max(1e-6);
+        let (stagger_step, spacing) = if pattern.delta.y < 0.0 {
+            (-pattern.delta.x, -pattern.delta.y)
+        } else {
+            (pattern.delta.x, pattern.delta.y)
+        };
+        if !spacing.is_finite() || spacing <= 1e-9 {
+            return Vec::new();
+        }
         let rad = pattern.angle.to_radians();
         let (sin_a, cos_a) = rad.sin_cos();
         let dir = Vec3::xy(cos_a, sin_a);
@@ -149,18 +156,25 @@ impl HatchPatternGenerator {
             v_max = v_max.max(v);
         }
 
-        let row_start = (v_min / spacing).floor() as i64;
-        let row_end = (v_max / spacing).ceil() as i64;
-        if row_end - row_start > options.maximum_rows as i64 {
+        let row_start_f = (v_min / spacing).floor();
+        let row_end_f = (v_max / spacing).ceil();
+        if !row_start_f.is_finite()
+            || !row_end_f.is_finite()
+            || row_start_f < (i64::MIN as f64 * 0.5)
+            || row_end_f > (i64::MAX as f64 * 0.5)
+            || (row_end_f - row_start_f) > options.maximum_rows as f64
+        {
             return Vec::new();
         }
+        let row_start = row_start_f as i64;
+        let row_end = row_end_f as i64;
         let mut out = Vec::new();
         for (rows, row_idx) in (row_start..=row_end).enumerate() {
             if rows >= options.maximum_rows || out.len() >= options.maximum_segments {
                 break;
             }
             let v = row_idx as f64 * spacing;
-            let stagger = row_idx as f64 * pattern.delta.x;
+            let stagger = row_idx as f64 * stagger_step;
             let base = origin + normal * v;
             if pattern.dashes.is_empty() {
                 out.push((base + dir * u_min, base + dir * u_max));
@@ -251,16 +265,32 @@ impl HatchPatternGenerator {
         }
         edges_uv.sort_by(|a, b| a.v_min.total_cmp(&b.v_min));
 
-        let row_start = (v_min / spacing).floor() as i64;
-        let row_end = (v_max / spacing).ceil() as i64;
-        let total_rows = (row_end - row_start + 1).max(0) as usize;
+        let row_start_f = (v_min / spacing).floor();
+        let row_end_f = (v_max / spacing).ceil();
+        if !row_start_f.is_finite()
+            || !row_end_f.is_finite()
+            || row_start_f < (i64::MIN as f64 * 0.5)
+            || row_end_f > (i64::MAX as f64 * 0.5)
+        {
+            return Vec::new();
+        }
+        let span_f = row_end_f - row_start_f + 1.0;
+        if !span_f.is_finite() || span_f <= 0.0 {
+            return Vec::new();
+        }
+        let row_start = row_start_f as i64;
+        let row_end = row_end_f as i64;
         // Respect caller's `options.maximum_rows` without silent decimation below the budget.
         let max_rows = options.maximum_rows.max(1);
-        let row_step: i64 = if total_rows > max_rows {
-            ((total_rows as f64) / (max_rows as f64)).ceil().max(1.0) as i64
+        let row_step_f = if span_f > max_rows as f64 {
+            (span_f / (max_rows as f64)).ceil().max(1.0)
         } else {
-            1
+            1.0
         };
+        if !row_step_f.is_finite() || row_step_f > (i64::MAX as f64 * 0.5) {
+            return Vec::new();
+        }
+        let row_step: i64 = (row_step_f as i64).max(1);
 
         let mut out = Vec::new();
         let mut crossings: Vec<f64> = Vec::new();
@@ -332,7 +362,10 @@ impl HatchPatternGenerator {
                     }
                 }
             }
-            row_idx += row_step;
+            let Some(next_row) = row_idx.checked_add(row_step) else {
+                break;
+            };
+            row_idx = next_row;
         }
         out
     }

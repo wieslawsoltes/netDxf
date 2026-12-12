@@ -320,6 +320,9 @@ impl Spline {
 
     /// Inserts knot `u` `times` times using Boehm's algorithm in homogeneous coordinates.
     pub fn insert_knot(&mut self, u: f64, times: usize) -> bool {
+        if self.degree <= 0 {
+            return false;
+        }
         let p = self.degree as usize;
         let n = self.control_points.len();
         if times == 0 || n == 0 || self.knots.len() < n + p + 1 {
@@ -377,6 +380,9 @@ impl Spline {
 
     /// Splits an open clamped NURBS spline at parameter `u` into `(left, right)` sub-splines.
     pub fn split(&self, u: f64) -> Option<(Spline, Spline)> {
+        if self.degree <= 0 {
+            return None;
+        }
         let p = self.degree as usize;
         let n = self.control_points.len();
         if n == 0 || self.knots.len() < n + p + 1 {
@@ -444,6 +450,9 @@ impl Spline {
 
     /// Trims an open clamped NURBS spline to `[u_start, u_end]`.
     pub fn trim(&self, u_start: f64, u_end: f64) -> Option<Spline> {
+        if self.degree <= 0 {
+            return None;
+        }
         let p = self.degree as usize;
         let n = self.control_points.len();
         if n == 0 || self.knots.len() < n + p + 1 {
@@ -473,6 +482,9 @@ impl Spline {
 
     /// Elevates the degree of a single-segment Bezier/clamped NURBS spline by 1.
     pub fn elevate_degree(&mut self) -> bool {
+        if self.degree <= 0 {
+            return false;
+        }
         let p = self.degree as usize;
         let n = self.control_points.len();
         if n != p + 1 || self.knots.len() != 2 * (p + 1) {
@@ -541,6 +553,9 @@ impl Spline {
 
     #[inline]
     pub fn has_explicit_periodic_control_points(&self) -> bool {
+        if self.degree <= 0 {
+            return false;
+        }
         let p = self.degree as usize;
         self.is_closed_periodic()
             && self.control_points.len() > p
@@ -552,6 +567,9 @@ impl Spline {
 
     /// Evaluates position and derivatives up to `order` (0..=3) at parameter `u`.
     pub fn evaluate_derivatives(&self, u: f64, order: usize) -> Option<Vec<Vector3>> {
+        if self.degree <= 0 {
+            return None;
+        }
         let p = self.degree as usize;
         let n = self.control_points.len();
         if n == 0 || self.knots.len() < n + p + 1 {

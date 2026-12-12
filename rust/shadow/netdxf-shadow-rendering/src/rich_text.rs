@@ -403,13 +403,16 @@ impl RichText {
                                         arg.strip_suffix('x').or_else(|| arg.strip_suffix('X'))
                                     {
                                         if let Ok(m) = mult.parse::<f64>() {
-                                            if m > 0.0 {
-                                                cur_style.height *= m;
+                                            if m.is_finite() && m > 0.0 {
+                                                let next = cur_style.height * m;
+                                                if next.is_finite() && next > 0.0 {
+                                                    cur_style.height = next.clamp(1e-4, 1e6);
+                                                }
                                             }
                                         }
                                     } else if let Ok(h) = arg.parse::<f64>() {
-                                        if h > 0.0 {
-                                            cur_style.height = h;
+                                        if h.is_finite() && h > 0.0 {
+                                            cur_style.height = h.clamp(1e-4, 1e6);
                                         }
                                     }
                                 }
@@ -555,6 +558,10 @@ impl RichText {
                         d if d.is_ascii_digit() && i + 4 < chars.len() && chars[i + 3].is_ascii_digit() && chars[i + 4].is_ascii_digit() => {
                             let digits: String = chars[i + 2..i + 5].iter().collect();
                             if let Ok(code) = digits.parse::<u32>() {
+                                if code == 0 {
+                                    i += 5;
+                                    continue;
+                                }
                                 if let Some(ch) = char::from_u32(code) {
                                     buf.push(ch);
                                     i += 5;

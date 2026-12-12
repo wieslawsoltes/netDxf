@@ -81,7 +81,11 @@ public sealed partial class SkiaRenderBackend
         var items = scene.Items;
         var steps = new List<RetainedDrawStep>();
         var owned = new List<RetainedWorldBatch>();
-        var pending = new Dictionary<(uint Color, int WidthKey), (SKPath Path, Bounds2 Bounds, float Width)>();
+        SKPath? runPath = null;
+        var runBounds = Bounds2.Empty;
+        uint runColor = 0;
+        float runWidth = 0;
+        int runWidthBits = 0;
         var simpleCount = 0;
 
         try
@@ -94,30 +98,40 @@ public sealed partial class SkiaRenderBackend
                 {
                     var color = item.Style.Argb;
                     var width = (float)Math.Max(1, item.Style.Lineweight * 96 / 25.4);
-                    var wKey = (int)Math.Round(width * 10f);
-                    var key = (color, wKey);
-                    if (!pending.TryGetValue(key, out var entry))
+                    var widthBits = BitConverter.SingleToInt32Bits(width);
+                    if (runPath is not null && (color != runColor || widthBits != runWidthBits))
                     {
-                        var p = new SKPath { FillType = SKPathFillType.EvenOdd };
-                        entry = (p, item.Bounds, width);
+                        FlushRun();
+                    }
+                    if (runPath is null)
+                    {
+                        runPath = new SKPath { FillType = SKPathFillType.EvenOdd };
+                        runColor = color;
+                        runWidth = width;
+                        runWidthBits = widthBits;
+                        runBounds = item.Bounds;
                     }
                     else
                     {
-                        entry = (entry.Path, entry.Bounds.Union(item.Bounds), entry.Width);
+                        runBounds = runBounds.Union(item.Bounds);
                     }
-                    AppendContoursLocal(entry.Path, item.Contours, origin);
-                    pending[key] = entry;
+                    if (!TryAppendContoursLocal(runPath, item.Contours, origin))
+                    {
+                        runPath.Dispose();
+                        foreach (var ob in owned) ob.Dispose();
+                        return null;
+                    }
                     simpleCount++;
                     continue;
                 }
-                FlushPending();
+                FlushRun();
                 steps.Add(new RetainedDrawStep(null, i));
             }
-            FlushPending();
+            FlushRun();
         }
         catch
         {
-            foreach (var entry in pending.Values) entry.Path.Dispose();
+            runPath?.Dispose();
             foreach (var ob in owned) ob.Dispose();
             throw;
         }
@@ -126,22 +140,20 @@ public sealed partial class SkiaRenderBackend
         retainedWorldScene = new RetainedWorldScene(scene, origin, steps, owned, simpleCount);
         return retainedWorldScene;
 
-        void FlushPending()
+        void FlushRun()
         {
-            if (pending.Count == 0) return;
-            foreach (var (key, entry) in pending)
-            {
-                var batch = new RetainedWorldBatch(key.Color, entry.Width, entry.Path, entry.Bounds);
-                owned.Add(batch);
-                steps.Add(new RetainedDrawStep(batch, -1));
-            }
-            pending.Clear();
+            if (runPath is null) return;
+            var batch = new RetainedWorldBatch(runColor, runWidth, runPath, runBounds);
+            owned.Add(batch);
+            steps.Add(new RetainedDrawStep(batch, -1));
+            runPath = null;
+            runBounds = Bounds2.Empty;
         }
     }
 
-    private static void AppendContoursLocal(SKPath path, ImmutableArray<RenderContour> contours, Vec3 origin)
+    private static bool TryAppendContoursLocal(SKPath path, ImmutableArray<RenderContour> contours, Vec3 origin)
     {
-        if (contours.IsDefaultOrEmpty) return;
+        if (contours.IsDefaultOrEmpty) return true;
         Span<SKPoint> small = stackalloc SKPoint[256];
         foreach (var contour in contours)
         {
@@ -160,12 +172,19 @@ public sealed partial class SkiaRenderBackend
                 for (var i = 0; i < count; i++)
                 {
                     var p = pts[i];
-                    skPts[i] = new SKPoint(F(p.X - origin.X), F(p.Y - origin.Y));
+                    var dx = p.X - origin.X;
+                    var dy = p.Y - origin.Y;
+                    if (!double.IsFinite(dx) || !double.IsFinite(dy)) return false;
+                    var fx = (float)dx;
+                    var fy = (float)dy;
+                    if (!float.IsFinite(fx) || !float.IsFinite(fy)) return false;
+                    skPts[i] = new SKPoint(fx, fy);
                 }
                 path.AddPoly(skPts, contour.Closed);
             }
             finally { if (rented is not null) ArrayPool<SKPoint>.Shared.Return(rented); }
         }
+        return true;
     }
 
     private void DrawVisibleItemsBatched(SKCanvas target, RenderFrame frame, List<int> indices, CancellationToken cancellationToken)

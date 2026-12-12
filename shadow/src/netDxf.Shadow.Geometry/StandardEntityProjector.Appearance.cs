@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Globalization;
 
 namespace netDxf.Shadow.Geometry;
 
@@ -209,9 +210,9 @@ public sealed partial class StandardEntityProjector
             {
                 var rv = doc["RasterVariables"];
                 if (rv.Exists && rv["DisplayFrame"].Exists)
-                    showFrame = rv["DisplayFrame"].Boolean(true) || rv["DisplayFrame"].Number(1) != 0;
+                    showFrame = ReadImageFrameFlag(rv["DisplayFrame"]);
                 else if (doc["ImageFrame"].Exists)
-                    showFrame = doc["ImageFrame"].Boolean(true) || doc["ImageFrame"].Number(1) != 0;
+                    showFrame = ReadImageFrameFlag(doc["ImageFrame"]);
             }
         }
         var framePts = !clipOutside && !clip.IsDefaultOrEmpty ? clip : corners;
@@ -225,6 +226,15 @@ public sealed partial class StandardEntityProjector
             Contrast = entity["Contrast"].Number(50) / 100,
             Fade = entity["Fade"].Number() / 100
         });
+    }
+
+    private static bool ReadImageFrameFlag(ShadowReader field)
+    {
+        var text = field.Text.Trim();
+        if (bool.TryParse(text, out var b)) return b;
+        if (double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var n) && double.IsFinite(n))
+            return Math.Abs(n) > 1e-6;
+        return true;
     }
 
     private static IEnumerable<Curve3> HatchEdge(ShadowReader edge)

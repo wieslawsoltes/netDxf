@@ -90,6 +90,9 @@ impl Polyline3D {
 
     /// Computes polygonal vertices, applying quadratic/cubic/bezier smoothing when `smooth_type` is set.
     pub fn polygonal_vertexes(&self, precision: usize) -> Vec<Vector3> {
+        if self.vertexes.is_empty() && !self.spline_fit_vertexes.is_empty() {
+            return self.spline_fit_vertexes.clone();
+        }
         if self.vertexes.len() < 2 || self.smooth_type == PolylineSmoothType::NoSmooth {
             return self.vertexes.clone();
         }
@@ -112,7 +115,10 @@ impl Polyline3D {
 
     /// Explodes the 3D polyline into individual `Line` entities.
     pub fn explode(&self) -> Vec<EntityObject> {
-        let pts = if self.smooth_type == PolylineSmoothType::NoSmooth {
+        let using_fitted_only = self.vertexes.is_empty() && !self.spline_fit_vertexes.is_empty();
+        let pts = if using_fitted_only {
+            self.spline_fit_vertexes.clone()
+        } else if self.smooth_type == PolylineSmoothType::NoSmooth {
             self.vertexes.clone()
         } else {
             self.polygonal_vertexes(Self::DEFAULT_SPLINE_SEGS as usize)
@@ -121,7 +127,9 @@ impl Polyline3D {
         if n < 2 {
             return Vec::new();
         }
-        let segs = if self.is_closed && self.smooth_type == PolylineSmoothType::NoSmooth {
+        let segs = if self.is_closed
+            && (using_fitted_only || self.smooth_type == PolylineSmoothType::NoSmooth)
+        {
             n
         } else {
             n - 1
@@ -153,6 +161,11 @@ impl Polyline3D {
     }
 
     pub fn bounding_rectangle(&self) -> Option<BoundingRectangle> {
-        BoundingRectangle::from_points(self.vertexes.iter().map(|v| v.to_vector2()))
+        let verts = if !self.vertexes.is_empty() {
+            &self.vertexes
+        } else {
+            &self.spline_fit_vertexes
+        };
+        BoundingRectangle::from_points(verts.iter().map(|v| v.to_vector2()))
     }
 }

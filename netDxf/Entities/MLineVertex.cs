@@ -155,7 +155,10 @@ namespace netDxf.Entities
                 for (int i = 0; i < this.distances.Length; i++)
                 {
                     copyDistances[i] = new List<double>();
-                    copyDistances[i].AddRange(this.distances[i]);
+                    if (this.distances[i] != null)
+                    {
+                        copyDistances[i].AddRange(this.distances[i]);
+                    }
                 }
             }
             List<double>[] copyFill = this.areaFillParameters == null ? null : new List<double>[this.areaFillParameters.Length];

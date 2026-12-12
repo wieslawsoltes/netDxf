@@ -40,8 +40,11 @@ impl PerspectiveItemProjection {
         }
         let matrix = view.model_to_paper;
         let clip = view.clip.bounds;
-        let cx = (clip.min_x + clip.max_x) * 0.5;
-        let cy = (clip.min_y + clip.max_y) * 0.5;
+        let (cx, cy) = if let Some(pp) = view.principal_point {
+            (pp.x, pp.y)
+        } else {
+            ((clip.min_x + clip.max_x) * 0.5, (clip.min_y + clip.max_y) * 0.5)
+        };
 
         // Plane signed distance (>= 0 is inside frustum) in target-plane scaled space where
         // w = 1 - q.z / eye_dist > 0.
@@ -294,7 +297,11 @@ impl PerspectiveItemProjection {
                             bounds = bounds.union(fb);
                             text_clip = Some(RenderClip {
                                 bounds: fb,
-                                polygon: foot,
+                                polygon: foot.clone(),
+                                contours: vec![RenderContour {
+                                    points: foot,
+                                    closed: true,
+                                }],
                                 inverted: false,
                             });
                         }
@@ -306,26 +313,45 @@ impl PerspectiveItemProjection {
         let mut projected_image = source.cad_image.clone();
         let mut image_clip = None;
         if let Some(ref mut img) = projected_image {
-            let foot = clip_polygon(&img.corners);
-            if foot.len() >= 3 {
-                let mut fb = Bounds2::EMPTY;
-                for &p in &foot {
-                    fb = fb.include(p);
-                }
-                bounds = bounds.union(fb);
-                for c in &mut img.corners {
-                    *c = divide(matrix.point(*c));
-                }
-                for p in &mut img.clip_polygon {
-                    *p = divide(matrix.point(*p));
-                }
-                image_clip = Some(RenderClip {
-                    bounds: fb,
-                    polygon: foot,
-                    inverted: false,
-                });
-            } else {
+            if !img.visible || img.corners.len() < 3 {
                 projected_image = None;
+            } else {
+                let all_corners_in_front = img.corners.iter().all(|&c| {
+                    let q = matrix.point(c);
+                    q.x.is_finite()
+                        && q.y.is_finite()
+                        && q.z.is_finite()
+                        && (1.0 - q.z / eye_dist) > 1e-4
+                });
+                let foot = if all_corners_in_front {
+                    clip_polygon(&img.corners)
+                } else {
+                    Vec::new()
+                };
+                if all_corners_in_front && foot.len() >= 3 {
+                    let mut fb = Bounds2::EMPTY;
+                    for &p in &foot {
+                        fb = fb.include(p);
+                    }
+                    bounds = bounds.union(fb);
+                    for c in &mut img.corners {
+                        *c = divide(matrix.point(*c));
+                    }
+                    if !img.clip_polygon.is_empty() {
+                        img.clip_polygon = clip_polygon(&img.clip_polygon);
+                    }
+                    image_clip = Some(RenderClip {
+                        bounds: fb,
+                        polygon: foot.clone(),
+                        contours: vec![RenderContour {
+                            points: foot,
+                            closed: true,
+                        }],
+                        inverted: false,
+                    });
+                } else {
+                    projected_image = None;
+                }
             }
         }
 
@@ -348,8 +374,14 @@ impl PerspectiveItemProjection {
         out.stroke_groups = stroke_groups;
         out.filled = false;
         out.cad_text = projected_text;
+        if out.cad_text.is_none() && source.cad_text.is_some() {
+            out.text = None;
+        }
         out.text_clip = text_clip;
         out.cad_image = projected_image;
+        if out.cad_image.is_none() && source.cad_image.is_some() {
+            out.image = None;
+        }
         out.image_clip = image_clip;
         let vp_clip_count = if view.clip_contours.is_empty() {
             1
@@ -358,19 +390,31 @@ impl PerspectiveItemProjection {
         };
         let mut chained_clips = Vec::with_capacity(source.clips.len() + vp_clip_count);
         for clip in &source.clips {
-            if clip.polygon.len() >= 3 {
-                let poly = clip_polygon(&clip.polygon);
-                if poly.len() >= 3 {
-                    let mut cb = Bounds2::EMPTY;
-                    for &p in &poly {
-                        cb = cb.include(p);
+            let src_contours = clip.contours();
+            let mut projected_contours = Vec::with_capacity(src_contours.len());
+            let mut cb = Bounds2::EMPTY;
+            for c in src_contours {
+                if c.points.len() >= 3 {
+                    let poly = clip_polygon(&c.points);
+                    if poly.len() >= 3 {
+                        for &p in &poly {
+                            cb = cb.include(p);
+                        }
+                        projected_contours.push(RenderContour {
+                            points: poly,
+                            closed: true,
+                        });
                     }
-                    chained_clips.push(RenderClip {
-                        bounds: cb,
-                        polygon: poly,
-                        inverted: clip.inverted,
-                    });
                 }
+            }
+            if !projected_contours.is_empty() && !cb.is_empty() {
+                let first_poly = projected_contours[0].points.clone();
+                chained_clips.push(RenderClip {
+                    bounds: cb,
+                    polygon: first_poly,
+                    contours: projected_contours,
+                    inverted: clip.inverted,
+                });
             }
         }
         if view.clip_contours.is_empty() {

@@ -101,6 +101,12 @@ pub struct CadText {
     pub is_mtext: bool,
     pub multiline: bool,
     pub line_spacing: CadLineSpacing,
+    #[serde(default)]
+    pub has_background_mask: bool,
+    #[serde(default)]
+    pub has_text_frame: bool,
+    #[serde(default)]
+    pub background_border_factor: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

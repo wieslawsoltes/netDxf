@@ -3086,7 +3086,14 @@ impl ShadowSession {
             }
             EntityObject::Shape(sh) => {
                 props.insert("Name".into(), ShadowValue::from_string(sh.name.clone()));
-                props.insert("Style".into(), ShadowValue::from_string(sh.style.clone()));
+                let style_val = if let Some((canon_name, _)) =
+                    lookup.shape_styles.get(&sh.style.to_ascii_lowercase())
+                {
+                    ShadowValue::reference(ObjectId::new(format!("O:ShapeStyle:{canon_name}")))
+                } else {
+                    ShadowValue::from_string(sh.style.clone())
+                };
+                props.insert("Style".into(), style_val);
                 props.insert(
                     "Position".into(),
                     ShadowValue::from_vec3(to_v3(sh.position), false),
@@ -3282,18 +3289,18 @@ impl ShadowSession {
                                         }
                                     }
                                 }
-                                275 => {
+                                285 => {
                                     border_top = Some(s != "0" && !s.eq_ignore_ascii_case("false"));
                                 }
-                                276 => {
+                                286 => {
                                     border_right =
                                         Some(s != "0" && !s.eq_ignore_ascii_case("false"));
                                 }
-                                277 => {
+                                287 => {
                                     border_bottom =
                                         Some(s != "0" && !s.eq_ignore_ascii_case("false"));
                                 }
-                                278 => {
+                                288 => {
                                     border_left =
                                         Some(s != "0" && !s.eq_ignore_ascii_case("false"));
                                 }

@@ -538,7 +538,14 @@ namespace netDxf.Entities
         public double? Brightness
         {
             get { return this.brightness; }
-            set { this.brightness = value; }
+            set
+            {
+                if (value.HasValue && (double.IsNaN(value.Value) || double.IsInfinity(value.Value)))
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value), value, "The viewport brightness must be finite.");
+                }
+                this.brightness = value;
+            }
         }
 
         /// <summary>
@@ -547,7 +554,14 @@ namespace netDxf.Entities
         public double? Contrast
         {
             get { return this.contrast; }
-            set { this.contrast = value; }
+            set
+            {
+                if (value.HasValue && (double.IsNaN(value.Value) || double.IsInfinity(value.Value)))
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value), value, "The viewport contrast must be finite.");
+                }
+                this.contrast = value;
+            }
         }
 
         /// <summary>

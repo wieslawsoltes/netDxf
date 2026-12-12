@@ -109,7 +109,12 @@ impl IEntityProjector for ShxEntityProjector {
             .number(reader.field("Size").number(1.0))
             .max(1e-6);
         let width_factor = reader.field("WidthFactor").number(1.0).max(1e-6);
-        let oblique = reader.field("ObliqueAngle").number(0.0).to_radians().tan();
+        let oblique = reader
+            .field("ObliqueAngle")
+            .number(0.0)
+            .clamp(-85.0, 85.0)
+            .to_radians()
+            .tan();
         let units_above = (font.above as f64).max(1.0);
         let scale = height / units_above;
         let exec_opts = ShxExecutionOptions {
@@ -226,7 +231,12 @@ impl IEntityProjector for ShxEntityProjector {
             for run in &layout.runs {
                 let run_scale = run.style.height.max(1e-6) / units_above;
                 let run_wf = run.style.width_factor.max(1e-3);
-                let run_oblique = run.style.oblique_degrees.to_radians().tan();
+                let run_oblique = run
+                    .style
+                    .oblique_degrees
+                    .clamp(-85.0, 85.0)
+                    .to_radians()
+                    .tan();
                 let mut cursor_x_local = run.x;
                 let base_y_local = run.y;
                 let mut run_contours: Vec<CadContour> = Vec::new();
@@ -364,6 +374,10 @@ struct ShxTextMeasureEngine<'a> {
 }
 
 impl<'a> ITextLayoutEngine for ShxTextMeasureEngine<'a> {
+    fn engine_id(&self) -> &'static str {
+        "shx"
+    }
+
     fn measure_run(&self, text: &str, style: &RichTextStyle) -> TextRunMetrics {
         let scale = style.height.max(1e-6) / self.units_above;
         let wf = style.width_factor.max(1e-3);
