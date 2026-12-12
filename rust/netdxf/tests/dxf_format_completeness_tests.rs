@@ -365,6 +365,7 @@ fn text_shape_tolerance_helix_mline_mesh_hatch_viewport_and_poly_roundtrip() {
             tint: 0.0,
             angle: 45.0,
             centered: true,
+            shift: 0.0,
         });
         doc.add_entity(hatch);
 
@@ -2083,6 +2084,7 @@ fn round4_derived_subclass_isolation_ole_mesh_hatch_and_terminator() {
             tint: 0.0,
             angle: 45.0,
             centered: true,
+            shift: 0.0,
             color_stops: vec![0.0, 1.0],
         });
         doc.add_entity(grad_hatch);
@@ -2257,8 +2259,8 @@ fn round4_eight_database_object_payloads_ascii_and_binary() {
         let mut ll = DxfLightList::new();
         ll.version = 2;
         ll.entries = vec![
-            DxfLightListEntry { light_handle: "A10".to_string() },
-            DxfLightListEntry { light_handle: "A11".to_string() },
+            DxfLightListEntry { light_handle: "A10".to_string(), light_name: "Spot1".to_string() },
+            DxfLightListEntry { light_handle: "A11".to_string(), light_name: "Point2".to_string() },
         ];
         let h_ll = doc
             .object_database
@@ -2878,4 +2880,855 @@ fn round4_p1_r12_attribute_mtext_minsert_image_wiring_dstyle_and_guards() {
         m_doc.blocks.get(Block::PAPER_SPACE_NAME).unwrap().entities.len(),
         1
     );
+}
+
+#[test]
+fn round5_p0_layerstates_xdata_spline_view_vport_viewport_ascii_and_binary() {
+    use netdxf::objects::{LayerState, LayerStateProperties};
+
+    // 1. ACAD_LAYERSTATES DXF-spec schema + true color + transparency + restore_mask + paper_space
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+        let mut layer = Layer::new("Walls").expect("layer");
+        layer.color = AciColor::from_rgb(20, 140, 220);
+        layer.lineweight = Lineweight::W35;
+        layer.transparency = Transparency::new(40).expect("transparency");
+        layer.is_locked = true;
+        layer.plot = false;
+        doc.layers.add(layer);
+
+        let mut ls = LayerState::new("PlotView").expect("layer state");
+        ls.description = "Plotting layout state".to_string();
+        ls.current_layer = "Walls".to_string();
+        ls.paper_space = true;
+        ls.restore_mask = 0x0FFF;
+        let prop = LayerStateProperties::from(doc.layers.get("Walls").unwrap());
+        ls.properties.insert("Walls".to_string(), prop);
+        doc.layer_states.add(ls);
+
+        // 4. VIEW, VPORT, VIEWPORT mappings + R2007+ lighting/handles
+        let mut view = View::new("IsoR5").expect("view");
+        view.is_camera_plottable = true;
+        view.default_lighting_on = Some(false);
+        view.default_lighting_type = Some(2);
+        view.brightness = Some(12.5);
+        view.contrast = Some(7.5);
+        view.ambient_light_color = Some(AciColor::from_rgb(10, 20, 30));
+        view.ambient_light_color_name = Some("CoolAmbient".to_string());
+        view.background_handle = Some("B10".to_string());
+        view.shade_plot_handle = Some("B11".to_string());
+        view.visual_style_handle = Some("B12".to_string());
+        view.sun_handle = Some("B13".to_string());
+        doc.views.add(view);
+
+        let mut ucs_named = UCS::new("NamedUcsR5").expect("named ucs");
+        ucs_named.table.object.handle = Some("551".to_string());
+        doc.ucss.add(ucs_named);
+        let mut ucs_base = UCS::new("BaseUcsR5").expect("base ucs");
+        ucs_base.table.object.handle = Some("552".to_string());
+        doc.ucss.add(ucs_base);
+
+        let mut vp_tbl = VPort::new("TileR5").expect("vport");
+        vp_tbl.view_mode_flags = 5;
+        vp_tbl.snap_style_value = 1;
+        vp_tbl.grid_behavior = Some(3);
+        vp_tbl.major_grid_lines = Some(10);
+        vp_tbl.ucs_origin = Vector3::new(1.0, 2.0, 9.5);
+        vp_tbl.ucs_elevation_value = 42.25;
+        vp_tbl.named_ucs_handle = Some("551".to_string());
+        vp_tbl.base_ucs = Some("552".to_string());
+        vp_tbl.background_handle = Some("C10".to_string());
+        vp_tbl.shade_plot_handle = Some("C11".to_string());
+        vp_tbl.visual_style_handle = Some("C12".to_string());
+        vp_tbl.sun_handle = Some("C13".to_string());
+        vp_tbl.default_lighting_on = Some(true);
+        vp_tbl.default_lighting_type = Some(1);
+        vp_tbl.brightness = Some(4.0);
+        vp_tbl.contrast = Some(8.0);
+        vp_tbl.ambient_light_color = Some(AciColor::from_cad_index(5));
+        vp_tbl.ambient_light_color_name = Some("VPortAmbient".to_string());
+        doc.vports.add(vp_tbl);
+
+        let mut vp_ent = Viewport::new();
+        vp_ent.plot_style_sheet = "monochrome.ctb".to_string();
+        vp_ent.render_mode = 4;
+        vp_ent.ucs_per_viewport = Some(1);
+        vp_ent.ucs_icon = Some(3);
+        vp_ent.named_ucs_handle = Some("551".to_string());
+        vp_ent.base_ucs_handle = Some("552".to_string());
+        vp_ent.shade_plot_mode = Some(2);
+        vp_ent.major_grid_lines = Some(8);
+        vp_ent.background_handle = Some("D10".to_string());
+        vp_ent.shade_plot_handle = Some("D11".to_string());
+        vp_ent.visual_style_handle = Some("D12".to_string());
+        vp_ent.sun = Some("D13".to_string());
+        vp_ent.default_lighting_on = Some(false);
+        vp_ent.default_lighting_type = Some(2);
+        vp_ent.brightness = Some(-3.0);
+        vp_ent.contrast = Some(6.0);
+        vp_ent.ambient_light_color = Some(AciColor::from_rgb(90, 80, 70));
+        vp_ent.ambient_light_color_name = Some("VpEntAmbient".to_string());
+        doc.add_entity(vp_ent);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save round5 p0-a");
+        if !is_binary {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(text.contains("ACAD_LAYERSTATES"), "ACAD_LAYERSTATES dictionary missing");
+            assert!(text.contains("AcDbXrecord"), "ACAD_LAYERSTATES XRecord marker missing");
+        }
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload round5 p0-a");
+
+        // Verify ACAD_LAYERSTATES
+        let r_ls = reloaded.layer_states.get("PlotView").expect("PlotView");
+        assert_eq!(r_ls.description, "Plotting layout state");
+        assert_eq!(r_ls.current_layer, "Walls");
+        assert!(r_ls.paper_space);
+        assert_eq!(r_ls.restore_mask, 0x0FFF);
+        let r_prop = r_ls.properties.get("Walls").expect("Walls prop");
+        assert!(r_prop.color.use_true_color);
+        assert_eq!((r_prop.color.r, r_prop.color.g, r_prop.color.b), (20, 140, 220));
+        assert_eq!(r_prop.lineweight, Lineweight::W35);
+        assert_eq!(r_prop.transparency.value(), 40);
+        assert!(r_prop.is_locked);
+        assert!(!r_prop.plot);
+
+        // Verify VIEW
+        let r_view = reloaded.views.get("IsoR5").expect("IsoR5");
+        assert!(r_view.is_camera_plottable);
+        assert_eq!(r_view.default_lighting_on, Some(false));
+        assert_eq!(r_view.default_lighting_type, Some(2));
+        assert!((r_view.brightness.unwrap() - 12.5).abs() < 1e-6);
+        assert!((r_view.contrast.unwrap() - 7.5).abs() < 1e-6);
+        assert_eq!(r_view.background_handle.as_deref(), Some("B10"));
+        assert_eq!(r_view.shade_plot_handle.as_deref(), Some("B11"));
+        assert_eq!(r_view.visual_style_handle.as_deref(), Some("B12"));
+        assert_eq!(r_view.sun_handle.as_deref(), Some("B13"));
+        assert_eq!(r_view.ambient_light_color_name.as_deref(), Some("CoolAmbient"));
+
+        // Verify VPORT
+        let r_vpt = reloaded.vports.get("TileR5").expect("TileR5");
+        assert_eq!(r_vpt.view_mode_flags, 5);
+        assert_eq!(r_vpt.snap_style_value, 1);
+        assert_eq!(r_vpt.grid_behavior, Some(3));
+        assert_eq!(r_vpt.major_grid_lines, Some(10));
+        assert!((r_vpt.ucs_origin.z - 9.5).abs() < 1e-6, "146 must not overwrite ucs_origin.z");
+        assert!((r_vpt.ucs_elevation_value - 42.25).abs() < 1e-6);
+        assert_eq!(r_vpt.named_ucs_handle.as_deref(), Some("NamedUcsR5"));
+        assert_eq!(r_vpt.base_ucs.as_deref(), Some("BaseUcsR5"));
+        assert_eq!(r_vpt.background_handle.as_deref(), Some("C10"));
+        assert_eq!(r_vpt.shade_plot_handle.as_deref(), Some("C11"));
+        assert_eq!(r_vpt.visual_style_handle.as_deref(), Some("C12"));
+        assert_eq!(r_vpt.sun_handle.as_deref(), Some("C13"));
+        assert_eq!(r_vpt.default_lighting_on, Some(true));
+        assert_eq!(r_vpt.default_lighting_type, Some(1));
+        assert!((r_vpt.brightness.unwrap() - 4.0).abs() < 1e-6);
+        assert!((r_vpt.contrast.unwrap() - 8.0).abs() < 1e-6);
+        assert_eq!(r_vpt.ambient_light_color_name.as_deref(), Some("VPortAmbient"));
+
+        // Verify VIEWPORT entity
+        let r_vpe = reloaded.entities.viewports().next().expect("viewport entity");
+        assert_eq!(r_vpe.plot_style_sheet, "monochrome.ctb");
+        assert_eq!(r_vpe.render_mode, 4);
+        assert_eq!(r_vpe.ucs_per_viewport, Some(1));
+        assert_eq!(r_vpe.ucs_icon, Some(3));
+        assert_eq!(r_vpe.named_ucs_handle.as_deref(), Some("551"));
+        assert_eq!(r_vpe.base_ucs_handle.as_deref(), Some("552"));
+        assert_eq!(r_vpe.shade_plot_mode, Some(2));
+        assert_eq!(r_vpe.major_grid_lines, Some(8));
+        assert_eq!(r_vpe.background_handle.as_deref(), Some("D10"));
+        assert_eq!(r_vpe.shade_plot_handle.as_deref(), Some("D11"));
+        assert_eq!(r_vpe.visual_style_handle.as_deref(), Some("D12"));
+        assert_eq!(r_vpe.sun.as_deref(), Some("D13"));
+        assert_eq!(r_vpe.default_lighting_on, Some(false));
+        assert_eq!(r_vpe.default_lighting_type, Some(2));
+        assert!((r_vpe.brightness.unwrap() + 3.0).abs() < 1e-6);
+        assert!((r_vpe.contrast.unwrap() - 6.0).abs() < 1e-6);
+        assert_eq!(r_vpe.ambient_light_color_name.as_deref(), Some("VpEntAmbient"));
+    }
+
+    // 2. XData 1001 followed by non-0 tags inside TABLE/ENTITY + 3. Sparse SPLINE/HELIX weights
+    //    + 4. Private-subclass isolation on VIEW/VPORT/VIEWPORT
+    let raw_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1021\n0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nLAYER\n5\n2\n70\n1\n",
+        "0\nLAYER\n5\n50\n100\nAcDbSymbolTableRecord\n100\nAcDbLayerTableRecord\n2\nAfterXData\n",
+        "1001\nTESTAPP\n1000\nhello\n62\n3\n370\n50\n",
+        "0\nENDTAB\n",
+        "0\nTABLE\n2\nVIEW\n5\n6\n70\n1\n",
+        "0\nVIEW\n5\n60\n100\nAcDbSymbolTableRecord\n100\nAcDbViewTableRecord\n2\nPrivateView\n",
+        "73\n1\n292\n1\n141\n15.0\n",
+        "100\nAcDbUnknownPrivateSubclass\n292\n0\n141\n999.0\n",
+        "0\nENDTAB\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nSPLINE\n5\n70\n8\n0\n100\nAcDbEntity\n100\nAcDbSpline\n",
+        "70\n8\n71\n3\n72\n8\n73\n4\n74\n0\n",
+        "40\n0.0\n40\n0.0\n40\n0.0\n40\n0.0\n40\n1.0\n40\n1.0\n40\n1.0\n40\n1.0\n",
+        "10\n0.0\n20\n0.0\n30\n0.0\n",
+        "10\n1.0\n20\n2.0\n30\n0.0\n41\n2.5\n",
+        "10\n3.0\n20\n2.0\n30\n0.0\n",
+        "10\n4.0\n20\n0.0\n30\n0.0\n41\n0.5\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let parsed = DxfDocument::load_from_bytes(raw_dxf.as_bytes()).expect("parse raw p0");
+    let after_xd = parsed.layers.get("AfterXData").expect("AfterXData layer");
+    assert_eq!(after_xd.color.index, 3, "tag 62 after 1001 XData must not be skipped");
+    assert_eq!(after_xd.lineweight, Lineweight::W50, "tag 370 after 1001 XData must not be skipped");
+
+    let pv = parsed.views.get("PrivateView").expect("PrivateView");
+    assert!(pv.is_camera_plottable);
+    assert_eq!(pv.default_lighting_on, Some(true), "unknown 100 subclass must not overwrite 292");
+    assert!((pv.brightness.unwrap() - 15.0).abs() < 1e-6, "unknown 100 subclass must not overwrite 141");
+
+    let sp = parsed.entities.splines().next().expect("spline");
+    assert_eq!(sp.control_points.len(), 4);
+    assert_eq!(sp.weights.len(), 4);
+    assert!((sp.weights[0] - 1.0).abs() < 1e-9);
+    assert!((sp.weights[1] - 2.5).abs() < 1e-9);
+    assert!((sp.weights[2] - 1.0).abs() < 1e-9);
+    assert!((sp.weights[3] - 0.5).abs() < 1e-9);
+}
+
+#[test]
+fn round5_p0_binary_chunking_xdata_shadowing_plotstyle_handles_ascii_and_binary() {
+    use netdxf::io::CodeValue;
+
+    // 5. Binary chunking (> 255 bytes), 6. XData shadowing elimination,
+    // 7. ACAD_PLOTSTYLENAME + LAYER 390, 8. Monotonic num_handles & authoritative 330
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        // 300-byte binary payload on BLOCK_RECORD preview_icon, EntityObject::Opaque, and DxfOpaqueObject
+        let big_bytes: Vec<u8> = (0..300).map(|i| (i % 251) as u8).collect();
+        let mut blk = Block::new("IconBlock").expect("block");
+        blk.record.preview_icon = big_bytes.clone();
+        doc.blocks.insert(blk);
+
+        let hex_big = netdxf::io::encode_hex(&big_bytes);
+        let opaque_ent = DxfOpaqueEntity::new(
+            "SURFACE",
+            vec![
+                netdxf::entities::DxfTag::new(5, "BEEF0"),
+                netdxf::entities::DxfTag::new(8, "0"),
+                netdxf::entities::DxfTag::new(100, "AcDbEntity"),
+                netdxf::entities::DxfTag::new(100, "AcDbModelerGeometry"),
+                netdxf::entities::DxfTag::new(310, hex_big),
+            ],
+        );
+        doc.add_entity(opaque_ent);
+
+        let root_h = doc.object_database.root_handle().to_string();
+        let opaque_obj = DxfOpaqueObject::new(
+            "MATERIAL",
+            vec![
+                IoDxfTag::new(100, CodeValue::String("AcDbMaterial".to_string())),
+                IoDxfTag::new(1, CodeValue::String("Steel".to_string())),
+                IoDxfTag::new(310, CodeValue::Bytes(big_bytes.clone())),
+            ],
+        );
+        doc.object_database
+            .register(
+                DxfDatabaseObjectPayload::Opaque(opaque_obj),
+                Some(&root_h),
+                Some("BEEF5"),
+            )
+            .expect("register opaque material");
+
+        // Layer + TextStyle + Dimension with mixed user & synthetic ACAD XData
+        let mut layer = Layer::new("ShadowLayer").expect("layer");
+        layer.description = "InitialDesc".to_string();
+        doc.layers.add(layer);
+
+        let mut ts = TextStyle::new("ShadowStyle", "arial.ttf").expect("ts");
+        ts.font_family_name = "Arial".to_string();
+        ts.font_style = FontStyle::BOLD;
+        let mut ts_acad = XData::new("ACAD");
+        ts_acad.x_data_record.push(XDataRecord::new(XDataCode::String, XDataValue::String("USER_TS_KEEP".to_string())));
+        ts.table.object.add_xdata(ts_acad);
+        doc.text_styles.add(ts);
+
+        let mut dim = Dimension::linear(Vector2::ZERO, Vector2::new(10.0, 0.0), 5.0, 0.0);
+        dim.style_overrides_list.push(DimensionStyleOverride {
+            override_type: DimensionStyleOverrideType::TextHeight,
+            value: DimensionStyleOverrideValue::Float64(3.0),
+        });
+        let mut dim_acad = XData::new("ACAD");
+        dim_acad.x_data_record.push(XDataRecord::new(XDataCode::String, XDataValue::String("USER_DIM_KEEP".to_string())));
+        dim.common.object.add_xdata(dim_acad);
+        doc.add_entity(dim);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save round5 p0-b");
+        if !is_binary {
+            let ascii = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+            assert!(ascii.contains("ACAD_PLOTSTYLENAME"), "ACAD_PLOTSTYLENAME missing on R2000+");
+            assert!(ascii.contains("ACDBDICTIONARYWDFLT"), "ACDBDICTIONARYWDFLT missing on R2000+");
+            assert!(ascii.contains("ACDBPLACEHOLDER"), "ACDBPLACEHOLDER missing on R2000+");
+            assert!(ascii.contains("\n390\n"), "LAYER 390 plot style handle missing on R2000+");
+        }
+
+        let mut reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload round5 p0-b");
+
+        // Verify monotonic num_handles > 0xBEEF5
+        assert!(
+            reloaded.num_handles > 0xBEEF5,
+            "num_handles ({:#X}) must exceed max loaded handle 0xBEEF5",
+            reloaded.num_handles
+        );
+
+        // Verify 300-byte binary payloads survived intact
+        assert_eq!(reloaded.blocks.get("IconBlock").unwrap().record.preview_icon, big_bytes);
+
+        // Edit Layer description, TextStyle font, and Dimension override -> save again -> verify no shadowing & no duplicate ACAD
+        reloaded.layers.get_mut("ShadowLayer").unwrap().description = "EditedDesc".to_string();
+        {
+            let ts_mut = reloaded.text_styles.get_mut("ShadowStyle").unwrap();
+            ts_mut.font_family_name = "Georgia".to_string();
+            ts_mut.font_style = FontStyle::ITALIC;
+        }
+        for ent in reloaded.entities.all_mut() {
+            if let EntityObject::Dimension(dim_mut) = ent {
+                dim_mut.style_overrides_list.clear();
+                dim_mut.style_overrides_list.push(DimensionStyleOverride {
+                    override_type: DimensionStyleOverrideType::TextHeight,
+                    value: DimensionStyleOverrideValue::Float64(7.5),
+                });
+            }
+        }
+        // Move a line with a stale owner_handle into a block -> verify authoritative 330 on save
+        let mut moved_line = Line::new(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+        moved_line.common.object.owner_handle = Some("DEAD".to_string());
+        reloaded.blocks.get_mut("IconBlock").unwrap().add_entity(moved_line);
+
+        let bytes2 = reloaded.save_to_bytes(is_binary).expect("resave after edits");
+        let reloaded2 = DxfDocument::load_from_bytes(&bytes2).expect("reload after edits");
+        assert_eq!(reloaded2.layers.get("ShadowLayer").unwrap().description, "EditedDesc");
+        let ts2 = reloaded2.text_styles.get("ShadowStyle").unwrap();
+        assert_eq!(ts2.font_family_name, "Georgia");
+        assert_eq!(ts2.font_style, FontStyle::ITALIC);
+        assert!(ts2.table.object.x_data.get("ACAD").is_some_and(|xd| {
+            xd.x_data_record.iter().any(|r| matches!(&r.value, XDataValue::String(s) if s == "USER_TS_KEEP"))
+        }));
+        let dim2 = reloaded2.entities.dimensions().next().unwrap();
+        assert!(dim2.style_overrides_list.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::TextHeight
+                && matches!(o.value, DimensionStyleOverrideValue::Float64(v) if (v - 7.5).abs() < 1e-9)
+        }));
+        assert!(dim2.common.object.x_data.get("ACAD").is_some_and(|xd| {
+            xd.x_data_record.iter().any(|r| matches!(&r.value, XDataValue::String(s) if s == "USER_DIM_KEEP"))
+        }));
+
+        let icon_blk2 = reloaded2.blocks.get("IconBlock").unwrap();
+        let blk_h = icon_blk2.record.object.handle.as_deref().unwrap();
+        let moved_owner = icon_blk2.entities[0].common().object.owner_handle.as_deref();
+        assert_eq!(moved_owner, Some(blk_h), "330 owner handle must match enclosing block");
+    }
+}
+
+#[test]
+fn round5_p1_imagedef_lightlist_attrib_hatch_mline_r12_mesh_ascii_and_binary() {
+    use netdxf::objects::{DxfLightList, DxfLightListEntry, MLineStyle};
+
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        // 9. IMAGEDEF 11/21 reciprocal pixel size (Inches: 25.4 / 96.0)
+        let mut img_def = ImageDefinition::new("ImgR5", "photo.png", 800, 600).expect("imgdef");
+        img_def.resolution_units = ImageResolutionUnits::Inches;
+        img_def.horizontal_resolution = 96.0;
+        img_def.vertical_resolution = 120.0;
+        doc.image_definitions.add(img_def);
+        doc.add_entity(Image::new("ImgR5", Vector3::ZERO, 10.0, 7.5));
+        doc.add_entity(Image::new("ImgR5", Vector3::new(20.0, 0.0, 0.0), 10.0, 7.5));
+
+        // 10. LIGHTLIST group 1 light_name
+        let root_h = doc.object_database.root_handle().to_string();
+        let mut ll = DxfLightList::new();
+        ll.entries.push(DxfLightListEntry::new("AA10", "KeyLight_01"));
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::LightList(ll), Some(&root_h), Some("A100"))
+            .expect("register lightlist");
+
+        // 11. ATTRIB & ATTDEF 39/347/390/73
+        let mut blk = Block::new("AttrBlkR5").expect("blk");
+        let mut ad = AttributeDefinition::new("PARTNO");
+        ad.thickness = 1.75;
+        ad.field_length = 24;
+        ad.material_handle = Some("A10".to_string());
+        ad.plot_style_handle = Some("B10".to_string());
+        let mut att = Attribute::from_definition(&ad);
+        att.value = "PN-42".to_string();
+        att.thickness = 2.25;
+        att.field_length = 32;
+        att.material_handle = Some("A20".to_string());
+        att.plot_style_handle = Some("B20".to_string());
+        blk.attribute_definitions.insert("PARTNO".to_string(), ad);
+        doc.blocks.insert(blk);
+        let mut ins = Insert::new("AttrBlkR5");
+        ins.attributes.push(att);
+        doc.add_entity(ins);
+
+        // 12. HATCH gradient shift 461 (non-0.0/0.5 float)
+        let poly = HatchBoundaryPathEdge::Polyline {
+            vertexes: vec![
+                (Vector2::new(0.0, 0.0), 0.0),
+                (Vector2::new(10.0, 0.0), 0.0),
+                (Vector2::new(10.0, 10.0), 0.0),
+                (Vector2::new(0.0, 10.0), 0.0),
+            ],
+            is_closed: true,
+        };
+        let mut hatch = Hatch::new(HatchPattern::solid(), vec![HatchBoundaryPath::new(vec![poly])]);
+        let mut grad = HatchGradientPattern::single_color_gradient(
+            AciColor::from_cad_index(1),
+            0.5,
+            HatchGradientPatternType::Linear,
+        );
+        grad.shift = 0.35;
+        grad.centered = false;
+        hatch.gradient = Some(grad);
+        doc.add_entity(hatch);
+
+        // 16. MESH group 72 blend_crease separated from 91 subdivision_level
+        let mut mesh = Mesh::new(
+            vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(1.0, 0.0, 0.0),
+                Vector3::new(1.0, 1.0, 0.0),
+                Vector3::new(0.0, 1.0, 0.0),
+            ],
+            vec![vec![0, 1, 2, 3]],
+        );
+        mesh.subdivision_level = 3;
+        mesh.blend_crease = false;
+        doc.add_entity(mesh);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save round5 p1");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload round5 p1");
+
+        let r_idef = reloaded.image_definitions.get("ImgR5").expect("ImgR5");
+        assert!((r_idef.horizontal_resolution - 96.0).abs() < 1e-6);
+        assert!((r_idef.vertical_resolution - 120.0).abs() < 1e-6);
+
+        let r_ll_rec = reloaded.object_database.get("A100").expect("lightlist");
+        if let DxfDatabaseObjectPayload::LightList(ref r_ll) = r_ll_rec.payload {
+            assert_eq!(r_ll.entries.len(), 1);
+            assert_eq!(r_ll.entries[0].light_handle, "AA10");
+            assert_eq!(r_ll.entries[0].light_name, "KeyLight_01");
+        } else {
+            panic!("expected LightList");
+        }
+
+        let r_ad = reloaded.blocks.get("AttrBlkR5").unwrap().attribute_definitions.get("PARTNO").unwrap();
+        assert!((r_ad.thickness - 1.75).abs() < 1e-6);
+        assert_eq!(r_ad.field_length, 24);
+        assert_eq!(r_ad.material_handle.as_deref(), Some("A10"));
+        assert_eq!(r_ad.plot_style_handle.as_deref(), Some("B10"));
+
+        let r_att = &reloaded.entities.inserts().next().unwrap().attributes[0];
+        assert!((r_att.thickness - 2.25).abs() < 1e-6);
+        assert_eq!(r_att.field_length, 32);
+        assert_eq!(r_att.material_handle.as_deref(), Some("A20"));
+        assert_eq!(r_att.plot_style_handle.as_deref(), Some("B20"));
+
+        let r_hatch = reloaded.entities.hatches().next().expect("hatch");
+        assert!((r_hatch.gradient.as_ref().unwrap().shift - 0.35).abs() < 1e-6);
+
+        let r_mesh = reloaded.entities.meshes().next().expect("mesh");
+        assert_eq!(r_mesh.subdivision_level, 3);
+        assert!(!r_mesh.blend_crease);
+    }
+
+    // 12b. HATCH polyline boundary 42 bulge with 72 == 0 + 13. MLINE 340 fallback when 2 is absent
+    let hatch_and_mline = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nHATCH\n5\n81\n8\n0\n100\nAcDbEntity\n100\nAcDbHatch\n",
+        "10\n0\n20\n0\n30\n0\n210\n0\n220\n0\n230\n1\n2\nSOLID\n70\n1\n71\n0\n91\n1\n",
+        "92\n2\n72\n0\n73\n1\n93\n3\n",
+        "10\n0\n20\n0\n42\n0.5\n",
+        "10\n10\n20\n0\n",
+        "10\n10\n20\n10\n",
+        "97\n0\n75\n0\n76\n1\n98\n0\n",
+        "0\nMLINE\n5\n82\n8\n0\n100\nAcDbEntity\n100\nAcDbMline\n",
+        "340\n99A\n40\n1.0\n70\n0\n71\n1\n72\n2\n73\n2\n",
+        "10\n0\n20\n0\n30\n0\n11\n0\n21\n0\n31\n0\n11\n10\n21\n0\n31\n0\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nDICTIONARY\n5\nC\n330\n0\n100\nAcDbDictionary\n3\nACAD_MLINESTYLE\n350\n17\n",
+        "0\nDICTIONARY\n5\n17\n330\nC\n100\nAcDbDictionary\n3\nWallML\n350\n99A\n",
+        "0\nMLINESTYLE\n5\n99A\n330\n17\n100\nAcDbMlineStyle\n2\nWallML\n70\n0\n62\n256\n51\n90\n52\n90\n71\n0\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+    let hm_doc = DxfDocument::load_from_bytes(hatch_and_mline.as_bytes()).expect("load hatch+mline");
+    let hm_h = hm_doc.entities.hatches().next().expect("hatch");
+    if let HatchBoundaryPathEdge::Polyline { ref vertexes, .. } = hm_h.boundary_paths[0].edges[0] {
+        assert_eq!(vertexes.len(), 3, "42 with 72==0 must not terminate polyline vertex loop");
+        assert!((vertexes[0].1 - 0.5).abs() < 1e-9);
+    } else {
+        panic!("expected Polyline boundary edge");
+    }
+    let hm_ml = hm_doc.entities.mlines().next().expect("mline");
+    assert_eq!(hm_ml.style, "WallML", "MLINE 340 handle must resolve when group 2 is absent");
+    let _ = MLineStyle::DEFAULT_NAME;
+
+    // 14. R12 dispatch preserving AutoCad12 + R12 XData + R12 DIMSTYLE & VPORT tags
+    let mut r12_doc = DxfDocument::with_version(DxfVersion::AutoCad12);
+    let mut r12_line = Line::new(Vector3::ZERO, Vector3::new(5.0, 5.0, 0.0));
+    let mut xd = XData::new("R12APP");
+    xd.x_data_record.push(XDataRecord::new(XDataCode::String, XDataValue::String("R12Payload".to_string())));
+    xd.x_data_record.push(XDataRecord::new(XDataCode::Int16, XDataValue::Int16(42)));
+    r12_line.common.object.add_xdata(xd);
+    r12_doc.add_entity(r12_line);
+    let mut r12_ds = DimensionStyle::new("R12Style").expect("r12 ds");
+    r12_ds.dim_roundoff = 0.25;
+    r12_ds.dim_line_extend = 0.5;
+    r12_ds.tolerances.upper_limit = 0.1;
+    r12_ds.tolerances.lower_limit = 0.05;
+    r12_ds.tolerances.display_method = DimensionStyleTolerancesDisplayMethod::Deviation;
+    r12_ds.alternate_units.enabled = true;
+    r12_ds.alternate_units.length_precision = 3;
+    r12_ds.alternate_units.multiplier = 25.4;
+    r12_doc.dimension_styles.add(r12_ds);
+    let mut r12_vp = VPort::new("R12Port").expect("r12 vport");
+    r12_vp.snap_rotation_angle = 15.0;
+    r12_vp.view_twist_angle = 30.0;
+    r12_vp.view_mode_flags = 3;
+    r12_vp.circle_sides = 500;
+    r12_vp.snap_style_value = 1;
+    r12_doc.vports.add(r12_vp);
+
+    let r12_bytes = DxfR12Codec::write_to_bytes(&r12_doc).expect("write r12");
+    let r12_loaded = DxfDocument::load_from_bytes(&r12_bytes).expect("load r12 via DxfDocument");
+    assert_eq!(r12_loaded.drawing_variables.acad_ver, DxfVersion::AutoCad12);
+    let r12_l = r12_loaded.entities.lines().next().expect("r12 line");
+    assert!(r12_l.common.object.x_data.contains_key("R12APP"));
+    let r12_ds_l = r12_loaded.dimension_styles.get("R12Style").expect("R12Style");
+    assert!((r12_ds_l.dim_roundoff - 0.25).abs() < 1e-6);
+    assert!((r12_ds_l.dim_line_extend - 0.5).abs() < 1e-6);
+    assert!(r12_ds_l.alternate_units.enabled);
+    assert_eq!(r12_ds_l.alternate_units.length_precision, 3);
+    let r12_vp_l = r12_loaded.vports.get("R12Port").expect("R12Port");
+    assert!((r12_vp_l.snap_rotation_angle - 15.0).abs() < 1e-6);
+    assert!((r12_vp_l.view_twist_angle - 30.0).abs() < 1e-6);
+    assert_eq!(r12_vp_l.view_mode_flags, 3);
+    assert_eq!(r12_vp_l.circle_sides, 500);
+    assert_eq!(r12_vp_l.snap_style_value, 1);
+}
+
+#[test]
+fn round5_p2_dicts_opaque_mleader_table_field_dimstyle_classes_binary_codes() {
+    use netdxf::header::{HeaderVariable, HeaderVariableValue};
+    use netdxf::io::{BinaryCodeValueReader, BinaryCodeValueWriter, ICodeValueReader};
+    use netdxf::objects::{
+        DictionaryCloningFlags, DxfDictionaryEntry, DxfMLeaderStyle, DxfStoredField,
+    };
+
+    // 15, 17, 18 full ASCII & Binary round-trip
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        // 15. Standard dictionary (ACAD_GROUP) preserving cloning_flags, is_hard_owner, extra entry, xdata
+        let root_h = doc.object_database.root_handle().to_string();
+        let mut grp_dict = DxfDictionary::new();
+        grp_dict.is_hard_owner = true;
+        grp_dict.cloning_flags = DictionaryCloningFlags::UseClone;
+        grp_dict.entries.push(DxfDictionaryEntry {
+            name: "EXTRA_DICT_KEY".to_string(),
+            target_handle: "F001".to_string(),
+            hard_owner: true,
+        });
+        let mut dict_xd = XData::new("DICTAPP");
+        dict_xd.x_data_record.push(XDataRecord::new(XDataCode::String, XDataValue::String("DictMeta".to_string())));
+        grp_dict.object.add_xdata(dict_xd);
+        let grp_dict_h = doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::Dictionary(grp_dict), Some(&root_h), Some("1D01"))
+            .expect("register custom group dict");
+        doc.object_database.root_mut().entries.push(DxfDictionaryEntry {
+            name: "ACAD_GROUP".to_string(),
+            target_handle: grp_dict_h.clone(),
+            hard_owner: false,
+        });
+
+        // 17. MultiLeader with long >250 char text, bg fill, attachments, scale, overrides
+        let long_ml_text = "MLeaderChunk_".repeat(25);
+        let mut ml = MultiLeader::with_mtext(
+            long_ml_text.clone(),
+            Vector3::new(10.0, 10.0, 0.0),
+            vec![Vector3::ZERO, Vector3::new(5.0, 10.0, 0.0)],
+        );
+        ml.text_color = AciColor::from_cad_index(3);
+        ml.use_background_fill = true;
+        ml.use_background_mask_fill = true;
+        ml.background_fill_color = Some(AciColor::from_cad_index(4));
+        ml.background_transparency = 0x0200_0080;
+        ml.background_scale_factor = 1.8;
+        ml.text_attachment = 2;
+        ml.text_flow_direction = 3;
+        ml.entity_scale = Some(2.0);
+        ml.dogleg_length = Some(6.5);
+        ml.landing_gap = Some(1.25);
+        ml.leader_linetype_handle = Some("A11".to_string());
+        ml.arrowhead_handle = Some("A12".to_string());
+        ml.override_flags = 0x15;
+        ml.text_left_attachment = Some(4);
+        ml.text_right_attachment = Some(5);
+        ml.text_angle_type = Some(2);
+        ml.text_alignment = Some(1);
+        ml.block_connection_type = Some(1);
+        ml.text_attachment_direction = Some(1);
+        ml.attachment_direction_271 = Some(1);
+        ml.bottom_attachment_272 = Some(9);
+        ml.top_attachment_273 = Some(10);
+        doc.add_entity(ml);
+
+        // 17. MLEADERSTYLE description != name + missing style tags
+        let mut mls = DxfMLeaderStyle::new("StyleR5").expect("mls");
+        mls.description = "Distinct MLeader Description".to_string();
+        mls.default_text = "DefaultCallout".to_string();
+        mls.draw_leader_order_type = 0;
+        mls.max_leader_segment_points = 4;
+        mls.first_segment_angle_constraint = 15.0;
+        mls.second_segment_angle_constraint = 30.0;
+        mls.align_space = 0.5;
+        mls.block_rotation = 45.0;
+        mls.break_size = 0.25;
+        mls.enable_frame_text = true;
+        mls.enable_block_scale = false;
+        mls.enable_block_rotation = false;
+        mls.overwrite_property_value = true;
+        mls.is_annotative = true;
+        mls.text_always_left_justify = true;
+        mls.text_attachment_direction = Some(1);
+        mls.text_bottom_attachment_272 = Some(9);
+        mls.text_top_attachment_273 = Some(10);
+        doc.mleader_styles.add(mls);
+
+        // 17. StoredTable with per-cell formatting tags
+        let mut tbl = StoredTable::new(1, 1);
+        tbl.cells[0].text = "CellA".to_string();
+        tbl.cells[0].tags.push((170, "5".to_string()));
+        tbl.cells[0].tags.push((62, "2".to_string()));
+        tbl.cells[0].tags.push((145, "0.25".to_string()));
+        doc.add_entity(tbl);
+
+        // 17. Field with child handles, eval flags/status, AcValue tags
+        let mut fld = DxfStoredField::new("AcExpr", "%<\\AcVar Date>%");
+        fld.child_handles = vec!["F10".to_string(), "F11".to_string()];
+        fld.object_ids = vec!["F20".to_string()];
+        fld.evaluation_option = 31;
+        fld.filing_option = 2;
+        fld.field_state = 1;
+        fld.eval_status_raw = Some(1);
+        fld.evaluation_error_code = 7;
+        fld.evaluation_error_message = "WarnMsg".to_string();
+        fld.evaluated_text = "2026".to_string();
+        fld.ac_value_tags = vec![(93, "4".to_string()), (302, "RawVal".to_string())];
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::Field(fld), Some(&root_h), Some("F300"))
+            .expect("register field");
+
+        // 18. LinetypeSegmentRotationType::Upright
+        let mut lt = Linetype::new("UprightLT").expect("lt");
+        lt.segments.push(LinetypeSegment::Simple { length: 5.0 });
+        lt.segments.push(LinetypeSegment::Text {
+            length: -2.0,
+            text: "GAS".to_string(),
+            style: TextStyle::DEFAULT_NAME.to_string(),
+            offset: Vector2::new(0.0, -0.5),
+            rotation_type: LinetypeSegmentRotationType::Upright,
+            rotation: 0.0,
+            scale: 1.0,
+        });
+        doc.linetypes.add(lt);
+
+        // 18. DSTYLE symmetrical tolerance + AltUnitsStackedUnits
+        let mut dim = Dimension::linear(Vector2::ZERO, Vector2::new(25.0, 0.0), 5.0, 0.0);
+        dim.style_overrides_list.push(DimensionStyleOverride {
+            override_type: DimensionStyleOverrideType::TolerancesDisplayMethod,
+            value: DimensionStyleOverrideValue::TolerancesDisplayMethod(
+                DimensionStyleTolerancesDisplayMethod::Symmetrical,
+            ),
+        });
+        dim.style_overrides_list.push(DimensionStyleOverride {
+            override_type: DimensionStyleOverrideType::TolerancesUpperLimit,
+            value: DimensionStyleOverrideValue::Float64(0.05),
+        });
+        dim.style_overrides_list.push(DimensionStyleOverride {
+            override_type: DimensionStyleOverrideType::AltUnitsLengthUnits,
+            value: DimensionStyleOverrideValue::LinearUnitType(LinearUnitType::Architectural),
+        });
+        dim.style_overrides_list.push(DimensionStyleOverride {
+            override_type: DimensionStyleOverrideType::AltUnitsStackedUnits,
+            value: DimensionStyleOverrideValue::Bool(true),
+        });
+        doc.add_entity(dim);
+
+        // 18. Existing *D1 must NOT be overwritten by build_all_dimension_blocks
+        let mut existing_d1 = Block::new_unchecked("*D1", false);
+        existing_d1.add_entity(Point::new(Vector3::new(99.0, 99.0, 0.0)));
+        doc.blocks.insert(existing_d1);
+        doc.build_all_dimension_blocks();
+        assert_eq!(
+            doc.blocks.get("*D1").unwrap().entities.len(),
+            1,
+            "existing *D1 must not be overwritten"
+        );
+        assert!(doc.blocks.get("*D2").is_some(), "new dimension block should allocate *D2");
+
+        // 18. Stale $DIMTXT in custom_variables must NOT shadow edited Standard DimensionStyle
+        doc.drawing_variables.add_custom_variable(HeaderVariable::new(
+            "$DIMTXT",
+            40,
+            HeaderVariableValue::Float(99.0),
+        ));
+        doc.dimension_styles.get_mut("Standard").unwrap().text_height = 4.25;
+
+        // 18. CLASSES: 2 Images -> IMAGEDEF_REACTOR count == 2; OLE2FRAME registered
+        let idef = ImageDefinition::new("ImgCls", "c.png", 10, 10).expect("idef");
+        doc.image_definitions.add(idef);
+        doc.add_entity(Image::new("ImgCls", Vector3::ZERO, 1.0, 1.0));
+        doc.add_entity(Image::new("ImgCls", Vector3::new(5.0, 0.0, 0.0), 1.0, 1.0));
+        doc.add_entity(Ole2Frame::new(Vector3::ZERO, Vector3::new(2.0, 2.0, 0.0), vec![1, 2, 3]));
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save round5 p2");
+        if !is_binary {
+            let ascii = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+            assert!(ascii.contains("$DIMTXT\n 40\n4.25") || ascii.contains("$DIMTXT\n40\n4.25"));
+            assert!(!ascii.contains("$DIMTXT\n 40\n99"));
+        }
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload round5 p2");
+
+        // Verify standard dictionary preservation
+        let r_grp_rec = reloaded.object_database.get(&grp_dict_h).expect("ACAD_GROUP rec");
+        if let DxfDatabaseObjectPayload::Dictionary(ref d) = r_grp_rec.payload {
+            assert!(d.is_hard_owner);
+            assert_eq!(d.cloning_flags, DictionaryCloningFlags::UseClone);
+            assert!(d.entries.iter().any(|e| e.name == "EXTRA_DICT_KEY" && e.hard_owner));
+            assert!(d.object.x_data.contains_key("DICTAPP"));
+        } else {
+            panic!("expected Dictionary");
+        }
+
+        // Verify MultiLeader
+        let r_ml = reloaded.entities.multi_leaders().next().expect("mleader");
+        assert_eq!(r_ml.text, long_ml_text);
+        assert_eq!(r_ml.text_color.index, 3);
+        assert!(r_ml.use_background_fill);
+        assert!(r_ml.use_background_mask_fill);
+        assert_eq!(r_ml.background_fill_color.unwrap().index, 4);
+        assert_eq!(r_ml.background_transparency, 0x0200_0080);
+        assert!((r_ml.background_scale_factor - 1.8).abs() < 1e-6);
+        assert_eq!(r_ml.text_attachment, 2);
+        assert_eq!(r_ml.text_flow_direction, 3);
+        assert!((r_ml.entity_scale.unwrap() - 2.0).abs() < 1e-6);
+        assert!((r_ml.dogleg_length.unwrap() - 6.5).abs() < 1e-6);
+        assert!((r_ml.landing_gap.unwrap() - 1.25).abs() < 1e-6);
+        assert_eq!(r_ml.leader_linetype_handle.as_deref(), Some("A11"));
+        assert_eq!(r_ml.arrowhead_handle.as_deref(), Some("A12"));
+        assert_eq!(r_ml.override_flags, 0x15);
+        assert_eq!(r_ml.text_left_attachment, Some(4));
+        assert_eq!(r_ml.text_right_attachment, Some(5));
+        assert_eq!(r_ml.attachment_direction_271, Some(1));
+        assert_eq!(r_ml.bottom_attachment_272, Some(9));
+        assert_eq!(r_ml.top_attachment_273, Some(10));
+
+        // Verify MLEADERSTYLE
+        let r_mls = reloaded.mleader_styles.get("StyleR5").expect("StyleR5");
+        assert_eq!(r_mls.description, "Distinct MLeader Description");
+        assert_eq!(r_mls.default_text, "DefaultCallout");
+        assert_eq!(r_mls.draw_leader_order_type, 0);
+        assert_eq!(r_mls.max_leader_segment_points, 4);
+        assert!(r_mls.enable_frame_text);
+        assert!(!r_mls.enable_block_scale);
+        assert!(!r_mls.enable_block_rotation);
+        assert!(r_mls.overwrite_property_value);
+        assert!(r_mls.is_annotative);
+        assert!(r_mls.text_always_left_justify);
+        assert_eq!(r_mls.text_attachment_direction, Some(1));
+
+        // Verify StoredTable cell tags
+        let r_tbl = reloaded.entities.tables().next().expect("table");
+        assert!(r_tbl.cells[0].tags.iter().any(|(c, v)| *c == 170 && v == "5"));
+        assert!(r_tbl.cells[0].tags.iter().any(|(c, v)| *c == 62 && v == "2"));
+
+        // Verify Field
+        if let DxfDatabaseObjectPayload::Field(ref rf) = reloaded.object_database.get("F300").unwrap().payload {
+            assert_eq!(rf.child_handles, vec!["F10", "F11"]);
+            assert_eq!(rf.object_ids, vec!["F20"]);
+            assert_eq!(rf.evaluation_option, 31);
+            assert_eq!(rf.filing_option, 2);
+            assert_eq!(rf.field_state, 1);
+            assert_eq!(rf.eval_status_raw, Some(1));
+            assert_eq!(rf.evaluation_error_code, 7);
+            assert_eq!(rf.evaluation_error_message, "WarnMsg");
+            assert!(rf.ac_value_tags.iter().any(|(c, v)| *c == 93 && v == "4"));
+        } else {
+            panic!("expected Field");
+        }
+
+        // Verify Upright linetype
+        let r_lt = reloaded.linetypes.get("UprightLT").expect("UprightLT");
+        assert!(matches!(
+            r_lt.segments[1],
+            LinetypeSegment::Text { rotation_type: LinetypeSegmentRotationType::Upright, .. }
+        ));
+
+        // Verify DSTYLE symmetrical tolerance + AltUnitsStackedUnits
+        let r_dim = reloaded.entities.dimensions().next().expect("dim");
+        assert!(r_dim.style_overrides_list.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::TolerancesDisplayMethod
+                && o.value
+                    == DimensionStyleOverrideValue::TolerancesDisplayMethod(
+                        DimensionStyleTolerancesDisplayMethod::Symmetrical,
+                    )
+        }));
+        assert!(r_dim.style_overrides_list.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::AltUnitsStackedUnits
+                && o.value == DimensionStyleOverrideValue::Bool(true)
+        }));
+
+        // Verify CLASSES instance counts
+        let reactor_cls = reloaded
+            .classes
+            .iter()
+            .find(|c| c.dxf_name.eq_ignore_ascii_case("IMAGEDEF_REACTOR"))
+            .expect("IMAGEDEF_REACTOR class");
+        assert_eq!(reactor_cls.instance_count, 2);
+        assert!(reloaded.classes.iter().any(|c| c.dxf_name.eq_ignore_ascii_case("OLE2FRAME")));
+    }
+
+    // 18. R2000 transparency parity (matches .NET netDxf): 440 & AcCmTransparency round-trip cleanly on AutoCad2000
+    let mut r2000 = DxfDocument::with_version(DxfVersion::AutoCad2000);
+    let mut l2000 = Layer::new("TLayer").expect("layer");
+    l2000.transparency = Transparency::new(50).expect("transparency");
+    r2000.layers.add(l2000);
+    let mut ln2000 = Line::new(Vector3::ZERO, Vector3::new(1.0, 0.0, 0.0));
+    ln2000.common.transparency = Transparency::new(50).expect("transparency");
+    r2000.add_entity(ln2000);
+    let r2000_bytes = r2000.save_to_bytes(false).expect("save r2000");
+    let r2000_reloaded = DxfDocument::load_from_bytes(&r2000_bytes).expect("reload r2000");
+    assert_eq!(r2000_reloaded.layers.get("TLayer").unwrap().transparency.value(), 50);
+    assert_eq!(r2000_reloaded.entities.lines().next().unwrap().common.transparency.value(), 50);
+
+    // 18. BinaryCodeValueWriter + BinaryCodeValueReader negative extended group codes (-1, -5)
+    let mut bin_buf = Vec::new();
+    {
+        let mut bw = BinaryCodeValueWriter::new(&mut bin_buf, true).expect("binary writer");
+        bw.write_str(-1, "ENTNAME").expect("write -1");
+        bw.write_str(-5, "REACTOR").expect("write -5");
+        bw.write_str(0, "EOF").expect("write EOF");
+        bw.flush().expect("flush");
+    }
+    let mut br = BinaryCodeValueReader::new(std::io::BufReader::new(Cursor::new(bin_buf)), encoding_rs::UTF_8, true)
+        .expect("binary reader");
+    assert!(br.next().expect("read -1"));
+    assert_eq!(br.code(), -1);
+    assert_eq!(br.value().as_str(), "ENTNAME");
+    assert!(br.next().expect("read -5"));
+    assert_eq!(br.code(), -5);
+    assert_eq!(br.value().as_str(), "REACTOR");
+    assert!(br.next().expect("read EOF"));
+    assert_eq!(br.code(), 0);
 }

@@ -351,8 +351,26 @@ impl PerspectiveItemProjection {
         out.text_clip = text_clip;
         out.cad_image = projected_image;
         out.image_clip = image_clip;
+        let mut chained_clips = Vec::with_capacity(source.clips.len() + 1);
+        for clip in &source.clips {
+            if clip.polygon.len() >= 3 {
+                let poly = clip_polygon(&clip.polygon);
+                if poly.len() >= 3 {
+                    let mut cb = Bounds2::EMPTY;
+                    for &p in &poly {
+                        cb = cb.include(p);
+                    }
+                    chained_clips.push(RenderClip {
+                        bounds: cb,
+                        polygon: poly,
+                        inverted: clip.inverted,
+                    });
+                }
+            }
+        }
+        chained_clips.push(view.clip.clone());
         out.clip = Some(view.clip.clone());
-        out.clips = vec![view.clip.clone()];
+        out.clips = chained_clips;
         out.bounds = bounds;
         out.projection = Some("Perspective".to_string());
         Some(out)

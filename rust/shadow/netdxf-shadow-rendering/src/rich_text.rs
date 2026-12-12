@@ -183,6 +183,7 @@ impl RichText {
         let mut inlines = Vec::new();
         let mut style_stack = vec![base.clone()];
         let mut cur_style = base;
+        let mut doc_paragraph_style: Option<RichTextParagraphStyle> = None;
         let mut buf = String::new();
 
         let flush = |buf: &mut String, style: &RichTextStyle, out: &mut Vec<RichTextInline>| {
@@ -273,31 +274,58 @@ impl RichText {
                             buf.push(cmd);
                             i += 2;
                         }
-                        'S' => {
+                        'S' | 's' => {
                             flush(&mut buf, &cur_style, &mut inlines);
                             let start = i + 2;
                             let mut end = start;
                             while end < chars.len() && chars[end] != ';' {
-                                end += 1;
+                                if chars[end] == '\\' && end + 1 < chars.len() {
+                                    end += 2;
+                                } else {
+                                    end += 1;
+                                }
                             }
-                            let arg: String = chars[start..end].iter().collect();
-                            if let Some((pos, sep)) = arg
-                                .char_indices()
-                                .find(|&(_, ch)| ch == '/' || ch == '#' || ch == '^')
-                            {
-                                let upper = arg[..pos].to_string();
-                                let lower = arg[pos + sep.len_utf8()..].to_string();
+                            let mut upper = String::new();
+                            let mut lower = String::new();
+                            let mut sep: Option<char> = None;
+                            let mut k = start;
+                            while k < end {
+                                if chars[k] == '\\' && k + 1 < end {
+                                    let esc = chars[k + 1];
+                                    let target = if sep.is_some() { &mut lower } else { &mut upper };
+                                    if matches!(esc, '/' | '#' | '^' | '\\' | '{' | '}') {
+                                        target.push(esc);
+                                    } else if esc == '~' {
+                                        target.push('\u{00A0}');
+                                    } else {
+                                        target.push('\\');
+                                        target.push(esc);
+                                    }
+                                    k += 2;
+                                    continue;
+                                }
+                                let ch = chars[k];
+                                if sep.is_none() && matches!(ch, '/' | '#' | '^') {
+                                    sep = Some(ch);
+                                } else if sep.is_some() {
+                                    lower.push(ch);
+                                } else {
+                                    upper.push(ch);
+                                }
+                                k += 1;
+                            }
+                            if let Some(sep_ch) = sep {
                                 inlines.push(RichTextInline {
                                     text: upper,
                                     lower: Some(lower),
-                                    stack_separator: Some(sep),
+                                    stack_separator: Some(sep_ch),
                                     source_start: start,
                                     source_length: end.saturating_sub(start),
                                     style: cur_style.clone(),
                                     ..Default::default()
                                 });
-                            } else if !arg.is_empty() {
-                                buf.push_str(&arg);
+                            } else if !upper.is_empty() {
+                                buf.push_str(&upper);
                             }
                             i = if end < chars.len() { end + 1 } else { end };
                         }
@@ -356,19 +384,37 @@ impl RichText {
                                     }
                                 }
                                 'W' => {
-                                    if let Ok(w) = arg.parse::<f64>() {
-                                        if w > 0.0 {
-                                            cur_style.width_factor = w;
+                                    if let Some(mult) =
+                                        arg.strip_suffix('x').or_else(|| arg.strip_suffix('X'))
+                                    {
+                                        if let Ok(m) = mult.parse::<f64>() {
+                                            if m.is_finite() && m > 0.0 {
+                                                cur_style.width_factor = (cur_style.width_factor * m).clamp(0.05, 100.0);
+                                            }
+                                        }
+                                    } else if let Ok(w) = arg.parse::<f64>() {
+                                        if w.is_finite() && w > 0.0 {
+                                            cur_style.width_factor = w.clamp(0.05, 100.0);
                                         }
                                     }
                                 }
                                 'Q' => {
                                     if let Ok(q) = arg.parse::<f64>() {
-                                        cur_style.oblique_degrees = q;
+                                        if q.is_finite() {
+                                            cur_style.oblique_degrees = q;
+                                        }
                                     }
                                 }
                                 'T' => {
-                                    if let Ok(t) = arg.parse::<f64>() {
+                                    if let Some(mult) =
+                                        arg.strip_suffix('x').or_else(|| arg.strip_suffix('X'))
+                                    {
+                                        if let Ok(m) = mult.parse::<f64>() {
+                                            if m.is_finite() && m > 0.0 {
+                                                cur_style.tracking = (cur_style.tracking * m).clamp(0.75, 4.0);
+                                            }
+                                        }
+                                    } else if let Ok(t) = arg.parse::<f64>() {
                                         if t.is_finite() && t > 0.0 {
                                             cur_style.tracking = t.clamp(0.75, 4.0);
                                         }
@@ -383,32 +429,21 @@ impl RichText {
                                     };
                                 }
                                 'p' => {
-                                    let mut ps = cur_style.paragraph.clone().unwrap_or_default();
-                                    for tok in arg.split(',') {
-                                        let t = tok.trim();
-                                        if let Some(rest) = t.strip_prefix('i') {
-                                            if let Ok(v) = rest.parse::<f64>() {
-                                                ps.first_line_indent = v;
-                                            }
-                                        } else if let Some(rest) = t.strip_prefix('l') {
-                                            if let Ok(v) = rest.parse::<f64>() {
-                                                ps.left_indent = v;
-                                            }
-                                        } else if let Some(rest) = t.strip_prefix('r') {
-                                            if let Ok(v) = rest.parse::<f64>() {
-                                                ps.right_indent = v;
-                                            }
-                                        } else if let Some(rest) = t.strip_prefix('q') {
-                                            ps.alignment = match rest {
-                                                "c" => ParagraphAlignment::Center,
-                                                "r" => ParagraphAlignment::Right,
-                                                "j" => ParagraphAlignment::Justified,
-                                                "d" => ParagraphAlignment::Distributed,
-                                                _ => ParagraphAlignment::Left,
-                                            };
-                                        }
+                                    let ps = MTextParagraphControl::parse_with_inherited(
+                                        &arg,
+                                        cur_style.paragraph.as_ref(),
+                                    );
+                                    if doc_paragraph_style.is_none() {
+                                        doc_paragraph_style = Some(ps.clone());
                                     }
                                     cur_style.paragraph = Some(ps);
+                                    inlines.push(RichTextInline {
+                                        is_paragraph_control: true,
+                                        source_start: start,
+                                        source_length: end.saturating_sub(start),
+                                        style: cur_style.clone(),
+                                        ..Default::default()
+                                    });
                                 }
                                 _ => {}
                             }
@@ -424,7 +459,7 @@ impl RichText {
                 '%' if i + 2 < chars.len() && chars[i + 1] == '%' => {
                     match chars[i + 2] {
                         'c' | 'C' => {
-                            buf.push('Ø');
+                            buf.push('∅');
                             i += 3;
                         }
                         'd' | 'D' => {
@@ -485,7 +520,7 @@ impl RichText {
 
         RichTextDocument {
             inlines,
-            paragraph_style: RichTextParagraphStyle::default(),
+            paragraph_style: doc_paragraph_style.unwrap_or_default(),
             diagnostics,
         }
     }
@@ -520,6 +555,38 @@ mod tests {
             .inlines
             .iter()
             .any(|r| r.text == "NOTE" && (r.style.width_factor - 0.8).abs() < 1e-6));
+    }
+
+    #[test]
+    fn parses_paragraph_controls_relative_multipliers_and_escaped_stacks() {
+        let doc = RichText::parse(
+            r"\pxqc,i1.5,l2,r0.5,b0.25,a0.75,se3.5,t4,c8,r12;\W2x;\T1.5x;A\s1\/2/3;%%c\px*;B",
+            RichTextStyle::default(),
+            &RichTextParseOptions::default(),
+        );
+        assert_eq!(doc.paragraph_style.alignment, ParagraphAlignment::Center);
+        assert!((doc.paragraph_style.first_line_indent - 1.5).abs() < 1e-9);
+        assert!((doc.paragraph_style.left_indent - 2.0).abs() < 1e-9);
+        assert!((doc.paragraph_style.right_indent - 0.5).abs() < 1e-9);
+        assert!((doc.paragraph_style.space_before - 0.25).abs() < 1e-9);
+        assert!((doc.paragraph_style.space_after - 0.75).abs() < 1e-9);
+        assert_eq!(doc.paragraph_style.tab_stops.len(), 3);
+        assert_eq!(doc.paragraph_style.tab_stops[1].alignment, ParagraphTabAlignment::Center);
+        assert_eq!(doc.paragraph_style.tab_stops[2].alignment, ParagraphTabAlignment::Right);
+
+        let a_run = doc.inlines.iter().find(|i| i.text == "A").expect("A run");
+        assert!((a_run.style.width_factor - 2.0).abs() < 1e-9);
+        assert!((a_run.style.tracking - 1.5).abs() < 1e-9);
+
+        let stack = doc.inlines.iter().find(|i| i.lower.is_some()).expect("stack inline");
+        assert_eq!(stack.text, "1/2");
+        assert_eq!(stack.lower.as_deref(), Some("3"));
+        assert_eq!(stack.stack_separator, Some('/'));
+
+        assert!(doc.inlines.iter().any(|i| i.text == "∅"));
+        let b_run = doc.inlines.iter().find(|i| i.text == "B").expect("B run");
+        assert_eq!(b_run.style.paragraph.as_ref().unwrap().alignment, ParagraphAlignment::Left);
+        assert!((b_run.style.paragraph.as_ref().unwrap().left_indent - 0.0).abs() < 1e-9);
     }
 }
 

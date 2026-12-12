@@ -131,6 +131,12 @@ namespace netDxf.IO
                 { "WIN1256", 1256 },
                 { "WIN1257", 1257 },
                 { "WIN1258", 1258 },
+                { "CP437", 437 },
+                { "CP850", 850 },
+                { "CP932", 932 },
+                { "CP936", 936 },
+                { "CP949", 949 },
+                { "CP950", 950 },
                 { "CP1250", 1250 },
                 { "CP1251", 1251 },
                 { "CP1252", 1252 },
@@ -181,21 +187,23 @@ namespace netDxf.IO
         public static bool TryResolveCodePage(string name, out int codePage)
         {
             codePage = 0;
-            if (string.IsNullOrEmpty(name))
+            if (string.IsNullOrWhiteSpace(name))
             {
                 return false;
             }
 
-            if (NamedCodePages.TryGetValue(name, out codePage))
+            string trimmed = name.Trim();
+            if (NamedCodePages.TryGetValue(trimmed, out codePage))
             {
                 return true;
             }
 
             int prefixLength =
-                name.StartsWith("ANSI_", StringComparison.OrdinalIgnoreCase) ? 5 :
-                name.StartsWith("DOS", StringComparison.OrdinalIgnoreCase) ? 3 : -1;
-            if (prefixLength > 0 && prefixLength < name.Length &&
-                int.TryParse(name.Substring(prefixLength), NumberStyles.None, CultureInfo.InvariantCulture, out codePage) &&
+                trimmed.StartsWith("ANSI_", StringComparison.OrdinalIgnoreCase) ? 5 :
+                trimmed.StartsWith("DOS_", StringComparison.OrdinalIgnoreCase) ? 4 :
+                trimmed.StartsWith("DOS", StringComparison.OrdinalIgnoreCase) ? 3 : -1;
+            if (prefixLength > 0 && prefixLength < trimmed.Length &&
+                int.TryParse(trimmed.Substring(prefixLength), NumberStyles.None, CultureInfo.InvariantCulture, out codePage) &&
                 codePage > 0)
             {
                 return true;

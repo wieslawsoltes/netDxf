@@ -2240,6 +2240,10 @@ namespace netDxf.IO
             this.chunk.Write(230, leader.Normal.Z);
 
             Vector3 xDir = MathHelper.Transform(leader.Direction, leader.Normal, 0.0);
+            if (Vector3.Equals(Vector3.Zero, xDir))
+            {
+                xDir = MathHelper.Transform(Vector2.UnitX, leader.Normal, 0.0);
+            }
             xDir.Normalize();
             this.chunk.Write(211, xDir.X);
             this.chunk.Write(221, xDir.Y);
@@ -2565,7 +2569,7 @@ namespace netDxf.IO
                 this.chunk.Write(40, knot);
             }
 
-            if (spline.IsClosedPeriodic && !spline.HasExplicitPeriodicControlPoints)
+            if (spline.IsClosedPeriodic && !spline.HasExplicitPeriodicControlPoints && spline.ControlPoints.Length >= spline.Degree)
             {
                 for (int i = 0; i < spline.Degree; i++)
                 {
@@ -4779,7 +4783,7 @@ namespace netDxf.IO
             }
 
             DxfVersion acadVer = this.doc.DrawingVariables.AcadVer;
-            if (vp.RenderMode.HasValue && acadVer >= DxfVersion.AutoCad2007)
+            if (vp.RenderMode.HasValue)
             {
                 this.chunk.Write(281, vp.RenderMode.Value);
             }
@@ -4947,7 +4951,7 @@ namespace netDxf.IO
                     this.chunk.Write(2, this.EncodeNonAsciiCharacters(((UnderlayDgnDefinition) underlayDef).Layout));
                     break;
                 case UnderlayType.DWF:
-                    this.chunk.Write(2, string.Empty);
+                    this.chunk.Write(2, this.EncodeNonAsciiCharacters(((UnderlayDwfDefinition) underlayDef).Sheet));
                     break;
                 case UnderlayType.PDF:
                     this.chunk.Write(2, this.EncodeNonAsciiCharacters(((UnderlayPdfDefinition) underlayDef).Page));

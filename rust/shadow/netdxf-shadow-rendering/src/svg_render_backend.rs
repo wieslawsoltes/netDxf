@@ -7,7 +7,8 @@ use netdxf_shadow_geometry::{CadFillRule, CadGradient, CadScene, CurveSampler, S
 #[allow(unused_imports)]
 use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SvgImageData {
@@ -95,22 +96,123 @@ impl SvgRenderBackend {
         frame: &RenderFrame,
         image_resolver: Option<&dyn ISvgImageResolver>,
     ) -> String {
-        let mut svg = format!(
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">\n",
+        let mut svg = String::with_capacity(4096);
+        let _ = writeln!(
+            svg,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}\" height=\"{}\" viewBox=\"0 0 {} {}\">",
             frame.viewport.width, frame.viewport.height, frame.viewport.width, frame.viewport.height
         );
-        let bg = frame.background_argb & 0x00FF_FFFF;
-        let bg_r = (((frame.background_argb >> 16) & 0xFF) as f64) / 255.0;
-        let bg_g = (((frame.background_argb >> 8) & 0xFF) as f64) / 255.0;
-        let bg_b = ((frame.background_argb & 0xFF) as f64) / 255.0;
+        let bg_argb = if frame.background_argb != 0 {
+            frame.background_argb
+        } else {
+            frame.background
+        };
+        let bg = bg_argb & 0x00FF_FFFF;
+        let bg_r = (((bg_argb >> 16) & 0xFF) as f64) / 255.0;
+        let bg_g = (((bg_argb >> 8) & 0xFF) as f64) / 255.0;
+        let bg_b = ((bg_argb & 0xFF) as f64) / 255.0;
+
+        let selection: HashSet<&str> = frame.selection.iter().map(String::as_str).collect();
+        let selection_argb = if frame.selection_color != 0 {
+            frame.selection_color
+        } else {
+            0xFF38_BDF8
+        };
+
+        let cull_bounds = if frame.viewport.width > 0.0
+            && frame.viewport.height > 0.0
+            && frame.viewport.zoom.is_finite()
+            && frame.viewport.zoom > 0.0
+        {
+            let wb = frame.viewport.world_bounds();
+            let pad = (16.0 / frame.viewport.zoom).max(1e-3);
+            Some(Bounds2::new(
+                wb.min_x - pad,
+                wb.min_y - pad,
+                wb.max_x + pad,
+                wb.max_y + pad,
+            ))
+        } else {
+            None
+        };
+
         let mut defs = String::new();
-        let mut body = String::new();
-        let mut clip_idx = 0usize;
+        let mut body = String::with_capacity(scene.items.len() * 128);
+        let mut clip_cache: HashMap<String, String> = HashMap::new();
         let mut grad_idx = 0usize;
         let mut filter_idx = 0usize;
+        let mut path_buf = String::with_capacity(256);
+
+        fn ensure_svg_clip(
+            defs: &mut String,
+            clip_cache: &mut HashMap<String, String>,
+            viewport: &Viewport,
+            clip: &RenderClip,
+            prefix: &str,
+        ) -> String {
+            let mut key = String::with_capacity(clip.polygon.len() * 16 + 32);
+            if clip.inverted {
+                let _ = write!(
+                    key,
+                    "I|M0,0 L{:.2},0 L{:.2},{:.2} L0,{:.2} Z ",
+                    viewport.width, viewport.width, viewport.height, viewport.height
+                );
+                for (i, &p) in clip.polygon.iter().enumerate() {
+                    let s = viewport.world_to_screen(p);
+                    if i == 0 {
+                        let _ = write!(key, "M{:.2},{:.2}", s.x, s.y);
+                    } else {
+                        let _ = write!(key, " L{:.2},{:.2}", s.x, s.y);
+                    }
+                }
+                key.push_str(" Z");
+            } else {
+                key.push_str("N|");
+                for (i, &p) in clip.polygon.iter().enumerate() {
+                    let s = viewport.world_to_screen(p);
+                    if i > 0 {
+                        key.push(' ');
+                    }
+                    let _ = write!(key, "{:.2},{:.2}", s.x, s.y);
+                }
+            }
+            if let Some(existing_id) = clip_cache.get(&key) {
+                return existing_id.clone();
+            }
+            let next_num = clip_cache.len() + 1;
+            let id = format!("{prefix}{next_num}");
+            if clip.inverted {
+                let d = &key[2..];
+                let _ = writeln!(
+                    defs,
+                    "    <clipPath id=\"{id}\"><path d=\"{d}\" clip-rule=\"evenodd\"/></clipPath>"
+                );
+            } else {
+                let pts = &key[2..];
+                let _ = writeln!(
+                    defs,
+                    "    <clipPath id=\"{id}\"><polygon points=\"{pts}\"/></clipPath>"
+                );
+            }
+            clip_cache.insert(key, id.clone());
+            id
+        }
+
         for item in &scene.items {
-            let rgb = item.paint.argb & 0x00FF_FFFF;
-            let alpha = ((item.paint.argb >> 24) & 0xFF) as f64 / 255.0;
+            if let Some(cb) = cull_bounds {
+                if !item.bounds.is_empty() && !item.bounds.intersects(cb) {
+                    continue;
+                }
+            }
+
+            let selected = !selection.is_empty() && selection.contains(item.key.as_str());
+            let effective_argb = if selected {
+                selection_argb
+            } else {
+                item.paint.argb
+            };
+            let rgb = effective_argb & 0x00FF_FFFF;
+            let alpha = ((effective_argb >> 24) & 0xFF) as f64 / 255.0;
             let opacity_attr = if alpha < 0.995 {
                 format!(" opacity=\"{alpha:.3}\"")
             } else {
@@ -138,55 +240,30 @@ impl SvgRenderBackend {
             }
             let mut open_clip_groups = 0usize;
             for clip in &active_clips {
-                clip_idx += 1;
-                if clip.inverted {
-                    let mut d = format!(
-                        "M0,0 L{:.2},0 L{:.2},{:.2} L0,{:.2} Z ",
-                        frame.viewport.width,
-                        frame.viewport.width,
-                        frame.viewport.height,
-                        frame.viewport.height
-                    );
-                    for (i, &p) in clip.polygon.iter().enumerate() {
-                        let s = frame.viewport.world_to_screen(p);
-                        if i == 0 {
-                            d.push_str(&format!("M{:.2},{:.2}", s.x, s.y));
-                        } else {
-                            d.push_str(&format!(" L{:.2},{:.2}", s.x, s.y));
-                        }
-                    }
-                    d.push_str(" Z");
-                    defs.push_str(&format!(
-                        "    <clipPath id=\"vpclip{clip_idx}\"><path d=\"{d}\" clip-rule=\"evenodd\"/></clipPath>\n"
-                    ));
-                } else {
-                    let mut pts = String::new();
-                    for (i, &p) in clip.polygon.iter().enumerate() {
-                        let s = frame.viewport.world_to_screen(p);
-                        if i > 0 {
-                            pts.push(' ');
-                        }
-                        pts.push_str(&format!("{:.2},{:.2}", s.x, s.y));
-                    }
-                    defs.push_str(&format!(
-                        "    <clipPath id=\"vpclip{clip_idx}\"><polygon points=\"{pts}\"/></clipPath>\n"
-                    ));
-                }
-                body.push_str(&format!("  <g clip-path=\"url(#vpclip{clip_idx})\">\n"));
+                let cid = ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, clip, "vpclip");
+                let _ = writeln!(body, "  <g clip-path=\"url(#{cid})\">");
                 open_clip_groups += 1;
             }
-            body.push_str(&format!("  <g data-layer=\"{layer_escaped}\">\n"));
+            let _ = writeln!(body, "  <g data-layer=\"{layer_escaped}\">");
 
             // Raster image / OLE preview quad with affine matrix transform, optional inverted clip,
-            // <feColorMatrix> brightness/contrast/fade filter, and optional ISvgImageResolver data URI
+            // item.image_clip, <feColorMatrix> brightness/contrast/fade filter, and data URI resolver
             if let Some(ref img) = item.cad_image {
                 if img.visible && img.corners.len() >= 4 && !img.file_name.is_empty() {
+                    let outer_img_clip = item
+                        .image_clip
+                        .as_ref()
+                        .filter(|c| c.polygon.len() >= 3)
+                        .map(|c| {
+                            ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, c, "vpimgclip")
+                        });
+                    if let Some(ref ocid) = outer_img_clip {
+                        let _ = writeln!(body, "  <g clip-path=\"url(#{ocid})\">");
+                    }
                     let s0 = frame.viewport.world_to_screen(img.corners[0]);
                     let s1 = frame.viewport.world_to_screen(img.corners[1]);
                     let s2 = frame.viewport.world_to_screen(img.corners[2]);
                     let s3 = frame.viewport.world_to_screen(img.corners[3]);
-                    // Map unit image rect (0,0)-(1,1) where (0,0) = top-left (corner[3]),
-                    // +X = corner[1]-corner[0], +Y = corner[0]-corner[3].
                     let m11 = s1.x - s0.x;
                     let m12 = s1.y - s0.y;
                     let m21 = s0.x - s3.x;
@@ -212,59 +289,83 @@ impl SvgRenderBackend {
                         let mr = offset + fade * bg_r;
                         let mg = offset + fade * bg_g;
                         let mb = offset + fade * bg_b;
-                        defs.push_str(&format!(
-                            "    <filter id=\"{fid}\" color-interpolation-filters=\"sRGB\"><feColorMatrix type=\"matrix\" values=\"{gain:.4} 0 0 0 {mr:.4} 0 {gain:.4} 0 0 {mg:.4} 0 0 {gain:.4} 0 {mb:.4} 0 0 0 1 0\"/></filter>\n"
-                        ));
+                        let _ = writeln!(
+                            defs,
+                            "    <filter id=\"{fid}\" color-interpolation-filters=\"sRGB\"><feColorMatrix type=\"matrix\" values=\"{gain:.4} 0 0 0 {mr:.4} 0 {gain:.4} 0 0 {mg:.4} 0 0 {gain:.4} 0 {mb:.4} 0 0 0 1 0\"/></filter>"
+                        );
                         format!(" filter=\"url(#{fid})\"")
                     } else {
                         String::new()
                     };
 
                     let img_clip_attr = if img.clip_polygon.len() >= 3 {
-                        clip_idx += 1;
-                        if img.clip_outside {
-                            let mut d = format!(
-                                "M{:.2},{:.2} L{:.2},{:.2} L{:.2},{:.2} L{:.2},{:.2} Z ",
+                        let ic_key = if img.clip_outside {
+                            let mut k = String::with_capacity(img.clip_polygon.len() * 16 + 64);
+                            let _ = write!(
+                                k,
+                                "IO|M{:.2},{:.2} L{:.2},{:.2} L{:.2},{:.2} L{:.2},{:.2} Z ",
                                 s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, s3.x, s3.y
                             );
                             for (i, &p) in img.clip_polygon.iter().enumerate() {
                                 let sp = frame.viewport.world_to_screen(p);
                                 if i == 0 {
-                                    d.push_str(&format!("M{:.2},{:.2}", sp.x, sp.y));
+                                    let _ = write!(k, "M{:.2},{:.2}", sp.x, sp.y);
                                 } else {
-                                    d.push_str(&format!(" L{:.2},{:.2}", sp.x, sp.y));
+                                    let _ = write!(k, " L{:.2},{:.2}", sp.x, sp.y);
                                 }
                             }
-                            d.push_str(" Z");
-                            defs.push_str(&format!(
-                                "    <clipPath id=\"imgclip{clip_idx}\"><path d=\"{d}\" clip-rule=\"evenodd\"/></clipPath>\n"
-                            ));
+                            k.push_str(" Z");
+                            k
                         } else {
-                            let mut pts = String::new();
+                            let mut k = String::with_capacity(img.clip_polygon.len() * 16 + 8);
+                            k.push_str("IN|");
                             for (i, &p) in img.clip_polygon.iter().enumerate() {
                                 let sp = frame.viewport.world_to_screen(p);
                                 if i > 0 {
-                                    pts.push(' ');
+                                    k.push(' ');
                                 }
-                                pts.push_str(&format!("{:.2},{:.2}", sp.x, sp.y));
+                                let _ = write!(k, "{:.2},{:.2}", sp.x, sp.y);
                             }
-                            defs.push_str(&format!(
-                                "    <clipPath id=\"imgclip{clip_idx}\"><polygon points=\"{pts}\"/></clipPath>\n"
-                            ));
-                        }
-                        format!(" clip-path=\"url(#imgclip{clip_idx})\"")
+                            k
+                        };
+                        let cid = if let Some(existing) = clip_cache.get(&ic_key) {
+                            existing.clone()
+                        } else {
+                            let next_num = clip_cache.len() + 1;
+                            let id = format!("imgclip{next_num}");
+                            if img.clip_outside {
+                                let d = &ic_key[3..];
+                                let _ = writeln!(
+                                    defs,
+                                    "    <clipPath id=\"{id}\"><path d=\"{d}\" clip-rule=\"evenodd\"/></clipPath>"
+                                );
+                            } else {
+                                let pts = &ic_key[3..];
+                                let _ = writeln!(
+                                    defs,
+                                    "    <clipPath id=\"{id}\"><polygon points=\"{pts}\"/></clipPath>"
+                                );
+                            }
+                            clip_cache.insert(ic_key, id.clone());
+                            id
+                        };
+                        format!(" clip-path=\"url(#{cid})\"")
                     } else {
                         String::new()
                     };
-                    body.push_str(&format!(
-                        "  <g{img_clip_attr}><image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" {} transform=\"matrix({m11:.4} {m12:.4} {m21:.4} {m22:.4} {tx:.2} {ty:.2})\"{filter_attr}/></g>\n",
+                    let _ = writeln!(
+                        body,
+                        "  <g{img_clip_attr}><image x=\"0\" y=\"0\" width=\"1\" height=\"1\" preserveAspectRatio=\"none\" {} transform=\"matrix({m11:.4} {m12:.4} {m21:.4} {m22:.4} {tx:.2} {ty:.2})\"{filter_attr}/></g>",
                         Self::attribute("href", href_str)
-                    ));
+                    );
+                    if outer_img_clip.is_some() {
+                        body.push_str("  </g>\n");
+                    }
                 }
             }
 
             for region in &item.regions {
-                let mut d = String::new();
+                path_buf.clear();
                 for c in &region.contours {
                     if c.points.is_empty() {
                         continue;
@@ -272,74 +373,94 @@ impl SvgRenderBackend {
                     for (i, &p) in c.points.iter().enumerate() {
                         let s = frame.viewport.world_to_screen(p);
                         if i == 0 {
-                            d.push_str(&format!("M{:.2},{:.2}", s.x, s.y));
+                            let _ = write!(path_buf, "M{:.2},{:.2}", s.x, s.y);
                         } else {
-                            d.push_str(&format!(" L{:.2},{:.2}", s.x, s.y));
+                            let _ = write!(path_buf, " L{:.2},{:.2}", s.x, s.y);
                         }
                     }
-                    d.push_str(" Z ");
+                    path_buf.push_str(" Z ");
                 }
-                if !d.is_empty() {
+                if !path_buf.is_empty() {
                     let rule = match region.fill_rule {
                         CadFillRule::EvenOdd => "evenodd",
                         CadFillRule::NonZero => "nonzero",
                     };
-                    if let Some(ref grad) = region.gradient {
-                        grad_idx += 1;
-                        let gid = format!("cadgrad{grad_idx}");
-                        let item_a = ((item.paint.argb >> 24) & 0xFF) as u8;
-                        let plan = GradientPlan::from_cad_gradient(
-                            grad,
-                            if item_a == 0 { 255 } else { item_a },
-                        );
-                        let origin = frame.viewport.world_to_screen(grad.frame.translation);
-                        let sc = frame.viewport.zoom;
-                        let a = grad.frame.x.x * sc;
-                        let b = -grad.frame.x.y * sc;
-                        let c = grad.frame.y.x * sc;
-                        let d_m = -grad.frame.y.y * sc;
-                        let mut stops = String::new();
-                        for (&col, &pos) in plan.colors.iter().zip(plan.positions.iter()) {
-                            let ca = ((col >> 24) & 0xFF) as f64 / 255.0;
-                            let op = if ca < 0.995 {
-                                format!(" stop-opacity=\"{ca:.3}\"")
+                    if !selected {
+                        if let Some(ref grad) = region.gradient {
+                            grad_idx += 1;
+                            let gid = format!("cadgrad{grad_idx}");
+                            let item_a = ((effective_argb >> 24) & 0xFF) as u8;
+                            let plan = GradientPlan::from_cad_gradient(
+                                grad,
+                                if item_a == 0 { 255 } else { item_a },
+                            );
+                            let origin = frame.viewport.world_to_screen(grad.frame.translation);
+                            let sc = frame.viewport.zoom;
+                            let a = grad.frame.x.x * sc;
+                            let b = -grad.frame.x.y * sc;
+                            let c = grad.frame.y.x * sc;
+                            let d_m = -grad.frame.y.y * sc;
+                            let mut stops = String::new();
+                            for (&col, &pos) in plan.colors.iter().zip(plan.positions.iter()) {
+                                let ca = ((col >> 24) & 0xFF) as f64 / 255.0;
+                                if ca < 0.995 {
+                                    let _ = write!(
+                                        stops,
+                                        "<stop offset=\"{:.2}%\" stop-color=\"#{:06x}\" stop-opacity=\"{ca:.3}\"/>",
+                                        pos * 100.0,
+                                        col & 0x00FF_FFFF
+                                    );
+                                } else {
+                                    let _ = write!(
+                                        stops,
+                                        "<stop offset=\"{:.2}%\" stop-color=\"#{:06x}\"/>",
+                                        pos * 100.0,
+                                        col & 0x00FF_FFFF
+                                    );
+                                }
+                            }
+                            if plan.radial {
+                                let _ = writeln!(
+                                    defs,
+                                    "    <radialGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" cx=\"{:.4}\" cy=\"{:.4}\" r=\"{:.4}\" gradientTransform=\"matrix({a:.4} {b:.4} {c:.4} {d_m:.4} {:.4} {:.4})\">{stops}</radialGradient>",
+                                    plan.start.x, plan.start.y, plan.radius.max(1e-6), origin.x, origin.y
+                                );
                             } else {
-                                String::new()
-                            };
-                            stops.push_str(&format!(
-                                "<stop offset=\"{:.2}%\" stop-color=\"#{:06x}\"{op}/>",
-                                pos * 100.0,
-                                col & 0x00FF_FFFF
-                            ));
+                                let _ = writeln!(
+                                    defs,
+                                    "    <linearGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" gradientTransform=\"matrix({a:.4} {b:.4} {c:.4} {d_m:.4} {:.4} {:.4})\">{stops}</linearGradient>",
+                                    plan.start.x, plan.start.y, plan.end.x, plan.end.y, origin.x, origin.y
+                                );
+                            }
+                            let _ = writeln!(
+                                body,
+                                "  <path d=\"{}\" fill=\"url(#{gid})\" fill-rule=\"{rule}\" stroke=\"none\"/>",
+                                path_buf.trim_end()
+                            );
+                            continue;
                         }
-                        if plan.radial {
-                            defs.push_str(&format!(
-                                "    <radialGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" cx=\"{:.4}\" cy=\"{:.4}\" r=\"{:.4}\" gradientTransform=\"matrix({a:.4} {b:.4} {c:.4} {d_m:.4} {:.4} {:.4})\">{stops}</radialGradient>\n",
-                                plan.start.x, plan.start.y, plan.radius.max(1e-6), origin.x, origin.y
-                            ));
-                        } else {
-                            defs.push_str(&format!(
-                                "    <linearGradient id=\"{gid}\" gradientUnits=\"userSpaceOnUse\" x1=\"{:.4}\" y1=\"{:.4}\" x2=\"{:.4}\" y2=\"{:.4}\" gradientTransform=\"matrix({a:.4} {b:.4} {c:.4} {d_m:.4} {:.4} {:.4})\">{stops}</linearGradient>\n",
-                                plan.start.x, plan.start.y, plan.end.x, plan.end.y, origin.x, origin.y
-                            ));
-                        }
-                        body.push_str(&format!(
-                            "  <path d=\"{}\" fill=\"url(#{gid})\" fill-rule=\"{rule}\" stroke=\"none\"/>\n",
-                            d.trim_end()
-                        ));
+                    }
+                    let fill_argb = if region.is_background_mask {
+                        bg_argb
+                    } else if selected {
+                        selection_argb
                     } else {
-                        let fill_argb = region.argb.unwrap_or(item.paint.argb);
-                        let fill_rgb = fill_argb & 0x00FF_FFFF;
-                        let fill_alpha = ((fill_argb >> 24) & 0xFF) as f64 / 255.0;
-                        let fill_op = if fill_alpha < 0.995 {
-                            format!(" fill-opacity=\"{fill_alpha:.3}\"")
-                        } else {
-                            String::new()
-                        };
-                        body.push_str(&format!(
-                            "  <path d=\"{}\" fill=\"#{fill_rgb:06x}\"{fill_op} fill-rule=\"{rule}\" stroke=\"none\"/>\n",
-                            d.trim_end()
-                        ));
+                        region.argb.unwrap_or(effective_argb)
+                    };
+                    let fill_rgb = fill_argb & 0x00FF_FFFF;
+                    let fill_alpha = ((fill_argb >> 24) & 0xFF) as f64 / 255.0;
+                    if fill_alpha < 0.995 {
+                        let _ = writeln!(
+                            body,
+                            "  <path d=\"{}\" fill=\"#{fill_rgb:06x}\" fill-opacity=\"{fill_alpha:.3}\" fill-rule=\"{rule}\" stroke=\"none\"/>",
+                            path_buf.trim_end()
+                        );
+                    } else {
+                        let _ = writeln!(
+                            body,
+                            "  <path d=\"{}\" fill=\"#{fill_rgb:06x}\" fill-rule=\"{rule}\" stroke=\"none\"/>",
+                            path_buf.trim_end()
+                        );
                     }
                 }
             }
@@ -364,12 +485,15 @@ impl SvgRenderBackend {
                 })
                 .map(|p| {
                     let zoom = frame.viewport.zoom.abs().max(1e-6);
-                    let list: Vec<String> = p
-                        .dashes
-                        .iter()
-                        .map(|d| format!("{:.2}", (d.abs() * zoom).max(0.5)))
-                        .collect();
-                    format!(" stroke-dasharray=\"{}\"", list.join(","))
+                    let mut attr = String::from(" stroke-dasharray=\"");
+                    for (di, &d) in p.dashes.iter().enumerate() {
+                        if di > 0 {
+                            attr.push(',');
+                        }
+                        let _ = write!(attr, "{:.2}", (d.abs() * zoom).max(0.5));
+                    }
+                    attr.push('"');
+                    attr
                 });
             let (draw_contours, dash_attr) = if let Some(attr) = simple_dash_attr {
                 (raw_contours, attr)
@@ -383,57 +507,98 @@ impl SvgRenderBackend {
                 (raw_contours, String::new())
             };
 
+            let dot_r = (sw * 0.5).max(0.5);
             for c in &draw_contours {
                 if c.points.is_empty() {
                     continue;
                 }
-                let mut d = String::new();
+                if c.points.len() == 1
+                    || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+                {
+                    let s = frame.viewport.world_to_screen(c.points[0]);
+                    let _ = writeln!(
+                        body,
+                        "  <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{dot_r:.2}\" fill=\"#{rgb:06x}\"{opacity_attr}/>",
+                        s.x, s.y
+                    );
+                    continue;
+                }
+                path_buf.clear();
                 for (i, &p) in c.points.iter().enumerate() {
                     let s = frame.viewport.world_to_screen(p);
                     if i == 0 {
-                        d.push_str(&format!("M{:.2},{:.2}", s.x, s.y));
+                        let _ = write!(path_buf, "M{:.2},{:.2}", s.x, s.y);
                     } else {
-                        d.push_str(&format!(" L{:.2},{:.2}", s.x, s.y));
+                        let _ = write!(path_buf, " L{:.2},{:.2}", s.x, s.y);
                     }
                 }
                 if c.closed {
-                    d.push_str(" Z");
+                    path_buf.push_str(" Z");
                 }
-                let fill = if item.filled && c.closed {
-                    format!("#{rgb:06x}")
+                if item.filled && c.closed {
+                    let _ = writeln!(
+                        body,
+                        "  <path d=\"{path_buf}\" fill=\"#{rgb:06x}\" stroke=\"#{rgb:06x}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\"{dash_attr}{opacity_attr}/>"
+                    );
                 } else {
-                    "none".to_string()
-                };
-                body.push_str(&format!(
-                    "  <path d=\"{d}\" fill=\"{fill}\" stroke=\"#{rgb:06x}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\"{dash_attr}{opacity_attr}/>\n"
-                ));
+                    let _ = writeln!(
+                        body,
+                        "  <path d=\"{path_buf}\" fill=\"none\" stroke=\"#{rgb:06x}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\"{dash_attr}{opacity_attr}/>"
+                    );
+                }
             }
 
             for group in &item.stroke_groups {
-                let g_argb = group.argb.unwrap_or(item.paint.argb);
+                let g_argb = if selected {
+                    selection_argb
+                } else {
+                    group.argb.unwrap_or(effective_argb)
+                };
                 let g_rgb = g_argb & 0x00FF_FFFF;
                 for c in &group.contours {
                     if c.points.is_empty() {
                         continue;
                     }
-                    let mut d = String::new();
+                    if c.points.len() == 1
+                        || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+                    {
+                        let s = frame.viewport.world_to_screen(c.points[0]);
+                        let _ = writeln!(
+                            body,
+                            "  <circle cx=\"{:.2}\" cy=\"{:.2}\" r=\"{dot_r:.2}\" fill=\"#{g_rgb:06x}\"{opacity_attr}/>",
+                            s.x, s.y
+                        );
+                        continue;
+                    }
+                    path_buf.clear();
                     for (i, &p) in c.points.iter().enumerate() {
                         let s = frame.viewport.world_to_screen(p);
                         if i == 0 {
-                            d.push_str(&format!("M{:.2},{:.2}", s.x, s.y));
+                            let _ = write!(path_buf, "M{:.2},{:.2}", s.x, s.y);
                         } else {
-                            d.push_str(&format!(" L{:.2},{:.2}", s.x, s.y));
+                            let _ = write!(path_buf, " L{:.2},{:.2}", s.x, s.y);
                         }
                     }
                     if c.closed {
-                        d.push_str(" Z");
+                        path_buf.push_str(" Z");
                     }
-                    body.push_str(&format!(
-                        "  <path d=\"{d}\" fill=\"none\" stroke=\"#{g_rgb:06x}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\"{opacity_attr}/>\n"
-                    ));
+                    let _ = writeln!(
+                        body,
+                        "  <path d=\"{path_buf}\" fill=\"none\" stroke=\"#{g_rgb:06x}\" stroke-width=\"{sw:.2}\" stroke-linecap=\"round\"{opacity_attr}/>"
+                    );
                 }
             }
 
+            let outer_text_clip = item
+                .text_clip
+                .as_ref()
+                .filter(|c| c.polygon.len() >= 3)
+                .map(|c| {
+                    ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, c, "vptxtclip")
+                });
+            if let Some(ref tcid) = outer_text_clip {
+                let _ = writeln!(body, "  <g clip-path=\"url(#{tcid})\">");
+            }
             if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
                 let x_len = ct.x_axis.length().max(1e-6);
                 let y_len = ct.y_axis.length().max(1e-6);
@@ -450,7 +615,11 @@ impl SvgRenderBackend {
                     let s = frame.viewport.world_to_screen(world_pt);
                     let font_size = (run.style.height * y_len * frame.viewport.zoom)
                         .clamp(1.0, 256.0);
-                    let r_rgb = run.style.argb.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
+                    let r_rgb = if selected {
+                        rgb
+                    } else {
+                        run.style.argb.unwrap_or(effective_argb) & 0x00FF_FFFF
+                    };
                     let escaped = run
                         .text
                         .replace('&', "&amp;")
@@ -484,15 +653,17 @@ impl SvgRenderBackend {
                         && m21.abs() <= 1e-3
                         && (m22 - 1.0).abs() <= 1e-3;
                     if is_id {
-                        body.push_str(&format!(
-                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"{fam_esc}\"{weight_attr}{style_attr}{opacity_attr}>{escaped}</text>\n",
+                        let _ = writeln!(
+                            body,
+                            "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"{fam_esc}\"{weight_attr}{style_attr}{opacity_attr}>{escaped}</text>",
                             s.x, s.y
-                        ));
+                        );
                     } else {
-                        body.push_str(&format!(
-                            "  <text x=\"0\" y=\"0\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"{fam_esc}\"{weight_attr}{style_attr}{opacity_attr} transform=\"matrix({m11:.4} {m12:.4} {m21:.4} {m22:.4} {:.2} {:.2})\">{escaped}</text>\n",
+                        let _ = writeln!(
+                            body,
+                            "  <text x=\"0\" y=\"0\" fill=\"#{r_rgb:06x}\" font-size=\"{font_size:.2}\" font-family=\"{fam_esc}\"{weight_attr}{style_attr}{opacity_attr} transform=\"matrix({m11:.4} {m12:.4} {m21:.4} {m22:.4} {:.2} {:.2})\">{escaped}</text>",
                             s.x, s.y
-                        ));
+                        );
                     }
                 }
                 for rule in &layout.rules {
@@ -500,12 +671,17 @@ impl SvgRenderBackend {
                     let wb = ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2;
                     let sa = frame.viewport.world_to_screen(wa);
                     let sb = frame.viewport.world_to_screen(wb);
-                    let r_rgb = rule.color.unwrap_or(item.paint.argb) & 0x00FF_FFFF;
+                    let r_rgb = if selected {
+                        rgb
+                    } else {
+                        rule.color.unwrap_or(effective_argb) & 0x00FF_FFFF
+                    };
                     let rw = (rule.thickness * ct.y_axis.length() * frame.viewport.zoom).clamp(0.7, 6.0);
-                    body.push_str(&format!(
-                        "  <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"#{r_rgb:06x}\" stroke-width=\"{rw:.2}\"{opacity_attr}/>\n",
+                    let _ = writeln!(
+                        body,
+                        "  <line x1=\"{:.2}\" y1=\"{:.2}\" x2=\"{:.2}\" y2=\"{:.2}\" stroke=\"#{r_rgb:06x}\" stroke-width=\"{rw:.2}\"{opacity_attr}/>",
                         sa.x, sa.y, sb.x, sb.y
-                    ));
+                    );
                 }
             } else if let Some(ref text) = item.text {
                 if !text.is_empty() {
@@ -520,11 +696,15 @@ impl SvgRenderBackend {
                         .replace('&', "&amp;")
                         .replace('<', "&lt;")
                         .replace('>', "&gt;");
-                    body.push_str(&format!(
-                        "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{rgb:06x}\" font-size=\"{font_size:.1}\"{opacity_attr}>{escaped}</text>\n",
+                    let _ = writeln!(
+                        body,
+                        "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{rgb:06x}\" font-size=\"{font_size:.1}\"{opacity_attr}>{escaped}</text>",
                         s.x, s.y
-                    ));
+                    );
                 }
+            }
+            if outer_text_clip.is_some() {
+                body.push_str("  </g>\n");
             }
 
             body.push_str("  </g>\n");
@@ -537,9 +717,7 @@ impl SvgRenderBackend {
             svg.push_str(&defs);
             svg.push_str("  </defs>\n");
         }
-        svg.push_str(&format!(
-            "  <rect width=\"100%\" height=\"100%\" fill=\"#{bg:06x}\"/>\n"
-        ));
+        let _ = writeln!(svg, "  <rect width=\"100%\" height=\"100%\" fill=\"#{bg:06x}\"/>");
         svg.push_str(&body);
         svg.push_str("</svg>\n");
         svg
@@ -607,5 +785,58 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_deduplicates_clips_and_emits_dots_and_selection() {
+        let clip = RenderClip {
+            bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+            polygon: vec![
+                Vec3::xy(0.0, 0.0),
+                Vec3::xy(100.0, 0.0),
+                Vec3::xy(100.0, 100.0),
+                Vec3::xy(0.0, 100.0),
+            ],
+            inverted: false,
+        };
+        let mut items = Vec::new();
+        for i in 0..5 {
+            items.push(RenderItem {
+                key: format!("k{i}"),
+                entity: ObjectId::new(format!("E:{i}")),
+                paint: RenderPaint { argb: 0xFFFF_0000, lineweight: 0.25, ..Default::default() },
+                contours: vec![RenderContour {
+                    points: vec![Vec3::xy(10.0 + i as f64, 10.0), Vec3::xy(10.0 + i as f64, 10.0)],
+                    closed: false,
+                }],
+                clips: vec![clip.clone()],
+                bounds: Bounds2::new(10.0 + i as f64, 10.0, 10.0 + i as f64, 10.0),
+                ..Default::default()
+            });
+        }
+        let scene = RenderScene {
+            document_id: "svg-test".into(),
+            revision: 1,
+            layout: "Model".into(),
+            items,
+            diagnostics: Vec::new(),
+            bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        };
+        let frame = RenderFrame {
+            viewport: Viewport { width: 200.0, height: 200.0, center: Vec3::xy(50.0, 50.0), zoom: 1.0, rotation: 0.0 },
+            background_argb: 0xFF10_1418,
+            selection_color: 0xFF00_FF00,
+            selection: vec!["k0".into()],
+            ..Default::default()
+        };
+        let svg = SvgRenderBackend.render_svg_string(&scene, &frame);
+        assert_eq!(svg.matches("<clipPath ").count(), 1, "identical clipPaths must be deduplicated");
+        assert_eq!(svg.matches("<circle ").count(), 5, "zero-length contours must render as dot circles");
+        assert!(svg.contains("#00ff00"), "selected item must use selection_color");
+    }
 }
 

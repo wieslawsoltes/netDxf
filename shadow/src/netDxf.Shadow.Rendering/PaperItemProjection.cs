@@ -74,12 +74,31 @@ internal static class PaperItemProjection
         }
         bounds = Intersection(bounds, view.Clip.Bounds);
         if (bounds.IsEmpty) return null;
+        ImmutableArray<RenderClip> clips;
+        if (source.Clips.IsDefaultOrEmpty)
+        {
+            clips = [view.Clip];
+        }
+        else
+        {
+            var clipBuilder = ImmutableArray.CreateBuilder<RenderClip>(source.Clips.Length + 1);
+            foreach (var srcClip in source.Clips)
+            {
+                var transformed = Transform(srcClip.Contours, matrix);
+                var cb = Bounds2.Empty;
+                foreach (var c in transformed)
+                    foreach (var p in c.Points) cb = cb.Include(p);
+                if (!cb.IsEmpty) clipBuilder.Add(new(transformed, cb, srcClip.Inverted));
+            }
+            clipBuilder.Add(view.Clip);
+            clips = clipBuilder.ToImmutable();
+        }
         return source with
         {
             Key = view.Projection.ViewportEntity.Value + "/viewport/" + source.Key,
             SourceToWorld = matrix * source.SourceToWorld, Projection = view.Projection, PatternToWorld = Affine3.Identity,
             Style = style with { Dashes = [], Linetype = null }, Contours = contours, Filled = false, Regions = regions.ToImmutable(),
-            Strokes = painted, Text = text, Image = image, TextClip = textClip, ImageClip = imageClip, Clips = [view.Clip], Bounds = bounds
+            Strokes = painted, Text = text, Image = image, TextClip = textClip, ImageClip = imageClip, Clips = clips, Bounds = bounds
         };
         void Include(ImmutableArray<RenderContour> values)
         { foreach (var contour in values) foreach (var point in contour.Points) bounds = bounds.Include(point); }

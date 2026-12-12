@@ -245,6 +245,31 @@ namespace netDxf.Collections
             }
         }
 
+        internal void AddOrReplaceRange(IEnumerable<DimensionStyleOverride> collection)
+        {
+            if (collection == null)
+            {
+                throw new ArgumentNullException(nameof(collection));
+            }
+
+            foreach (DimensionStyleOverride item in collection)
+            {
+                if (item == null)
+                {
+                    continue;
+                }
+
+                if (this.innerDictionary.ContainsKey(item.Type))
+                {
+                    this[item.Type] = item;
+                }
+                else
+                {
+                    this.Add(item);
+                }
+            }
+        }
+
         /// <summary>
         /// Removes an <see cref="DimensionStyleOverride">DimensionStyleOverride</see> of the specified type from the current dictionary.
         /// </summary>

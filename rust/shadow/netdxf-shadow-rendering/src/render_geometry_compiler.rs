@@ -30,7 +30,8 @@ impl RenderGeometryCompiler {
         let mut bounds = Bounds2::EMPTY;
         let mut total_points = 0usize;
 
-        let contours = compile_contours(&geometry.contours, sampling, &mut bounds, &mut total_points);
+        let mut contours =
+            compile_contours(&geometry.contours, sampling, &mut bounds, &mut total_points);
         let mut regions = Vec::with_capacity(geometry.regions.len());
         for region in &geometry.regions {
             regions.push(RenderRegion {
@@ -94,6 +95,79 @@ impl RenderGeometryCompiler {
                 text_layouts.push(Some(layout));
             } else {
                 text_layouts.push(None);
+            }
+        }
+
+        // Refine MText background mask and text frame bounds from compiled RichTextLayout.layout_bounds
+        if !geometry.texts.is_empty() && geometry.texts.iter().all(|t| t.multiline) {
+            let has_mask = regions.len() == 1
+                && regions[0].contours.len() == 1
+                && regions[0].contours[0].closed
+                && regions[0].contours[0].points.len() == 4;
+            let has_frame = contours.len() == 1
+                && contours[0].closed
+                && contours[0].points.len() == 4;
+            if has_mask || has_frame {
+                let base_t = &geometry.texts[0];
+                let x_len_sq = base_t.x_axis.length() * base_t.x_axis.length();
+                let y_len_sq = base_t.y_axis.length() * base_t.y_axis.length();
+                if x_len_sq > 1e-12 && y_len_sq > 1e-12 {
+                    let mut min_lx = f64::INFINITY;
+                    let mut max_lx = f64::NEG_INFINITY;
+                    let mut min_ly = f64::INFINITY;
+                    let mut max_ly = f64::NEG_INFINITY;
+                    for (t, opt_lay) in geometry.texts.iter().zip(text_layouts.iter()) {
+                        let Some(ref lay) = opt_lay else {
+                            continue;
+                        };
+                        let lb = if !lay.layout_bounds.is_empty() {
+                            lay.layout_bounds
+                        } else {
+                            lay.bounds
+                        };
+                        if lb.is_empty() {
+                            continue;
+                        }
+                        for cx in [lb.min_x, lb.max_x] {
+                            for cy in [lb.min_y, lb.max_y] {
+                                let wpt = t.origin + t.x_axis * cx + t.y_axis * cy;
+                                let rel = wpt - base_t.origin;
+                                let lx = Vec3::dot(rel, base_t.x_axis) / x_len_sq;
+                                let ly = Vec3::dot(rel, base_t.y_axis) / y_len_sq;
+                                min_lx = min_lx.min(lx);
+                                max_lx = max_lx.max(lx);
+                                min_ly = min_ly.min(ly);
+                                max_ly = max_ly.max(ly);
+                            }
+                        }
+                    }
+                    if min_lx.is_finite() && max_lx > min_lx && max_ly > min_ly {
+                        let margin = (base_t.height * 0.25).max(1e-3);
+                        let x0 = min_lx - margin;
+                        let x1 = max_lx + margin;
+                        let y0 = min_ly - margin;
+                        let y1 = max_ly + margin;
+                        let quad = vec![
+                            base_t.origin + base_t.x_axis * x0 + base_t.y_axis * y0,
+                            base_t.origin + base_t.x_axis * x1 + base_t.y_axis * y0,
+                            base_t.origin + base_t.x_axis * x1 + base_t.y_axis * y1,
+                            base_t.origin + base_t.x_axis * x0 + base_t.y_axis * y1,
+                        ];
+                        for &qp in &quad {
+                            bounds = bounds.include(qp);
+                        }
+                        let quad_contour = RenderContour {
+                            points: quad,
+                            closed: true,
+                        };
+                        if has_mask {
+                            regions[0].contours = vec![quad_contour.clone()];
+                        }
+                        if has_frame {
+                            contours = vec![quad_contour];
+                        }
+                    }
+                }
             }
         }
 

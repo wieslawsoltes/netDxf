@@ -412,7 +412,7 @@ namespace netDxf.Objects
                 LastActiveViewportHandle = this.lastActiveViewportHandle,
                 NamedUcsHandle = this.namedUcsHandle,
                 BaseUcsHandle = this.baseUcsHandle,
-                Viewport = (Viewport) this.viewport.Clone()
+                Viewport = (Viewport) this.viewport?.Clone()
             };
             copy.tabOrder = this.tabOrder;
 

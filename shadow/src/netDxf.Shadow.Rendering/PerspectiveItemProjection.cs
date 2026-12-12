@@ -204,13 +204,33 @@ internal static class PerspectiveItemProjection
         }
         Include(contours); foreach (var region in regions) Include(region.Contours); foreach (var s in strokes) Include(s.Contours);
         if (bounds.IsEmpty) return null;
+        ImmutableArray<RenderClip> clips;
+        if (source.Clips.IsDefaultOrEmpty)
+        {
+            clips = [view.Clip];
+        }
+        else
+        {
+            var clipBuilder = ImmutableArray.CreateBuilder<RenderClip>(source.Clips.Length + 1);
+            foreach (var srcClip in source.Clips)
+            {
+                var projected = Polygons(srcClip.Contours);
+                if (projected.IsEmpty) continue;
+                var cb = Bounds2.Empty;
+                foreach (var c in projected)
+                    foreach (var p in c.Points) cb = cb.Include(p);
+                if (!cb.IsEmpty) clipBuilder.Add(new(projected, cb, srcClip.Inverted));
+            }
+            clipBuilder.Add(view.Clip);
+            clips = clipBuilder.ToImmutable();
+        }
         return source with
         {
             Key = view.Projection.ViewportEntity.Value + "/viewport/" + source.Key,
             Projection = view.Projection, // SourceToWorld deliberately remains the actual source-to-MODEL affine transform.
             PatternToWorld = Affine3.Identity, Style = source.Style with { Dashes = [], Linetype = null },
             Contours = contours, Filled = false, Regions = regions.ToImmutable(), Strokes = strokes,
-            Text = text, Image = image, TextClip = textClip, ImageClip = imageClip, Clips = [view.Clip], Bounds = bounds
+            Text = text, Image = image, TextClip = textClip, ImageClip = imageClip, Clips = clips, Bounds = bounds
         };
         void Include(ImmutableArray<RenderContour> values)
         { foreach (var c in values) foreach (var p in c.Points) bounds = bounds.Include(p); }

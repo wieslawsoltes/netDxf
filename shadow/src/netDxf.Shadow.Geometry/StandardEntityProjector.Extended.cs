@@ -5,6 +5,193 @@ namespace netDxf.Shadow.Geometry;
 
 public sealed partial class StandardEntityProjector
 {
+    private static CadGeometry ProjectDimensionFallback(ShadowReader entity, Affine3 basis)
+    {
+        var elev = entity["Elevation"].Number(0);
+        var style = entity["Style"];
+        var scale = Math.Max(1e-6, style["DimScaleOverall"].Number(1));
+        var textH = Math.Max(0.1, style["TextHeight"].Number(2.5) * scale);
+        var arrowSize = Math.Max(0.0, style["ArrowSize"].Number(2.5) * scale);
+        var extOff = Math.Max(0.0, style["ExtLineOffset"].Number(0.625) * scale);
+        var extExt = Math.Max(0.0, style["ExtLineExtend"].Number(1.25) * scale);
+        var textGap = Math.Max(0.0, style["TextOffset"].Number(0.625) * scale);
+        var lenPrec = Math.Clamp((int)Math.Round(style["LengthPrecision"].Number(2)), 0, 8);
+        var angPrec = Math.Clamp((int)Math.Round(style["AngularPrecision"].Number(0)), 0, 8);
+        var dimPrefix = style["DimPrefix"].Text;
+        var dimSuffix = style["DimSuffix"].Text;
+        var arrow1 = ReadArrowheadName(style["DimArrow1"], style["DimBlk"]);
+        var arrow2 = ReadArrowheadName(style["DimArrow2"], style["DimArrow1"], style["DimBlk"]);
+        var fontFam = style["TextStyle"]["FontFamilyName"].Text;
+        if (string.IsNullOrWhiteSpace(fontFam)) fontFam = "sans-serif";
+        var userText = entity["UserText"].Text;
+
+        Vec3 ToWorld(Vec3 ocs2d) => basis.Point(new(ocs2d.X, ocs2d.Y, Math.Abs(ocs2d.Z) > 1e-12 ? ocs2d.Z : elev));
+        string FormatLabel(double val, bool isAngular, string kindPrefix)
+        {
+            if (userText == " ") return string.Empty;
+            var formatted = isAngular
+                ? val.ToString("F" + angPrec, CultureInfo.InvariantCulture) + "°"
+                : kindPrefix + dimPrefix + val.ToString("F" + lenPrec, CultureInfo.InvariantCulture) + dimSuffix;
+            if (string.IsNullOrEmpty(userText)) return formatted;
+            return userText.Contains("<>", StringComparison.Ordinal)
+                ? userText.Replace("<>", formatted, StringComparison.Ordinal)
+                : userText;
+        }
+
+        var contours = ImmutableArray.CreateBuilder<CadContour>();
+        var regions = ImmutableArray.CreateBuilder<CadRegion>();
+        CadText? label = null;
+        var dimType = entity.Type == "Dimension" ? entity["DimensionType"].Text : entity.Type;
+        var hasManualText = entity["TextPositionManuallySet"].Boolean(false) && entity["TextReferencePoint"].Exists;
+        var manualTextPos = hasManualText ? ToWorld(entity["TextReferencePoint"].Vector()) : Vec3.Zero;
+
+        void AddLabel(string text, Vec3 defaultPos, Vec3 xDir)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            var ux = xDir.Length > 1e-9 ? xDir / xDir.Length : basis.X;
+            if (Vec3.Dot(ux, basis.X) < -1e-6 || (Math.Abs(Vec3.Dot(ux, basis.X)) <= 1e-6 && Vec3.Dot(ux, basis.Y) < 0))
+                ux = -ux;
+            var uy = Vec3.Cross(basis.Z, ux);
+            if (uy.Length > 1e-9) uy /= uy.Length; else uy = basis.Y;
+            var pos = hasManualText ? manualTextPos : defaultPos + uy * (textGap + textH * 0.5);
+            label = new CadText(text, pos, ux, uy, textH, fontFam, "MiddleCenter", true, 0);
+        }
+
+        void AddExtLine(Vec3 from, Vec3 to)
+        {
+            var v = to - from;
+            var len = v.Length;
+            if (len <= 1e-9) return;
+            var dir = v / len;
+            var a = len > extOff ? from + dir * extOff : from;
+            var b = to + dir * extExt;
+            contours.Add(new([new LineCurve(a, b)], false));
+        }
+
+        if (dimType is "LinearDimension" or "Linear" or "AlignedDimension" or "Aligned")
+        {
+            var p1 = ToWorld(entity["FirstReferencePoint"].Vector());
+            var p2 = ToWorld(entity["SecondReferencePoint"].Vector());
+            var isAligned = dimType is "AlignedDimension" or "Aligned";
+            var dimDir = isAligned
+                ? ((p2 - p1).Length > 1e-9 ? (p2 - p1) / (p2 - p1).Length : basis.X)
+                : (basis * Affine3.RotateZ(entity["Rotation"].Number(0) * Degrees)).X;
+            var perp = Vec3.Cross(basis.Z, dimDir);
+            if (perp.Length > 1e-9) perp /= perp.Length; else perp = basis.Y;
+            Vec3 dimRef;
+            if (entity["DimLinePosition"].Exists) dimRef = ToWorld(entity["DimLinePosition"].Vector());
+            else if (entity["DefinitionPoint"].Exists) dimRef = ToWorld(entity["DefinitionPoint"].Vector());
+            else dimRef = (p1 + p2) * 0.5 + perp * entity["Offset"].Number(10.0);
+            var d1 = p1 + perp * Vec3.Dot(dimRef - p1, perp);
+            var d2 = p2 + perp * Vec3.Dot(dimRef - p2, perp);
+            AddExtLine(p1, d1);
+            AddExtLine(p2, d2);
+            contours.Add(new([new LineCurve(d1, d2)], false));
+            EmitArrowhead(d1, d2, basis.Z, arrowSize, arrow1, contours, regions);
+            EmitArrowhead(d2, d1, basis.Z, arrowSize, arrow2, contours, regions);
+            var meas = entity["Measurement"].Exists ? entity["Measurement"].Number(Vec3.Distance(d1, d2)) : Vec3.Distance(d1, d2);
+            AddLabel(FormatLabel(Math.Abs(meas), false, string.Empty), (d1 + d2) * 0.5, d2 - d1);
+        }
+        else if (dimType is "RadialDimension" or "Radius" or "DiametricDimension" or "Diameter")
+        {
+            var isDiam = dimType is "DiametricDimension" or "Diameter";
+            var center = ToWorld(entity["CenterPoint"].Exists ? entity["CenterPoint"].Vector() : entity["DefinitionPoint"].Vector());
+            var rim = ToWorld(entity["ReferencePoint"].Exists ? entity["ReferencePoint"].Vector() : entity["ArcDefinitionPoint"].Vector());
+            var v = rim - center;
+            var r = v.Length;
+            if (r > 1e-9)
+            {
+                var dir = v / r;
+                var startPt = isDiam ? center - dir * r : center;
+                contours.Add(new([new LineCurve(startPt, rim)], false));
+                EmitArrowhead(rim, startPt, basis.Z, arrowSize, arrow1, contours, regions);
+                if (isDiam) EmitArrowhead(startPt, rim, basis.Z, arrowSize, arrow2, contours, regions);
+                var meas = entity["Measurement"].Exists ? entity["Measurement"].Number(isDiam ? r * 2.0 : r) : (isDiam ? r * 2.0 : r);
+                AddLabel(FormatLabel(Math.Abs(meas), false, isDiam ? "∅" : "R"), (startPt + rim) * 0.5, dir);
+            }
+        }
+        else if (dimType is "OrdinateDimension" or "Ordinate")
+        {
+            var origin = ToWorld(entity["Origin"].Exists ? entity["Origin"].Vector() : entity["DefinitionPoint"].Vector());
+            var feat = ToWorld(entity["FeaturePoint"].Exists ? entity["FeaturePoint"].Vector() : entity["FirstReferencePoint"].Vector());
+            var end = ToWorld(entity["LeaderEndPoint"].Exists ? entity["LeaderEndPoint"].Vector() : entity["SecondReferencePoint"].Vector());
+            var axisText = entity["Axis"].Exists ? entity["Axis"].Text : entity["OrdinateAxis"].Text;
+            var isX = axisText.StartsWith("X", StringComparison.OrdinalIgnoreCase);
+            var dog = isX
+                ? new Vec3(feat.X, end.Y, feat.Z)
+                : new Vec3(end.X, feat.Y, feat.Z);
+            if (Vec3.Distance(feat, dog) > 1e-6 && Vec3.Distance(dog, end) > 1e-6)
+                contours.Add(new([new LineCurve(feat, dog), new LineCurve(dog, end)], false));
+            else
+                contours.Add(new([new LineCurve(feat, end)], false));
+            var defaultVal = isX ? Math.Abs(Vec3.Dot(feat - origin, basis.X)) : Math.Abs(Vec3.Dot(feat - origin, basis.Y));
+            var meas = entity["Measurement"].Exists ? entity["Measurement"].Number(defaultVal) : defaultVal;
+            AddLabel(FormatLabel(Math.Abs(meas), false, string.Empty), end, isX ? basis.Y : basis.X);
+        }
+        else if (dimType is "Angular2LineDimension" or "Angular" or "Angular3PointDimension" or "Angular3Point" or "ArcLengthDimension" or "ArcLength")
+        {
+            var isArcLen = dimType is "ArcLengthDimension" or "ArcLength";
+            var center = ToWorld(entity["CenterPoint"].Exists ? entity["CenterPoint"].Vector() : entity["ArcDefinitionPoint"].Vector());
+            Vec3 p1, p2;
+            if (dimType is "Angular2LineDimension" or "Angular")
+            {
+                p1 = ToWorld(entity["EndFirstLine"].Exists ? entity["EndFirstLine"].Vector() : entity["SecondReferencePoint"].Vector());
+                p2 = ToWorld(entity["EndSecondLine"].Exists ? entity["EndSecondLine"].Vector() : entity["DefinitionPoint"].Vector());
+            }
+            else if (isArcLen)
+            {
+                var r0 = Math.Max(1e-6, entity["Radius"].Number(10.0));
+                var sa = entity["StartAngle"].Number(0) * Degrees;
+                var ea = entity["EndAngle"].Number(90) * Degrees;
+                p1 = center + basis.X * (r0 * Math.Cos(sa)) + basis.Y * (r0 * Math.Sin(sa));
+                p2 = center + basis.X * (r0 * Math.Cos(ea)) + basis.Y * (r0 * Math.Sin(ea));
+            }
+            else
+            {
+                p1 = ToWorld(entity["StartPoint"].Exists ? entity["StartPoint"].Vector() : entity["FirstReferencePoint"].Vector());
+                p2 = ToWorld(entity["EndPoint"].Exists ? entity["EndPoint"].Vector() : entity["SecondReferencePoint"].Vector());
+            }
+            var arcRef = entity["ArcDefinitionPoint"].Exists ? ToWorld(entity["ArcDefinitionPoint"].Vector())
+                : (entity["DefinitionPoint"].Exists ? ToWorld(entity["DefinitionPoint"].Vector()) : p1);
+            var v1 = p1 - center;
+            var v2 = p2 - center;
+            if (v1.Length > 1e-9 && v2.Length > 1e-9)
+            {
+                var a1 = Math.Atan2(Vec3.Dot(v1, basis.Y), Vec3.Dot(v1, basis.X));
+                var a2 = Math.Atan2(Vec3.Dot(v2, basis.Y), Vec3.Dot(v2, basis.X));
+                var sweep = (a2 - a1) % Math.Tau;
+                if (sweep < 0) sweep += Math.Tau;
+                if (sweep <= 1e-6) sweep = Math.PI * 0.5;
+                var arcR = Math.Max(Vec3.Distance(center, arcRef), Math.Max(v1.Length, v2.Length) * 0.5);
+                if (entity["Offset"].Exists && entity["Offset"].Number(0) > 1e-6)
+                    arcR = isArcLen ? entity["Radius"].Number(v1.Length) + entity["Offset"].Number(0) : entity["Offset"].Number(arcR);
+                var q1 = center + basis.X * (arcR * Math.Cos(a1)) + basis.Y * (arcR * Math.Sin(a1));
+                var q2 = center + basis.X * (arcR * Math.Cos(a1 + sweep)) + basis.Y * (arcR * Math.Sin(a1 + sweep));
+                AddExtLine(p1, q1);
+                AddExtLine(p2, q2);
+                contours.Add(new([new EllipseCurve(center, basis.X * arcR, basis.Y * arcR, a1, sweep)], false));
+                var t1 = -basis.X * Math.Sin(a1) + basis.Y * Math.Cos(a1);
+                var t2 = -basis.X * Math.Sin(a1 + sweep) + basis.Y * Math.Cos(a1 + sweep);
+                EmitArrowhead(q1, q1 + t1 * Math.Max(arrowSize, 1.0), basis.Z, arrowSize, arrow1, contours, regions);
+                EmitArrowhead(q2, q2 - t2 * Math.Max(arrowSize, 1.0), basis.Z, arrowSize, arrow2, contours, regions);
+                var midA = a1 + sweep * 0.5;
+                var midPt = center + basis.X * (arcR * Math.Cos(midA)) + basis.Y * (arcR * Math.Sin(midA));
+                var midTan = -basis.X * Math.Sin(midA) + basis.Y * Math.Cos(midA);
+                var defVal = isArcLen ? entity["Radius"].Number(v1.Length) * sweep : sweep / Degrees;
+                var meas = entity["Measurement"].Exists ? entity["Measurement"].Number(defVal) : defVal;
+                AddLabel(FormatLabel(Math.Abs(meas), !isArcLen, isArcLen ? "⌒" : string.Empty), midPt, midTan);
+            }
+        }
+
+        if (contours.Count == 0 && regions.Count == 0 && label is null) return CadGeometry.Empty;
+        var comps = ImmutableArray.CreateBuilder<CadComponent>(2);
+        if (contours.Count > 0 || regions.Count > 0)
+            comps.Add(new("lines", new([]) { DisplayContours = contours.ToImmutable(), Regions = regions.ToImmutable() }));
+        if (label is not null)
+            comps.Add(new("text", new([], Text: label)));
+        return new([]) { Components = comps.ToImmutable() };
+    }
+
     private static CadGeometry ProjectPoint(ShadowReader entity, Affine3 basis)
     {
         var pos = entity["Position"].Vector();
@@ -130,23 +317,51 @@ public sealed partial class StandardEntityProjector
         if (ocsPts.Length < 3) return CadGeometry.Empty;
         var worldPts = ocsPts.Select(basis.Point).ToArray();
         var contour = Polyline(worldPts, true).Contours[0];
-        var region = new CadRegion([contour], CadFillRule.EvenOdd) { Argb = CadRegion.BackgroundMaskArgb };
+        var clipInverted = entity["ClipModeInverted"].Boolean(false);
+        ImmutableArray<CadContour> maskContours;
+        if (clipInverted)
+        {
+            double minX = double.PositiveInfinity, minY = double.PositiveInfinity;
+            double maxX = double.NegativeInfinity, maxY = double.NegativeInfinity;
+            foreach (var p in ocsPts)
+            {
+                if (p.X < minX) minX = p.X;
+                if (p.Y < minY) minY = p.Y;
+                if (p.X > maxX) maxX = p.X;
+                if (p.Y > maxY) maxY = p.Y;
+            }
+            var span = Math.Max(Math.Max(maxX - minX, maxY - minY), 1.0);
+            var doc = entity.Snapshot is { } s ? entity.Resolve(s.Root) : default;
+            var vars = doc.Exists ? doc["DrawingVariables"] : default;
+            var diag = vars.Exists ? Vec3.Distance(vars["ExtMin"].Vector(), vars["ExtMax"].Vector()) : 0;
+            var pad = double.IsFinite(diag) && diag > span ? diag * 2.0 : span * 4.0 + 100.0;
+            Vec3[] outerOcs = [
+                new(minX - pad, minY - pad, elev), new(maxX + pad, minY - pad, elev),
+                new(maxX + pad, maxY + pad, elev), new(minX - pad, maxY + pad, elev)
+            ];
+            var outerContour = Polyline(outerOcs.Select(basis.Point).ToArray(), true).Contours[0];
+            maskContours = [outerContour, contour];
+        }
+        else
+        {
+            maskContours = [contour];
+        }
+        var region = new CadRegion(maskContours, CadFillRule.EvenOdd) { Argb = CadRegion.BackgroundMaskArgb };
         var showFrame = true;
         if (entity.Snapshot is { } snap)
         {
-            foreach (var obj in snap.Objects.Values)
+            if (SnapshotAuxIndex.Get(snap).WipeoutVariablesId is { } wvId)
             {
-                if (obj.TypeName.EndsWith("WipeoutVariables", StringComparison.OrdinalIgnoreCase)
-                    || obj.TypeName.Equals("WIPEOUTVARIABLES", StringComparison.OrdinalIgnoreCase))
+                var r = entity.Resolve(wvId);
+                if (r["Frame"].Exists)
                 {
-                    var r = snap.Read(obj.Id);
-                    if (r["Frame"].Exists)
-                    {
-                        var f = r["Frame"].Number(1);
-                        if (Math.Abs(f) < 1e-6) showFrame = false;
-                    }
-                    break;
+                    var f = r["Frame"].Number(1);
+                    if (Math.Abs(f) < 1e-6) showFrame = false;
                 }
+            }
+            else
+            {
+                _ = entity.Resolve(snap.Root).Object;
             }
         }
         return new(showFrame ? [contour] : [], false) { Regions = [region] };
@@ -197,24 +412,102 @@ public sealed partial class StandardEntityProjector
             contours = Polyline(pts, false).Contours;
         }
 
-        var regions = ImmutableArray<CadRegion>.Empty;
+        var regions = ImmutableArray.CreateBuilder<CadRegion>();
+        var arrowContours = ImmutableArray.CreateBuilder<CadContour>();
         if (entity["ShowArrowhead"].Boolean(true) && arrowSize > 1e-6 && pts.Count >= 2)
         {
-            var tip = pts[0];
-            var seg = pts[1] - tip;
-            var len = seg.Length;
-            if (len >= arrowSize * 0.5)
-            {
-                var d = seg / len;
-                var perp = Vec3.Cross(basis.Z, d);
-                if (perp.Length > 1e-9) perp /= perp.Length;
-                var hw = arrowSize / 6.0;
-                var p1 = tip + d * arrowSize + perp * hw;
-                var p2 = tip + d * arrowSize - perp * hw;
-                regions = [new([new([new LineCurve(tip, p1), new LineCurve(p1, p2), new LineCurve(p2, tip)], true)], CadFillRule.EvenOdd)];
-            }
+            var arrowName = ReadArrowheadName(style["LeaderArrow"], style["DimArrow1"], style["DimBlk"]);
+            EmitArrowhead(pts[0], pts[1], basis.Z, arrowSize, arrowName, arrowContours, regions);
         }
-        return new(contours) { Regions = regions };
+        var allContours = arrowContours.Count > 0 ? contours.AddRange(arrowContours) : contours;
+        return new(allContours) { Regions = regions.ToImmutable() };
+    }
+
+    private static string ReadArrowheadName(params ShadowReader[] candidates)
+    {
+        foreach (var c in candidates)
+        {
+            if (!c.Exists) continue;
+            var name = c["Name"].Exists ? c["Name"].Text : c.Text;
+            if (!string.IsNullOrWhiteSpace(name)) return name;
+        }
+        return string.Empty;
+    }
+
+    private static void EmitArrowhead(
+        Vec3 tip, Vec3 toward, Vec3 normalZ, double size, string arrowName,
+        ImmutableArray<CadContour>.Builder contours, ImmutableArray<CadRegion>.Builder regions)
+    {
+        if (size <= 1e-6) return;
+        var seg = toward - tip;
+        var len = seg.Length;
+        if (len < size * 0.25) return;
+        var dir = seg / len;
+        var perp = Vec3.Cross(normalZ, dir);
+        if (perp.Length > 1e-9) perp /= perp.Length;
+        else return;
+
+        var norm = arrowName.Trim().TrimStart('_').ToUpperInvariant();
+        if (norm is "NONE") return;
+
+        if (norm is "DOT" or "DOTSMALL" or "DOTBLANK" or "ORIGIN" or "ORIGIN2")
+        {
+            var r = norm is "ORIGIN" or "ORIGIN2" ? size * 0.5 : (norm == "DOTSMALL" ? size * 0.15 : size * 0.25);
+            var circle = new CadContour([new EllipseCurve(tip, dir * r, perp * r, 0, Math.Tau)], true);
+            if (norm is "DOTBLANK" or "ORIGIN" or "ORIGIN2")
+            {
+                contours.Add(circle);
+                if (norm == "ORIGIN2")
+                {
+                    var inner = new CadContour([new EllipseCurve(tip, dir * (r * 0.5), perp * (r * 0.5), 0, Math.Tau)], true);
+                    contours.Add(inner);
+                }
+            }
+            else
+            {
+                regions.Add(new([circle], CadFillRule.EvenOdd));
+            }
+            return;
+        }
+
+        if (norm is "OBLIQUE" or "ARCHTICK")
+        {
+            var half = size * 0.5;
+            var diag = (dir + perp) * (half * 0.7071067811865475);
+            contours.Add(new([new LineCurve(tip - diag, tip + diag)], false));
+            return;
+        }
+
+        if (norm is "OPEN" or "OPEN30" or "OPEN90" or "RIGHTANGLE")
+        {
+            var hw = norm is "OPEN90" or "RIGHTANGLE" ? size * 0.5 : size / 6.0;
+            var p1 = tip + dir * size + perp * hw;
+            var p2 = tip + dir * size - perp * hw;
+            contours.Add(new([new LineCurve(p1, tip), new LineCurve(tip, p2)], false));
+            return;
+        }
+
+        if (norm is "BOXFILLED" or "BOXBLANK")
+        {
+            var hs = size * 0.5;
+            var c0 = tip - dir * hs - perp * hs;
+            var c1 = tip + dir * hs - perp * hs;
+            var c2 = tip + dir * hs + perp * hs;
+            var c3 = tip - dir * hs + perp * hs;
+            var box = new CadContour([new LineCurve(c0, c1), new LineCurve(c1, c2), new LineCurve(c2, c3), new LineCurve(c3, c0)], true);
+            if (norm == "BOXFILLED") regions.Add(new([box], CadFillRule.EvenOdd));
+            else contours.Add(box);
+            return;
+        }
+
+        var halfW = size / 6.0;
+        var a1 = tip + dir * size + perp * halfW;
+        var a2 = tip + dir * size - perp * halfW;
+        var tri = new CadContour([new LineCurve(tip, a1), new LineCurve(a1, a2), new LineCurve(a2, tip)], true);
+        if (norm is "CLOSEDBLANK" or "CLOSED" or "DATUMBLANK")
+            contours.Add(tri);
+        else
+            regions.Add(new([tri], CadFillRule.EvenOdd));
     }
 
     private static CadGeometry ProjectUnderlay(ShadowReader entity, Affine3 basis)
@@ -286,15 +579,33 @@ public sealed partial class StandardEntityProjector
             flagsText.Contains(name, StringComparison.OrdinalIgnoreCase) || (flagsInt & bit) != 0;
         var startAngleDeg = Math.Clamp(style["StartAngle"].Number(90.0), 10.0, 170.0);
         var endAngleDeg = Math.Clamp(style["EndAngle"].Number(90.0), 10.0, 170.0);
+        var docVars = entity.Snapshot is { } snap ? entity.Resolve(snap.Root)["DrawingVariables"] : default;
+        var ltGlobalScale = docVars.Exists ? docVars["LtScale"].Number(1.0) : 1.0;
+        var entityLtScale = Math.Max(1e-6, entity["LinetypeScale"].Number(1.0));
+        var effLtScale = Math.Max(1e-6, ltGlobalScale * entityLtScale);
         var elemList = style["Elements"].Items.Select(e =>
         {
             var c = e["Color"];
             uint? argb = c.Exists && !c["IsByLayer"].Boolean() && !c["IsByBlock"].Boolean()
-                ? 0xff000000u | ((uint)c["R"].Number(255) << 16) | ((uint)c["G"].Number(255) << 8) | (uint)c["B"].Number(255)
+                ? ResolveShadowColorArgb(c)
                 : null;
-            return (Offset: e["Offset"].Number(0) * scale, Argb: argb);
+            var lt = e["Linetype"];
+            var ltName = lt.Exists ? (lt["Name"].Exists ? lt["Name"].Text : lt.Text) : string.Empty;
+            var hasCustomLt = !string.IsNullOrWhiteSpace(ltName)
+                && !ltName.Equals("ByLayer", StringComparison.OrdinalIgnoreCase)
+                && !ltName.Equals("ByBlock", StringComparison.OrdinalIgnoreCase)
+                && !ltName.Equals("Continuous", StringComparison.OrdinalIgnoreCase);
+            ImmutableArray<double> dashes = default;
+            CadLinetype? cadLt = null;
+            if (hasCustomLt && lt["Segments"].Exists)
+            {
+                dashes = lt["Segments"].Items.Select(s => s["Length"].Number() * effLtScale).ToImmutableArray();
+                cadLt = CadLinetype.Read(lt, effLtScale, basis.Z);
+            }
+            return (Offset: e["Offset"].Number(0) * scale, Argb: argb, Dashes: dashes, Linetype: cadLt);
         }).ToArray();
-        if (elemList.Length == 0) elemList = [(0.5 * scale, null), (-0.5 * scale, null)];
+        if (elemList.Length == 0)
+            elemList = [(0.5 * scale, (uint?)null, ImmutableArray<double>.Empty, (CadLinetype?)null), (-0.5 * scale, (uint?)null, ImmutableArray<double>.Empty, (CadLinetype?)null)];
         var minOff = elemList.Min(e => e.Offset);
         var maxOff = elemList.Max(e => e.Offset);
         var shift = string.Equals(just, "Top", StringComparison.OrdinalIgnoreCase) ? -maxOff
@@ -337,14 +648,27 @@ public sealed partial class StandardEntityProjector
 
         var contours = ImmutableArray.CreateBuilder<CadContour>();
         var strokeGroups = ImmutableArray.CreateBuilder<CadStrokeGroup>();
+        var ltComponents = ImmutableArray.CreateBuilder<CadComponent>();
         for (var eIdx = 0; eIdx < offsets.Length; eIdx++)
         {
             var off = offsets[eIdx];
             var pts = new Vec3[n];
             for (var i = 0; i < n; i++) pts[i] = verts[i] + miters[i] * off;
             var pl = Polyline(pts, closed).Contours;
-            if (elemList[eIdx].Argb is { } elemArgb)
-                strokeGroups.Add(new(pl) { Argb = elemArgb });
+            var elem = elemList[eIdx];
+            if (!elem.Dashes.IsDefaultOrEmpty || elem.Linetype is not null)
+            {
+                var compStyle = new CadComponentStyle(
+                    new CadStyle(elem.Argb ?? CadStyle.Default.Argb, 0.25, elem.Dashes.IsDefault ? ImmutableArray<double>.Empty : elem.Dashes, true, "0") { Linetype = elem.Linetype },
+                    Color: elem.Argb.HasValue ? CadStyleSource.Explicit : CadStyleSource.Parent,
+                    Alpha: CadStyleSource.Parent,
+                    Lineweight: CadStyleSource.Parent,
+                    Dashes: CadStyleSource.Explicit,
+                    InheritLayer: true);
+                ltComponents.Add(new($"elem-{eIdx}", new(pl), compStyle));
+            }
+            else if (elem.Argb is { } elemArgb)
+                strokeGroups.Add(new(pl, elemArgb));
             else
                 contours.AddRange(pl);
         }
@@ -373,11 +697,9 @@ public sealed partial class StandardEntityProjector
             }
             var noStart = entity["NoStartCaps"].Boolean();
             var noEnd = entity["NoEndCaps"].Boolean();
-            var hasStartArc = HasFlag("StartRoundCap", 64) || HasFlag("StartInnerArcsCap", 32);
-            var hasEndArc = HasFlag("EndRoundCap", 1024) || HasFlag("EndInnerArcsCap", 512);
-            if (!noStart && (HasFlag("StartSquareCap", 16) || !hasStartArc))
+            if (!noStart && HasFlag("StartSquareCap", 16))
                 contours.Add(new([new LineCurve(verts[0] + miters[0] * lo, verts[0] + miters[0] * hi)], false));
-            if (!noEnd && (HasFlag("EndSquareCap", 256) || !hasEndArc))
+            if (!noEnd && HasFlag("EndSquareCap", 256))
                 contours.Add(new([new LineCurve(verts[n - 1] + miters[n - 1] * lo, verts[n - 1] + miters[n - 1] * hi)], false));
             var startOut = verts[0] - verts[1];
             var endOut = verts[n - 1] - verts[n - 2];
@@ -396,16 +718,38 @@ public sealed partial class StandardEntityProjector
         var regions = ImmutableArray<CadRegion>.Empty;
         if (HasFlag("Fill", 1) && offsets.Length >= 2)
         {
-            var ring = new List<Vec3>(n * 2);
-            for (var i = 0; i < n; i++) ring.Add(verts[i] + miters[i] * hi);
-            for (var i = n - 1; i >= 0; i--) ring.Add(verts[i] + miters[i] * lo);
             var fc = style["FillColor"];
             uint? fillArgb = fc.Exists && !fc["IsByLayer"].Boolean() && !fc["IsByBlock"].Boolean()
-                ? 0xff000000u | ((uint)fc["R"].Number(128) << 16) | ((uint)fc["G"].Number(128) << 8) | (uint)fc["B"].Number(128)
+                ? ResolveShadowColorArgb(fc)
                 : null;
-            regions = [new(Polyline(ring, true).Contours, CadFillRule.NonZero) { Argb = fillArgb }];
+            if (closed)
+            {
+                var outerPts = new Vec3[n];
+                var innerPts = new Vec3[n];
+                for (var i = 0; i < n; i++)
+                {
+                    outerPts[i] = verts[i] + miters[i] * hi;
+                    innerPts[i] = verts[i] + miters[i] * lo;
+                }
+                var outerLoop = Polyline(outerPts, true).Contours[0];
+                var innerLoop = Polyline(innerPts, true).Contours[0];
+                regions = [new([outerLoop, innerLoop], CadFillRule.EvenOdd) { Argb = fillArgb }];
+            }
+            else
+            {
+                var ring = new List<Vec3>(n * 2);
+                for (var i = 0; i < n; i++) ring.Add(verts[i] + miters[i] * hi);
+                for (var i = n - 1; i >= 0; i--) ring.Add(verts[i] + miters[i] * lo);
+                regions = [new(Polyline(ring, true).Contours, CadFillRule.NonZero) { Argb = fillArgb }];
+            }
         }
-        return new(contours.ToImmutable()) { Regions = regions, Strokes = strokeGroups.ToImmutable() };
+        var baseGeom = new CadGeometry(contours.ToImmutable()) { Regions = regions, Strokes = strokeGroups.ToImmutable() };
+        if (ltComponents.Count == 0) return baseGeom;
+        var allComps = ImmutableArray.CreateBuilder<CadComponent>(ltComponents.Count + 1);
+        if (!baseGeom.Contours.IsDefaultOrEmpty || !baseGeom.Regions.IsDefaultOrEmpty || !baseGeom.Strokes.IsDefaultOrEmpty)
+            allComps.Add(new("base", baseGeom));
+        allComps.AddRange(ltComponents);
+        return new([]) { Components = allComps.ToImmutable() };
     }
 
     private static CadGeometry ProjectTolerance(ShadowReader entity, Affine3 basis)
@@ -450,9 +794,19 @@ public sealed partial class StandardEntityProjector
             }
             if (cells.Count > 0) rows.Add(cells);
         }
+        var projVal = entity["ProjectedToleranceZoneValue"].Text;
+        var showProjSym = entity["ShowProjectedToleranceZoneSymbol"].Boolean(false);
+        if (!string.IsNullOrWhiteSpace(projVal) || showProjSym)
+        {
+            var projText = (projVal ?? string.Empty) + (showProjSym ? "Ⓟ" : string.Empty);
+            if (!string.IsNullOrWhiteSpace(projText)) rows.Add([projText]);
+        }
         var datumId = entity["DatumIdentifier"].Text;
         if (!string.IsNullOrWhiteSpace(datumId)) rows.Add([datumId]);
         if (rows.Count == 0) return CadGeometry.Empty;
+
+        var fontFam = entity["Style"]["TextStyle"]["FontFamilyName"].Text;
+        if (string.IsNullOrWhiteSpace(fontFam)) fontFam = "sans-serif";
 
         var boxContours = ImmutableArray.CreateBuilder<CadContour>();
         var components = ImmutableArray.CreateBuilder<CadComponent>();
@@ -474,7 +828,7 @@ public sealed partial class StandardEntityProjector
                     new LineCurve(p2, p3), new LineCurve(p3, p0)
                 ], true));
                 var text = new CadText(cell, pos + xDir * (xCur + padX) + yDir * (yBot + (rowH - h) * 0.5),
-                    xDir, yDir, h, "sans-serif", "BaselineLeft", false, 0);
+                    xDir, yDir, h, fontFam, "BaselineLeft", false, 0);
                 components.Add(new($"cell-{textIdx++}", new([], Text: text)));
                 xCur += cw;
             }
@@ -506,63 +860,60 @@ public sealed partial class StandardEntityProjector
         var context = entity["Context"];
         if (!context.Exists) return CadGeometry.Empty;
         var props = entity["Properties"];
-        var arrowSize = Math.Max(0, props["ArrowheadSize"].Number(props["ArrowSize"].Number(2.5)));
-        var isSplineLeader = string.Equals(props["LeaderType"].Text, "Spline", StringComparison.OrdinalIgnoreCase);
-        var landingGap = Math.Max(0, props["LandingGap"].Number(0));
+        var contentScale = Math.Max(1e-6, context["Scale"].Number(props["Scale"].Number(entity["ContentScale"].Number(1.0))));
+        var arrowSize = Math.Max(0, props["ArrowheadSize"].Number(props["ArrowSize"].Number(2.5))) * contentScale;
+        var leaderTypeText = props["LeaderLineType"].Exists ? props["LeaderLineType"].Text : props["LeaderType"].Text;
+        var isNoneLeader = string.Equals(leaderTypeText, "None", StringComparison.OrdinalIgnoreCase) || leaderTypeText == "0";
+        var isSplineLeader = string.Equals(leaderTypeText, "Spline", StringComparison.OrdinalIgnoreCase) || leaderTypeText == "2";
+        var enableLanding = props["EnableLanding"].Boolean(entity["EnableLanding"].Boolean(true));
+        var enableDogleg = props["EnableDogleg"].Boolean(entity["EnableDogleg"].Boolean(true));
+        var landingGap = enableLanding ? Math.Max(0, props["LandingGap"].Number(0)) * contentScale : 0.0;
+        var arrowName = ReadArrowheadName(props["Arrowhead"], props["ArrowheadBlock"], entity["ArrowheadName"]);
         var contours = ImmutableArray.CreateBuilder<CadContour>();
         var regions = ImmutableArray.CreateBuilder<CadRegion>();
         var doglegSign = 1.0;
 
-        foreach (var node in context["Leaders"].Items)
+        if (!isNoneLeader)
         {
-            var landing = node["LastLeaderPoint"].Vector();
-            var dogleg = node["DoglegVector"].Vector(Vec3.UnitX);
-            var dogLen = node["DoglegLength"].Number(0);
-            if (Math.Abs(dogLen) > 1e-6 && dogleg.Length > 1e-12)
+            foreach (var node in context["Leaders"].Items)
             {
-                var dUnit = dogleg / dogleg.Length;
-                if (dUnit.X < -1e-6) doglegSign = -1.0;
-                var dEnd = landing + dUnit * dogLen;
-                contours.Add(new([new LineCurve(landing, dEnd)], false));
-            }
-            foreach (var line in node["Lines"].Items)
-            {
-                var pts = line["Vertices"].Items.Select(v => v.Vector()).ToList();
-                if (pts.Count == 0) continue;
-                if (Vec3.Distance(pts[^1], landing) > 1e-6) pts.Add(landing);
-                if (isSplineLeader && pts.Count >= 3)
+                var landing = node["LastLeaderPoint"].Vector();
+                var dogleg = node["DoglegVector"].Vector(Vec3.UnitX);
+                var dogLen = node["DoglegLength"].Number(0);
+                if (enableLanding && enableDogleg && Math.Abs(dogLen) > 1e-6 && dogleg.Length > 1e-12)
                 {
-                    var deg = Math.Min(3, pts.Count - 1);
-                    var np = pts.Count;
-                    var m = np + deg + 1;
-                    var knots = ImmutableArray.CreateBuilder<double>(m);
-                    for (var i = 0; i < m; i++)
+                    var dUnit = dogleg / dogleg.Length;
+                    if (dUnit.X < -1e-6) doglegSign = -1.0;
+                    var dEnd = landing + dUnit * dogLen;
+                    contours.Add(new([new LineCurve(landing, dEnd)], false));
+                }
+                foreach (var line in node["Lines"].Items)
+                {
+                    var pts = line["Vertices"].Items.Select(v => v.Vector()).ToList();
+                    if (pts.Count == 0) continue;
+                    if (Vec3.Distance(pts[^1], landing) > 1e-6) pts.Add(landing);
+                    if (isSplineLeader && pts.Count >= 3)
                     {
-                        if (i <= deg) knots.Add(0);
-                        else if (i >= np) knots.Add(1);
-                        else knots.Add((double)(i - deg) / (np - deg));
+                        var deg = Math.Min(3, pts.Count - 1);
+                        var np = pts.Count;
+                        var m = np + deg + 1;
+                        var knots = ImmutableArray.CreateBuilder<double>(m);
+                        for (var i = 0; i < m; i++)
+                        {
+                            if (i <= deg) knots.Add(0);
+                            else if (i >= np) knots.Add(1);
+                            else knots.Add((double)(i - deg) / (np - deg));
+                        }
+                        var weights = Enumerable.Repeat(1.0, np).ToImmutableArray();
+                        contours.Add(new([new NurbsCurve(pts.ToImmutableArray(), weights, knots.ToImmutable(), deg, false)], false));
                     }
-                    var weights = Enumerable.Repeat(1.0, np).ToImmutableArray();
-                    contours.Add(new([new NurbsCurve(pts.ToImmutableArray(), weights, knots.ToImmutable(), deg, false)], false));
-                }
-                else if (pts.Count >= 2)
-                {
-                    contours.AddRange(Polyline(pts, false).Contours);
-                }
-                if (arrowSize > 1e-6 && pts.Count >= 2)
-                {
-                    var tip = pts[0];
-                    var seg = pts[1] - tip;
-                    var slen = seg.Length;
-                    if (slen >= arrowSize * 0.5)
+                    else if (pts.Count >= 2)
                     {
-                        var dir = seg / slen;
-                        var perp = Vec3.Cross(basis.Z, dir);
-                        if (perp.Length > 1e-9) perp /= perp.Length;
-                        var hw = arrowSize / 6.0;
-                        var p1 = tip + dir * arrowSize + perp * hw;
-                        var p2 = tip + dir * arrowSize - perp * hw;
-                        regions.Add(new([new([new LineCurve(tip, p1), new LineCurve(p1, p2), new LineCurve(p2, tip)], true)], CadFillRule.EvenOdd));
+                        contours.AddRange(Polyline(pts, false).Contours);
+                    }
+                    if (arrowSize > 1e-6 && pts.Count >= 2)
+                    {
+                        EmitArrowhead(pts[0], pts[1], basis.Z, arrowSize, arrowName, contours, regions);
                     }
                 }
             }
@@ -576,12 +927,40 @@ public sealed partial class StandardEntityProjector
         if (!hasText) return new(contours.ToImmutable()) { Regions = regions.ToImmutable() };
 
         var tPos = mtext["Position"].Vector() + (landingGap > 1e-6 ? basis.X * (doglegSign * landingGap) : Vec3.Zero);
-        var tH = Math.Max(0.25, context["TextHeight"].Number(2.5));
+        var tH = Math.Max(0.25, context["TextHeight"].Number(mtext["Height"].Number(2.5)) * contentScale);
         var tW = Math.Max(0, mtext["Width"].Number(0));
         var rot = mtext["Rotation"].Number(0);
         var tf = basis * Affine3.RotateZ(rot);
         var align = doglegSign < 0 ? "MiddleRight" : "MiddleLeft";
-        var cadText = new CadText(txt, tPos, tf.X, tf.Y, tH, "sans-serif", align, true, tW);
+        var fontFam = mtext["Style"]["FontFamilyName"].Text;
+        if (string.IsNullOrWhiteSpace(fontFam)) fontFam = props["TextStyle"]["FontFamilyName"].Text;
+        if (string.IsNullOrWhiteSpace(fontFam)) fontFam = entity["TextStyle"]["FontFamilyName"].Text;
+        if (string.IsNullOrWhiteSpace(fontFam)) fontFam = "sans-serif";
+        var cadText = new CadText(txt, tPos, tf.X, tf.Y, tH, fontFam, align, true, tW);
+
+        var enableFrame = props["EnableFrameText"].Boolean(
+            context["EnableFrameText"].Boolean(
+                mtext["EnableFrameText"].Boolean(entity["EnableFrameText"].Boolean(false))));
+        if (enableFrame)
+        {
+            var stripped = StripMTextCodes(txt);
+            var lines = stripped.Split('\n');
+            var maxChars = Math.Max(1, lines.Max(l => l.Length));
+            var boxW = tW > 1e-6 ? tW : maxChars * tH * 0.62;
+            var boxH = Math.Max(1, lines.Length) * tH * 1.35;
+            var margin = tH * 0.35;
+            var x0 = doglegSign < 0 ? -boxW - margin : -margin;
+            var x1 = x0 + boxW + margin * 2.0;
+            var y0 = -boxH * 0.5 - margin;
+            var y1 = boxH * 0.5 + margin;
+            var p0 = tPos + tf.X * x0 + tf.Y * y0;
+            var p1 = tPos + tf.X * x1 + tf.Y * y0;
+            var p2 = tPos + tf.X * x1 + tf.Y * y1;
+            var p3 = tPos + tf.X * x0 + tf.Y * y1;
+            contours.Add(new([new LineCurve(p0, p1), new LineCurve(p1, p2), new LineCurve(p2, p3), new LineCurve(p3, p0)], true));
+            hasLines = true;
+        }
+
         if (!hasLines) return new([], Text: cadText);
 
         var comps = ImmutableArray.CreateBuilder<CadComponent>(2);
@@ -746,6 +1125,120 @@ public sealed partial class StandardEntityProjector
             9 => ("BottomRight", x1 - pad, y1 - pad),
             _ => ("MiddleCenter", cx, cy),
         };
+    }
+
+    private static CadGeometry ProjectSingleText(ShadowReader entity, CadTextSource source)
+    {
+        var (bgRegions, frameContours) = BuildMTextBackgroundAndFrame(entity, source.Text, source.HasBackground);
+        return new(frameContours, Text: source.Text) { Regions = bgRegions };
+    }
+
+    private static CadGeometry ProjectMTextWithColumns(ShadowReader entity, CadTextSource source)
+    {
+        var t = source.Text;
+        var colsReader = entity["Columns"];
+        var colType = colsReader.Exists ? colsReader["ColumnType"].Text : string.Empty;
+        var hasColSettings = colsReader.Exists
+            && !string.IsNullOrEmpty(colType)
+            && !colType.Equals("None", StringComparison.OrdinalIgnoreCase)
+            && colType != "0";
+        var explicitChunks = SplitMTextColumnsExplicit(t.Content);
+        List<string>? columnContents = null;
+        if (explicitChunks.Count > 1)
+        {
+            columnContents = explicitChunks;
+        }
+        else if (hasColSettings)
+        {
+            var colH = colsReader["DefinedHeight"].Number(0);
+            var heights = colsReader["Heights"].Items.Select(h => h.Number(0)).Where(v => v > 1e-6).ToArray();
+            var maxCount = Math.Max(0, (int)Math.Round(colsReader["Count"].Number(0)));
+            var effColW = colsReader["Width"].Number(t.Width);
+            if (colH > 1e-6 || heights.Length > 0)
+            {
+                columnContents = FlowMTextIntoColumns(t, effColW, colH, heights, maxCount);
+            }
+        }
+        if (columnContents is null || columnContents.Count <= 1)
+            return ProjectSingleText(entity, source);
+
+        var colW = colsReader.Exists && colsReader["Width"].Number(0) > 1e-6
+            ? colsReader["Width"].Number(0)
+            : (t.Width > 1e-6 ? t.Width : Math.Max(t.Height * 4.0, columnContents.Max(c => StripMTextCodes(c).Split('\n').Max(l => l.Length)) * t.Height * 0.62));
+        var gutter = colsReader.Exists && colsReader["Gutter"].Number(0) > 0
+            ? colsReader["Gutter"].Number(0)
+            : t.Height;
+        var flowDir = colsReader.Exists && colsReader["FlowReversed"].Boolean(false) ? -1.0 : 1.0;
+        var step = (colW + gutter) * flowDir;
+
+        var components = ImmutableArray.CreateBuilder<CadComponent>(columnContents.Count + 1);
+        var totalSpanW = columnContents.Count * colW + (columnContents.Count - 1) * gutter;
+        var spanText = t with { Width = totalSpanW };
+        var (bgRegions, frameContours) = BuildMTextBackgroundAndFrame(entity, spanText, source.HasBackground);
+        if (!bgRegions.IsEmpty || !frameContours.IsEmpty)
+            components.Add(new("bg", new(frameContours) { Regions = bgRegions }));
+        for (var i = 0; i < columnContents.Count; i++)
+        {
+            var colText = t with
+            {
+                Content = columnContents[i],
+                Origin = t.Origin + t.XAxis * (i * step),
+                Width = colW
+            };
+            components.Add(new($"col-{i}", new([], Text: colText)));
+        }
+        return new([]) { Components = components.ToImmutable() };
+    }
+
+    private static List<string> SplitMTextColumnsExplicit(string content)
+    {
+        var result = new List<string>();
+        var start = 0;
+        for (var i = 0; i + 1 < content.Length; i++)
+        {
+            if (content[i] == '\\')
+            {
+                if (content[i + 1] == 'N')
+                {
+                    result.Add(content[start..i]);
+                    start = i + 2;
+                    i++;
+                }
+                else
+                {
+                    i++;
+                }
+            }
+        }
+        if (result.Count > 0) result.Add(content[start..]);
+        return result;
+    }
+
+    private static List<string> FlowMTextIntoColumns(CadText t, double colWidth, double defaultHeight, double[] heights, int maxCount)
+    {
+        var paragraphs = t.Content.Replace("\\P", "\n", StringComparison.Ordinal).Split('\n');
+        var lineStep = Math.Max(0.25, t.Height * (t.LineSpacing?.Factor ?? 1.0) * (5.0 / 3.0));
+        var cols = new List<List<string>> { new() };
+        var curH = 0.0;
+        var colIdx = 0;
+        double LimitFor(int idx) => idx < heights.Length ? heights[idx] : (defaultHeight > 1e-6 ? defaultHeight : double.PositiveInfinity);
+        foreach (var para in paragraphs)
+        {
+            var plainLen = Math.Max(1, StripMTextCodes(para).Length);
+            var estW = plainLen * t.Height * 0.62;
+            var wrappedLines = colWidth > 1e-6 ? Math.Max(1, (int)Math.Ceiling(estW / colWidth)) : 1;
+            var paraH = wrappedLines * lineStep;
+            var limit = LimitFor(colIdx);
+            if (curH > 1e-6 && curH + paraH > limit && (maxCount <= 0 || colIdx + 1 < maxCount))
+            {
+                cols.Add(new());
+                colIdx++;
+                curH = 0.0;
+            }
+            cols[^1].Add(para);
+            curH += paraH;
+        }
+        return cols.Select(c => string.Join("\\P", c)).ToList();
     }
 
     private static (ImmutableArray<CadRegion> Regions, ImmutableArray<CadContour> FrameContours) BuildMTextBackgroundAndFrame(

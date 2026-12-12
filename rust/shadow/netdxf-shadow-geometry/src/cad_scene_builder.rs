@@ -725,13 +725,16 @@ impl CadSceneBuilder {
             }
         }
         let t_origin = transform.point(Vec3::ZERO);
+        let insert_det_2d = transform.x.x * transform.y.y - transform.x.y * transform.y.x;
+        let insert_mirrored = insert_det_2d < -1e-12;
         for text in &mut geom.texts {
             text.origin = transform.point(text.origin);
             text.x_axis = transform.point(text.x_axis) - t_origin;
             text.y_axis = transform.point(text.y_axis) - t_origin;
-            // Honor $MIRRTEXT == 0: keep mirrored text legible by restoring right-handed basis
-            // and flipping the anchor edge so the text occupies the mirrored bounding box.
-            if !mirr_text {
+            // Honor $MIRRTEXT == 0: keep text mirrored by an insert transform legible by restoring
+            // right-handed basis and flipping the anchor edge, while preserving explicitly authored
+            // IsBackward/IsUpsideDown text when the insert transform itself is not mirrored.
+            if !mirr_text && insert_mirrored {
                 let det_2d = text.x_axis.x * text.y_axis.y - text.x_axis.y * text.y_axis.x;
                 if det_2d < -1e-12 {
                     if text.y_axis.y < 0.0 && text.x_axis.x >= 0.0 {
@@ -1167,6 +1170,73 @@ impl CadSceneBuilder {
                                 );
                             }
                         }
+                        // Bind MLeaderBlockAttribute values into block AttributeDefinitions
+                        let ml_battrs = reader.field("BlockAttributes").items();
+                        if !ml_battrs.is_empty() {
+                            let mut by_handle: HashMap<String, String> = HashMap::new();
+                            let mut by_index: HashMap<i32, String> = HashMap::new();
+                            for ba in &ml_battrs {
+                                let txt = ba.field("Text").text().to_string();
+                                let h = ba.field("AttributeDefinitionHandle").text().to_ascii_uppercase();
+                                if !h.is_empty() {
+                                    by_handle.insert(h, txt.clone());
+                                }
+                                if ba.field("Index").exists() {
+                                    by_index.insert(ba.field("Index").number(0.0).round() as i32, txt);
+                                }
+                            }
+                            for (aidx, ad_ref) in block_reader.field("AttributeDefinitions").items().iter().enumerate() {
+                                if occurrences.len() >= options.maximum_occurrences {
+                                    break;
+                                }
+                                let Some(ad_id) = ad_ref.id() else {
+                                    continue;
+                                };
+                                let ad_handle = ad_ref.field("Handle").text().to_ascii_uppercase();
+                                let bound = (!ad_handle.is_empty())
+                                    .then(|| by_handle.get(&ad_handle))
+                                    .flatten()
+                                    .or_else(|| by_index.get(&(aidx as i32)));
+                                let Some(bound_text) = bound else {
+                                    continue;
+                                };
+                                if let Some(mut src) = CadTextProjection::read_display_source(snapshot, ad_id) {
+                                    src.text.content = bound_text.clone();
+                                    let ad_style = Self::resolve_style(
+                                        snapshot,
+                                        ad_ref,
+                                        Some(&style),
+                                        doc_lt_scale,
+                                        att_mode,
+                                        doc_plinegen,
+                                        options.linetype_alignment,
+                                        caches,
+                                    );
+                                    if !ad_style.visible && !options.include_invisible {
+                                        continue;
+                                    }
+                                    let mut geom = CadGeometry {
+                                        texts: vec![src.text],
+                                        ..Default::default()
+                                    };
+                                    Self::transform_geometry(&mut geom, combined, mirr_text);
+                                    let bounds = Self::compute_geometry_bounds(&geom);
+                                    *scene_bounds = scene_bounds.union(bounds);
+                                    occurrences.push(CadOccurrence {
+                                        key: format!("{ml_prefix}att/{}", ad_id.as_str()),
+                                        entity: ad_id.clone(),
+                                        insert_path: next_path.clone(),
+                                        transform: combined,
+                                        style: ad_style,
+                                        geometry: geom,
+                                        bounds,
+                                        components: Vec::new(),
+                                        clip_polygons: clip_polygons.to_vec(),
+                                        clip_inversions: clip_inversions.to_vec(),
+                                    });
+                                }
+                            }
+                        }
                         active_blocks.pop();
                     }
                 }
@@ -1322,5 +1392,53 @@ impl CadSceneBuilder {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrtext_zero_preserves_authored_backward_text_but_unmirrors_mirrored_insert() {
+        let mut backward = CadGeometry {
+            texts: vec![CadText {
+                content: "BACK".into(),
+                origin: Vec3::ZERO,
+                x_axis: Vec3::new(-1.0, 0.0, 0.0),
+                y_axis: Vec3::new(0.0, 1.0, 0.0),
+                height: 2.5,
+                alignment: "BaselineLeft".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Non-mirrored translation must NOT un-mirror authored IsBackward text
+        CadSceneBuilder::transform_geometry(&mut backward, Affine3::move_by(Vec3::xy(10.0, 5.0)), false);
+        assert!(backward.texts[0].x_axis.x < 0.0, "authored backward text should remain mirrored");
+
+        let mut normal_in_mirrored_insert = CadGeometry {
+            texts: vec![CadText {
+                content: "NORM".into(),
+                origin: Vec3::ZERO,
+                x_axis: Vec3::UNIT_X,
+                y_axis: Vec3::UNIT_Y,
+                height: 2.5,
+                alignment: "BaselineLeft".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // Mirrored insert (negative X scale) MUST un-mirror when MIRRTEXT == 0
+        CadSceneBuilder::transform_geometry(
+            &mut normal_in_mirrored_insert,
+            Affine3::scale(Vec3::new(-1.0, 1.0, 1.0)),
+            false,
+        );
+        assert!(
+            normal_in_mirrored_insert.texts[0].x_axis.x > 0.0,
+            "insert-mirrored text should be un-mirrored when MIRRTEXT=0"
+        );
+        assert_eq!(normal_in_mirrored_insert.texts[0].alignment, "BaselineRight");
     }
 }

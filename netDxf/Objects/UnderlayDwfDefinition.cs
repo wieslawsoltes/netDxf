@@ -36,6 +36,12 @@ namespace netDxf.Objects
     public class UnderlayDwfDefinition :
         UnderlayDefinition
     {
+        #region private fields
+
+        private string sheet;
+
+        #endregion
+
         #region constructor
 
         /// <summary>
@@ -61,11 +67,21 @@ namespace netDxf.Objects
         public UnderlayDwfDefinition(string name, string file)
             : base(name, file, UnderlayType.DWF)
         {
+            this.sheet = string.Empty;
         }
 
         #endregion
 
         #region public properties
+
+        /// <summary>
+        /// Gets or sets the DWF sheet name (DXF group code 2).
+        /// </summary>
+        public string Sheet
+        {
+            get { return this.sheet; }
+            set { this.sheet = string.IsNullOrEmpty(value) ? string.Empty : value; }
+        }
 
         /// <summary>
         /// Gets the owner of the actual underlay DWF definition.
@@ -122,7 +138,10 @@ namespace netDxf.Objects
         /// <returns>A new UnderlayDwfDefinition that is a copy of this instance.</returns>
         public override TableObject Clone(string newName)
         {
-            UnderlayDwfDefinition copy = new UnderlayDwfDefinition(newName, this.File);
+            UnderlayDwfDefinition copy = new UnderlayDwfDefinition(newName, this.File)
+            {
+                Sheet = this.sheet
+            };
 
             foreach (XData data in this.XData.Values)
             {

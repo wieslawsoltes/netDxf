@@ -4,6 +4,7 @@ use crate::aci_color::AciColor;
 use crate::blocks::{Block, BlockTypeFlags};
 use crate::coordinate_system::CoordinateSystem;
 use crate::dxf_document::DxfDocument;
+use crate::dxf_object::DxfObject;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::*;
 use crate::error::Result;
@@ -20,6 +21,16 @@ use crate::tables::*;
 use crate::units::{AngleDirection, AngleUnitType, LinearUnitType};
 use crate::vector2::Vector2;
 use crate::vector3::Vector3;
+use crate::x_data::XData;
+use crate::x_data_code::XDataCode;
+use crate::x_data_record::{XDataRecord, XDataValue};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum R12CommonResult {
+    Unhandled,
+    Handled,
+    XDataConsumed,
+}
 
 /// R12 (`AC1009`) DXF reader and writer (`netDxf.IO.DxfR12Codec`).
 ///
@@ -234,6 +245,12 @@ impl DxfR12Codec {
             w.write_f64(21, vp.upper_right_corner.y)?;
             w.write_f64(12, vp.view_center.x)?;
             w.write_f64(22, vp.view_center.y)?;
+            w.write_f64(13, vp.snap_base_point.x)?;
+            w.write_f64(23, vp.snap_base_point.y)?;
+            w.write_f64(14, vp.snap_spacing.x)?;
+            w.write_f64(24, vp.snap_spacing.y)?;
+            w.write_f64(15, vp.grid_spacing.x)?;
+            w.write_f64(25, vp.grid_spacing.y)?;
             w.write_f64(16, vp.direction.x)?;
             w.write_f64(26, vp.direction.y)?;
             w.write_f64(36, vp.direction.z)?;
@@ -242,6 +259,20 @@ impl DxfR12Codec {
             w.write_f64(37, vp.target.z)?;
             w.write_f64(40, vp.view_height)?;
             w.write_f64(41, vp.view_aspect_ratio)?;
+            w.write_f64(42, vp.lens_length)?;
+            w.write_f64(43, vp.front_clipping_plane)?;
+            w.write_f64(44, vp.back_clipping_plane)?;
+            w.write_f64(50, vp.snap_rotation_angle)?;
+            w.write_f64(51, vp.view_twist_angle)?;
+            w.write_i16(71, vp.view_mode_flags)?;
+            w.write_i16(72, vp.circle_sides)?;
+            w.write_i16(73, i16::from(vp.fast_zoom))?;
+            w.write_i16(74, vp.ucs_icon)?;
+            w.write_i16(75, i16::from(vp.snap_mode))?;
+            w.write_i16(76, i16::from(vp.show_grid))?;
+            w.write_i16(77, vp.snap_style_value)?;
+            w.write_i16(78, vp.snap_isopair)?;
+            Self::write_r12_xdata(&vp.table.object, w)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
@@ -260,6 +291,7 @@ impl DxfR12Codec {
             for seg in &lt.segments {
                 w.write_f64(49, seg.length())?;
             }
+            Self::write_r12_xdata(&lt.table.object, w)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
@@ -278,6 +310,7 @@ impl DxfR12Codec {
             };
             w.write_i16(62, color_idx)?;
             w.write_str(6, &layer.linetype)?;
+            Self::write_r12_xdata(&layer.table.object, w)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
@@ -303,6 +336,7 @@ impl DxfR12Codec {
             w.write_f64(42, ts.last_height)?;
             w.write_str(3, &ts.font_file)?;
             w.write_str(4, &ts.big_font)?;
+            Self::write_r12_xdata(&ts.table.object, w)?;
         }
         for ss in doc.shape_styles.iter() {
             w.write_str(0, DxfObjectCode::TEXT_STYLE)?;
@@ -315,6 +349,7 @@ impl DxfR12Codec {
             w.write_f64(42, ss.last_height)?;
             w.write_str(3, &ss.file)?;
             w.write_str(4, "")?;
+            Self::write_r12_xdata(&ss.table.object, w)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
@@ -341,6 +376,7 @@ impl DxfR12Codec {
             w.write_f64(44, v.back_clipping_plane)?;
             w.write_f64(50, v.rotation)?;
             w.write_i16(71, v.view_mode_flags)?;
+            Self::write_r12_xdata(&v.table.object, w)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
@@ -361,16 +397,24 @@ impl DxfR12Codec {
             w.write_f64(12, u.y_axis.x)?;
             w.write_f64(22, u.y_axis.y)?;
             w.write_f64(32, u.y_axis.z)?;
+            Self::write_r12_xdata(&u.table.object, w)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
-        // APPID
+        // APPID (include any XData app IDs referenced across the document)
+        let extra_appids = Self::collect_r12_missing_app_ids(doc);
         w.write_str(0, DxfObjectCode::TABLE)?;
         w.write_str(2, DxfObjectCode::APPLICATION_ID_TABLE)?;
-        w.write_i16(70, doc.application_registries.len() as i16)?;
+        w.write_i16(70, (doc.application_registries.len() + extra_appids.len()) as i16)?;
         for app in doc.application_registries.iter() {
             w.write_str(0, DxfObjectCode::APP_ID)?;
             w.write_str(2, app.name())?;
+            w.write_i16(70, 0)?;
+            Self::write_r12_xdata(&app.table.object, w)?;
+        }
+        for app_name in &extra_appids {
+            w.write_str(0, DxfObjectCode::APP_ID)?;
+            w.write_str(2, app_name)?;
             w.write_i16(70, 0)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
@@ -383,18 +427,91 @@ impl DxfR12Codec {
             w.write_str(0, DxfObjectCode::DIM_STYLE)?;
             w.write_str(2, ds.name())?;
             w.write_i16(70, 0)?;
+            if !ds.dim_prefix.is_empty() || !ds.dim_suffix.is_empty() {
+                w.write_str(3, &format!("{}<>{}", ds.dim_prefix, ds.dim_suffix))?;
+            }
+            if !ds.alternate_units.prefix.is_empty() || !ds.alternate_units.suffix.is_empty() {
+                w.write_str(
+                    4,
+                    &format!("{}[]{}", ds.alternate_units.prefix, ds.alternate_units.suffix),
+                )?;
+            }
+            let separate_arrows = ds.dim_arrow1 != ds.dim_arrow2;
+            if !separate_arrows {
+                if let Some(ref a) = ds.dim_arrow1 {
+                    w.write_str(5, a)?;
+                }
+            } else {
+                if let Some(ref a1) = ds.dim_arrow1 {
+                    w.write_str(6, a1)?;
+                }
+                if let Some(ref a2) = ds.dim_arrow2 {
+                    w.write_str(7, a2)?;
+                }
+            }
             w.write_f64(40, ds.dim_scale_overall)?;
             w.write_f64(41, ds.arrow_size)?;
             w.write_f64(42, ds.ext_line_offset)?;
             w.write_f64(43, ds.dim_baseline_spacing)?;
             w.write_f64(44, ds.ext_line_extend)?;
+            w.write_f64(45, ds.dim_roundoff)?;
+            w.write_f64(46, ds.dim_line_extend)?;
+            w.write_f64(47, ds.tolerances.upper_limit)?;
+            w.write_f64(48, ds.tolerances.lower_limit)?;
             w.write_f64(140, ds.text_height)?;
             w.write_f64(141, ds.center_mark_size)?;
+            w.write_f64(142, ds.tick_size_value)?;
+            w.write_f64(143, ds.alternate_units.multiplier)?;
             w.write_f64(144, ds.dim_scale_linear)?;
-            w.write_f64(147, ds.text_offset)?;
+            w.write_f64(145, ds.dim_tvp)?;
+            w.write_f64(146, ds.text_fraction_height_scale)?;
+            let dimgap = if ds.tolerances.display_method
+                == DimensionStyleTolerancesDisplayMethod::Basic
+            {
+                -ds.text_offset.abs()
+            } else {
+                ds.text_offset
+            };
+            w.write_f64(147, dimgap)?;
+            let dimtol = matches!(
+                ds.tolerances.display_method,
+                DimensionStyleTolerancesDisplayMethod::Symmetrical
+                    | DimensionStyleTolerancesDisplayMethod::Deviation
+            );
+            let dimlim = ds.tolerances.display_method
+                == DimensionStyleTolerancesDisplayMethod::Limits;
+            w.write_i16(71, i16::from(dimtol))?;
+            w.write_i16(72, i16::from(dimlim))?;
+            w.write_i16(73, i16::from(ds.text_inside_horizontal))?;
+            w.write_i16(74, i16::from(ds.text_outside_horizontal))?;
+            w.write_i16(75, i16::from(ds.ext_line1_off))?;
+            w.write_i16(76, i16::from(ds.ext_line2_off))?;
+            w.write_i16(77, ds.text_vertical_placement as i16)?;
+            let mut dimzin: i16 = 0;
+            if ds.suppress_zero_feet && !ds.suppress_zero_inches {
+                dimzin |= 3;
+            } else if !ds.suppress_zero_feet && ds.suppress_zero_inches {
+                dimzin |= 2;
+            } else if !ds.suppress_zero_feet && !ds.suppress_zero_inches {
+                dimzin |= 1;
+            }
+            if ds.suppress_linear_leading_zeros {
+                dimzin |= 4;
+            }
+            if ds.suppress_linear_trailing_zeros {
+                dimzin |= 8;
+            }
+            w.write_i16(78, dimzin)?;
+            w.write_i16(170, i16::from(ds.alternate_units.enabled))?;
+            w.write_i16(171, ds.alternate_units.length_precision)?;
+            w.write_i16(172, i16::from(ds.fit_dim_line_force))?;
+            w.write_i16(173, i16::from(separate_arrows))?;
+            w.write_i16(174, i16::from(ds.fit_text_inside))?;
+            w.write_i16(175, i16::from(ds.fit_dim_line_inside))?;
             w.write_i16(176, ds.dim_line_color.index)?;
             w.write_i16(177, ds.ext_line_color.index)?;
             w.write_i16(178, ds.text_color.index)?;
+            Self::write_r12_xdata(&ds.table.object, w)?;
         }
         w.write_str(0, DxfObjectCode::END_TABLE)?;
 
@@ -420,6 +537,7 @@ impl DxfR12Codec {
             w.write_f64(20, blk.origin.y)?;
             w.write_f64(30, blk.origin.z)?;
             w.write_str(3, blk.name())?;
+            Self::write_r12_xdata(&blk.table.object, w)?;
             for ent in &blk.entities {
                 Self::write_r12_entity(ent, w)?;
             }
@@ -452,6 +570,117 @@ impl DxfR12Codec {
         w.write_str(0, DxfObjectCode::END_SECTION)?;
         w.write_str(0, DxfObjectCode::END_OF_FILE)?;
         Ok(())
+    }
+
+    fn collect_r12_missing_app_ids(doc: &DxfDocument) -> Vec<String> {
+        use std::collections::HashSet;
+
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut extra: Vec<String> = Vec::new();
+        for app in doc.application_registries.iter() {
+            seen.insert(app.name().trim().to_ascii_uppercase());
+        }
+        let mut scan_obj = |obj: &DxfObject| {
+            for xd in obj.x_data.values() {
+                let name = xd.application_registry.trim();
+                if !name.is_empty() && seen.insert(name.to_ascii_uppercase()) {
+                    extra.push(name.to_string());
+                }
+            }
+        };
+        for item in doc.vports.iter() { scan_obj(&item.table.object); }
+        for item in doc.linetypes.iter() { scan_obj(&item.table.object); }
+        for item in doc.layers.iter() { scan_obj(&item.table.object); }
+        for item in doc.text_styles.iter() { scan_obj(&item.table.object); }
+        for item in doc.shape_styles.iter() { scan_obj(&item.table.object); }
+        for item in doc.views.iter() { scan_obj(&item.table.object); }
+        for item in doc.ucss.iter() { scan_obj(&item.table.object); }
+        for item in doc.application_registries.iter() { scan_obj(&item.table.object); }
+        for item in doc.dimension_styles.iter() { scan_obj(&item.table.object); }
+        for blk in doc.blocks.iter() {
+            scan_obj(&blk.table.object);
+            for ad in blk.attribute_definitions.values() {
+                scan_obj(&ad.object);
+            }
+            for ent in &blk.entities {
+                scan_obj(&ent.common().object);
+                if let EntityObject::Insert(ins) = ent {
+                    for a in &ins.attributes {
+                        scan_obj(&a.object);
+                    }
+                }
+            }
+        }
+        for ent in doc.entities.all() {
+            scan_obj(&ent.common().object);
+            if let EntityObject::Insert(ins) = ent {
+                for a in &ins.attributes {
+                    scan_obj(&a.object);
+                }
+            }
+        }
+        extra
+    }
+
+    fn write_r12_xdata(obj: &DxfObject, w: &mut dyn ICodeValueWriter) -> Result<()> {
+        for xd in obj.x_data.values() {
+            w.write_str(XDataCode::AppReg.as_i16(), &xd.application_registry)?;
+            for rec in &xd.x_data_record {
+                let code = rec.code.as_i16();
+                match &rec.value {
+                    XDataValue::String(s) => w.write_str(code, s)?,
+                    XDataValue::Binary(b) => {
+                        if b.is_empty() {
+                            w.write_bytes(code, &[])?;
+                        } else {
+                            for chunk in b.chunks(127) {
+                                w.write_bytes(code, chunk)?;
+                            }
+                        }
+                    }
+                    XDataValue::Real(v) => w.write_f64(code, *v)?,
+                    XDataValue::Int16(v) => w.write_i16(code, *v)?,
+                    XDataValue::Int32(v) => w.write_i32(code, *v)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_r12_xdata(reader: &mut dyn ICodeValueReader) -> Result<XData> {
+        let app_reg = reader.value().as_str().to_string();
+        let mut xdata = XData::new(app_reg);
+        while reader.next()? {
+            let code = reader.code();
+            if !(1000..=1071).contains(&code) || code == 1001 {
+                break;
+            }
+            if let Some(xcode) = XDataCode::from_i16(code) {
+                let val = match xcode {
+                    XDataCode::BinaryData => XDataValue::Binary(reader.value().as_bytes().to_vec()),
+                    XDataCode::Int16 => XDataValue::Int16(reader.value().as_i16()),
+                    XDataCode::Int32 => XDataValue::Int32(reader.value().as_i32()),
+                    XDataCode::Real
+                    | XDataCode::Distance
+                    | XDataCode::ScaleFactor
+                    | XDataCode::RealX
+                    | XDataCode::RealY
+                    | XDataCode::RealZ
+                    | XDataCode::WorldSpacePositionX
+                    | XDataCode::WorldSpacePositionY
+                    | XDataCode::WorldSpacePositionZ
+                    | XDataCode::WorldSpaceDisplacementX
+                    | XDataCode::WorldSpaceDisplacementY
+                    | XDataCode::WorldSpaceDisplacementZ
+                    | XDataCode::WorldDirectionX
+                    | XDataCode::WorldDirectionY
+                    | XDataCode::WorldDirectionZ => XDataValue::Real(reader.value().as_f64()),
+                    _ => XDataValue::String(reader.value().to_string_value()),
+                };
+                xdata.x_data_record.push(XDataRecord::new(xcode, val));
+            }
+        }
+        Ok(xdata)
     }
 
     fn write_r12_common(c: &EntityCommon, w: &mut dyn ICodeValueWriter) -> Result<()> {
@@ -531,6 +760,7 @@ impl DxfR12Codec {
             w.write_i16(74, v_align)?;
         }
         Self::write_r12_normal(attdef.normal, w)?;
+        Self::write_r12_xdata(&attdef.object, w)?;
         Ok(())
     }
 
@@ -588,6 +818,7 @@ impl DxfR12Codec {
             w.write_i16(74, v_align)?;
         }
         Self::write_r12_normal(attrib.normal, w)?;
+        Self::write_r12_xdata(&attrib.object, w)?;
         Ok(())
     }
 
@@ -606,6 +837,7 @@ impl DxfR12Codec {
                 if p.rotation != 0.0 {
                     w.write_f64(50, p.rotation)?;
                 }
+                Self::write_r12_xdata(&p.common.object, w)?;
             }
             EntityObject::Line(l) => {
                 w.write_str(0, DxfObjectCode::LINE)?;
@@ -620,6 +852,7 @@ impl DxfR12Codec {
                 w.write_f64(21, l.end_point.y)?;
                 w.write_f64(31, l.end_point.z)?;
                 Self::write_r12_normal(l.common.normal, w)?;
+                Self::write_r12_xdata(&l.common.object, w)?;
             }
             EntityObject::Circle(c) => {
                 w.write_str(0, DxfObjectCode::CIRCLE)?;
@@ -633,6 +866,7 @@ impl DxfR12Codec {
                 w.write_f64(30, elev)?;
                 w.write_f64(40, c.radius)?;
                 Self::write_r12_normal(c.common.normal, w)?;
+                Self::write_r12_xdata(&c.common.object, w)?;
             }
             EntityObject::Arc(a) => {
                 w.write_str(0, DxfObjectCode::ARC)?;
@@ -648,6 +882,7 @@ impl DxfR12Codec {
                 w.write_f64(50, a.start_angle)?;
                 w.write_f64(51, a.end_angle)?;
                 Self::write_r12_normal(a.common.normal, w)?;
+                Self::write_r12_xdata(&a.common.object, w)?;
             }
             EntityObject::Text(t) => {
                 w.write_str(0, DxfObjectCode::TEXT)?;
@@ -693,6 +928,7 @@ impl DxfR12Codec {
                     w.write_i16(73, v_align)?;
                 }
                 Self::write_r12_normal(t.common.normal, w)?;
+                Self::write_r12_xdata(&t.common.object, w)?;
             }
             EntityObject::Solid(s) => {
                 w.write_str(0, DxfObjectCode::SOLID)?;
@@ -713,6 +949,7 @@ impl DxfR12Codec {
                 w.write_f64(23, s.fourth_vertex.y)?;
                 w.write_f64(33, s.elevation)?;
                 Self::write_r12_normal(s.common.normal, w)?;
+                Self::write_r12_xdata(&s.common.object, w)?;
             }
             EntityObject::Trace(tr) => {
                 w.write_str(0, DxfObjectCode::TRACE)?;
@@ -733,6 +970,7 @@ impl DxfR12Codec {
                 w.write_f64(23, tr.fourth_vertex.y)?;
                 w.write_f64(33, tr.elevation)?;
                 Self::write_r12_normal(tr.common.normal, w)?;
+                Self::write_r12_xdata(&tr.common.object, w)?;
             }
             EntityObject::Face3D(f) => {
                 w.write_str(0, DxfObjectCode::FACE_3D)?;
@@ -750,6 +988,7 @@ impl DxfR12Codec {
                 w.write_f64(23, f.fourth_vertex.y)?;
                 w.write_f64(33, f.fourth_vertex.z)?;
                 w.write_i16(70, f.edge_flags.bits())?;
+                Self::write_r12_xdata(&f.common.object, w)?;
             }
             EntityObject::Shape(s) => {
                 w.write_str(0, DxfObjectCode::SHAPE)?;
@@ -773,6 +1012,7 @@ impl DxfR12Codec {
                     w.write_f64(51, s.oblique_angle)?;
                 }
                 Self::write_r12_normal(s.common.normal, w)?;
+                Self::write_r12_xdata(&s.common.object, w)?;
             }
             EntityObject::Polyline2D(pl) => {
                 w.write_str(0, DxfObjectCode::POLYLINE)?;
@@ -790,6 +1030,7 @@ impl DxfR12Codec {
                 }
                 w.write_i16(70, flags)?;
                 Self::write_r12_normal(pl.common.normal, w)?;
+                Self::write_r12_xdata(&pl.common.object, w)?;
                 for v in &pl.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     w.write_str(8, &pl.common.layer)?;
@@ -827,6 +1068,7 @@ impl DxfR12Codec {
                 if pl.smooth_type != PolylineSmoothType::NoSmooth {
                     w.write_i16(75, pl.smooth_type as i16)?;
                 }
+                Self::write_r12_xdata(&pl.common.object, w)?;
                 for v in &pl.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     if pl.common.is_paper_space {
@@ -851,6 +1093,7 @@ impl DxfR12Codec {
                 w.write_i16(70, 64)?;
                 w.write_i16(71, pf.vertexes.len() as i16)?;
                 w.write_i16(72, pf.faces.len() as i16)?;
+                Self::write_r12_xdata(&pf.common.object, w)?;
                 for v in &pf.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     w.write_str(8, &pf.common.layer)?;
@@ -896,6 +1139,7 @@ impl DxfR12Codec {
                 w.write_i16(73, pm.density_m)?;
                 w.write_i16(74, pm.density_n)?;
                 w.write_i16(75, pm.smooth_type as i16)?;
+                Self::write_r12_xdata(&pm.common.object, w)?;
                 for v in &pm.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     w.write_str(8, &pm.common.layer)?;
@@ -929,6 +1173,7 @@ impl DxfR12Codec {
                     w.write_f64(45, ins.row_spacing)?;
                 }
                 Self::write_r12_normal(ins.common.normal, w)?;
+                Self::write_r12_xdata(&ins.common.object, w)?;
                 if !ins.attributes.is_empty() {
                     for attr in &ins.attributes {
                         Self::write_r12_attrib(attr, ins.common.is_paper_space, w)?;
@@ -1039,6 +1284,7 @@ impl DxfR12Codec {
                     w.write_f64(53, d.text_rotation)?;
                 }
                 Self::write_r12_normal(d.common.normal, w)?;
+                Self::write_r12_xdata(&d.common.object, w)?;
             }
             EntityObject::Viewport(vp) => {
                 w.write_str(0, DxfObjectCode::VIEWPORT)?;
@@ -1050,6 +1296,7 @@ impl DxfR12Codec {
                 w.write_f64(41, vp.height)?;
                 w.write_i16(68, vp.stacking)?;
                 w.write_i16(69, vp.id)?;
+                Self::write_r12_xdata(&vp.common.object, w)?;
             }
             _ => {}
         }
@@ -1156,7 +1403,7 @@ impl DxfR12Codec {
         reader: &mut dyn ICodeValueReader,
         code_page: Option<String>,
     ) -> Result<DxfDocument> {
-        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2000);
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad12);
         if let Some(cp) = code_page {
             doc.drawing_variables.dwg_code_page = cp;
         }
@@ -1317,16 +1564,34 @@ impl DxfR12Codec {
                     let mut flags = 0i16;
                     let mut color = 7i16;
                     let mut lt = Linetype::CONTINUOUS_NAME.to_string();
-                    while reader.next()? && reader.code() != 0 {
+                    let mut obj = DxfObject::new(DxfObjectCode::LAYER);
+                    let mut advance = true;
+                    while !advance || reader.next()? {
+                        advance = true;
+                        if reader.is_eof() || reader.code() == 0 {
+                            break;
+                        }
                         match reader.code() {
                             2 => name = reader.value().as_str().to_string(),
                             70 => flags = reader.value().as_i16(),
                             62 => color = reader.value().as_i16(),
                             6 => lt = reader.value().as_str().to_string(),
+                            1001 => {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_r12_xdata(reader)?;
+                                    obj.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
                             _ => {}
                         }
                     }
                     if let Ok(mut layer) = Layer::new(name) {
+                        layer.table.object.x_data = obj.x_data;
                         layer.is_visible = color >= 0;
                         layer.color = AciColor::from_cad_index(color.abs());
                         let lf = LayerFlags::from_bits_truncate(flags);
@@ -1343,17 +1608,35 @@ impl DxfR12Codec {
                     let mut name = String::new();
                     let mut desc = String::new();
                     let mut segs = Vec::new();
-                    while reader.next()? && reader.code() != 0 {
+                    let mut obj = DxfObject::new(DxfObjectCode::LINETYPE);
+                    let mut advance = true;
+                    while !advance || reader.next()? {
+                        advance = true;
+                        if reader.is_eof() || reader.code() == 0 {
+                            break;
+                        }
                         match reader.code() {
                             2 => name = reader.value().as_str().to_string(),
                             3 => desc = reader.value().as_str().to_string(),
                             49 => segs.push(LinetypeSegment::Simple {
                                 length: reader.value().as_f64(),
                             }),
+                            1001 => {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_r12_xdata(reader)?;
+                                    obj.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
                             _ => {}
                         }
                     }
                     if let Ok(mut lt) = Linetype::new(name) {
+                        lt.table.object.x_data = obj.x_data;
                         lt.description = desc;
                         lt.segments = segs;
                         doc.linetypes.insert(lt);
@@ -1370,7 +1653,13 @@ impl DxfR12Codec {
                     let mut flags = 0i16;
                     let mut gen = 0i16;
                     let mut last_h = 0.2;
-                    while reader.next()? && reader.code() != 0 {
+                    let mut obj = DxfObject::new(DxfObjectCode::TEXT_STYLE);
+                    let mut advance = true;
+                    while !advance || reader.next()? {
+                        advance = true;
+                        if reader.is_eof() || reader.code() == 0 {
+                            break;
+                        }
                         match reader.code() {
                             2 => name = reader.value().as_str().to_string(),
                             3 => font = reader.value().as_str().to_string(),
@@ -1381,6 +1670,17 @@ impl DxfR12Codec {
                             50 => oblique = reader.value().as_f64(),
                             70 => flags = reader.value().as_i16(),
                             71 => gen = reader.value().as_i16(),
+                            1001 => {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_r12_xdata(reader)?;
+                                    obj.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
                             _ => {}
                         }
                     }
@@ -1396,6 +1696,7 @@ impl DxfR12Codec {
                             name
                         };
                         if let Ok(mut ss) = ShapeStyle::new(style_name, font) {
+                            ss.table.object.x_data = obj.x_data;
                             ss.size = height;
                             ss.width_factor = width;
                             ss.oblique_angle = oblique;
@@ -1406,6 +1707,7 @@ impl DxfR12Codec {
                             doc.shape_styles.insert(ss);
                         }
                     } else if let Ok(mut ts) = TextStyle::new(name, font) {
+                        ts.table.object.x_data = obj.x_data;
                         ts.big_font = big;
                         ts.height = height;
                         ts.width_factor = width;
@@ -1424,7 +1726,13 @@ impl DxfR12Codec {
                     let mut origin = Vector3::ZERO;
                     let mut x = Vector3::UNIT_X;
                     let mut y = Vector3::UNIT_Y;
-                    while reader.next()? && reader.code() != 0 {
+                    let mut obj = DxfObject::new(DxfObjectCode::UCS);
+                    let mut advance = true;
+                    while !advance || reader.next()? {
+                        advance = true;
+                        if reader.is_eof() || reader.code() == 0 {
+                            break;
+                        }
                         match reader.code() {
                             2 => name = reader.value().as_str().to_string(),
                             10 => origin.x = reader.value().as_f64(),
@@ -1436,22 +1744,53 @@ impl DxfR12Codec {
                             12 => y.x = reader.value().as_f64(),
                             22 => y.y = reader.value().as_f64(),
                             32 => y.z = reader.value().as_f64(),
+                            1001 => {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_r12_xdata(reader)?;
+                                    obj.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
                             _ => {}
                         }
                     }
-                    if let Ok(u) = UCS::from_origin_axes(name, origin, x, y) {
+                    if let Ok(mut u) = UCS::from_origin_axes(name, origin, x, y) {
+                        u.table.object.x_data = obj.x_data;
                         doc.ucss.insert(u);
                     }
                     continue;
                 }
                 DxfObjectCode::APPLICATION_ID_TABLE if rec == DxfObjectCode::APP_ID => {
                     let mut name = String::new();
-                    while reader.next()? && reader.code() != 0 {
-                        if reader.code() == 2 {
-                            name = reader.value().as_str().to_string();
+                    let mut obj = DxfObject::new(DxfObjectCode::APP_ID);
+                    let mut advance = true;
+                    while !advance || reader.next()? {
+                        advance = true;
+                        if reader.is_eof() || reader.code() == 0 {
+                            break;
+                        }
+                        match reader.code() {
+                            2 => name = reader.value().as_str().to_string(),
+                            1001 => {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_r12_xdata(reader)?;
+                                    obj.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            _ => {}
                         }
                     }
-                    if let Ok(app) = ApplicationRegistry::new(name) {
+                    if let Ok(mut app) = ApplicationRegistry::new(name) {
+                        app.table.object.x_data = obj.x_data;
                         doc.application_registries.insert(app);
                     }
                     continue;
@@ -1459,8 +1798,20 @@ impl DxfR12Codec {
                 DxfObjectCode::DIMENSION_STYLE_TABLE if rec == DxfObjectCode::DIM_STYLE => {
                     let mut name = String::new();
                     let mut ds = DimensionStyle::default_style();
+                    let mut dimtol = false;
+                    let mut dimlim = false;
+                    let mut basic_from_gap = false;
+                    let mut dimsah = false;
+                    let mut dimblk: Option<String> = None;
+                    let mut dimblk1: Option<String> = None;
+                    let mut dimblk2: Option<String> = None;
                     reader.set_code5_is_string(true);
-                    while reader.next()? && reader.code() != 0 {
+                    let mut advance = true;
+                    while !advance || reader.next()? {
+                        advance = true;
+                        if reader.is_eof() || reader.code() == 0 {
+                            break;
+                        }
                         match reader.code() {
                             2 => name = reader.value().as_str().to_string(),
                             3 => {
@@ -1486,20 +1837,19 @@ impl DxfR12Codec {
                             5 => {
                                 let s = reader.value().as_str().trim();
                                 if !s.is_empty() {
-                                    ds.dim_arrow1 = Some(s.to_string());
-                                    ds.dim_arrow2 = Some(s.to_string());
+                                    dimblk = Some(s.to_string());
                                 }
                             }
                             6 => {
                                 let s = reader.value().as_str().trim();
                                 if !s.is_empty() {
-                                    ds.dim_arrow1 = Some(s.to_string());
+                                    dimblk1 = Some(s.to_string());
                                 }
                             }
                             7 => {
                                 let s = reader.value().as_str().trim();
                                 if !s.is_empty() {
-                                    ds.dim_arrow2 = Some(s.to_string());
+                                    dimblk2 = Some(s.to_string());
                                 }
                             }
                             40 => ds.dim_scale_overall = reader.value().as_f64(),
@@ -1511,6 +1861,29 @@ impl DxfR12Codec {
                             46 => ds.dim_line_extend = reader.value().as_f64(),
                             47 => ds.tolerances.upper_limit = reader.value().as_f64(),
                             48 => ds.tolerances.lower_limit = reader.value().as_f64(),
+                            71 => dimtol = reader.value().as_i16() != 0,
+                            72 => dimlim = reader.value().as_i16() != 0,
+                            73 => ds.text_inside_horizontal = reader.value().as_i16() != 0,
+                            74 => ds.text_outside_horizontal = reader.value().as_i16() != 0,
+                            75 => ds.ext_line1_off = reader.value().as_i16() != 0,
+                            76 => ds.ext_line2_off = reader.value().as_i16() != 0,
+                            77 => {
+                                ds.text_vertical_placement = match reader.value().as_i16() {
+                                    1 => DimensionStyleTextVerticalPlacement::Above,
+                                    2 => DimensionStyleTextVerticalPlacement::Outside,
+                                    3 => DimensionStyleTextVerticalPlacement::JIS,
+                                    4 => DimensionStyleTextVerticalPlacement::Below,
+                                    _ => DimensionStyleTextVerticalPlacement::Centered,
+                                };
+                            }
+                            78 => {
+                                let zin = reader.value().as_i16();
+                                let low = zin & 3;
+                                ds.suppress_zero_feet = low == 0 || low == 3;
+                                ds.suppress_zero_inches = low == 0 || low == 2;
+                                ds.suppress_linear_leading_zeros = (zin & 4) != 0;
+                                ds.suppress_linear_trailing_zeros = (zin & 8) != 0;
+                            }
                             140 => ds.text_height = reader.value().as_f64(),
                             141 => ds.center_mark_size = reader.value().as_f64(),
                             142 => ds.tick_size_value = reader.value().as_f64(),
@@ -1518,14 +1891,69 @@ impl DxfR12Codec {
                             144 => ds.dim_scale_linear = reader.value().as_f64(),
                             145 => ds.dim_tvp = reader.value().as_f64(),
                             146 => ds.text_fraction_height_scale = reader.value().as_f64(),
-                            147 => ds.text_offset = reader.value().as_f64(),
+                            147 => {
+                                let gap = reader.value().as_f64();
+                                if gap < 0.0 {
+                                    basic_from_gap = true;
+                                    ds.text_offset = -gap;
+                                } else {
+                                    ds.text_offset = gap;
+                                }
+                            }
+                            170 => ds.alternate_units.enabled = reader.value().as_i16() != 0,
+                            171 => ds.alternate_units.length_precision = reader.value().as_i16(),
+                            172 => ds.fit_dim_line_force = reader.value().as_i16() != 0,
+                            173 => dimsah = reader.value().as_i16() != 0,
+                            174 => ds.fit_text_inside = reader.value().as_i16() != 0,
+                            175 => ds.fit_dim_line_inside = reader.value().as_i16() != 0,
                             176 => ds.dim_line_color = AciColor::from_cad_index(reader.value().as_i16()),
                             177 => ds.ext_line_color = AciColor::from_cad_index(reader.value().as_i16()),
                             178 => ds.text_color = AciColor::from_cad_index(reader.value().as_i16()),
+                            1001 => {
+                                reader.set_code5_is_string(false);
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_r12_xdata(reader)?;
+                                    ds.table.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                reader.set_code5_is_string(true);
+                                advance = false;
+                                continue;
+                            }
                             _ => {}
                         }
                     }
                     reader.set_code5_is_string(false);
+                    if dimsah || dimblk1.is_some() || dimblk2.is_some() {
+                        if let Some(a1) = dimblk1 {
+                            ds.dim_arrow1 = Some(a1);
+                        }
+                        if let Some(a2) = dimblk2 {
+                            ds.dim_arrow2 = Some(a2);
+                        }
+                    } else if let Some(a) = dimblk {
+                        ds.dim_arrow1 = Some(a.clone());
+                        ds.dim_arrow2 = Some(a);
+                    }
+                    if dimlim {
+                        ds.tolerances.display_method =
+                            DimensionStyleTolerancesDisplayMethod::Limits;
+                    } else if dimtol {
+                        if (ds.tolerances.upper_limit - ds.tolerances.lower_limit).abs()
+                            <= f64::EPSILON
+                        {
+                            ds.tolerances.display_method =
+                                DimensionStyleTolerancesDisplayMethod::Symmetrical;
+                        } else {
+                            ds.tolerances.display_method =
+                                DimensionStyleTolerancesDisplayMethod::Deviation;
+                        }
+                    } else if basic_from_gap {
+                        ds.tolerances.display_method =
+                            DimensionStyleTolerancesDisplayMethod::Basic;
+                    }
                     if !name.trim().is_empty() {
                         ds.table.is_reserved =
                             name.eq_ignore_ascii_case(DimensionStyle::DEFAULT_NAME);
@@ -1547,7 +1975,13 @@ impl DxfR12Codec {
                     let mut back_clip = 0.0;
                     let mut rotation = 0.0;
                     let mut view_mode = 0i16;
-                    while reader.next()? && reader.code() != 0 {
+                    let mut obj = DxfObject::new(DxfObjectCode::VIEW);
+                    let mut advance = true;
+                    while !advance || reader.next()? {
+                        advance = true;
+                        if reader.is_eof() || reader.code() == 0 {
+                            break;
+                        }
                         match reader.code() {
                             2 => name = reader.value().as_str().to_string(),
                             70 => flags = reader.value().as_i16(),
@@ -1566,10 +2000,22 @@ impl DxfR12Codec {
                             44 => back_clip = reader.value().as_f64(),
                             50 => rotation = reader.value().as_f64(),
                             71 => view_mode = reader.value().as_i16(),
+                            1001 => {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_r12_xdata(reader)?;
+                                    obj.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
                             _ => {}
                         }
                     }
                     if let Ok(mut v) = View::new(name) {
+                        v.table.object.x_data = obj.x_data;
                         v.flags = flags;
                         v.is_paper_space = (flags & 1) != 0;
                         v.height = height;
@@ -1589,10 +2035,16 @@ impl DxfR12Codec {
                 DxfObjectCode::VPORT_TABLE if rec == DxfObjectCode::VPORT => {
                     let mut name = String::new();
                     let mut vp = VPort::active();
-                    while reader.next()? && reader.code() != 0 {
+                    let mut advance = true;
+                    while !advance || reader.next()? {
+                        advance = true;
+                        if reader.is_eof() || reader.code() == 0 {
+                            break;
+                        }
                         match reader.code() {
                             2 => name = reader.value().as_str().to_string(),
                             70 => vp.flags = reader.value().as_i16(),
+                            71 => vp.view_mode_flags = reader.value().as_i16(),
                             10 => vp.lower_left_corner.x = reader.value().as_f64(),
                             20 => vp.lower_left_corner.y = reader.value().as_f64(),
                             11 => vp.upper_right_corner.x = reader.value().as_f64(),
@@ -1623,7 +2075,19 @@ impl DxfR12Codec {
                             74 => vp.ucs_icon = reader.value().as_i16(),
                             75 => vp.snap_mode = reader.value().as_i16() != 0,
                             76 => vp.show_grid = reader.value().as_i16() != 0,
+                            77 => vp.snap_style_value = reader.value().as_i16(),
                             78 => vp.snap_isopair = reader.value().as_i16(),
+                            1001 => {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_r12_xdata(reader)?;
+                                    vp.table.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
                             _ => {}
                         }
                     }
@@ -1653,7 +2117,13 @@ impl DxfR12Codec {
         let mut layer = Layer::DEFAULT_NAME.to_string();
         let mut origin = Vector3::ZERO;
         let mut flags = 0i16;
-        while reader.next()? && reader.code() != 0 {
+        let mut obj = DxfObject::new(DxfObjectCode::BEGIN_BLOCK);
+        let mut advance = true;
+        while !advance || reader.next()? {
+            advance = true;
+            if reader.is_eof() || reader.code() == 0 {
+                break;
+            }
             match reader.code() {
                 2 => name = reader.value().as_str().to_string(),
                 8 => layer = reader.value().as_str().to_string(),
@@ -1661,6 +2131,17 @@ impl DxfR12Codec {
                 20 => origin.y = reader.value().as_f64(),
                 30 => origin.z = reader.value().as_f64(),
                 70 => flags = reader.value().as_i16(),
+                1001 => {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_r12_xdata(reader)?;
+                        obj.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
+                    advance = false;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -1668,6 +2149,7 @@ impl DxfR12Codec {
             if name.is_empty() { "*UNNAMED".to_string() } else { name },
             false,
         );
+        blk.table.object.x_data = obj.x_data;
         blk.layer = layer;
         blk.origin = origin;
         blk.flags = BlockTypeFlags::from_bits_truncate(flags);
@@ -1698,41 +2180,52 @@ impl DxfR12Codec {
         Ok(())
     }
 
-    fn apply_r12_common(c: &mut EntityCommon, code: i16, reader: &dyn ICodeValueReader) -> bool {
+    fn apply_r12_common(
+        c: &mut EntityCommon,
+        code: i16,
+        reader: &mut dyn ICodeValueReader,
+    ) -> Result<R12CommonResult> {
         match code {
             8 => {
                 c.layer = reader.value().as_str().to_string();
-                true
+                Ok(R12CommonResult::Handled)
             }
             6 => {
                 c.linetype = reader.value().as_str().to_string();
-                true
+                Ok(R12CommonResult::Handled)
             }
             62 => {
                 c.color = AciColor::from_cad_index(reader.value().as_i16());
-                true
+                Ok(R12CommonResult::Handled)
             }
             48 => {
                 c.linetype_scale = reader.value().as_f64();
-                true
+                Ok(R12CommonResult::Handled)
             }
             67 => {
                 c.is_paper_space = reader.value().as_i16() != 0;
-                true
+                Ok(R12CommonResult::Handled)
             }
             210 => {
                 c.normal.x = reader.value().as_f64();
-                true
+                Ok(R12CommonResult::Handled)
             }
             220 => {
                 c.normal.y = reader.value().as_f64();
-                true
+                Ok(R12CommonResult::Handled)
             }
             230 => {
                 c.normal.z = reader.value().as_f64();
-                true
+                Ok(R12CommonResult::Handled)
             }
-            _ => false,
+            1001 => {
+                while !reader.is_eof() && reader.code() == 1001 {
+                    let xd = Self::read_r12_xdata(reader)?;
+                    c.object.add_xdata(xd);
+                }
+                Ok(R12CommonResult::XDataConsumed)
+            }
+            _ => Ok(R12CommonResult::Unhandled),
         }
     }
 
@@ -1743,7 +2236,12 @@ impl DxfR12Codec {
         let mut has_second = false;
         let mut h_align = 0i16;
         let mut v_align = 0i16;
-        while reader.next()? && reader.code() != 0 {
+        let mut advance = true;
+        while !advance || reader.next()? {
+            advance = true;
+            if reader.is_eof() || reader.code() == 0 {
+                break;
+            }
             match reader.code() {
                 8 => attdef.layer = reader.value().as_str().to_string(),
                 6 => attdef.linetype = reader.value().as_str().to_string(),
@@ -1783,6 +2281,17 @@ impl DxfR12Codec {
                 210 => attdef.normal.x = reader.value().as_f64(),
                 220 => attdef.normal.y = reader.value().as_f64(),
                 230 => attdef.normal.z = reader.value().as_f64(),
+                1001 => {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_r12_xdata(reader)?;
+                        attdef.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
+                    advance = false;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -1811,7 +2320,12 @@ impl DxfR12Codec {
         let mut has_second = false;
         let mut h_align = 0i16;
         let mut v_align = 0i16;
-        while reader.next()? && reader.code() != 0 {
+        let mut advance = true;
+        while !advance || reader.next()? {
+            advance = true;
+            if reader.is_eof() || reader.code() == 0 {
+                break;
+            }
             match reader.code() {
                 8 => attr.layer = reader.value().as_str().to_string(),
                 6 => attr.linetype = reader.value().as_str().to_string(),
@@ -1850,6 +2364,17 @@ impl DxfR12Codec {
                 210 => attr.normal.x = reader.value().as_f64(),
                 220 => attr.normal.y = reader.value().as_f64(),
                 230 => attr.normal.z = reader.value().as_f64(),
+                1001 => {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_r12_xdata(reader)?;
+                        attr.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
+                    advance = false;
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -1876,10 +2401,23 @@ impl DxfR12Codec {
         match name.as_str() {
             DxfObjectCode::LINE => {
                 let mut line = Line::new(Vector3::ZERO, Vector3::ZERO);
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let c = reader.code();
-                    if Self::apply_r12_common(&mut line.common, c, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut line.common, c, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match c {
                         10 => line.start_point.x = reader.value().as_f64(),
@@ -1897,10 +2435,23 @@ impl DxfR12Codec {
             DxfObjectCode::CIRCLE => {
                 let mut c = Circle::new(Vector3::ZERO, 1.0);
                 let mut ocs = Vector3::ZERO;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut c.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut c.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         10 => ocs.x = reader.value().as_f64(),
@@ -1921,10 +2472,23 @@ impl DxfR12Codec {
             DxfObjectCode::ARC => {
                 let mut a = Arc::new(Vector3::ZERO, 1.0, 0.0, 90.0);
                 let mut ocs = Vector3::ZERO;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut a.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut a.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         10 => ocs.x = reader.value().as_f64(),
@@ -1946,10 +2510,23 @@ impl DxfR12Codec {
             }
             DxfObjectCode::POINT => {
                 let mut p = Point::new(Vector3::ZERO);
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut p.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut p.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         10 => p.position.x = reader.value().as_f64(),
@@ -1969,10 +2546,23 @@ impl DxfR12Codec {
                 let mut has_second = false;
                 let mut h_align = 0i16;
                 let mut v_align = 0i16;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut t.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut t.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         1 => t.value = reader.value().as_str().to_string(),
@@ -2030,10 +2620,23 @@ impl DxfR12Codec {
             DxfObjectCode::SOLID => {
                 let mut s = Solid::new(Vector2::ZERO, Vector2::ZERO, Vector2::ZERO, Vector2::ZERO);
                 let mut has_fourth = false;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut s.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut s.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         10 => s.first_vertex.x = reader.value().as_f64(),
@@ -2063,10 +2666,23 @@ impl DxfR12Codec {
             DxfObjectCode::TRACE => {
                 let mut tr = Trace::new(Vector2::ZERO, Vector2::ZERO, Vector2::ZERO, Vector2::ZERO);
                 let mut has_fourth = false;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut tr.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut tr.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         10 => tr.first_vertex.x = reader.value().as_f64(),
@@ -2096,10 +2712,23 @@ impl DxfR12Codec {
             DxfObjectCode::FACE_3D => {
                 let mut f = Face3D::new(Vector3::ZERO, Vector3::ZERO, Vector3::ZERO, Vector3::ZERO);
                 let mut has_fourth = false;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut f.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut f.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         10 => f.first_vertex.x = reader.value().as_f64(),
@@ -2138,10 +2767,23 @@ impl DxfR12Codec {
             DxfObjectCode::SHAPE => {
                 let mut s = Shape::new("", "", Vector3::ZERO, 1.0);
                 let mut ocs = Vector3::ZERO;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut s.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut s.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         2 => s.name = reader.value().as_str().to_string(),
@@ -2167,10 +2809,23 @@ impl DxfR12Codec {
                 let mut ins = Insert::with_position("", Vector3::ZERO);
                 let mut ocs = Vector3::ZERO;
                 let mut has_attribs = false;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut ins.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut ins.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         2 => ins.block_name = reader.value().as_str().to_string(),
@@ -2221,10 +2876,23 @@ impl DxfR12Codec {
                 let mut density_m = PolygonMesh::DEFAULT_SURF_U;
                 let mut density_n = PolygonMesh::DEFAULT_SURF_V;
                 let mut smooth_type = 0i16;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         30 => elevation = reader.value().as_f64(),
@@ -2359,10 +3027,23 @@ impl DxfR12Codec {
                 let mut pt16 = Vector3::ZERO;
                 let mut has_pt16 = false;
                 let mut raw_type = 0i16;
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut d.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut d.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         1 => {
@@ -2479,10 +3160,23 @@ impl DxfR12Codec {
             }
             DxfObjectCode::VIEWPORT => {
                 let mut vp = Viewport::new();
-                while reader.next()? && reader.code() != 0 {
+                let mut advance = true;
+                while !advance || reader.next()? {
+                    advance = true;
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
                     let code = reader.code();
-                    if Self::apply_r12_common(&mut vp.common, code, reader) {
-                        continue;
+                    match Self::apply_r12_common(&mut vp.common, code, reader)? {
+                        R12CommonResult::Handled => continue,
+                        R12CommonResult::XDataConsumed => {
+                            if reader.is_eof() || reader.code() == 0 {
+                                break;
+                            }
+                            advance = false;
+                            continue;
+                        }
+                        R12CommonResult::Unhandled => {}
                     }
                     match code {
                         10 => vp.center.x = reader.value().as_f64(),

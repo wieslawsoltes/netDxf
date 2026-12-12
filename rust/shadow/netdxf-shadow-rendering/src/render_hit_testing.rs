@@ -29,19 +29,28 @@ impl RenderHitTesting {
         if !item.bounds.is_empty() && !item.bounds.intersects(box2) {
             return false;
         }
-        // Respect item viewport / XCLIP clipping boundaries
+        // Respect item viewport / XCLIP clipping boundaries (including inverted clips)
         for clip in &item.clips {
-            if !clip.bounds.is_empty() && !clip.bounds.intersects(box2) {
+            if !clip.inverted && !clip.bounds.is_empty() && !clip.bounds.intersects(box2) {
                 return false;
             }
-            if clip.polygon.len() >= 3 && !Self::polygon_contains(&clip.polygon, point) {
-                return false;
+            if clip.polygon.len() >= 3 {
+                let inside = Self::polygon_contains(&clip.polygon, point);
+                if inside == clip.inverted {
+                    return false;
+                }
             }
         }
         if item.clips.is_empty() {
             if let Some(ref clip) = item.clip {
-                if clip.polygon.len() >= 3 && !Self::polygon_contains(&clip.polygon, point) {
+                if !clip.inverted && !clip.bounds.is_empty() && !clip.bounds.intersects(box2) {
                     return false;
+                }
+                if clip.polygon.len() >= 3 {
+                    let inside = Self::polygon_contains(&clip.polygon, point);
+                    if inside == clip.inverted {
+                        return false;
+                    }
                 }
             }
         }
@@ -110,7 +119,10 @@ impl RenderHitTesting {
     }
 
     pub fn contains_clip(clip: &RenderClip, point: Vec3) -> bool {
-        Self::polygon_contains(&clip.polygon, point)
+        if clip.polygon.len() < 3 {
+            return true;
+        }
+        Self::polygon_contains(&clip.polygon, point) != clip.inverted
     }
 
     pub fn polygon_contains(polygon: &[Vec3], point: Vec3) -> bool {
@@ -180,4 +192,39 @@ fn point_to_segment_dist_sq(p: Vec3, a: Vec3, b: Vec3) -> f64 {
     let dx = p.x - (a.x + abx * t);
     let dy = p.y - (a.y + aby * t);
     dx * dx + dy * dy
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_testing_honors_inverted_clips() {
+        let clip_poly = vec![
+            Vec3::xy(0.0, 0.0),
+            Vec3::xy(10.0, 0.0),
+            Vec3::xy(10.0, 10.0),
+            Vec3::xy(0.0, 10.0),
+        ];
+        let item = RenderItem {
+            key: "inv-line".into(),
+            entity: ObjectId::new("E:1"),
+            contours: vec![RenderContour {
+                points: vec![Vec3::xy(-10.0, 5.0), Vec3::xy(20.0, 5.0)],
+                closed: false,
+            }],
+            clips: vec![RenderClip {
+                bounds: Bounds2::new(0.0, 0.0, 10.0, 10.0),
+                polygon: clip_poly,
+                inverted: true,
+            }],
+            bounds: Bounds2::new(-10.0, 5.0, 20.0, 5.0),
+            ..RenderItem::default()
+        };
+        // Inside inverted clip hole -> rejected
+        assert!(!RenderHitTesting::contains(&item, Vec3::xy(5.0, 5.0), 0.5));
+        // Outside inverted clip hole -> hit
+        assert!(RenderHitTesting::contains(&item, Vec3::xy(-5.0, 5.0), 0.5));
+        assert!(RenderHitTesting::contains(&item, Vec3::xy(15.0, 5.0), 0.5));
+    }
 }

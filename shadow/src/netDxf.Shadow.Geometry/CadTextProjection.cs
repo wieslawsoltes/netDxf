@@ -39,8 +39,25 @@ public static class CadTextProjection
         var style = entity["Style"]; var normal = entity["Normal"].Vector(Vec3.UnitZ);
         var rotation = entity["Rotation"].Number();
         var origin = entity["Position"].Vector();
-        var height = entity["Height"].Number(1);
-        var widthFactor = entity["WidthFactor"].Number(1);
+        var styleHeight = style.Exists ? style["Height"].Number(0) : 0;
+        var rawHeight = entity["Height"].Number(0);
+        var height = rawHeight > 1e-9 ? rawHeight : (styleHeight > 1e-9 ? styleHeight : 1.0);
+        var styleWidthFactor = style.Exists ? style["WidthFactor"].Number(1) : 1;
+        if (!(styleWidthFactor > 1e-6)) styleWidthFactor = 1;
+        var widthFactor = entity["WidthFactor"].Exists
+            ? entity["WidthFactor"].Number(styleWidthFactor)
+            : styleWidthFactor;
+        if (Math.Abs(widthFactor - 1.0) <= 1e-9 && Math.Abs(styleWidthFactor - 1.0) > 1e-9)
+            widthFactor = styleWidthFactor;
+        if (!(widthFactor > 1e-6)) widthFactor = 1;
+        var styleOblique = style.Exists ? style["ObliqueAngle"].Number(0) : 0;
+        var obliqueAngle = entity["ObliqueAngle"].Exists
+            ? entity["ObliqueAngle"].Number(styleOblique)
+            : styleOblique;
+        if (Math.Abs(obliqueAngle) <= 1e-9 && Math.Abs(styleOblique) > 1e-9)
+            obliqueAngle = styleOblique;
+        var isBackward = entity["IsBackward"].Boolean() || (style.Exists && style["IsBackward"].Boolean());
+        var isUpsideDown = entity["IsUpsideDown"].Boolean() || (style.Exists && style["IsUpsideDown"].Boolean());
         var alignment = entity[multiline ? "AttachmentPoint" : "Alignment"].Text;
         var contentText = entity["Value"].Text;
         var axes = Affine3.ObjectCoordinates(normal) * Affine3.RotateZ(rotation * Degrees);
@@ -63,8 +80,8 @@ public static class CadTextProjection
                     widthFactor = Math.Clamp(widthFactor * (spanLen / naturalWidth), 0.05, 20.0);
             }
         }
-        var x = axes.X * widthFactor * (entity["IsBackward"].Boolean() ? -1 : 1);
-        var y = (axes.Y + axes.X * Math.Tan(entity["ObliqueAngle"].Number() * Degrees)) * (entity["IsUpsideDown"].Boolean() ? -1 : 1);
+        var x = axes.X * widthFactor * (isBackward ? -1 : 1);
+        var y = (axes.Y + axes.X * Math.Tan(obliqueAngle * Degrees)) * (isUpsideDown ? -1 : 1);
         var text = new CadText(contentText, origin, x, y, height,
             Family(style), alignment, multiline,
             entity["RectangleWidth"].Number(entity["Width"].Number()))

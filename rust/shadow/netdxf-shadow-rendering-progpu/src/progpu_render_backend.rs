@@ -1,9 +1,9 @@
 use crate::progpu_text_layout_engine::ProGpuTextLayoutEngine;
 use netdxf_shadow::Vec3;
-use netdxf_shadow_geometry::{CadFillRule, CadGradient};
+use netdxf_shadow_geometry::{CadFillRule, CadGradient, BACKGROUND_MASK_ARGB};
 use netdxf_shadow_rendering::{
-    GradientPlan, IRasterRenderBackend, IRenderBackend, RenderContour, RenderFrame, RenderImage,
-    RenderItem, RenderScene, Viewport,
+    GradientPlan, IRasterRenderBackend, IRenderBackend, RenderClip, RenderContour, RenderFrame,
+    RenderImage, RenderItem, RenderScene, Viewport,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -103,6 +103,15 @@ pub struct ProGpuTextRunBatch {
     pub y: f64,
     pub font_px: f64,
     pub angle_rad: f64,
+    /// Normalized screen-oriented X basis `(ux_x, ux_y)` (Y-flipped to screen space).
+    pub x_axis: (f64, f64),
+    /// Normalized screen-oriented Y basis `(uy_x, uy_y)` (Y-flipped to screen space).
+    pub y_axis: (f64, f64),
+    pub font_family: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub width_factor: f64,
+    pub oblique_degrees: f64,
     pub argb: u32,
     pub clip_rect: Option<(f64, f64, f64, f64)>,
     pub clip_polygons: Vec<(Vec<(f64, f64)>, bool)>,
@@ -141,6 +150,7 @@ pub struct ProGpuBatchStatistics {
 #[derive(Debug, Clone, Default)]
 pub struct ProGpuSceneBatch {
     pub fills: Vec<ProGpuFillBatch>,
+    pub mask_fills: Vec<ProGpuFillBatch>,
     pub strokes: Vec<ProGpuStrokeBatch>,
     pub dots: Vec<ProGpuDotInstance>,
     pub text_runs: Vec<ProGpuTextRunBatch>,
@@ -207,7 +217,13 @@ impl ProGpuRenderBackend {
     /// batches, frustum-culling offscreen items and clipping oversized filled regions so every
     /// path stays safely within ProGPU's `4092px` coverage atlas bound.
     pub fn compile_batches(&self, scene: &RenderScene, frame: &RenderFrame) -> ProGpuSceneBatch {
-        compile_scene_batches(scene, frame.viewport, frame.selection_color, &frame.selection)
+        compile_scene_batches(
+            scene,
+            frame.viewport,
+            frame.background_argb,
+            frame.selection_color,
+            &frame.selection,
+        )
     }
 
     fn rasterize_rgba8(&self, scene: &RenderScene, frame: &RenderFrame) -> Vec<u8> {
@@ -224,7 +240,7 @@ impl ProGpuRenderBackend {
         let mut buf = vec![0u8; w * h * 4];
         fill_rgba_fast(&mut buf, bg_px);
 
-        // 1. Resolved raster images (affine quad + brightness/contrast/fade + clip polygon support)
+        // 1. Resolved raster images (affine quad + brightness/contrast/fade + clip polygon + item.image_clip support)
         type CachedRgbaImage = (u32, u32, Vec<u8>);
         let mut resolved_images: HashMap<&str, Option<CachedRgbaImage>> = HashMap::new();
         for item in &scene.items {
@@ -240,8 +256,13 @@ impl ProGpuRenderBackend {
                     .or_insert_with(|| self.resolve_image(img));
                 if let Some((iw, ih, ref rgba)) = *entry {
                     if iw > 0 && ih > 0 {
-                        let clip_rect = item_clip_screen_rect(item, frame.viewport);
-                        let clip_polys = item_clip_screen_polygons(item, frame.viewport);
+                        let mut clip_rect = item_clip_screen_rect(item, frame.viewport);
+                        let mut clip_polys = item_clip_screen_polygons(item, frame.viewport);
+                        if let Some(ref ic) = item.image_clip {
+                            clip_rect =
+                                combine_clip_screen_rect(clip_rect, ic, frame.viewport);
+                            append_clip_screen_polygon(&mut clip_polys, ic, frame.viewport);
+                        }
                         if let Some(ref ci) = item.cad_image {
                             if ci.corners.len() >= 4 {
                                 blit_rgba_affine_quad(
@@ -287,7 +308,7 @@ impl ProGpuRenderBackend {
             }
         }
 
-        // 2. Compile batched ProGPU scene and rasterize fills, strokes, dots, text runs, and text rules
+        // 2. Compile batched ProGPU scene and rasterize fills, strokes, dots, background masks, text runs, and text rules
         let batches = self.compile_batches(scene, frame);
         for fill in &batches.fills {
             if let Some(ref grad) = fill.gradient {
@@ -367,6 +388,19 @@ impl ProGpuRenderBackend {
                 dot.argb,
                 dot.clip_rect,
                 &dot.clip_polygons,
+            );
+        }
+        // Background masks (Wipeout / MText masks) render AFTER strokes and BEFORE text
+        for mask in &batches.mask_fills {
+            fill_contours_aet_rgba(
+                &mut buf,
+                w,
+                h,
+                &mask.contours,
+                mask.fill_rule,
+                mask.argb,
+                mask.clip_rect,
+                &mask.clip_polygons,
             );
         }
         for run in &batches.text_runs {
@@ -551,6 +585,46 @@ fn fill_rgba_fast(buf: &mut [u8], px: [u8; 4]) {
     }
 }
 
+fn combine_clip_screen_rect(
+    acc: Option<(f64, f64, f64, f64)>,
+    clip: &RenderClip,
+    vp: Viewport,
+) -> Option<(f64, f64, f64, f64)> {
+    if clip.inverted || clip.bounds.is_empty() {
+        return acc;
+    }
+    let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
+    let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
+    let r = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
+    Some(match acc {
+        Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
+        None => r,
+    })
+}
+
+fn append_clip_screen_polygon(
+    out: &mut Vec<(Vec<(f64, f64)>, bool)>,
+    clip: &RenderClip,
+    vp: Viewport,
+) {
+    if clip.polygon.len() >= 3 {
+        let poly: Vec<(f64, f64)> = clip
+            .polygon
+            .iter()
+            .map(|&p| {
+                let s = vp.world_to_screen(p);
+                (s.x, s.y)
+            })
+            .collect();
+        out.push((poly, clip.inverted));
+    } else if clip.inverted && !clip.bounds.is_empty() {
+        let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
+        let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
+        let (x0, y0, x1, y1) = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
+        out.push((vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true));
+    }
+}
+
 /// Intersects all active non-inverted clip bounds on `item` into a screen-space clip rectangle.
 fn item_clip_screen_rect(item: &RenderItem, vp: Viewport) -> Option<(f64, f64, f64, f64)> {
     let mut acc: Option<(f64, f64, f64, f64)> = None;
@@ -562,16 +636,7 @@ fn item_clip_screen_rect(item: &RenderItem, vp: Viewport) -> Option<(f64, f64, f
         &[]
     };
     for clip in iter {
-        if clip.inverted || clip.bounds.is_empty() {
-            continue;
-        }
-        let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
-        let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
-        let r = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
-        acc = Some(match acc {
-            Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
-            None => r,
-        });
+        acc = combine_clip_screen_rect(acc, clip, vp);
     }
     acc
 }
@@ -587,22 +652,7 @@ fn item_clip_screen_polygons(item: &RenderItem, vp: Viewport) -> Vec<(Vec<(f64, 
         &[]
     };
     for clip in iter {
-        if clip.polygon.len() >= 3 {
-            let poly: Vec<(f64, f64)> = clip
-                .polygon
-                .iter()
-                .map(|&p| {
-                    let s = vp.world_to_screen(p);
-                    (s.x, s.y)
-                })
-                .collect();
-            out.push((poly, clip.inverted));
-        } else if clip.inverted && !clip.bounds.is_empty() {
-            let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
-            let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
-            let (x0, y0, x1, y1) = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
-            out.push((vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true));
-        }
+        append_clip_screen_polygon(&mut out, clip, vp);
     }
     out
 }
@@ -662,6 +712,7 @@ type StrokeBatchMap = HashMap<(Option<ClipKey>, u64, u32, u32), StrokeBatchValue
 fn compile_scene_batches(
     scene: &RenderScene,
     vp: Viewport,
+    background_argb: u32,
     selection_color: u32,
     selection: &[String],
 ) -> ProGpuSceneBatch {
@@ -703,7 +754,7 @@ fn compile_scene_batches(
         let stroke_width = if is_selected {
             2.4
         } else {
-            (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 6.0)
+            (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0)
         };
         let width_tenths = (stroke_width * 10.0).round().max(10.0) as u32;
         let clip_rect = item_clip_screen_rect(item, vp);
@@ -712,22 +763,37 @@ fn compile_scene_batches(
         let clip_poly_hash = hash_clip_polygons(&clip_polys);
 
         // 1. Filled regions with automatic ProGPU 4092px atlas guard
+        //    Background masks (`is_background_mask` / `BACKGROUND_MASK_ARGB`) are routed to
+        //    `out.mask_fills` so they render AFTER strokes and BEFORE text.
         for region in &item.regions {
             if region.contours.is_empty() {
                 continue;
             }
-            let fill_argb = resolve_argb_alpha(region.argb, base_argb);
+            let is_bg_mask = region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB);
+            let fill_argb = if is_bg_mask {
+                match region.argb {
+                    Some(c) if c != BACKGROUND_MASK_ARGB => resolve_argb_alpha(Some(c), base_argb),
+                    _ => background_argb,
+                }
+            } else {
+                resolve_argb_alpha(region.argb, base_argb)
+            };
+            let target_fills = if is_bg_mask {
+                &mut out.mask_fills
+            } else {
+                &mut out.fills
+            };
             push_fill_contours(
                 &region.contours,
                 region.fill_rule,
                 fill_argb,
-                region.gradient.clone(),
+                if is_bg_mask { None } else { region.gradient.clone() },
                 vp,
                 w,
                 h,
                 clip_rect,
                 &clip_polys,
-                &mut out.fills,
+                target_fills,
                 &mut out.stats,
             );
         }
@@ -816,10 +882,18 @@ fn compile_scene_batches(
             }
         }
 
-        // 3. Text runs & rules
+        // 3. Text runs & rules (honoring `item.text_clip` + full 2x2 affine & style metadata)
+        let mut text_clip_rect = clip_rect;
+        let mut text_clip_polys = clip_polys.clone();
+        if let Some(ref tc) = item.text_clip {
+            text_clip_rect = combine_clip_screen_rect(text_clip_rect, tc, vp);
+            append_clip_screen_polygon(&mut text_clip_polys, tc, vp);
+        }
         if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
             let y_scale = ct.y_axis.length().max(1e-6);
             let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
+            let x_axis = (ct.x_axis.x / y_scale, -ct.x_axis.y / y_scale);
+            let y_axis = (-ct.y_axis.x / y_scale, ct.y_axis.y / y_scale);
             for run in &layout.runs {
                 if run.text.is_empty() {
                     continue;
@@ -835,15 +909,32 @@ fn compile_scene_batches(
                 } else {
                     resolve_argb_alpha(run.style.argb, item.paint.argb)
                 };
+                let wf = if run.style.width_factor.is_finite() && run.style.width_factor > 0.05 {
+                    run.style.width_factor
+                } else {
+                    1.0
+                };
+                let ob_deg = if run.style.oblique_degrees.is_finite() {
+                    run.style.oblique_degrees.clamp(-85.0, 85.0)
+                } else {
+                    0.0
+                };
                 out.text_runs.push(ProGpuTextRunBatch {
                     text: run.text.clone(),
                     x: s.x,
                     y: s.y,
                     font_px: font_px.clamp(1.5, 256.0),
                     angle_rad,
+                    x_axis,
+                    y_axis,
+                    font_family: run.style.font_family.clone(),
+                    bold: run.style.bold,
+                    italic: run.style.italic,
+                    width_factor: wf,
+                    oblique_degrees: ob_deg,
                     argb: run_argb,
-                    clip_rect,
-                    clip_polygons: clip_polys.clone(),
+                    clip_rect: text_clip_rect,
+                    clip_polygons: text_clip_polys.clone(),
                 });
             }
             for rule in &layout.rules {
@@ -865,8 +956,8 @@ fn compile_scene_batches(
                     y1: p1.y,
                     thickness: if rw.is_finite() { rw.clamp(0.75, 3.0) } else { 1.0 },
                     argb: r_argb,
-                    clip_rect,
-                    clip_polygons: clip_polys.clone(),
+                    clip_rect: text_clip_rect,
+                    clip_polygons: text_clip_polys.clone(),
                 });
             }
         } else if let Some(ref ct) = item.cad_text {
@@ -875,6 +966,23 @@ fn compile_scene_batches(
                 let font_px = ct.height * y_scale * vp.zoom;
                 if font_px.is_finite() && font_px >= 1.4 {
                     let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
+                    let x_axis = (ct.x_axis.x / y_scale, -ct.x_axis.y / y_scale);
+                    let y_axis = (-ct.y_axis.x / y_scale, ct.y_axis.y / y_scale);
+                    let wf = if ct.width_factor.is_finite() && ct.width_factor > 0.05 {
+                        ct.width_factor
+                    } else {
+                        1.0
+                    };
+                    let ob_deg = if ct.oblique_angle.is_finite() {
+                        ct.oblique_angle.clamp(-85.0, 85.0)
+                    } else {
+                        0.0
+                    };
+                    let fam = if !ct.font_family.trim().is_empty() {
+                        ct.font_family.clone()
+                    } else {
+                        ct.font.clone()
+                    };
                     let s = vp.world_to_screen(ct.origin);
                     out.text_runs.push(ProGpuTextRunBatch {
                         text: ct.content.clone(),
@@ -882,9 +990,16 @@ fn compile_scene_batches(
                         y: s.y,
                         font_px: font_px.clamp(1.5, 256.0),
                         angle_rad,
+                        x_axis,
+                        y_axis,
+                        font_family: fam,
+                        bold: false,
+                        italic: false,
+                        width_factor: wf,
+                        oblique_degrees: ob_deg,
                         argb: base_argb,
-                        clip_rect,
-                        clip_polygons: clip_polys.clone(),
+                        clip_rect: text_clip_rect,
+                        clip_polygons: text_clip_polys,
                     });
                 }
             }
@@ -904,7 +1019,7 @@ fn compile_scene_batches(
         })
         .collect();
 
-    out.stats.fill_batches = out.fills.len();
+    out.stats.fill_batches = out.fills.len() + out.mask_fills.len();
     out.stats.stroke_batches = out.strokes.len();
     out.stats.dot_instances = out.dots.len();
     out.stats.text_runs = out.text_runs.len();
@@ -1987,8 +2102,28 @@ fn draw_vector_text_run_rgba(buf: &mut [u8], w: usize, h: usize, run: &ProGpuTex
     }
     let scale = run.font_px / 6.0;
     let adv = run.font_px * 0.62;
-    let (sin_a, cos_a) = run.angle_rad.sin_cos();
-    let sw = (run.font_px * 0.1).clamp(1.0, 2.5);
+    let wf = if run.width_factor.is_finite() && run.width_factor > 0.05 {
+        run.width_factor
+    } else {
+        1.0
+    };
+    let ob_deg = if run.oblique_degrees.abs() > 1e-3 {
+        run.oblique_degrees
+    } else if run.italic {
+        12.0
+    } else {
+        0.0
+    };
+    let shear = -ob_deg.clamp(-85.0, 85.0).to_radians().tan();
+    let (ax, ay) = if run.x_axis.0.hypot(run.x_axis.1) > 1e-6
+        && run.y_axis.0.hypot(run.y_axis.1) > 1e-6
+    {
+        (run.x_axis, run.y_axis)
+    } else {
+        let (sin_a, cos_a) = run.angle_rad.sin_cos();
+        ((cos_a, sin_a), (-sin_a, cos_a))
+    };
+    let sw = (run.font_px * if run.bold { 0.14 } else { 0.1 }).clamp(1.0, 3.0);
     let mut pen_x = 0.0f64;
     for ch in run.text.chars() {
         if let Some(strokes) = simple_vector_glyph(ch) {
@@ -1997,10 +2132,12 @@ fn draw_vector_text_run_rgba(buf: &mut [u8], w: usize, h: usize, run: &ProGpuTex
                 let ly0 = -f64::from(y0) * scale;
                 let lx1 = pen_x + f64::from(x1) * scale;
                 let ly1 = -f64::from(y1) * scale;
-                let sx0 = run.x + lx0 * cos_a - ly0 * sin_a;
-                let sy0 = run.y + lx0 * sin_a + ly0 * cos_a;
-                let sx1 = run.x + lx1 * cos_a - ly1 * sin_a;
-                let sy1 = run.y + lx1 * sin_a + ly1 * cos_a;
+                let px0 = lx0 * wf + ly0 * shear;
+                let px1 = lx1 * wf + ly1 * shear;
+                let sx0 = run.x + px0 * ax.0 + ly0 * ay.0;
+                let sy0 = run.y + px0 * ax.1 + ly0 * ay.1;
+                let sx1 = run.x + px1 * ax.0 + ly1 * ay.0;
+                let sy1 = run.y + px1 * ax.1 + ly1 * ay.1;
                 draw_line_clipped_rgba(
                     buf,
                     w,

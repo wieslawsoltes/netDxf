@@ -55,12 +55,18 @@ fn transparency_raw(t: Transparency) -> i16 {
 }
 
 struct MLineStyleCapture {
-    elements: Vec<(f64, u32)>,
+    elements: Vec<(f64, u32, String)>,
     flags: i16,
     start_angle: f64,
     end_angle: f64,
     fill_on: bool,
     fill_argb: u32,
+}
+
+#[derive(Clone)]
+struct MLeaderStyleCapture {
+    landing_gap: f64,
+    arrow_head_name: Option<String>,
 }
 
 #[derive(Clone)]
@@ -78,11 +84,12 @@ struct SpatialFilterCapture {
 struct CaptureLookup {
     layers: HashMap<String, String>,
     blocks: HashMap<String, String>,
+    block_handles: HashMap<String, String>,
     linetypes: HashMap<String, String>,
     text_styles: HashMap<String, String>,
     shape_styles: HashMap<String, (String, String)>,
     dimension_styles: HashMap<String, String>,
-    mleader_styles: HashMap<String, f64>,
+    mleader_styles: HashMap<String, MLeaderStyleCapture>,
     image_defs: HashMap<String, (String, f64, f64)>,
     mline_styles: HashMap<String, MLineStyleCapture>,
     spatial_filters: HashMap<String, SpatialFilterCapture>,
@@ -96,8 +103,19 @@ impl CaptureLookup {
             layers.insert(l.table.name.to_ascii_lowercase(), l.table.name.clone());
         }
         let mut blocks = HashMap::new();
+        let mut block_handles = HashMap::new();
         for b in doc.blocks.iter() {
             blocks.insert(b.table.name.to_ascii_lowercase(), b.table.name.clone());
+            if let Some(ref h) = b.table.object.handle {
+                if !h.is_empty() {
+                    block_handles.insert(h.to_ascii_uppercase(), b.table.name.clone());
+                }
+            }
+            if let Some(ref h) = b.record.object.handle {
+                if !h.is_empty() {
+                    block_handles.insert(h.to_ascii_uppercase(), b.table.name.clone());
+                }
+            }
         }
         let mut linetypes = HashMap::new();
         for lt in doc.linetypes.iter() {
@@ -125,7 +143,17 @@ impl CaptureLookup {
         }
         let mut mleader_styles = HashMap::new();
         for mls in doc.mleader_styles.iter() {
-            mleader_styles.insert(mls.table.name.to_ascii_lowercase(), mls.landing_gap);
+            let arrow_head_name = mls
+                .arrow_head_handle
+                .as_deref()
+                .and_then(|h| block_handles.get(&h.to_ascii_uppercase()).cloned());
+            mleader_styles.insert(
+                mls.table.name.to_ascii_lowercase(),
+                MLeaderStyleCapture {
+                    landing_gap: mls.landing_gap,
+                    arrow_head_name,
+                },
+            );
         }
         let mut image_defs = HashMap::new();
         for idef in doc.image_definitions.iter() {
@@ -140,7 +168,7 @@ impl CaptureLookup {
         }
         let mut mline_styles = HashMap::new();
         for ms in doc.mline_styles.iter() {
-            let elements: Vec<(f64, u32)> = ms
+            let elements: Vec<(f64, u32, String)> = ms
                 .elements
                 .iter()
                 .map(|e| {
@@ -151,7 +179,7 @@ impl CaptureLookup {
                     } else {
                         color_to_argb(e.color)
                     };
-                    (e.offset, argb)
+                    (e.offset, argb, e.linetype.clone())
                 })
                 .collect();
             let fill_on = ms.flags.contains(MLineStyleFlags::FILL_ON);
@@ -244,6 +272,7 @@ impl CaptureLookup {
         Self {
             layers,
             blocks,
+            block_handles,
             linetypes,
             text_styles,
             shape_styles,
@@ -883,6 +912,9 @@ impl ShadowSession {
                 }
                 let aid = ObjectId::new(format!("O:BlockAttDef:{}:{aidx}", block.table.name));
                 let mut ap = BTreeMap::new();
+                if let Some(ref h) = ad.object.handle {
+                    ap.insert("Handle".into(), ShadowValue::from_string(h.to_ascii_uppercase()));
+                }
                 ap.insert("Tag".into(), ShadowValue::from_string(ad.tag.clone()));
                 ap.insert("Value".into(), ShadowValue::from_string(ad.value.clone()));
                 ap.insert("Prompt".into(), ShadowValue::from_string(ad.prompt.clone()));
@@ -1240,6 +1272,28 @@ impl ShadowSession {
             "Style".into(),
             ShadowValue::reference(ObjectId::new(format!("O:TextStyle:{style_canon}"))),
         );
+        if let Some(ref mt) = att.mtext {
+            let mut mf = BTreeMap::new();
+            mf.insert("Value".into(), ShadowValue::from_string(mt.value.clone()));
+            mf.insert("Position".into(), ShadowValue::from_vec3(to_v3(mt.position), false));
+            mf.insert("Height".into(), ShadowValue::from_f64(mt.height));
+            mf.insert("RectangleWidth".into(), ShadowValue::from_f64(mt.rectangle_width));
+            mf.insert("AttachmentPoint".into(), ShadowValue::from_string(format!("{:?}", mt.attachment_point)));
+            mf.insert("DrawingDirection".into(), ShadowValue::from_f64(mt.drawing_direction as i16 as f64));
+            mf.insert("LineSpacingFactor".into(), ShadowValue::from_f64(mt.line_spacing_factor));
+            mf.insert("LineSpacingStyle".into(), ShadowValue::from_string(format!("{:?}", mt.line_spacing_style)));
+            mf.insert("Rotation".into(), ShadowValue::from_f64(mt.rotation));
+            mf.insert("Normal".into(), ShadowValue::from_vec3(to_v3(mt.normal), false));
+            let mts = lookup.canonical_text_style(&mt.style);
+            mf.insert("Style".into(), ShadowValue::reference(ObjectId::new(format!("O:TextStyle:{mts}"))));
+            props.insert(
+                "MText".into(),
+                ShadowValue::Structure(Structure {
+                    type_name: "netDxf.Entities.AttributeMText".into(),
+                    fields: mf,
+                }),
+            );
+        }
         let writable: BTreeSet<String> = props.keys().cloned().collect();
         ShadowObject {
             id,
@@ -1483,6 +1537,31 @@ impl ShadowSession {
                             ShadowValue::from_f64(color_to_argb(c) as f64),
                         );
                     }
+                }
+                if let Some(ref cols) = m.columns {
+                    let mut cf = BTreeMap::new();
+                    cf.insert("ColumnType".into(), ShadowValue::from_string(format!("{:?}", cols.column_type)));
+                    cf.insert("Count".into(), ShadowValue::from_f64(cols.count as f64));
+                    cf.insert("FlowReversed".into(), ShadowValue::from_bool(cols.flow_reversed));
+                    cf.insert("AutoHeight".into(), ShadowValue::from_bool(cols.auto_height));
+                    cf.insert("Width".into(), ShadowValue::from_f64(cols.width));
+                    cf.insert("Gutter".into(), ShadowValue::from_f64(cols.gutter));
+                    cf.insert("DefinedHeight".into(), ShadowValue::from_f64(cols.defined_height));
+                    if !cols.heights.is_empty() {
+                        cf.insert(
+                            "Heights".into(),
+                            ShadowValue::sequence(
+                                cols.heights.iter().map(|&h| ShadowValue::from_f64(h)).collect(),
+                            ),
+                        );
+                    }
+                    props.insert(
+                        "Columns".into(),
+                        ShadowValue::Structure(Structure {
+                            type_name: "netDxf.Entities.MTextColumns".into(),
+                            fields: cf,
+                        }),
+                    );
                 }
                 "netDxf.Entities.MText"
             }
@@ -2186,12 +2265,31 @@ impl ShadowSession {
                     .faces
                     .iter()
                     .map(|f| {
-                        ShadowValue::sequence(
-                            f.vertex_indexes
-                                .iter()
-                                .map(|&i| ShadowValue::from_f64(i as f64))
-                                .collect(),
-                        )
+                        let mut ff = BTreeMap::new();
+                        ff.insert(
+                            "VertexIndexes".into(),
+                            ShadowValue::sequence(
+                                f.vertex_indexes
+                                    .iter()
+                                    .map(|&i| ShadowValue::from_f64(i as f64))
+                                    .collect(),
+                            ),
+                        );
+                        if let Some(col) = f.face_color {
+                            ff.insert("Color".into(), capture_color_struct(col));
+                        }
+                        if let Some(ref lay) = f.face_layer {
+                            let lcanon = lookup.canonical_layer(lay);
+                            ff.insert("Layer".into(), ShadowValue::from_string(lcanon.to_string()));
+                            ff.insert(
+                                "LayerRef".into(),
+                                ShadowValue::reference(ObjectId::new(format!("O:Layer:{lcanon}"))),
+                            );
+                        }
+                        ShadowValue::Structure(Structure {
+                            type_name: "netDxf.Entities.PolyfaceMeshFace".into(),
+                            fields: ff,
+                        })
                     })
                     .collect();
                 props.insert("Vertexes".into(), ShadowValue::sequence(verts));
@@ -2219,6 +2317,7 @@ impl ShadowSession {
             }
             EntityObject::Wipeout(w) => {
                 props.insert("Elevation".into(), ShadowValue::from_f64(w.elevation));
+                props.insert("ClipModeInverted".into(), ShadowValue::from_bool(w.clip_mode_inverted));
                 let verts: Vec<ShadowValue> = w
                     .clipping_boundary
                     .vertexes
@@ -2486,11 +2585,15 @@ impl ShadowSession {
                     let elems: Vec<ShadowValue> = ms
                         .elements
                         .iter()
-                        .map(|&(o, col)| {
+                        .map(|(o, col, lt)| {
                             let mut ef = BTreeMap::new();
-                            ef.insert("Offset".into(), ShadowValue::from_f64(o));
-                            if col != 0 {
-                                ef.insert("ColorArgb".into(), ShadowValue::from_f64(col as f64));
+                            ef.insert("Offset".into(), ShadowValue::from_f64(*o));
+                            if *col != 0 {
+                                ef.insert("ColorArgb".into(), ShadowValue::from_f64(*col as f64));
+                            }
+                            if !lt.is_empty() {
+                                let lt_canon = lookup.canonical_linetype(lt);
+                                ef.insert("Linetype".into(), ShadowValue::from_string(lt_canon.to_string()));
                             }
                             ShadowValue::Structure(Structure {
                                 type_name: "netDxf.Objects.MLineStyleElement".into(),
@@ -2529,17 +2632,90 @@ impl ShadowSession {
                     "XAxisVector".into(),
                     ShadowValue::from_vec3(Vec3::new(c, s, 0.0), false),
                 );
+                let dcanon = lookup.canonical_dimension_style(&tol.style);
+                props.insert(
+                    "Style".into(),
+                    ShadowValue::reference(ObjectId::new(format!("O:DimensionStyle:{dcanon}"))),
+                );
+                let capture_tol_entry = |entry: &netdxf::entities::ToleranceEntry| -> ShadowValue {
+                    let mut ef = BTreeMap::new();
+                    ef.insert(
+                        "GeometricSymbol".into(),
+                        ShadowValue::from_string(format!("{:?}", entry.geometric_symbol)),
+                    );
+                    let capture_tv = |tv: &netdxf::entities::ToleranceValue| -> ShadowValue {
+                        let mut tf = BTreeMap::new();
+                        tf.insert("ShowDiameterSymbol".into(), ShadowValue::from_bool(tv.show_diameter_symbol));
+                        tf.insert("Value".into(), ShadowValue::from_string(tv.value.clone()));
+                        tf.insert(
+                            "MaterialCondition".into(),
+                            ShadowValue::from_string(format!("{:?}", tv.material_condition)),
+                        );
+                        ShadowValue::Structure(Structure {
+                            type_name: "netDxf.Entities.ToleranceValue".into(),
+                            fields: tf,
+                        })
+                    };
+                    let capture_dv = |dv: &netdxf::entities::DatumReferenceValue| -> ShadowValue {
+                        let mut df = BTreeMap::new();
+                        df.insert("Value".into(), ShadowValue::from_string(dv.value.clone()));
+                        df.insert(
+                            "MaterialCondition".into(),
+                            ShadowValue::from_string(format!("{:?}", dv.material_condition)),
+                        );
+                        ShadowValue::Structure(Structure {
+                            type_name: "netDxf.Entities.DatumReferenceValue".into(),
+                            fields: df,
+                        })
+                    };
+                    if let Some(ref t1) = entry.tolerance1 {
+                        ef.insert("Tolerance1".into(), capture_tv(t1));
+                    }
+                    if let Some(ref t2) = entry.tolerance2 {
+                        ef.insert("Tolerance2".into(), capture_tv(t2));
+                    }
+                    if let Some(ref d1) = entry.datum1 {
+                        ef.insert("Datum1".into(), capture_dv(d1));
+                    }
+                    if let Some(ref d2) = entry.datum2 {
+                        ef.insert("Datum2".into(), capture_dv(d2));
+                    }
+                    if let Some(ref d3) = entry.datum3 {
+                        ef.insert("Datum3".into(), capture_dv(d3));
+                    }
+                    ShadowValue::Structure(Structure {
+                        type_name: "netDxf.Entities.ToleranceEntry".into(),
+                        fields: ef,
+                    })
+                };
+                if let Some(ref e1) = tol.entry1 {
+                    props.insert("Entry1".into(), capture_tol_entry(e1));
+                }
+                if let Some(ref e2) = tol.entry2 {
+                    props.insert("Entry2".into(), capture_tol_entry(e2));
+                }
+                if !tol.projected_tolerance_zone_value.is_empty() {
+                    props.insert(
+                        "ProjectedToleranceZoneValue".into(),
+                        ShadowValue::from_string(tol.projected_tolerance_zone_value.clone()),
+                    );
+                }
+                if tol.show_projected_tolerance_zone_symbol {
+                    props.insert(
+                        "ShowProjectedToleranceZoneSymbol".into(),
+                        ShadowValue::from_bool(true),
+                    );
+                }
+                if !tol.datum_identifier.is_empty() {
+                    props.insert(
+                        "DatumIdentifier".into(),
+                        ShadowValue::from_string(tol.datum_identifier.clone()),
+                    );
+                }
                 let val = if !tol.raw_string.is_empty() {
                     tol.raw_string.clone()
                 } else {
-                    let mut parts = Vec::new();
-                    if let Some(ref e1) = tol.entry1 {
-                        parts.push(format!("%%v{:?}%%v", e1.geometric_symbol));
-                    }
-                    if !tol.datum_identifier.is_empty() {
-                        parts.push(format!("%%v{}%%v", tol.datum_identifier));
-                    }
-                    parts.join("\n")
+                    tol.to_string_representation()
                 };
                 props.insert("Value".into(), ShadowValue::from_string(val));
                 "netDxf.Entities.Tolerance"
@@ -2549,12 +2725,38 @@ impl ShadowSession {
                     "ArrowheadSize".into(),
                     ShadowValue::from_f64(ml.arrowhead_size),
                 );
-                let landing_gap = lookup
-                    .mleader_styles
-                    .get(&ml.style_name.to_ascii_lowercase())
-                    .copied()
-                    .unwrap_or(0.09);
+                let style_cap = lookup.mleader_styles.get(&ml.style_name.to_ascii_lowercase());
+                let landing_gap = style_cap.map_or(0.09, |s| s.landing_gap);
                 props.insert("LandingGap".into(), ShadowValue::from_f64(landing_gap));
+                let arrow_name = ml
+                    .arrow_heads
+                    .first()
+                    .and_then(|ah| lookup.block_handles.get(&ah.block_handle.to_ascii_uppercase()).cloned())
+                    .or_else(|| style_cap.and_then(|s| s.arrow_head_name.clone()));
+                if let Some(an) = arrow_name {
+                    props.insert("ArrowheadName".into(), ShadowValue::from_string(an));
+                }
+                if !ml.block_attributes.is_empty() {
+                    let battrs: Vec<ShadowValue> = ml
+                        .block_attributes
+                        .iter()
+                        .map(|ba| {
+                            let mut bf = BTreeMap::new();
+                            bf.insert(
+                                "AttributeDefinitionHandle".into(),
+                                ShadowValue::from_string(ba.attribute_definition_handle.to_ascii_uppercase()),
+                            );
+                            bf.insert("Index".into(), ShadowValue::from_f64(ba.index as f64));
+                            bf.insert("Width".into(), ShadowValue::from_f64(ba.width));
+                            bf.insert("Text".into(), ShadowValue::from_string(ba.text.clone()));
+                            ShadowValue::Structure(Structure {
+                                type_name: "netDxf.Entities.MLeaderBlockAttribute".into(),
+                                fields: bf,
+                            })
+                        })
+                        .collect();
+                    props.insert("BlockAttributes".into(), ShadowValue::sequence(battrs));
+                }
                 props.insert(
                     "EnableLanding".into(),
                     ShadowValue::from_bool(ml.enable_landing),

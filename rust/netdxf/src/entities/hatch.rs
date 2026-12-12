@@ -273,6 +273,7 @@ pub struct HatchGradientPattern {
     pub tint: f64,
     pub angle: f64,
     pub centered: bool,
+    pub shift: f64,
     pub color_stops: Vec<f64>,
 }
 
@@ -292,6 +293,7 @@ impl HatchGradientPattern {
             tint: tint.clamp(0.0, 1.0),
             angle: 0.0,
             centered: true,
+            shift: 0.0,
             color_stops: vec![0.0, 1.0],
         }
     }
@@ -311,6 +313,7 @@ impl HatchGradientPattern {
             tint: 1.0,
             angle: 0.0,
             centered: true,
+            shift: 0.0,
             color_stops: vec![0.0, 1.0],
         }
     }
@@ -323,7 +326,16 @@ impl HatchGradientPattern {
         self.color2.index
     }
 
-    #[inline] pub fn shift(&self) -> f64 { if self.centered { 0.0 } else { 1.0 } }
+    #[inline]
+    pub fn shift(&self) -> f64 {
+        if self.shift != 0.0 {
+            self.shift
+        } else if self.centered {
+            0.0
+        } else {
+            1.0
+        }
+    }
     #[inline] pub fn is_color1_aci_index_automatic(&self) -> bool { self.color1.use_true_color }
     #[inline] pub fn is_color2_aci_index_automatic(&self) -> bool { self.color2.use_true_color }
     #[inline] pub fn reset_color1_aci_index(&mut self) { self.color1.use_true_color = true; }

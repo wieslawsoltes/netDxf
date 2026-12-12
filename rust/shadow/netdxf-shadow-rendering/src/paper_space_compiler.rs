@@ -86,7 +86,13 @@ impl PaperSpaceCompiler {
         if viewports.is_empty() {
             return;
         }
-        let ps_lt_scale = snapshot.document().field("PsLtScale").boolean(false);
+        let ps_lt_field = snapshot.document().field("PsLtScale");
+        let ps_lt_scale = if ps_lt_field.exists() {
+            ps_lt_field.boolean(ps_lt_field.number(1.0) != 0.0)
+        } else {
+            true
+        };
+        let for_plot = catalog.is_some_and(|c| c.for_plot);
         let fallback_profile = if layer_overrides.is_empty() {
             None
         } else {
@@ -94,6 +100,23 @@ impl PaperSpaceCompiler {
                 overrides: layer_overrides.clone(),
             })
         };
+
+        // Hoist non-plotting layers once if plotting
+        let mut non_plot_layers: BTreeSet<String> = BTreeSet::new();
+        if for_plot {
+            for layer in snapshot.document().field("Layers").items() {
+                if !layer.field("Plot").boolean(true) {
+                    let name = layer.field("Name").text().to_ascii_lowercase();
+                    if !name.is_empty() {
+                        non_plot_layers.insert(name);
+                    }
+                }
+            }
+        }
+
+        // Cache linetype dash lookups across all viewports and items
+        let mut linetype_dashes_cache: std::collections::HashMap<String, Option<Vec<f64>>> =
+            std::collections::HashMap::new();
 
         let mut projected_items = Vec::new();
         for vp in &viewports {
@@ -108,8 +131,11 @@ impl PaperSpaceCompiler {
                 None
             };
 
-            // Apply viewport-local thaw/freeze overrides to a local frozen set
+            // Apply viewport-local thaw/freeze and plot overrides to a local frozen set
             let mut effective_frozen = vp.frozen_layers.clone();
+            if for_plot {
+                effective_frozen.extend(non_plot_layers.iter().cloned());
+            }
             if let Some(profile) = vp_profile {
                 for (layer_name, ov) in profile.layers() {
                     let key = if ov.layer.is_empty() {
@@ -119,12 +145,31 @@ impl PaperSpaceCompiler {
                     };
                     match ov.frozen {
                         Some(true) => {
-                            effective_frozen.insert(key);
+                            effective_frozen.insert(key.clone());
                         }
                         Some(false) => {
                             effective_frozen.remove(&key);
                         }
                         None => {}
+                    }
+                    if for_plot {
+                        match ov.plot {
+                            Some(false) => {
+                                effective_frozen.insert(key.clone());
+                            }
+                            Some(true) => {
+                                if ov.frozen != Some(true) && !vp.frozen_layers.contains(&key) {
+                                    effective_frozen.remove(&key);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    if let Some(ref lt_name) = ov.linetype {
+                        let lt_key = lt_name.to_ascii_lowercase();
+                        linetype_dashes_cache
+                            .entry(lt_key)
+                            .or_insert_with(|| lookup_linetype_dashes(snapshot, lt_name));
                     }
                 }
             }
@@ -138,22 +183,31 @@ impl PaperSpaceCompiler {
                 }
 
                 // Apply per-viewport visual overrides (color, lineweight, transparency, linetype)
-                // to a temporary clone only when an override matches this item's layer.
+                // ONLY when the entity's effective source property is ByLayer.
                 let mut overridden_buf: Option<RenderItem> = None;
                 if let Some(profile) = vp_profile {
                     if let Some(ov) = profile.lookup(&item.layer) {
+                        let by_layer = resolve_item_by_layer_flags(snapshot, item);
                         let mut cloned = item.clone();
-                        ov.apply_to_paint(&mut cloned.paint);
-                        if let Some(ref lt_name) = ov.linetype {
-                            if let Some(dashes) = lookup_linetype_dashes(snapshot, lt_name) {
-                                cloned.paint.pattern = if dashes.is_empty() {
-                                    None
-                                } else {
-                                    Some(StrokePattern {
-                                        dashes,
-                                        phase: 0.0,
-                                    })
-                                };
+                        ov.apply_to_paint_selective(
+                            &mut cloned.paint,
+                            by_layer.color,
+                            by_layer.transparency,
+                            by_layer.lineweight,
+                        );
+                        if by_layer.linetype {
+                            if let Some(ref lt_name) = ov.linetype {
+                                let lt_key = lt_name.to_ascii_lowercase();
+                                if let Some(Some(dashes)) = linetype_dashes_cache.get(&lt_key) {
+                                    cloned.paint.pattern = if dashes.is_empty() {
+                                        None
+                                    } else {
+                                        Some(StrokePattern {
+                                            dashes: dashes.clone(),
+                                            phase: 0.0,
+                                        })
+                                    };
+                                }
                             }
                         }
                         overridden_buf = Some(cloned);
@@ -457,6 +511,102 @@ fn is_frozen(snapshot: &ShadowSnapshot, item: &RenderItem, frozen: &BTreeSet<Str
         inherited = layer;
     }
     false
+}
+
+struct ItemByLayerFlags {
+    color: bool,
+    transparency: bool,
+    lineweight: bool,
+    linetype: bool,
+}
+
+fn resolve_item_by_layer_flags(snapshot: &ShadowSnapshot, item: &RenderItem) -> ItemByLayerFlags {
+    let ent = snapshot.read(item.entity.clone());
+    if !ent.exists() {
+        // Synthetic test items not backed by a snapshot entity default to ByLayer.
+        return ItemByLayerFlags {
+            color: true,
+            transparency: true,
+            lineweight: true,
+            linetype: true,
+        };
+    }
+
+    fn check_chain<F>(
+        snapshot: &ShadowSnapshot,
+        ent: &netdxf_shadow::ShadowReader<'_>,
+        insert_path: &[ObjectId],
+        mut f: F,
+    ) -> bool
+    where
+        F: FnMut(&netdxf_shadow::ShadowReader<'_>) -> Option<bool>,
+    {
+        if let Some(res) = f(ent) {
+            return res;
+        }
+        for anc_id in insert_path.iter().rev() {
+            let anc = snapshot.read(anc_id.clone());
+            if !anc.exists() {
+                continue;
+            }
+            if let Some(res) = f(&anc) {
+                return res;
+            }
+        }
+        false
+    }
+
+    let color = check_chain(snapshot, &ent, &item.insert_path, |r| {
+        let c = r.field("Color");
+        if !c.exists() || c.field("IsByLayer").boolean(false) {
+            Some(true)
+        } else if c.field("IsByBlock").boolean(false) {
+            None
+        } else {
+            Some(false)
+        }
+    });
+
+    let transparency = check_chain(snapshot, &ent, &item.insert_path, |r| {
+        let t = r.field("Transparency").number(-1.0) as i16;
+        if t == -1 {
+            Some(true)
+        } else if t == -2 {
+            None
+        } else {
+            Some(false)
+        }
+    });
+
+    let lineweight = check_chain(snapshot, &ent, &item.insert_path, |r| {
+        let lw = r.field("Lineweight").number(-1.0) as i16;
+        if lw == -1 {
+            Some(true)
+        } else if lw == -2 {
+            None
+        } else {
+            Some(false)
+        }
+    });
+
+    let linetype = check_chain(snapshot, &ent, &item.insert_path, |r| {
+        let lt_f = r.field("Linetype");
+        let lt = lt_f.text();
+        if lt.is_empty() || lt.eq_ignore_ascii_case("ByLayer") {
+            Some(true)
+        } else if lt.eq_ignore_ascii_case("ByBlock") {
+            None
+        } else {
+            Some(false)
+        }
+    });
+
+    ItemByLayerFlags {
+        color,
+        transparency,
+        lineweight,
+        linetype,
+    }
 }
 
 fn lookup_linetype_dashes(snapshot: &ShadowSnapshot, linetype_name: &str) -> Option<Vec<f64>> {

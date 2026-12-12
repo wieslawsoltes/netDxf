@@ -1,6 +1,61 @@
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
 
 namespace netDxf.Shadow.Geometry;
+
+internal sealed class SnapshotAuxIndex
+{
+    private static readonly ConditionalWeakTable<ShadowSnapshot, SnapshotAuxIndex> Cache = new();
+
+    public Dictionary<ObjectId, List<(ObjectId FilterId, ObjectId? OwnerDictId)>> SpatialFiltersByInsert { get; } = new();
+    public ObjectId? WipeoutVariablesId { get; private set; }
+    public List<ObjectId> SortentsTableIds { get; } = [];
+
+    public static SnapshotAuxIndex Get(ShadowSnapshot snapshot) => Cache.GetValue(snapshot, Build);
+
+    private static SnapshotAuxIndex Build(ShadowSnapshot snapshot)
+    {
+        var index = new SnapshotAuxIndex();
+        foreach (var obj in snapshot.Objects.Values)
+        {
+            var typeName = obj.TypeName;
+            if (typeName.EndsWith("DxfSpatialFilter", StringComparison.OrdinalIgnoreCase)
+                || typeName.Equals("SPATIAL_FILTER", StringComparison.OrdinalIgnoreCase))
+            {
+                var sf = snapshot.Read(obj.Id);
+                var owner = sf["Owner"];
+                if (owner.Id is { } ownerId)
+                {
+                    AddSpatialFilter(index, ownerId, obj.Id, null);
+                    if (owner.Exists && owner["Owner"].Id is { } grandOwnerId && grandOwnerId != ownerId)
+                        AddSpatialFilter(index, grandOwnerId, obj.Id, ownerId);
+                }
+            }
+            else if (index.WipeoutVariablesId is null
+                && (typeName.EndsWith("WipeoutVariables", StringComparison.OrdinalIgnoreCase)
+                    || typeName.Equals("WIPEOUTVARIABLES", StringComparison.OrdinalIgnoreCase)))
+            {
+                index.WipeoutVariablesId = obj.Id;
+            }
+            else if (typeName.EndsWith("DxfSortentsTable", StringComparison.OrdinalIgnoreCase)
+                || typeName.Equals("SORTENTSTABLE", StringComparison.OrdinalIgnoreCase))
+            {
+                index.SortentsTableIds.Add(obj.Id);
+            }
+        }
+        return index;
+    }
+
+    private static void AddSpatialFilter(SnapshotAuxIndex index, ObjectId insertId, ObjectId filterId, ObjectId? ownerDictId)
+    {
+        if (!index.SpatialFiltersByInsert.TryGetValue(insertId, out var list))
+        {
+            list = [];
+            index.SpatialFiltersByInsert[insertId] = list;
+        }
+        list.Add((filterId, ownerDictId));
+    }
+}
 
 public sealed partial class CadSceneBuilder
 {
@@ -12,6 +67,18 @@ public sealed partial class CadSceneBuilder
             throw new ArgumentException("The scene root is not a source block.", nameof(options));
         if (options.RootBlock is null && !snapshot.Layout(options.Layout).Exists) throw new ArgumentException($"Unknown layout '{options.Layout}'.", nameof(options));
         if (!Enum.IsDefined(options.LinetypeAlignment)) throw new ArgumentOutOfRangeException(nameof(options));
+        var auxIndex = SnapshotAuxIndex.Get(snapshot);
+        var rootObj = snapshot.Document.Object;
+        var docVarsReader = snapshot.Document["DrawingVariables"];
+        var docVarsId = docVarsReader.Id;
+        var docVarsObj = docVarsReader.Object;
+        var globalScale = docVarsReader["LtScale"].Number(1) * options.LinetypeScale;
+        if (!(globalScale > 0) || !double.IsFinite(globalScale))
+            throw new ArgumentException("Effective linetype scale exceeds the numeric range.", nameof(options));
+        var mirrTextField = docVarsReader["MirrText"];
+        var mirrText = mirrTextField.Boolean(false) || mirrTextField.Number(0) != 0;
+        var attMode = ParseAttMode(docVarsReader["AttMode"]);
+
         var output = ImmutableArray.CreateBuilder<CadOccurrence>();
         var diagnostics = snapshot.Diagnostics.ToBuilder();
         var activeBlocks = new HashSet<ObjectId>();
@@ -25,7 +92,7 @@ public sealed partial class CadSceneBuilder
         var membership = rootMembership is { } previous && ReferenceEquals(previous.Entities, entityMembership) && ReferenceEquals(previous.Definitions, definitionMembership)
             ? previous.Membership : new ShadowValue.Sequence([entityMembership, definitionMembership]);
         rootMembership = (entityMembership, definitionMembership, membership);
-        var roots = ApplySortentsOrder(snapshot, owner, entities.Items).Concat(definitions.Items.Select(entry => entry["Value"]));
+        var roots = ApplySortentsOrder(snapshot, auxIndex, owner, entities.Items).Concat(definitions.Items.Select(entry => entry["Value"]));
         if (!options.RootEntities.IsDefault)
         {
             if (options.RootEntities.Length > options.MaximumOccurrences || options.RootEntities.Distinct().Count() != options.RootEntities.Length)
@@ -50,6 +117,8 @@ public sealed partial class CadSceneBuilder
                 continue;
             }
             rootReads = new();
+            rootReads.Read(snapshot.Root, rootObj);
+            if (docVarsId is { } dvId) rootReads.Read(dvId, docVarsObj);
             var start = output.Count; var issueStart = diagnostics.Count; var startVisits = visits;
             Visit(entity.Observe(rootReads), Affine3.Identity, [], string.Empty, null, default, [], [], 0);
             rootTransaction.Add(rootId, new(output.Skip(start).ToImmutableArray(), diagnostics.Skip(issueStart).ToImmutableArray(), rootReads.Freeze(), visits - startVisits));
@@ -68,14 +137,6 @@ public sealed partial class CadSceneBuilder
             if (entity.Id is not { } id) return;
             var layer = entity["Layer"];
             if (layer["Name"].Text == "0" && inheritedLayer.Exists) layer = inheritedLayer;
-            var docVars = snapshot.Document.Observe(rootReads!)["DrawingVariables"];
-            var globalScale = docVars["LtScale"].Number(1) * options.LinetypeScale;
-            if (!(globalScale > 0) || !double.IsFinite(globalScale))
-                throw new ArgumentException("Effective linetype scale exceeds the numeric range.", nameof(options));
-            var mirrTextField = docVars["MirrText"];
-            var mirrText = mirrTextField.Boolean(false) || mirrTextField.Number(0) != 0;
-            var attModeField = docVars["AttMode"];
-            var attMode = ParseAttMode(attModeField);
             var style = ResolveStyle(entity, layer, inherited, globalScale);
             if (entity.Type == "Attribute")
             {
@@ -90,12 +151,13 @@ public sealed partial class CadSceneBuilder
             if (style.LinetypeAlignment != options.LinetypeAlignment) style = style with { LinetypeAlignment = options.LinetypeAlignment };
             if (!options.IncludeInvisible && !style.Visible) return;
             var key = prefix + id.Value;
+            var insertMirrored = depth > 0 && (matrix.X.X * matrix.Y.Y - matrix.X.Y * matrix.Y.X) < -1e-12;
             if (entity.Type == "Insert")
             {
                 var block = entity["Block"];
                 if (block.Id is not { } blockId) { diagnostics.Add(new("insert.block", "Insert has no block.", id)); return; }
                 if (!activeBlocks.Add(blockId)) { diagnostics.Add(new("insert.cycle", "Cyclic block reference was not expanded.", id)); return; }
-                var (insertClipLocal, insertClipInverted) = ReadInsertSpatialFilterClip(snapshot, id);
+                var (insertClipLocal, insertClipInverted) = ReadInsertSpatialFilterClip(entity, auxIndex, id);
                 try
                 {
                     foreach (var cell in InsertCells(entity, block, matrix, key, options.MaximumOccurrences))
@@ -157,6 +219,49 @@ public sealed partial class CadSceneBuilder
                         var mlCombined = matrix * mlLocal;
                         foreach (var child in mlBlkRef["Entities"].Items)
                             Visit(child, mlCombined, insertPath.Add(id), key + "/block/", style, layer, clipPolygons, clipInversions, depth + 1);
+                        var boundByHandle = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        var boundByIndex = new Dictionary<int, string>();
+                        var mlAttrs = entity["BlockAttributes"].Exists ? entity["BlockAttributes"].Items : (blkInfo.Exists ? blkInfo["Attributes"].Items : Array.Empty<ShadowReader>());
+                        foreach (var ba in mlAttrs)
+                        {
+                            var bText = ba["Text"].Exists ? ba["Text"].Text : ba["Value"].Text;
+                            if (ba["AttributeDefinitionHandle"].Exists && !string.IsNullOrEmpty(ba["AttributeDefinitionHandle"].Text))
+                                boundByHandle[ba["AttributeDefinitionHandle"].Text] = bText;
+                            if (ba["AttributeDefinition"].Id is { } defId)
+                                boundByHandle[defId.Value] = bText;
+                            if (ba["Index"].Exists)
+                                boundByIndex[(int)Math.Round(ba["Index"].Number(0))] = bText;
+                        }
+                        var attDefIdx = 0;
+                        foreach (var entry in mlBlkRef["AttributeDefinitions"].Items)
+                        {
+                            var attDef = entry["Value"].Exists ? entry["Value"] : entry;
+                            if (attDef.Id is not { } attDefId) { attDefIdx++; continue; }
+                            var attHandle = attDef["Handle"].Text;
+                            string? boundVal = null;
+                            if (!string.IsNullOrEmpty(attHandle) && boundByHandle.TryGetValue(attHandle, out var bh)) boundVal = bh;
+                            else if (boundByHandle.TryGetValue(attDefId.Value, out var bi)) boundVal = bi;
+                            else if (boundByIndex.TryGetValue(attDefIdx, out var bx)) boundVal = bx;
+                            attDefIdx++;
+                            if (boundVal is null) continue;
+                            try
+                            {
+                                var src = CadTextProjection.ReadDisplay(attDef);
+                                var boundGeom = new CadGeometry([], Text: src.Text with { Content = boundVal });
+                                var attLayer = attDef["Layer"];
+                                if (attLayer["Name"].Text == "0" && layer.Exists) attLayer = layer;
+                                var attStyle = ResolveStyle(attDef, attLayer, style, globalScale);
+                                if (!options.IncludeInvisible && !attStyle.Visible) continue;
+                                var occ = cache.Occurrence(snapshot.DocumentId, key + "/block/att/" + attDefId.Value, attDefId, insertPath.Add(id), attStyle, boundGeom, mlCombined);
+                                occ = ApplyMirrText(occ, mirrText, (mlCombined.X.X * mlCombined.Y.Y - mlCombined.X.Y * mlCombined.Y.X) < -1e-12);
+                                if (!clipPolygons.IsDefaultOrEmpty) occ = occ with { ClipPolygons = clipPolygons, ClipInversions = clipInversions };
+                                output.Add(occ);
+                            }
+                            catch (Exception error) when (error is not OperationCanceledException)
+                            {
+                                diagnostics.Add(new("geometry.invalid", error.Message, attDefId, DiagnosticSeverity.Error));
+                            }
+                        }
                     }
                     finally { activeBlocks.Remove(mlBlkId); }
                 }
@@ -166,11 +271,15 @@ public sealed partial class CadSceneBuilder
                 try
                 {
                     if (!cache.TryProject(projector, entity, out var geometry, out var diagnostic, rootReads)) continue;
-                    if (diagnostic is not null) diagnostics.Add(new("geometry.approximation", diagnostic, id));
+                    if (diagnostic is not null)
+                    {
+                        var diagCode = entity.Type == "Ole2Frame" && geometry.Image is null ? "geometry.unsupported" : "geometry.approximation";
+                        diagnostics.Add(new(diagCode, diagnostic, id));
+                    }
                     if (geometry.Components.IsDefaultOrEmpty)
                     {
                         var occ = cache.Occurrence(snapshot.DocumentId, key, id, insertPath, style, geometry, matrix);
-                        occ = ApplyMirrText(occ, mirrText);
+                        occ = ApplyMirrText(occ, mirrText, insertMirrored);
                         if (!clipPolygons.IsDefaultOrEmpty) occ = occ with { ClipPolygons = clipPolygons, ClipInversions = clipInversions };
                         output.Add(occ);
                     }
@@ -191,7 +300,7 @@ public sealed partial class CadSceneBuilder
             if (entity.Type.EndsWith("Dimension", StringComparison.Ordinal) && entity["Block"].Id is { } dimensionBlock)
             {
                 if (!activeBlocks.Add(dimensionBlock)) { diagnostics.Add(new("dimension.cycle", "Cyclic dimension block.", id)); return; }
-                try { foreach (var child in entity["Block"]["Entities"].Items) Visit(child, matrix, insertPath, key + "/", style, layer, clipPolygons, clipInversions, depth + 1); }
+                try { foreach (var child in entity["Block"]["Entities"].Items) Visit(child, matrix, insertPath.Add(id), key + "/", style, layer, clipPolygons, clipInversions, depth + 1); }
                 finally { activeBlocks.Remove(dimensionBlock); }
                 return;
             }
@@ -206,7 +315,7 @@ public sealed partial class CadSceneBuilder
                     if (componentStyle.LinetypeAlignment != options.LinetypeAlignment)
                         componentStyle = componentStyle with { LinetypeAlignment = options.LinetypeAlignment };
                     var occ = cache.Occurrence(snapshot.DocumentId, componentKey, id, insertPath, componentStyle, geometry, matrix);
-                    occ = ApplyMirrText(occ, mirrText);
+                    occ = ApplyMirrText(occ, mirrText, insertMirrored);
                     if (!clipPolygons.IsDefaultOrEmpty) occ = occ with { ClipPolygons = clipPolygons, ClipInversions = clipInversions };
                     components.Add(occ);
                     return;
@@ -225,17 +334,15 @@ public sealed partial class CadSceneBuilder
         }
     }
 
-    private static IEnumerable<ShadowReader> ApplySortentsOrder(ShadowSnapshot snapshot, ShadowReader ownerBlock, IEnumerable<ShadowReader> entities)
+    private static IEnumerable<ShadowReader> ApplySortentsOrder(ShadowSnapshot snapshot, SnapshotAuxIndex auxIndex, ShadowReader ownerBlock, IEnumerable<ShadowReader> entities)
     {
         var list = entities as IReadOnlyList<ShadowReader> ?? entities.ToList();
-        if (list.Count <= 1) return list;
+        if (list.Count <= 1 || auxIndex.SortentsTableIds.Count == 0) return list;
         var blockRecordId = ownerBlock["Record"].Id;
         Dictionary<ObjectId, ulong>? orderById = null;
-        foreach (var obj in snapshot.Objects.Values)
+        foreach (var tableId in auxIndex.SortentsTableIds)
         {
-            if (!obj.TypeName.EndsWith("DxfSortentsTable", StringComparison.OrdinalIgnoreCase)
-                && !obj.TypeName.Equals("SORTENTSTABLE", StringComparison.OrdinalIgnoreCase)) continue;
-            var table = snapshot.Read(obj.Id);
+            var table = snapshot.Read(tableId);
             if (blockRecordId is not null && table["BlockRecord"].Id is { } tblBlock && tblBlock != blockRecordId) continue;
             var entries = table["Entries"].Items.ToList();
             if (entries.Count == 0) continue;
@@ -269,9 +376,9 @@ public sealed partial class CadSceneBuilder
         return double.IsFinite(n) ? (int)Math.Round(n) : 1;
     }
 
-    private static CadOccurrence ApplyMirrText(CadOccurrence occ, bool mirrText)
+    private static CadOccurrence ApplyMirrText(CadOccurrence occ, bool mirrText, bool insertMirrored)
     {
-        if (mirrText || occ.Geometry.Text is not { } text) return occ;
+        if (mirrText || !insertMirrored || occ.Geometry.Text is not { } text) return occ;
         var det2d = text.XAxis.X * text.YAxis.Y - text.XAxis.Y * text.YAxis.X;
         if (det2d >= -1e-12) return occ;
         CadText unmirrored;
@@ -312,18 +419,14 @@ public sealed partial class CadSceneBuilder
             new Vec3(m[3], m[7], m[11]));
     }
 
-    private static (ImmutableArray<Vec3> Polygon, bool Inverted) ReadInsertSpatialFilterClip(ShadowSnapshot snapshot, ObjectId insertId)
+    private static (ImmutableArray<Vec3> Polygon, bool Inverted) ReadInsertSpatialFilterClip(ShadowReader insert, SnapshotAuxIndex auxIndex, ObjectId insertId)
     {
-        foreach (var obj in snapshot.Objects.Values)
+        if (!auxIndex.SpatialFiltersByInsert.TryGetValue(insertId, out var candidates)) return ([], false);
+        foreach (var (filterId, ownerDictId) in candidates)
         {
-            if (!obj.TypeName.EndsWith("DxfSpatialFilter", StringComparison.OrdinalIgnoreCase)
-                && !obj.TypeName.Equals("SPATIAL_FILTER", StringComparison.OrdinalIgnoreCase)) continue;
-            var sf = snapshot.Read(obj.Id);
+            if (ownerDictId is { } dictId) _ = insert.Resolve(dictId).Object;
+            var sf = insert.Resolve(filterId);
             if (!sf["IsClippingEnabled"].Boolean(sf["Enabled"].Boolean(true))) continue;
-            // Match spatial filter owned by this Insert (via Owner or parent extension dictionary)
-            var owner = sf["Owner"];
-            var belongs = owner.Id == insertId || (owner.Exists && owner["Owner"].Id == insertId);
-            if (!belongs) continue;
             var inverted = sf["IsInverted"].Boolean(sf["Inverted"].Boolean(false));
             var sfOrigin = sf["Origin"].Vector();
             var sfRawNormal = sf["Normal"].Vector(Vec3.UnitZ);

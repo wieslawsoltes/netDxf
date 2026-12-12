@@ -1,3 +1,4 @@
+use crate::aci_color::AciColor;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::error::Result;
 use crate::tables::table_object::{TableObject, TableObjectData};
@@ -26,6 +27,15 @@ pub struct View {
     pub live_section: Option<String>,
     pub render_mode_value: i16,
     pub sun_handle: Option<String>,
+    pub background_handle: Option<String>,
+    pub shade_plot_handle: Option<String>,
+    pub visual_style_handle: Option<String>,
+    pub default_lighting_on: Option<bool>,
+    pub default_lighting_type: Option<i16>,
+    pub brightness: Option<f64>,
+    pub contrast: Option<f64>,
+    pub ambient_light_color: Option<AciColor>,
+    pub ambient_light_color_name: Option<String>,
     pub ucs_name: Option<String>,
     pub view_ucs: Option<ViewUcs>,
 }
@@ -51,6 +61,15 @@ impl View {
             live_section: None,
             render_mode_value: 0,
             sun_handle: None,
+            background_handle: None,
+            shade_plot_handle: None,
+            visual_style_handle: None,
+            default_lighting_on: None,
+            default_lighting_type: None,
+            brightness: None,
+            contrast: None,
+            ambient_light_color: None,
+            ambient_light_color_name: None,
             ucs_name: None,
             view_ucs: None,
         })

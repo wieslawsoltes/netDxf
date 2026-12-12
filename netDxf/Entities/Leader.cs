@@ -998,10 +998,24 @@ namespace netDxf.Entities
                 newElevation = v.Z;
             }
 
-            Vector3 newOffset = transOW * new Vector3(this.Offset.X, this.Offset.Y, this.Elevation);
+            Vector3 newOffset = transOW * new Vector3(this.Offset.X, this.Offset.Y, 0.0);
             newOffset = transformation * newOffset;
             newOffset = transWO * newOffset;
             this.Offset = new Vector2(newOffset.X, newOffset.Y);
+
+            Vector3 newDirection = transOW * new Vector3(this.direction.X, this.direction.Y, 0.0);
+            newDirection = transformation * newDirection;
+            newDirection = transWO * newDirection;
+            Vector2 transformedDir = new Vector2(newDirection.X, newDirection.Y);
+            if (!Vector2.Equals(Vector2.Zero, transformedDir))
+            {
+                this.Direction = transformedDir;
+            }
+
+            if (this.blockOffset.HasValue)
+            {
+                this.blockOffset = transformation * this.blockOffset.Value;
+            }
 
             this.Elevation = newElevation;
             this.Normal = newNormal;

@@ -366,6 +366,35 @@ namespace netDxf.IO
 
         public void WriteString(string value)
         {
+            if (!string.IsNullOrEmpty(value) &&
+                (value.IndexOf('\0') >= 0 || value.IndexOf('\r') >= 0 || value.IndexOf('\n') >= 0))
+            {
+                StringBuilder sanitized = new StringBuilder(value.Length);
+                for (int i = 0; i < value.Length; i++)
+                {
+                    char c = value[i];
+                    if (c == '\0')
+                    {
+                        continue;
+                    }
+                    if (c == '\r')
+                    {
+                        if (i + 1 < value.Length && value[i + 1] == '\n')
+                        {
+                            i++;
+                        }
+                        sanitized.Append(' ');
+                        continue;
+                    }
+                    if (c == '\n')
+                    {
+                        sanitized.Append(' ');
+                        continue;
+                    }
+                    sanitized.Append(c);
+                }
+                value = sanitized.ToString();
+            }
             this.writer.WriteLine(value);
         }
 

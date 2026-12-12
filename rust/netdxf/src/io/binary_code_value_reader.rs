@@ -229,9 +229,9 @@ impl<R: BufRead> ICodeValueReader for BinaryCodeValueReader<R> {
                 let b = self.read_u8()?;
                 if b == 255 {
                     let extended = self.read_i16()?;
-                    if extended < 255 {
+                    if (0..255).contains(&extended) {
                         return Err(DxfError::InvalidBinary(format!(
-                            "legacy binary DXF 255 escape requires group code >= 255, got {extended} at byte offset {}",
+                            "legacy binary DXF 255 escape requires group code < 0 or >= 255, got {extended} at byte offset {}",
                             self.bytes_read
                         )));
                     }

@@ -1,5 +1,6 @@
 use bitflags::bitflags;
 
+use crate::aci_color::AciColor;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::entity_object::EntityCommon;
 use crate::entities::entity_type::EntityType;
@@ -65,7 +66,24 @@ pub struct Viewport {
     pub ucs_y_axis_dir: Vector3,
     pub ucs_orthographic_type: i16,
     pub clipping_boundary: Option<String>,
+    pub plot_style_sheet: String,
+    pub render_mode: i16,
+    pub ucs_per_viewport: Option<i16>,
+    pub ucs_icon: Option<i16>,
+    pub named_ucs_handle: Option<String>,
+    pub base_ucs_handle: Option<String>,
+    pub shade_plot_mode: Option<i16>,
+    pub major_grid_lines: Option<i16>,
     pub sun: Option<String>,
+    pub background_handle: Option<String>,
+    pub shade_plot_handle: Option<String>,
+    pub visual_style_handle: Option<String>,
+    pub default_lighting_on: Option<bool>,
+    pub default_lighting_type: Option<i16>,
+    pub brightness: Option<f64>,
+    pub contrast: Option<f64>,
+    pub ambient_light_color: Option<AciColor>,
+    pub ambient_light_color_name: Option<String>,
 }
 
 impl Viewport {
@@ -100,7 +118,24 @@ impl Viewport {
             ucs_y_axis_dir: Vector3::UNIT_Y,
             ucs_orthographic_type: 0,
             clipping_boundary: None,
+            plot_style_sheet: String::new(),
+            render_mode: 0,
+            ucs_per_viewport: None,
+            ucs_icon: None,
+            named_ucs_handle: None,
+            base_ucs_handle: None,
+            shade_plot_mode: None,
+            major_grid_lines: None,
             sun: None,
+            background_handle: None,
+            shade_plot_handle: None,
+            visual_style_handle: None,
+            default_lighting_on: None,
+            default_lighting_type: None,
+            brightness: None,
+            contrast: None,
+            ambient_light_color: None,
+            ambient_light_color_name: None,
         }
     }
 

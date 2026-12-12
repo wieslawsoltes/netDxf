@@ -12,6 +12,22 @@ impl IEntityProjector for ViewportEntityProjector {
         if !entity.exists() || entity.type_name() != "Viewport" {
             return None;
         }
+        // Suppress visible frame on root paper-space viewport (Stacking <= 1 / Id <= 1) and ViewportOff.
+        if entity.field("Stacking").number(2.0) <= 1.0 || entity.field("Id").number(2.0) <= 1.0 {
+            return Some(CadGeometry::default());
+        }
+        let status_field = entity.field("Status");
+        if status_field.exists() {
+            let status_bits = status_field.number(0.0) as i32;
+            if (status_bits & 131_072) != 0
+                || status_field
+                    .text()
+                    .split(',')
+                    .any(|p| p.trim().eq_ignore_ascii_case("ViewportOff"))
+            {
+                return Some(CadGeometry::default());
+            }
+        }
         if entity.field("ClippingBoundary").exists() {
             return Some(CadGeometry::default());
         }

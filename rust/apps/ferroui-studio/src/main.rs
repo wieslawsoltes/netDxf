@@ -1760,85 +1760,190 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
     wait_until_ready(steps, window, state, failures, 25);
 }
 
+fn find_active_viewport_control(
+    window: &Ref<Window>,
+    state: &Rc<StudioAppState>,
+) -> Option<Ref<netdxf_ferroui_studio::viewport_control::CadViewportControl>> {
+    let active_doc_id = state.controller.borrow().active_doc().id.clone();
+    let mut all_v = Vec::new();
+    collect_visuals(&window.clone().upcast(), &mut all_v);
+    all_v
+        .iter()
+        .filter_map(|v| {
+            v.clone()
+                .cast::<netdxf_ferroui_studio::viewport_control::CadViewportControl>()
+        })
+        .find(|v| {
+            v.bound_doc_id().as_deref() == Some(active_doc_id.as_str())
+                && v.bounds().width > 100.0
+                && v.bounds().height > 100.0
+        })
+        .or_else(|| {
+            all_v
+                .iter()
+                .filter_map(|v| {
+                    v.clone()
+                        .cast::<netdxf_ferroui_studio::viewport_control::CadViewportControl>()
+                })
+                .find(|v| v.bounds().width > 100.0 && v.bounds().height > 100.0)
+        })
+        .or_else(|| {
+            state
+                .viewport_control
+                .borrow()
+                .clone()
+                .filter(|v| v.bounds().width > 100.0 && v.bounds().height > 100.0)
+        })
+}
+
 fn run_pan_zoom_benchmark(
     window: Ref<Window>,
     state: Rc<StudioAppState>,
     renderer_name: &'static str,
     frame_count: u32,
 ) {
-    let _ = DispatcherTimer::run_once(
-        move || {
-            let scaling = window.render_scaling().max(1.0);
-            let size = window.client_size();
-            let pw = (size.width * scaling).ceil().max(1.0) as i32;
-            let ph = (size.height * scaling).ceil().max(1.0) as i32;
-            let bitmap = RenderTargetBitmap::with_dpi(
-                PixelSize::new(pw, ph),
-                Vector::new(96.0 * scaling, 96.0 * scaling),
-            );
-            let root_vis: Ref<Visual> = window.clone().upcast();
+    fn wait_and_bench(
+        window: Ref<Window>,
+        state: Rc<StudioAppState>,
+        renderer_name: &'static str,
+        frame_count: u32,
+        attempts_left: u32,
+    ) {
+        let _ = DispatcherTimer::run_once(
+            move || {
+                let vp_ctrl_opt = find_active_viewport_control(&window, &state);
+                if vp_ctrl_opt.is_none() && attempts_left > 0 {
+                    wait_and_bench(
+                        window.clone(),
+                        Rc::clone(&state),
+                        renderer_name,
+                        frame_count,
+                        attempts_left - 1,
+                    );
+                    return;
+                }
+                let scaling = window.render_scaling().max(1.0);
+                let size = window.client_size();
+                let pw = (size.width * scaling).ceil().max(1.0) as i32;
+                let ph = (size.height * scaling).ceil().max(1.0) as i32;
+                let bitmap = RenderTargetBitmap::with_dpi(
+                    PixelSize::new(pw, ph),
+                    Vector::new(96.0 * scaling, 96.0 * scaling),
+                );
+                let root_vis: Ref<Visual> = window.clone().upcast();
 
-            // Warmup frame populates StaticSceneCache & GPU atlases
-            bitmap.render(&root_vis);
+                let initial_vp = state.controller.borrow().active_doc().viewport;
 
-            let mut frame_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
-            let mut vp_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
-            let total_start = Instant::now();
-            for step in 0..frame_count {
-                {
-                    let mut ctrl = state.controller.borrow_mut();
-                    let tab = ctrl.active_doc_mut();
-                    let phase = f64::from(step) * 0.25;
-                    tab.viewport.center.x += phase.cos() * 2.5;
-                    tab.viewport.center.y += phase.sin() * 2.5;
-                    if step % 10 == 0 {
-                        tab.viewport.zoom *= if (step / 10) % 2 == 0 { 1.03 } else { 1.0 / 1.03 };
+                // Warmup frame populates StaticSceneCache & GPU atlases
+                bitmap.render(&root_vis);
+
+                let mut frame_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
+                let mut vp_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
+                let total_start = Instant::now();
+                for step in 0..frame_count {
+                    {
+                        let mut ctrl = state.controller.borrow_mut();
+                        let tab = ctrl.active_doc_mut();
+                        let phase = f64::from(step) * 0.25;
+                        tab.viewport.center.x += phase.cos() * 2.5;
+                        tab.viewport.center.y += phase.sin() * 2.5;
+                        if step % 10 == 0 {
+                            tab.viewport.zoom *=
+                                if (step / 10) % 2 == 0 { 1.03 } else { 1.0 / 1.03 };
+                        }
+                    }
+                    state.invalidate_viewport();
+                    let t0 = Instant::now();
+                    bitmap.render(&root_vis);
+                    frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    vp_ms.push(state.controller.borrow().viewport_render_stats.last_frame_ms);
+                }
+                let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+                bitmap.dispose();
+
+                // Clean viewport-only benchmark (isolates pure CAD viewport from ribbon/dock/chrome)
+                let mut vp_only_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
+                if let Some(vp_ctrl) = vp_ctrl_opt {
+                    let vb = vp_ctrl.bounds();
+                    if vb.width >= 1.0 && vb.height >= 1.0 {
+                        state.controller.borrow_mut().active_doc_mut().viewport = initial_vp;
+                        let vpw = (vb.width * scaling).ceil().max(1.0) as i32;
+                        let vph = (vb.height * scaling).ceil().max(1.0) as i32;
+                        let vp_bitmap = RenderTargetBitmap::with_dpi(
+                            PixelSize::new(vpw, vph),
+                            Vector::new(96.0 * scaling, 96.0 * scaling),
+                        );
+                        let vp_vis: Ref<Visual> = vp_ctrl.upcast();
+                        vp_bitmap.render(&vp_vis);
+                        for step in 0..frame_count {
+                            {
+                                let mut ctrl = state.controller.borrow_mut();
+                                let tab = ctrl.active_doc_mut();
+                                let phase = f64::from(step) * 0.25;
+                                tab.viewport.center.x += phase.cos() * 2.5;
+                                tab.viewport.center.y += phase.sin() * 2.5;
+                                if step % 10 == 0 {
+                                    tab.viewport.zoom *=
+                                        if (step / 10) % 2 == 0 { 1.03 } else { 1.0 / 1.03 };
+                                }
+                            }
+                            let t0 = Instant::now();
+                            vp_bitmap.render(&vp_vis);
+                            vp_only_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        vp_bitmap.dispose();
                     }
                 }
-                state.invalidate_viewport();
-                let t0 = Instant::now();
-                bitmap.render(&root_vis);
-                frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
-                vp_ms.push(state.controller.borrow().viewport_render_stats.last_frame_ms);
-            }
-            let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
-            bitmap.dispose();
 
-            frame_ms.sort_by(f64::total_cmp);
-            vp_ms.sort_by(f64::total_cmp);
-            let n = frame_ms.len().max(1);
-            let avg_ms = frame_ms.iter().sum::<f64>() / n as f64;
-            let p50_ms = frame_ms[n / 2];
-            let p95_ms = frame_ms[(n * 95 / 100).min(n - 1)];
-            let vp_avg_ms = vp_ms.iter().sum::<f64>() / n as f64;
-            let vp_p50_ms = vp_ms[n / 2];
-            let vp_p95_ms = vp_ms[(n * 95 / 100).min(n - 1)];
-            let fps = if avg_ms > 1e-6 { 1000.0 / avg_ms } else { 0.0 };
-            let stats = state.controller.borrow().viewport_render_stats;
-            let entities = state
-                .controller
-                .borrow()
-                .active_doc()
-                .studio
-                .current_snapshot()
-                .entity_ids
-                .len();
+                frame_ms.sort_by(f64::total_cmp);
+                vp_ms.sort_by(f64::total_cmp);
+                vp_only_ms.sort_by(f64::total_cmp);
+                let n = frame_ms.len().max(1);
+                let avg_ms = frame_ms.iter().sum::<f64>() / n as f64;
+                let p50_ms = frame_ms[n / 2];
+                let p95_ms = frame_ms[(n * 95 / 100).min(n - 1)];
+                let vp_avg_ms = vp_ms.iter().sum::<f64>() / n as f64;
+                let vp_p50_ms = vp_ms[n / 2];
+                let vp_p95_ms = vp_ms[(n * 95 / 100).min(n - 1)];
+                let (vp_only_avg_ms, vp_only_p50_ms, vp_only_p95_ms, vp_only_fps) =
+                    if vp_only_ms.is_empty() {
+                        (0.0, 0.0, 0.0, 0.0)
+                    } else {
+                        let vn = vp_only_ms.len();
+                        let a = vp_only_ms.iter().sum::<f64>() / vn as f64;
+                        let p50 = vp_only_ms[vn / 2];
+                        let p95 = vp_only_ms[(vn * 95 / 100).min(vn - 1)];
+                        let vfps = if a > 1e-6 { 1000.0 / a } else { 0.0 };
+                        (a, p50, p95, vfps)
+                    };
+                let fps = if avg_ms > 1e-6 { 1000.0 / avg_ms } else { 0.0 };
+                let stats = state.controller.borrow().viewport_render_stats;
+                let entities = state
+                    .controller
+                    .borrow()
+                    .active_doc()
+                    .studio
+                    .current_snapshot()
+                    .entity_ids
+                    .len();
 
-            println!(
-                "BENCH_RESULT:{{\"renderer\":\"{renderer_name}\",\"entities\":{entities},\"frames\":{frame_count},\"pixelWidth\":{pw},\"pixelHeight\":{ph},\"totalMs\":{total_ms:.2},\"avgMs\":{avg_ms:.3},\"p50Ms\":{p50_ms:.3},\"p95Ms\":{p95_ms:.3},\"viewportAvgMs\":{vp_avg_ms:.3},\"viewportP50Ms\":{vp_p50_ms:.3},\"viewportP95Ms\":{vp_p95_ms:.3},\"fps\":{fps:.1},\"strokeBatches\":{},\"fillBatches\":{},\"textRuns\":{},\"cacheHits\":{},\"cacheRebuilds\":{},\"oversizedFillsClipped\":{}}}",
-                stats.stroke_batches,
-                stats.fill_batches,
-                stats.text_runs,
-                stats.cache_hits,
-                stats.cache_rebuilds,
-                stats.oversized_fills_clipped
-            );
-            window.close();
-        },
-        Duration::from_millis(600),
-        DispatcherPriority::NORMAL,
-    )
-    .detach();
+                println!(
+                    "BENCH_RESULT:{{\"renderer\":\"{renderer_name}\",\"entities\":{entities},\"frames\":{frame_count},\"pixelWidth\":{pw},\"pixelHeight\":{ph},\"totalMs\":{total_ms:.2},\"avgMs\":{avg_ms:.3},\"p50Ms\":{p50_ms:.3},\"p95Ms\":{p95_ms:.3},\"viewportAvgMs\":{vp_avg_ms:.3},\"viewportP50Ms\":{vp_p50_ms:.3},\"viewportP95Ms\":{vp_p95_ms:.3},\"viewportOnlyAvgMs\":{vp_only_avg_ms:.3},\"viewportOnlyP50Ms\":{vp_only_p50_ms:.3},\"viewportOnlyP95Ms\":{vp_only_p95_ms:.3},\"viewportOnlyFps\":{vp_only_fps:.1},\"fps\":{fps:.1},\"strokeBatches\":{},\"fillBatches\":{},\"textRuns\":{},\"cacheHits\":{},\"cacheRebuilds\":{},\"oversizedFillsClipped\":{}}}",
+                    stats.stroke_batches,
+                    stats.fill_batches,
+                    stats.text_runs,
+                    stats.cache_hits,
+                    stats.cache_rebuilds,
+                    stats.oversized_fills_clipped
+                );
+                window.close();
+            },
+            Duration::from_millis(200),
+            DispatcherPriority::NORMAL,
+        )
+        .detach();
+    }
+    wait_and_bench(window, state, renderer_name, frame_count, 25);
 }
 
 fn mount_studio_window(view: impl FnOnce() -> Element) -> Ref<Window> {

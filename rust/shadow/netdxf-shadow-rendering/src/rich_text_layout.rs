@@ -131,29 +131,143 @@ impl RichTextLayout {
         wrap_width: f64,
         alignment: &str,
     ) -> RichTextLayoutResult {
+        let default_h = doc
+            .inlines
+            .iter()
+            .find(|i| i.style.height > 1e-6)
+            .map_or(2.5, |i| i.style.height);
         let mut lines: Vec<RichTextLine> = vec![RichTextLine::default()];
         let mut line_paragraphs: Vec<Option<RichTextParagraphStyle>> = vec![None];
+        let mut line_has_tab: Vec<bool> = vec![false];
         let mut cur_x = 0.0;
         let max_w = if wrap_width > 1e-6 { wrap_width } else { f64::INFINITY };
         let spacing_mult = (line_spacing.max(0.25)) * (5.0 / 3.0);
+
+        // Measure a piece of text with tracking handled explicitly per character when tracking != 1.0
+        // (avoids double-scaling across engines while guaranteeing tracking parity on all engines).
+        let measure_piece = |text: &str, style: &RichTextStyle| -> TextRunMetrics {
+            if (style.tracking - 1.0).abs() <= 1e-6 {
+                return engine.measure_run(text, style);
+            }
+            let mut unit_style = style.clone();
+            unit_style.tracking = 1.0;
+            let gap = (style.tracking - 1.0) * style.height * 0.5 * style.width_factor.max(0.05);
+            let mut total_w = 0.0;
+            let mut max_asc = 0.0_f64;
+            let mut max_desc = 0.0_f64;
+            let mut buf = [0u8; 4];
+            for (ci, ch) in text.chars().enumerate() {
+                if ci > 0 {
+                    total_w += gap;
+                }
+                let s = ch.encode_utf8(&mut buf);
+                let cm = engine.measure_run(s, &unit_style);
+                total_w += cm.width;
+                max_asc = max_asc.max(cm.ascent);
+                max_desc = max_desc.max(cm.descent);
+            }
+            TextRunMetrics {
+                width: total_w.max(0.0),
+                ascent: max_asc,
+                descent: max_desc,
+            }
+        };
+
+        let append_tracked_runs = |text: &str,
+                                   style: &RichTextStyle,
+                                   line: &mut RichTextLine,
+                                   cur_x: &mut f64| {
+            if (style.tracking - 1.0).abs() <= 1e-6 {
+                let m = engine.measure_run(text, style);
+                line.runs.push(PositionedTextRun {
+                    text: text.to_string(),
+                    origin: Vec3::xy(*cur_x, 0.0),
+                    x: *cur_x,
+                    y: 0.0,
+                    advance: m.width,
+                    style: style.clone(),
+                    metrics: m,
+                });
+                *cur_x += m.width;
+                line.width = *cur_x;
+                line.height = line.height.max(style.height.max(m.ascent + m.descent));
+            } else {
+                let mut unit_style = style.clone();
+                unit_style.tracking = 1.0;
+                let gap =
+                    (style.tracking - 1.0) * style.height * 0.5 * style.width_factor.max(0.05);
+                let mut buf = [0u8; 4];
+                for (ci, ch) in text.chars().enumerate() {
+                    if ci > 0 {
+                        *cur_x = (*cur_x + gap).max(0.0);
+                    }
+                    let s = ch.encode_utf8(&mut buf);
+                    let cm = engine.measure_run(s, &unit_style);
+                    line.runs.push(PositionedTextRun {
+                        text: s.to_string(),
+                        origin: Vec3::xy(*cur_x, 0.0),
+                        x: *cur_x,
+                        y: 0.0,
+                        advance: cm.width,
+                        style: style.clone(),
+                        metrics: cm,
+                    });
+                    *cur_x += cm.width;
+                    line.height = line.height.max(style.height.max(cm.ascent + cm.descent));
+                }
+                line.width = *cur_x;
+            }
+        };
+
+        let next_tab_stop =
+            |cursor_x: f64, field_width: f64, para: Option<&RichTextParagraphStyle>| -> f64 {
+                let interval = (4.0 * default_h).max(1e-3);
+                let eps = 1e-6;
+                if let Some(p) = para {
+                    for stop in &p.tab_stops {
+                        let pos = stop.position * default_h;
+                        let target_x = match stop.alignment {
+                            ParagraphTabAlignment::Left => pos,
+                            ParagraphTabAlignment::Center => pos - field_width * 0.5,
+                            ParagraphTabAlignment::Right | ParagraphTabAlignment::Decimal => {
+                                pos - field_width
+                            }
+                        };
+                        if target_x > cursor_x + eps {
+                            return target_x;
+                        }
+                    }
+                }
+                let next_idx = ((cursor_x + eps) / interval).floor() + 1.0;
+                next_idx * interval
+            };
 
         let push_run = |text: &str,
                         style: &RichTextStyle,
                         lines: &mut Vec<RichTextLine>,
                         line_paragraphs: &mut Vec<Option<RichTextParagraphStyle>>,
+                        line_has_tab: &mut Vec<bool>,
                         cur_x: &mut f64| {
-            let para_ref = style.paragraph.as_ref();
+            let active_para = line_paragraphs
+                .last()
+                .and_then(|p| p.as_ref())
+                .or(style.paragraph.as_ref());
             let eff_max_w = if max_w.is_finite() {
-                let left_pad = para_ref.map_or(0.0, |p| p.left_indent.max(0.0));
-                let right_pad = para_ref.map_or(0.0, |p| p.right_indent.max(0.0));
+                let left_pad = active_para.map_or(0.0, |p| p.left_indent.max(0.0) * default_h);
+                let right_pad = active_para.map_or(0.0, |p| p.right_indent.max(0.0) * default_h);
                 (max_w - left_pad - right_pad).max(style.height.max(1.0))
             } else {
                 f64::INFINITY
             };
-            let metrics = engine.measure_run(text, style);
+            let metrics = measure_piece(text, style);
             if *cur_x > 1e-6 && (*cur_x + metrics.width) > eff_max_w {
+                let prev_para = line_paragraphs
+                    .last()
+                    .and_then(|p| p.clone())
+                    .or_else(|| style.paragraph.clone());
                 lines.push(RichTextLine::default());
-                line_paragraphs.push(style.paragraph.clone());
+                line_paragraphs.push(prev_para);
+                line_has_tab.push(false);
                 *cur_x = 0.0;
             }
             let line = lines.last_mut().unwrap();
@@ -168,44 +282,44 @@ impl RichTextLayout {
             if trimmed_start.is_empty() {
                 return;
             }
-            let m = if trimmed_start.len() == text.len() {
-                metrics
-            } else {
-                engine.measure_run(trimmed_start, style)
-            };
-            line.runs.push(PositionedTextRun {
-                text: trimmed_start.to_string(),
-                origin: Vec3::xy(*cur_x, 0.0),
-                x: *cur_x,
-                y: 0.0,
-                advance: m.width,
-                style: style.clone(),
-                metrics: m,
-            });
-            *cur_x += m.width;
-            line.width = *cur_x;
-            line.height = line.height.max(style.height.max(m.ascent + m.descent));
+            append_tracked_runs(trimmed_start, style, line, cur_x);
         };
 
         for inline in &doc.inlines {
+            if inline.is_paragraph_control {
+                if let Some(last_p) = line_paragraphs.last_mut() {
+                    *last_p = inline.style.paragraph.clone();
+                }
+                continue;
+            }
             // Stacked fractions (\Snum/den;, \Snum#den;, \Snum^den;)
             if let Some(ref lower) = inline.lower {
                 let mut sub_style = inline.style.clone();
                 sub_style.height = (inline.style.height * 0.7).max(0.1);
                 let sep = inline.stack_separator.unwrap_or('/');
-                let m_up = engine.measure_run(&inline.text, &sub_style);
-                let m_lo = engine.measure_run(lower, &sub_style);
+                let m_up = measure_piece(&inline.text, &sub_style);
+                let m_lo = measure_piece(lower, &sub_style);
                 let frac_w = if sep == '#' {
                     m_up.width + m_lo.width + sub_style.height * 0.4
                 } else {
                     m_up.width.max(m_lo.width)
                 };
                 if cur_x > 1e-6 && (cur_x + frac_w) > max_w {
+                    let prev_para = line_paragraphs
+                        .last()
+                        .and_then(|p| p.clone())
+                        .or_else(|| inline.style.paragraph.clone());
                     lines.push(RichTextLine::default());
-                    line_paragraphs.push(inline.style.paragraph.clone());
+                    line_paragraphs.push(prev_para);
+                    line_has_tab.push(false);
                     cur_x = 0.0;
                 }
                 let line = lines.last_mut().unwrap();
+                if line_paragraphs.last().is_some_and(|p| p.is_none())
+                    && inline.style.paragraph.is_some()
+                {
+                    *line_paragraphs.last_mut().unwrap() = inline.style.paragraph.clone();
+                }
                 let x0 = cur_x;
                 let base_h = inline.style.height;
                 if sep == '#' {
@@ -301,38 +415,89 @@ impl RichTextLayout {
                     cur_x = 0.0;
                     lines.push(RichTextLine::default());
                     line_paragraphs.push(inline.style.paragraph.clone());
+                    line_has_tab.push(false);
                 }
                 if segment.is_empty() {
                     continue;
                 }
-                if max_w.is_finite() {
-                    // Word-wrap segment preserving spaces (non-breaking space \u{00A0} does not break!)
-                    let mut word_buf = String::new();
-                    for ch in segment.chars() {
-                        word_buf.push(ch);
-                        if ch == ' ' {
-                            push_run(&word_buf, &inline.style, &mut lines, &mut line_paragraphs, &mut cur_x);
-                            word_buf.clear();
+                for (tab_idx, tab_field) in segment.split('\t').enumerate() {
+                    if tab_idx > 0 {
+                        if let Some(flag) = line_has_tab.last_mut() {
+                            *flag = true;
+                        }
+                        let field_w = measure_piece(tab_field, &inline.style).width;
+                        let active_para = line_paragraphs
+                            .last()
+                            .and_then(|p| p.as_ref())
+                            .or(inline.style.paragraph.as_ref());
+                        let next_x = next_tab_stop(cur_x, field_w, active_para);
+                        cur_x = next_x;
+                        if let Some(line) = lines.last_mut() {
+                            line.width = line.width.max(cur_x);
                         }
                     }
-                    if !word_buf.is_empty() {
-                        push_run(&word_buf, &inline.style, &mut lines, &mut line_paragraphs, &mut cur_x);
+                    if tab_field.is_empty() {
+                        continue;
                     }
-                } else {
-                    push_run(segment, &inline.style, &mut lines, &mut line_paragraphs, &mut cur_x);
+                    if max_w.is_finite() {
+                        // Word-wrap segment preserving spaces (non-breaking space \u{00A0} does not break!)
+                        let mut word_buf = String::new();
+                        for ch in tab_field.chars() {
+                            word_buf.push(ch);
+                            if ch == ' ' {
+                                push_run(
+                                    &word_buf,
+                                    &inline.style,
+                                    &mut lines,
+                                    &mut line_paragraphs,
+                                    &mut line_has_tab,
+                                    &mut cur_x,
+                                );
+                                word_buf.clear();
+                            }
+                        }
+                        if !word_buf.is_empty() {
+                            push_run(
+                                &word_buf,
+                                &inline.style,
+                                &mut lines,
+                                &mut line_paragraphs,
+                                &mut line_has_tab,
+                                &mut cur_x,
+                            );
+                        }
+                    } else {
+                        push_run(
+                            tab_field,
+                            &inline.style,
+                            &mut lines,
+                            &mut line_paragraphs,
+                            &mut line_has_tab,
+                            &mut cur_x,
+                        );
+                    }
                 }
             }
         }
+        if let Some(last) = lines.last_mut() {
+            last.is_paragraph_end = true;
+        }
 
         // Compute vertical baseline positions starting from top = 0 going downward (-Y)
-        let default_h = doc
-            .inlines
-            .first()
-            .map_or(2.5, |i| i.style.height.max(1e-6));
         let mut cursor_top = 0.0;
         let mut total_width = 0.0_f64;
         let mut para_idx = 0usize;
+        let mut prev_para_end = true;
         for (idx, line) in lines.iter_mut().enumerate() {
+            let is_first_line = prev_para_end;
+            let para = line_paragraphs.get(idx).and_then(|p| p.as_ref());
+            if is_first_line {
+                if let Some(p) = para {
+                    if p.space_before > 0.0 {
+                        cursor_top -= p.space_before * default_h;
+                    }
+                }
+            }
             let lh = if line.height > 1e-9 {
                 line.height
             } else {
@@ -341,17 +506,49 @@ impl RichTextLayout {
             line.height = lh;
             line.line = idx;
             line.paragraph = para_idx;
-            let step_h = if exact_line_spacing { default_h } else { lh };
+            let base_step = if exact_line_spacing {
+                default_h * spacing_mult
+            } else {
+                lh * spacing_mult
+            };
+            let step = if let Some(pls) = para.and_then(|p| p.line_spacing) {
+                let lsv = para.map_or(0.0, |p| p.line_spacing_value);
+                if pls.exact && lsv > 0.0 {
+                    lsv
+                } else if lsv > 0.0 {
+                    base_step.max(lsv)
+                } else {
+                    lh * (5.0 / 3.0) * pls.factor.max(0.25)
+                }
+            } else {
+                base_step
+            };
             line.baseline = cursor_top - lh;
-            cursor_top -= step_h * spacing_mult;
-            total_width = total_width.max(line.width);
+            cursor_top -= step;
+            let line_right_pad = para.map_or(0.0, |p| p.right_indent.max(0.0) * default_h);
+            let line_left_pad = para.map_or(0.0, |p| {
+                let base = p.left_indent.max(0.0);
+                let first = if is_first_line { p.first_line_indent } else { 0.0 };
+                (base + first).max(0.0) * default_h
+            });
+            total_width = total_width.max(line.width + line_left_pad + line_right_pad);
             if line.is_paragraph_end {
+                if let Some(p) = para {
+                    if p.space_after > 0.0 {
+                        cursor_top -= p.space_after * default_h;
+                    }
+                }
                 para_idx += 1;
             }
+            prev_para_end = line.is_paragraph_end;
         }
+        let last_after = lines
+            .last()
+            .and_then(|_| line_paragraphs.last().and_then(|p| p.as_ref()))
+            .map_or(0.0, |p| p.space_after.max(0.0) * default_h);
         let total_height = lines
             .last()
-            .map_or(default_h, |l| (-l.baseline).max(default_h));
+            .map_or(default_h, |l| (-l.baseline + last_after).max(default_h));
 
         // Horizontal alignment & vertical anchor offset from alignment/attachment name
         let align_lower = alignment.to_ascii_lowercase();
@@ -376,6 +573,7 @@ impl RichTextLayout {
         } else {
             total_width
         };
+        let box_x_origin = -ref_width * default_h_factor;
 
         let mut min_x = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -387,27 +585,56 @@ impl RichTextLayout {
             let is_first_line = prev_para_end;
             prev_para_end = line.is_paragraph_end;
             let para = line_paragraphs.get(l_idx).and_then(|p| p.as_ref());
-            let h_factor = match para.map(|p| p.alignment) {
-                Some(ParagraphAlignment::Center) => 0.5,
-                Some(ParagraphAlignment::Right) => 1.0,
-                _ => default_h_factor,
-            };
+            let has_tab = line_has_tab.get(l_idx).copied().unwrap_or(false);
+            let para_align = para.map(|p| p.alignment);
             let indent_x = para.map_or(0.0, |p| {
-                let base = p.left_indent;
-                if is_first_line {
-                    base + p.first_line_indent
-                } else {
-                    base
-                }
+                let base = p.left_indent.max(0.0);
+                let first = if is_first_line { p.first_line_indent } else { 0.0 };
+                (base + first).max(0.0) * default_h
             });
-            let line_x_shift = -line.width * h_factor + indent_x;
-            let effective_x_shift = if max_w.is_finite() && h_factor > 0.0 {
-                (ref_width - line.width) * h_factor - ref_width * h_factor + indent_x
-            } else {
-                line_x_shift
+            let right_indent_x = para.map_or(0.0, |p| p.right_indent.max(0.0) * default_h);
+            let avail_w = (ref_width - indent_x - right_indent_x).max(0.0);
+            let slack = (avail_w - line.width).max(0.0);
+
+            let effective_x_shift = match para_align {
+                Some(ParagraphAlignment::Center) => box_x_origin + indent_x + slack * 0.5,
+                Some(ParagraphAlignment::Right) => box_x_origin + indent_x + slack,
+                Some(ParagraphAlignment::Left)
+                | Some(ParagraphAlignment::Justified)
+                | Some(ParagraphAlignment::Distributed) => box_x_origin + indent_x,
+                None => {
+                    if max_w.is_finite() && default_h_factor > 0.0 {
+                        box_x_origin + indent_x + slack * default_h_factor
+                    } else {
+                        -line.width * default_h_factor + indent_x
+                    }
+                }
             };
+
+            // Justified / Distributed spacing stretch across inter-word spaces
+            let should_justify = !has_tab
+                && slack > 1e-6
+                && matches!(
+                    para_align,
+                    Some(ParagraphAlignment::Distributed)
+                        | Some(ParagraphAlignment::Justified)
+                )
+                && (para_align == Some(ParagraphAlignment::Distributed) || !line.is_paragraph_end);
+            let mut extra_per_gap = 0.0;
+            if should_justify && line.runs.len() > 1 {
+                let gaps = line
+                    .runs
+                    .iter()
+                    .take(line.runs.len().saturating_sub(1))
+                    .filter(|r| r.text.ends_with(' ') || r.text == " ")
+                    .count();
+                if gaps > 0 {
+                    extra_per_gap = slack / gaps as f64;
+                }
+            }
+
             line.left = effective_x_shift;
-            line.right = effective_x_shift + line.width;
+            line.right = effective_x_shift + line.width + if extra_per_gap > 0.0 { slack } else { 0.0 };
             line.baseline += y_shift;
             for rule in &mut line.rules {
                 rule.x1 += effective_x_shift;
@@ -418,7 +645,9 @@ impl RichTextLayout {
                 rule.end = Vec3::xy(rule.x2, rule.y2);
             }
             let line_h = line.height;
-            for run in &mut line.runs {
+            let run_count = line.runs.len();
+            let mut distributed = 0.0;
+            for (r_idx, run) in line.runs.iter_mut().enumerate() {
                 // Honor inline \A vertical alignment when run height differs from line height
                 let va_offset = if (line_h - run.style.height).abs() > 1e-6 && run.y.abs() <= 1e-9 {
                     if run.style.vertical_alignment.eq_ignore_ascii_case("Top") {
@@ -431,9 +660,19 @@ impl RichTextLayout {
                 } else {
                     0.0
                 };
-                run.x += effective_x_shift;
+                run.x += effective_x_shift + distributed;
                 run.y += line.baseline + va_offset;
                 run.origin = Vec3::xy(run.x, run.y);
+                let stretch = if extra_per_gap > 0.0
+                    && r_idx + 1 < run_count
+                    && (run.text.ends_with(' ') || run.text == " ")
+                {
+                    extra_per_gap
+                } else {
+                    0.0
+                };
+                run.advance += stretch;
+                distributed += stretch;
                 min_x = min_x.min(run.x);
                 max_x = max_x.max(run.x + run.advance);
                 min_y = min_y.min(run.y);
@@ -490,16 +729,69 @@ impl RichTextLayout {
         } else {
             Bounds2::EMPTY
         };
+        let layout_bounds = if ref_width > 0.0 || total_height > 0.0 {
+            Bounds2::new(
+                box_x_origin,
+                y_shift - total_height,
+                box_x_origin + ref_width,
+                y_shift,
+            )
+        } else {
+            bounds
+        };
         RichTextLayoutResult {
             lines,
             runs: all_runs,
             rules: all_rules,
             bounds,
-            layout_bounds: bounds,
+            layout_bounds,
             diagnostics: doc.diagnostics.clone(),
             total_width,
             total_height,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_honors_indents_tabs_tracking_and_distributed_alignment() {
+        let base = RichTextStyle {
+            height: 2.0,
+            ..Default::default()
+        };
+        let doc = RichText::parse(
+            "\\pxl2,i1,t5,r10;A\tB",
+            base.clone(),
+            &RichTextParseOptions::default(),
+        );
+        let res = RichTextLayout::layout_aligned(&doc, &ApproximateTextLayoutEngine, 1.0, 0.0, "TopLeft");
+        assert!(res.runs.len() >= 2);
+        // First line indent = (left_indent 2 + first_line_indent 1) * height 2 = 6.0
+        assert!((res.runs[0].x - 6.0).abs() < 1e-6);
+        // Tab stop at 5 * height 2 = 10.0 relative to line start -> world x = 6.0 + 10.0 = 16.0
+        assert!((res.runs[1].x - 16.0).abs() < 1e-6);
+
+        let dist_doc = RichText::parse(
+            r"\pxqd;ONE TWO",
+            base.clone(),
+            &RichTextParseOptions::default(),
+        );
+        let dist = RichTextLayout::layout_aligned(&dist_doc, &ApproximateTextLayoutEngine, 1.0, 40.0, "TopLeft");
+        assert!(dist.runs.len() >= 2);
+        let last = dist.runs.last().unwrap();
+        assert!(((last.x + last.advance) - 40.0).abs() < 1e-3);
+
+        let tr_doc = RichText::parse(
+            r"\T2.0;AB",
+            base,
+            &RichTextParseOptions::default(),
+        );
+        let tr = RichTextLayout::layout_aligned(&tr_doc, &ApproximateTextLayoutEngine, 1.0, 0.0, "TopLeft");
+        assert_eq!(tr.runs.len(), 2, "tracking != 1.0 should emit per-character positioned runs");
+        assert!(tr.runs[1].x > tr.runs[0].x + tr.runs[0].advance);
     }
 }
 

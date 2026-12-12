@@ -608,7 +608,8 @@ namespace netDxf.Entities
                             break;
                         case EntityType.Polyline2D:
                             Polyline2D poly2D = (Polyline2D) value;
-                            abbr = new BoundingRectangle(poly2D.PolygonalVertexes(6, MathHelper.Epsilon, MathHelper.Epsilon));
+                            List<Vector2> poly2DPoints = poly2D.PolygonalVertexes(6, MathHelper.Epsilon, MathHelper.Epsilon);
+                            abbr = poly2DPoints.Count > 0 ? new BoundingRectangle(poly2DPoints) : null;
                             break;
                         case EntityType.Polyline3D:
                             Polyline3D poly3D = (Polyline3D) value;
@@ -617,24 +618,37 @@ namespace netDxf.Entities
                             {
                                 pPoints.Add(new Vector2(point.X, point.Y));
                             }
-                            abbr = new BoundingRectangle(pPoints);
+                            abbr = pPoints.Count > 0 ? new BoundingRectangle(pPoints) : null;
                             break;
                         case EntityType.Spline:
                             Spline spline = (Spline) value;
                             List<Vector2> sPoints = new List<Vector2>();
-                            foreach (Vector3 point in spline.ControlPoints)
+                            if (spline.ControlPoints.Length > 0)
                             {
-                                sPoints.Add(new Vector2(point.X, point.Y));
+                                foreach (Vector3 point in spline.ControlPoints)
+                                {
+                                    sPoints.Add(new Vector2(point.X, point.Y));
+                                }
                             }
-                            abbr = new BoundingRectangle(sPoints);
+                            else
+                            {
+                                foreach (Vector3 point in spline.FitPoints)
+                                {
+                                    sPoints.Add(new Vector2(point.X, point.Y));
+                                }
+                            }
+                            abbr = sPoints.Count > 0 ? new BoundingRectangle(sPoints) : null;
                             break;
                         default:
                             throw new ArgumentException("Only lightweight polylines, polylines, circles, ellipses and splines are allowed as a viewport clipping boundary.");
                     }
 
-                    this.width = abbr.Width;
-                    this.height = abbr.Height;
-                    this.center = new Vector3(abbr.Center.X, abbr.Center.Y, 0.0);
+                    if (abbr != null)
+                    {
+                        this.width = abbr.Width;
+                        this.height = abbr.Height;
+                        this.center = new Vector3(abbr.Center.X, abbr.Center.Y, 0.0);
+                    }
                     this.status |= ViewportStatusFlags.NonRectangularClipping;
                 }
                 else
@@ -642,26 +656,45 @@ namespace netDxf.Entities
                     this.status &= ~ViewportStatusFlags.NonRectangularClipping;
                 }
 
-                // nothing else to do if it is the same
-                if (ReferenceEquals(this.boundary, value))
-                    return;
-
-                // remove the previous clipping boundary
-                if (this.boundary != null)
-                {
-                    this.boundary.RemoveReactor(this);
-                    this.OnClippingBoundaryRemovedEvent(this.boundary);
-                }
-
-                // add the new clipping boundary
-                if (value != null)
-                {
-                    value.AddReactor(this);
-                    this.OnClippingBoundaryAddedEvent(value);
-                }
-
-                this.boundary = value;
+                this.AttachClippingBoundary(value);
             }
+        }
+
+        internal void RestoreClippingBoundary(EntityObject value)
+        {
+            if (value != null)
+            {
+                this.status |= ViewportStatusFlags.NonRectangularClipping;
+            }
+            else
+            {
+                this.status &= ~ViewportStatusFlags.NonRectangularClipping;
+            }
+
+            this.AttachClippingBoundary(value);
+        }
+
+        private void AttachClippingBoundary(EntityObject value)
+        {
+            // nothing else to do if it is the same
+            if (ReferenceEquals(this.boundary, value))
+                return;
+
+            // remove the previous clipping boundary
+            if (this.boundary != null)
+            {
+                this.boundary.RemoveReactor(this);
+                this.OnClippingBoundaryRemovedEvent(this.boundary);
+            }
+
+            // add the new clipping boundary
+            if (value != null)
+            {
+                value.AddReactor(this);
+                this.OnClippingBoundaryAddedEvent(value);
+            }
+
+            this.boundary = value;
         }
 
         #endregion
@@ -726,7 +759,6 @@ namespace netDxf.Entities
                 Normal = this.Normal,
                 IsVisible = this.IsVisible,
                 //viewport properties
-                ClippingBoundary = (EntityObject) this.boundary?.Clone(),
                 Center = this.center,
                 Width = this.width,
                 Height = this.height,
@@ -769,6 +801,12 @@ namespace netDxf.Entities
                 AmbientLightColor = (AciColor) this.ambientLightColor?.Clone(),
                 AmbientLightColorName = this.ambientLightColorName
             };
+
+            if (this.boundary != null)
+            {
+                viewport.RestoreClippingBoundary((EntityObject) this.boundary.Clone());
+                viewport.Status = this.status;
+            }
 
             foreach (Layer layer in this.frozenLayers)
                 viewport.frozenLayers.Add((Layer) layer.Clone());

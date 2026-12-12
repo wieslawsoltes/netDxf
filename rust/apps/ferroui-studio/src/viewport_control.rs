@@ -263,10 +263,10 @@ impl InputElementImpl for CadViewportControl {
                     .unwrap_or(false));
         e.set_handled(true);
         this.sync_os_cursor();
-        state.update_cursor_hud();
         if pure_pan && open_modal.is_none() && !focus_props && next_osnap_menu != Some(Some((pos.x, pos.y))) {
             this.invalidate_visual();
         } else {
+            state.update_cursor_hud();
             state.refresh();
         }
     }
@@ -280,11 +280,17 @@ impl InputElementImpl for CadViewportControl {
             return;
         }
         let pos = e.get_position(Some(this));
+        let mut panning = false;
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
             ctrl.pointer_move(pos.x, pos.y);
+            panning = ctrl.is_panning();
         }
         this.sync_os_cursor();
-        state.update_cursor_hud();
+        // Skip status-bar HUD updates while actively panning so FerroUI chrome doesn't repaint
+        // on every pan pointer-move event.
+        if !panning {
+            state.update_cursor_hud();
+        }
         this.invalidate_visual();
     }
 
@@ -316,6 +322,7 @@ impl InputElementImpl for CadViewportControl {
         e.set_handled(true);
         this.sync_os_cursor();
         if pure_pan {
+            state.update_cursor_hud();
             this.invalidate_visual();
         } else {
             state.refresh();
@@ -426,43 +433,66 @@ impl VisualImpl for CadViewportControl {
         let bound_doc_id = this.doc_id.borrow().clone();
         let rw = (w as u32).clamp(1, 2048);
         let rh = (h as u32).clamp(1, 2048);
-        let Ok((backend_mode, active_tool, is_panning, awaiting_pick, frame, rollover, raster_rgba)) =
-            state.controller.try_borrow_mut().map(|mut ctrl| {
-                let prev_idx = ctrl.active_doc_index;
-                let mut swapped = false;
-                if let Some(ref did) = bound_doc_id
-                    && ctrl.active_doc().id != *did
-                    && let Some(idx) = ctrl.documents.iter().position(|d| d.id == *did)
-                {
-                    ctrl.active_doc_index = idx;
-                    swapped = true;
-                }
-                let mode = ctrl.render_backend;
-                let tool = ctrl.active_tool;
-                let pan = ctrl.is_panning();
-                let pick = ctrl.is_awaiting_pick_object();
-                let f = ctrl.viewport_frame_data(w, h);
-                let roll = f
-                    .hover_highlight_id
-                    .as_ref()
-                    .and_then(|eid| ctrl.rollover_entity_summary(eid));
-                let rgba = if matches!(
-                    mode,
-                    RenderBackendMode::ProGpuRaster | RenderBackendMode::SkiaRaster
-                ) {
-                    Some(ctrl.render_active_rgba8(rw, rh))
-                } else {
-                    None
-                };
-                if swapped {
-                    ctrl.active_doc_index = prev_idx;
-                }
-                (mode, tool, pan, pick, f, roll, rgba)
-            })
+        let Ok((
+            backend_mode,
+            is_skia_backend,
+            active_tool,
+            is_panning,
+            awaiting_pick,
+            frame,
+            rollover,
+            raster_rgba,
+        )) = state.controller.try_borrow_mut().map(|mut ctrl| {
+            let prev_idx = ctrl.active_doc_index;
+            let mut swapped = false;
+            if let Some(ref did) = bound_doc_id
+                && ctrl.active_doc().id != *did
+                && let Some(idx) = ctrl.documents.iter().position(|d| d.id == *did)
+            {
+                ctrl.active_doc_index = idx;
+                swapped = true;
+            }
+            let mode = ctrl.render_backend;
+            let is_skia = ctrl.host_renderer_name.eq_ignore_ascii_case("skia");
+            let tool = ctrl.active_tool;
+            let pan = ctrl.is_panning();
+            let pick = ctrl.is_awaiting_pick_object();
+            let f = ctrl.viewport_frame_data(w, h);
+            let roll = f
+                .hover_highlight_id
+                .as_ref()
+                .and_then(|eid| ctrl.rollover_entity_summary(eid));
+            let rgba = if matches!(
+                mode,
+                RenderBackendMode::ProGpuRaster | RenderBackendMode::SkiaRaster
+            ) {
+                Some(ctrl.render_active_rgba8(rw, rh))
+            } else {
+                None
+            };
+            if swapped {
+                ctrl.active_doc_index = prev_idx;
+            }
+            (mode, is_skia, tool, pan, pick, f, roll, rgba)
+        })
         else {
             context.pop(clip);
             return;
         };
+
+        let dpi_scale = state
+            .top_level
+            .borrow()
+            .as_ref()
+            .map(|tl| tl.render_scaling().max(1.0))
+            .or_else(|| {
+                state
+                    .window
+                    .borrow()
+                    .as_ref()
+                    .map(|win| win.render_scaling().max(1.0))
+            })
+            .unwrap_or(1.0);
 
         let mut renderer = this.renderer.borrow_mut();
 
@@ -488,7 +518,15 @@ impl VisualImpl for CadViewportControl {
         {
             draw_rgba_bitmap(this, context, rw, rh, rgba, clip_rect);
         } else {
-            renderer.draw_vector_scene_fast(context, &frame, w, h);
+            renderer.draw_vector_scene_fast_with_options(
+                context,
+                &frame,
+                w,
+                h,
+                bg_argb,
+                dpi_scale,
+                is_skia_backend,
+            );
             let stats = renderer.stats();
             if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
                 ctrl.viewport_render_stats = stats;

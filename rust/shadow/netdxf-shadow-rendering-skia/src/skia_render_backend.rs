@@ -1,11 +1,15 @@
 use crate::skia_text_layout_engine::SkiaTextLayoutEngine;
+#[cfg(feature = "skia-native")]
+use netdxf_shadow::Bounds2;
 use netdxf_shadow::Vec3;
-use netdxf_shadow_geometry::{CadFillRule, CadGradient};
+use netdxf_shadow_geometry::{CadFillRule, CadGradient, BACKGROUND_MASK_ARGB};
 use netdxf_shadow_rendering::{
-    GradientPlan, IRasterRenderBackend, IRenderBackend, RenderContour, RenderFrame, RenderImage,
-    RenderItem, RenderScene, Viewport,
+    GradientPlan, IRasterRenderBackend, IRenderBackend, RenderClip, RenderContour, RenderFrame,
+    RenderImage, RenderItem, RenderScene, Viewport,
 };
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "skia-native")]
+use std::sync::Mutex;
 
 /// Trait for resolving external raster image file paths into RGBA pixel buffers.
 pub trait ISkiaImageResolver: Send + Sync {
@@ -25,12 +29,39 @@ pub trait IVersionedSkiaImageResolver: ISkiaImageResolver {
     }
 }
 
+#[cfg(feature = "skia-native")]
+struct RetainedSkiaWorldBatch {
+    argb: u32,
+    screen_width: f32,
+    path: skia_safe::Path,
+    bounds: Bounds2,
+}
+
+#[cfg(feature = "skia-native")]
+enum RetainedSkiaDrawStep {
+    Batch(usize),
+    Item(usize),
+}
+
+#[cfg(feature = "skia-native")]
+struct RetainedSkiaWorldScene {
+    key: (String, i64, String, usize),
+    origin: Vec3,
+    steps: Vec<RetainedSkiaDrawStep>,
+    batches: Vec<RetainedSkiaWorldBatch>,
+    simple_count: usize,
+}
+
 /// Skia CAD rendering backend with optional native `skia-safe` acceleration and
 /// deterministic zero-dependency RGBA8 + SVG rendering.
 #[derive(Default)]
 pub struct SkiaRenderBackend {
     pub text_engine: SkiaTextLayoutEngine,
     image_resolver: Option<Box<dyn ISkiaImageResolver>>,
+    #[cfg(feature = "skia-native")]
+    typeface_cache: Mutex<HashMap<(String, bool, bool), Option<skia_safe::Typeface>>>,
+    #[cfg(feature = "skia-native")]
+    retained_world_scene: Mutex<Option<RetainedSkiaWorldScene>>,
 }
 
 impl SkiaRenderBackend {
@@ -72,6 +103,15 @@ impl SkiaRenderBackend {
     pub fn dispose(&mut self) {
         self.image_resolver = None;
         self.text_engine.clear_cache();
+        #[cfg(feature = "skia-native")]
+        {
+            if let Ok(mut tf) = self.typeface_cache.lock() {
+                tf.clear();
+            }
+            if let Ok(mut ws) = self.retained_world_scene.lock() {
+                *ws = None;
+            }
+        }
     }
 
     fn rasterize_rgba8(&self, scene: &RenderScene, frame: &RenderFrame) -> Vec<u8> {
@@ -85,15 +125,663 @@ impl SkiaRenderBackend {
     }
 
     #[cfg(feature = "skia-native")]
+    fn resolve_cached_typeface(
+        &self,
+        family: &str,
+        bold: bool,
+        italic: bool,
+    ) -> Option<skia_safe::Typeface> {
+        let key = (family.to_string(), bold, italic);
+        if let Ok(guard) = self.typeface_cache.lock() {
+            if let Some(existing) = guard.get(&key) {
+                return existing.clone();
+            }
+        }
+        thread_local! {
+            static SKIA_FONT_MGR: std::cell::RefCell<Option<skia_safe::FontMgr>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let weight = if bold {
+            skia_safe::font_style::Weight::BOLD
+        } else {
+            skia_safe::font_style::Weight::NORMAL
+        };
+        let slant = if italic {
+            skia_safe::font_style::Slant::Italic
+        } else {
+            skia_safe::font_style::Slant::Upright
+        };
+        let style = skia_safe::FontStyle::new(weight, skia_safe::font_style::Width::NORMAL, slant);
+        let matched = SKIA_FONT_MGR.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let mgr = slot.get_or_insert_with(skia_safe::FontMgr::new);
+            mgr.match_family_style(family, style)
+        });
+        if let Ok(mut guard) = self.typeface_cache.lock() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(key, matched.clone());
+        }
+        matched
+    }
+
+    #[cfg(feature = "skia-native")]
+    fn ensure_retained_world_scene(&self, scene: &RenderScene) -> bool {
+        let b = scene.bounds;
+        if scene.items.len() < 32
+            || b.is_empty()
+            || !b.min_x.is_finite()
+            || !b.max_x.is_finite()
+            || !b.min_y.is_finite()
+            || !b.max_y.is_finite()
+        {
+            return false;
+        }
+        let bw = b.width();
+        let bh = b.height();
+        if !bw.is_finite() || !bh.is_finite() || bw > 1e6 || bh > 1e6 {
+            return false;
+        }
+        let key = (
+            scene.document_id.clone(),
+            scene.revision,
+            scene.layout.clone(),
+            scene.items.len(),
+        );
+        if let Ok(guard) = self.retained_world_scene.lock() {
+            if let Some(ref existing) = *guard {
+                if existing.key == key {
+                    return existing.simple_count > 0;
+                }
+            }
+        }
+        let origin = b.center();
+        let mut steps = Vec::new();
+        let mut batches = Vec::new();
+        type RetainedStrokePending = HashMap<(u32, u32), (skia_safe::PathBuilder, Bounds2, f32)>;
+        let mut pending: RetainedStrokePending = HashMap::new();
+        let mut simple_count = 0usize;
+
+        let flush_pending = |pending: &mut RetainedStrokePending,
+                             batches: &mut Vec<RetainedSkiaWorldBatch>,
+                             steps: &mut Vec<RetainedSkiaDrawStep>| {
+            if pending.is_empty() {
+                return;
+            }
+            let mut entries: Vec<_> = pending.drain().collect();
+            entries.sort_by_key(|(k, _)| *k);
+            for ((argb, _), (mut builder, bounds, screen_width)) in entries {
+                let path = builder.detach();
+                if !path.is_empty() {
+                    let b_idx = batches.len();
+                    batches.push(RetainedSkiaWorldBatch {
+                        argb,
+                        screen_width,
+                        path,
+                        bounds,
+                    });
+                    steps.push(RetainedSkiaDrawStep::Batch(b_idx));
+                }
+            }
+        };
+
+        for (idx, item) in scene.items.iter().enumerate() {
+            if is_retained_batchable_stroke(item) {
+                let color = item.paint.argb;
+                let width = (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0) as f32;
+                let w_key = (width * 10.0).round().max(10.0) as u32;
+                let entry = pending.entry((color, w_key)).or_insert_with(|| {
+                    (
+                        skia_safe::PathBuilder::new_with_fill_type(skia_safe::PathFillType::EvenOdd),
+                        Bounds2::EMPTY,
+                        width,
+                    )
+                });
+                entry.1 = if entry.1.is_empty() {
+                    item.bounds
+                } else {
+                    entry.1.union(item.bounds)
+                };
+                for c in item.contours.iter().chain(item.strokes.iter()) {
+                    add_skia_contour_local(&mut entry.0, c, origin);
+                }
+                simple_count += 1;
+                continue;
+            }
+            flush_pending(&mut pending, &mut batches, &mut steps);
+            steps.push(RetainedSkiaDrawStep::Item(idx));
+        }
+        flush_pending(&mut pending, &mut batches, &mut steps);
+
+        let has_simple = simple_count > 0;
+        if let Ok(mut guard) = self.retained_world_scene.lock() {
+            *guard = Some(RetainedSkiaWorldScene {
+                key,
+                origin,
+                steps,
+                batches,
+                simple_count,
+            });
+        }
+        has_simple
+    }
+
+    #[cfg(feature = "skia-native")]
+    #[allow(clippy::too_many_arguments, deprecated)]
+    fn draw_native_item<'a>(
+        &self,
+        canvas: &skia_safe::Canvas,
+        item: &'a RenderItem,
+        frame: &RenderFrame,
+        sel_set: &HashSet<&str>,
+        fill_paint: &mut skia_safe::Paint,
+        stroke_paint: &mut skia_safe::Paint,
+        dot_paint: &mut skia_safe::Paint,
+        text_paint: &mut skia_safe::Paint,
+        rule_paint: &mut skia_safe::Paint,
+        img_paint: &mut skia_safe::Paint,
+        font: &mut skia_safe::Font,
+        resolved_sk_images: &mut HashMap<&'a str, Option<skia_safe::Image>>,
+    ) {
+        use skia_safe::shader::GradientShaderColors;
+        use skia_safe::{
+            AlphaType, Color, ColorType, Data, ImageInfo, Matrix as SkMatrix, PaintStyle,
+            PathBuilder, PathFillType, Rect, Shader, TileMode,
+        };
+
+        let is_selected = !sel_set.is_empty()
+            && (sel_set.contains(item.key.as_str()) || sel_set.contains(item.entity.as_str()));
+        let base_argb = if is_selected && frame.selection_color != 0 {
+            frame.selection_color
+        } else {
+            item.paint.argb
+        };
+
+        let clip_slice = if !item.clips.is_empty() {
+            item.clips.as_slice()
+        } else if let Some(ref c) = item.clip {
+            std::slice::from_ref(c)
+        } else {
+            &[]
+        };
+
+        // Apply full clip chain (polygonal or rectangular, honoring clip.inverted in both!)
+        let mut clipped_depth = 0usize;
+        for clip in clip_slice {
+            if apply_skia_clip(canvas, clip, frame) {
+                clipped_depth += 1;
+            }
+        }
+
+        // Raster image blit (affine quad via corners, item.image_clip + clip_polygon + clip_outside, brightness/contrast/fade)
+        let img_name = item
+            .cad_image
+            .as_ref()
+            .filter(|ci| ci.visible && !ci.file_name.is_empty())
+            .map(|ci| ci.file_name.as_str())
+            .or(item.image.as_deref());
+        if let Some(image_file) = img_name {
+            let sk_img_opt = resolved_sk_images.entry(image_file).or_insert_with(|| {
+                let (iw, ih, rgba) = self.resolve_image(image_file)?;
+                let img_info = ImageInfo::new(
+                    (iw as i32, ih as i32),
+                    ColorType::RGBA8888,
+                    AlphaType::Unpremul,
+                    None,
+                );
+                let data = Data::new_copy(&rgba);
+                skia_safe::images::raster_from_data(&img_info, data, (iw as usize) * 4)
+            });
+            if let Some(ref sk_img) = *sk_img_opt {
+                let img_clipped = item
+                    .image_clip
+                    .as_ref()
+                    .is_some_and(|ic| apply_skia_clip(canvas, ic, frame));
+                if let Some(ref ci) = item.cad_image {
+                    if ci.corners.len() >= 4 {
+                        let s0 = frame.viewport.world_to_screen(ci.corners[0]);
+                        let s1 = frame.viewport.world_to_screen(ci.corners[1]);
+                        let s3 = frame.viewport.world_to_screen(ci.corners[3]);
+                        let iw = (sk_img.width() as f32).max(1.0);
+                        let ih = (sk_img.height() as f32).max(1.0);
+                        let mat = SkMatrix::from_affine(&[
+                            ((s1.x - s0.x) as f32) / iw,
+                            ((s1.y - s0.y) as f32) / iw,
+                            ((s0.x - s3.x) as f32) / ih,
+                            ((s0.y - s3.y) as f32) / ih,
+                            s3.x as f32,
+                            s3.y as f32,
+                        ]);
+                        if ci.brightness != 50 || ci.contrast != 50 || ci.fade != 0 {
+                            let contrast =
+                                (f32::from(ci.contrast.clamp(0, 100)) / 50.0).clamp(0.0, 2.0);
+                            let fade = f32::from(ci.fade.clamp(0, 100)) / 100.0;
+                            let bright = (f32::from(ci.brightness.clamp(0, 100)) - 50.0) / 100.0;
+                            let gain = contrast * (1.0 - fade);
+                            let offset = (0.5 * (1.0 - contrast) + bright) * (1.0 - fade);
+                            let bg_r = (((frame.background_argb >> 16) & 0xFF) as f32) / 255.0;
+                            let bg_g = (((frame.background_argb >> 8) & 0xFF) as f32) / 255.0;
+                            let bg_b = ((frame.background_argb & 0xFF) as f32) / 255.0;
+                            let cm = [
+                                gain, 0.0, 0.0, 0.0, offset + fade * bg_r,
+                                0.0, gain, 0.0, 0.0, offset + fade * bg_g,
+                                0.0, 0.0, gain, 0.0, offset + fade * bg_b,
+                                0.0, 0.0, 0.0, 1.0, 0.0,
+                            ];
+                            img_paint
+                                .set_color_filter(skia_safe::color_filters::matrix_row_major(&cm));
+                        } else {
+                            img_paint.set_color_filter(None);
+                        }
+                        canvas.save();
+                        if ci.clip_polygon.len() >= 3 {
+                            let mut icb = PathBuilder::new();
+                            for (i, &p) in ci.clip_polygon.iter().enumerate() {
+                                let sp = frame.viewport.world_to_screen(p);
+                                if i == 0 {
+                                    icb.move_to((sp.x as f32, sp.y as f32));
+                                } else {
+                                    icb.line_to((sp.x as f32, sp.y as f32));
+                                }
+                            }
+                            icb.close();
+                            let op = if ci.clip_outside {
+                                skia_safe::ClipOp::Difference
+                            } else {
+                                skia_safe::ClipOp::Intersect
+                            };
+                            canvas.clip_path(&icb.detach(), Some(op), true);
+                        }
+                        canvas.concat(&mat);
+                        canvas.draw_image(sk_img, (0.0, 0.0), Some(img_paint));
+                        canvas.restore();
+                        img_paint.set_color_filter(None);
+                    }
+                } else if !item.bounds.is_empty() {
+                    let p0 = frame
+                        .viewport
+                        .world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.max_y));
+                    let p1 = frame
+                        .viewport
+                        .world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.min_y));
+                    let dst = Rect::from_ltrb(
+                        p0.x.min(p1.x) as f32,
+                        p0.y.min(p1.y) as f32,
+                        p0.x.max(p1.x) as f32,
+                        p0.y.max(p1.y) as f32,
+                    );
+                    canvas.draw_image_rect(sk_img, None, dst, img_paint);
+                }
+                if img_clipped {
+                    canvas.restore();
+                }
+            }
+        }
+
+        // Non-mask filled regions (full 2x2 SkMatrix for linear & radial gradients!)
+        let mut has_bg_masks = false;
+        for region in &item.regions {
+            if region.contours.is_empty() {
+                continue;
+            }
+            if region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB) {
+                has_bg_masks = true;
+                continue;
+            }
+            if let Some(ref grad) = region.gradient {
+                let alpha = ((base_argb >> 24) & 0xFF) as u8;
+                let plan = GradientPlan::from_cad_gradient(
+                    grad,
+                    if alpha == 0 { 255 } else { alpha },
+                );
+                let colors: Vec<Color> = plan.colors.iter().map(|&c| Color::new(c)).collect();
+                let pos: Vec<f32> = plan.positions.iter().map(|&p| p as f32).collect();
+                let origin = frame.viewport.world_to_screen(grad.frame.translation);
+                let scale = frame.viewport.zoom;
+                let grad_mat = SkMatrix::from_affine(&[
+                    (grad.frame.x.x * scale) as f32,
+                    (-grad.frame.x.y * scale) as f32,
+                    (grad.frame.y.x * scale) as f32,
+                    (-grad.frame.y.y * scale) as f32,
+                    origin.x as f32,
+                    origin.y as f32,
+                ]);
+                let shader = if plan.radial {
+                    Shader::radial_gradient(
+                        (plan.start.x as f32, plan.start.y as f32),
+                        plan.radius.max(1e-6) as f32,
+                        GradientShaderColors::Colors(&colors),
+                        Some(pos.as_slice()),
+                        TileMode::Clamp,
+                        None,
+                        Some(&grad_mat),
+                    )
+                } else {
+                    Shader::linear_gradient(
+                        (
+                            (plan.start.x as f32, plan.start.y as f32),
+                            (plan.end.x as f32, plan.end.y as f32),
+                        ),
+                        GradientShaderColors::Colors(&colors),
+                        Some(pos.as_slice()),
+                        TileMode::Clamp,
+                        None,
+                        Some(&grad_mat),
+                    )
+                };
+                fill_paint.set_shader(shader);
+                fill_paint.set_color(Color::WHITE);
+            } else {
+                fill_paint.set_shader(None);
+                fill_paint.set_color(Color::new(resolve_argb_alpha(region.argb, base_argb)));
+            }
+            let mut builder = PathBuilder::new_with_fill_type(match region.fill_rule {
+                CadFillRule::EvenOdd => PathFillType::EvenOdd,
+                CadFillRule::NonZero => PathFillType::Winding,
+            });
+            for c in &region.contours {
+                add_skia_contour(&mut builder, c, frame);
+            }
+            let path = builder.detach();
+            canvas.draw_path(&path, fill_paint);
+        }
+        fill_paint.set_shader(None);
+
+        // Strokes & contours (EvenOdd fill type when `item.filled == true`)
+        stroke_paint.set_color(Color::new(base_argb));
+        stroke_paint.set_style(if item.filled {
+            PaintStyle::StrokeAndFill
+        } else {
+            PaintStyle::Stroke
+        });
+        let sw = if is_selected {
+            2.4_f32
+        } else {
+            (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0) as f32
+        };
+        stroke_paint.set_stroke_width(sw);
+        dot_paint.set_color(Color::new(base_argb));
+
+        let use_pattern = if let Some(ref pat) = item.paint.pattern {
+            if !pat.dashes.is_empty() && !item.filled {
+                let period_px: f64 =
+                    pat.dashes.iter().map(|d| d.abs() * frame.viewport.zoom).sum();
+                period_px >= 2.5
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        let mut item_builder = PathBuilder::new_with_fill_type(PathFillType::EvenOdd);
+        let mut has_path = false;
+        if use_pattern {
+            if let Some(ref pat) = item.paint.pattern {
+                for c in item.contours.iter().chain(item.strokes.iter()) {
+                    for styled in pat.apply(c) {
+                        if styled.points.len() == 1
+                            || (styled.points.len() == 2
+                                && Vec3::distance(styled.points[0], styled.points[1]) <= 1e-9)
+                        {
+                            let s = frame.viewport.world_to_screen(styled.points[0]);
+                            canvas.draw_circle((s.x as f32, s.y as f32), 1.2, dot_paint);
+                        } else if styled.points.len() >= 2 {
+                            add_skia_contour(&mut item_builder, &styled, frame);
+                            has_path = true;
+                        }
+                    }
+                }
+            }
+        } else {
+            for c in item.contours.iter().chain(item.strokes.iter()) {
+                if c.points.is_empty() {
+                    continue;
+                }
+                if c.points.len() == 1
+                    || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+                {
+                    let s = frame.viewport.world_to_screen(c.points[0]);
+                    canvas.draw_circle((s.x as f32, s.y as f32), 1.2, dot_paint);
+                    continue;
+                }
+                add_skia_contour(&mut item_builder, c, frame);
+                has_path = true;
+            }
+        }
+        if has_path {
+            canvas.draw_path(&item_builder.detach(), stroke_paint);
+        }
+
+        // Stroke groups batched into 1 PathBuilder per group
+        stroke_paint.set_style(PaintStyle::Stroke);
+        for group in &item.stroke_groups {
+            if group.contours.is_empty() {
+                continue;
+            }
+            let g_argb = if is_selected && frame.selection_color != 0 {
+                frame.selection_color
+            } else {
+                resolve_argb_alpha(group.argb, item.paint.argb)
+            };
+            stroke_paint.set_color(Color::new(g_argb));
+            let mut gb = PathBuilder::new();
+            let mut g_any = false;
+            for c in &group.contours {
+                if c.points.len() >= 2 {
+                    add_skia_contour(&mut gb, c, frame);
+                    g_any = true;
+                }
+            }
+            if g_any {
+                canvas.draw_path(&gb.detach(), stroke_paint);
+            }
+        }
+
+        // Background mask regions rendered AFTER strokes and BEFORE text
+        if has_bg_masks {
+            fill_paint.set_shader(None);
+            for region in &item.regions {
+                if region.contours.is_empty() {
+                    continue;
+                }
+                if !(region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB)) {
+                    continue;
+                }
+                let mask_argb = match region.argb {
+                    Some(c) if c != BACKGROUND_MASK_ARGB => resolve_argb_alpha(Some(c), base_argb),
+                    _ => frame.background_argb,
+                };
+                fill_paint.set_color(Color::new(mask_argb));
+                let mut builder = PathBuilder::new_with_fill_type(match region.fill_rule {
+                    CadFillRule::EvenOdd => PathFillType::EvenOdd,
+                    CadFillRule::NonZero => PathFillType::Winding,
+                });
+                for c in &region.contours {
+                    add_skia_contour(&mut builder, c, frame);
+                }
+                canvas.draw_path(&builder.detach(), fill_paint);
+            }
+        }
+
+        // Text runs & rules (honoring `item.text_clip`, cached `FontMgr`+`Typeface`, and `cad_text` without `text_layout`)
+        if item.cad_text.is_some() || item.text.is_some() {
+            let text_clipped = item
+                .text_clip
+                .as_ref()
+                .is_some_and(|tc| apply_skia_clip(canvas, tc, frame));
+            if let Some(ref ct) = item.cad_text {
+                let x_len = ct.x_axis.length().max(1e-6);
+                let y_len = ct.y_axis.length().max(1e-6);
+                let ux_x = ct.x_axis.x / x_len;
+                let ux_y = -ct.x_axis.y / x_len;
+                let uy_x = -ct.y_axis.x / y_len;
+                let uy_y = ct.y_axis.y / y_len;
+                let x_to_y = x_len / y_len;
+                if let Some(ref layout) = item.text_layout {
+                    for run in &layout.runs {
+                        if run.text.is_empty() {
+                            continue;
+                        }
+                        let font_px = (run.style.height * y_len * frame.viewport.zoom) as f32;
+                        if font_px < 1.2 {
+                            continue;
+                        }
+                        let r_argb = if is_selected && frame.selection_color != 0 {
+                            frame.selection_color
+                        } else {
+                            resolve_argb_alpha(run.style.argb, item.paint.argb)
+                        };
+                        text_paint.set_color(Color::new(r_argb));
+                        let fam = if run.style.font_family.is_empty() {
+                            "Arial"
+                        } else {
+                            run.style.font_family.as_str()
+                        };
+                        if let Some(tf) =
+                            self.resolve_cached_typeface(fam, run.style.bold, run.style.italic)
+                        {
+                            font.set_typeface(tf);
+                        }
+                        font.set_size(font_px.clamp(1.5, 256.0));
+                        let wf = if run.style.width_factor.is_finite()
+                            && run.style.width_factor > 0.05
+                        {
+                            run.style.width_factor
+                        } else {
+                            1.0
+                        };
+                        let shear = -run
+                            .style
+                            .oblique_degrees
+                            .clamp(-85.0, 85.0)
+                            .to_radians()
+                            .tan();
+                        let sx = wf * x_to_y;
+                        let m11 = (sx * ux_x) as f32;
+                        let m12 = (sx * ux_y) as f32;
+                        let m21 = (shear * ux_x + uy_x) as f32;
+                        let m22 = (shear * ux_y + uy_y) as f32;
+                        let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
+                        let s = frame.viewport.world_to_screen(world_base);
+                        let is_id = (m11 - 1.0).abs() <= 1e-3
+                            && m12.abs() <= 1e-3
+                            && m21.abs() <= 1e-3
+                            && (m22 - 1.0).abs() <= 1e-3;
+                        if is_id {
+                            canvas.draw_str(
+                                &run.text,
+                                (s.x as f32, s.y as f32),
+                                font,
+                                text_paint,
+                            );
+                        } else {
+                            canvas.save();
+                            let mat = SkMatrix::from_affine(&[
+                                m11, m12, m21, m22, s.x as f32, s.y as f32,
+                            ]);
+                            canvas.concat(&mat);
+                            canvas.draw_str(&run.text, (0.0, 0.0), font, text_paint);
+                            canvas.restore();
+                        }
+                    }
+                    for rule in &layout.rules {
+                        let wa = ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1;
+                        let wb = ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2;
+                        let sa = frame.viewport.world_to_screen(wa);
+                        let sb = frame.viewport.world_to_screen(wb);
+                        let r_argb = if is_selected && frame.selection_color != 0 {
+                            frame.selection_color
+                        } else {
+                            resolve_argb_alpha(rule.color, item.paint.argb)
+                        };
+                        rule_paint.set_color(Color::new(r_argb));
+                        rule_paint.set_stroke_width(
+                            (rule.thickness * y_len * frame.viewport.zoom).clamp(0.7, 6.0) as f32,
+                        );
+                        canvas.draw_line(
+                            (sa.x as f32, sa.y as f32),
+                            (sb.x as f32, sb.y as f32),
+                            rule_paint,
+                        );
+                    }
+                } else if !ct.content.is_empty() {
+                    let font_px = (ct.height * y_len * frame.viewport.zoom) as f32;
+                    if font_px >= 1.2 {
+                        text_paint.set_color(Color::new(base_argb));
+                        let fam = if !ct.font_family.trim().is_empty() {
+                            ct.font_family.as_str()
+                        } else if !ct.font.trim().is_empty() {
+                            ct.font.as_str()
+                        } else {
+                            "Arial"
+                        };
+                        if let Some(tf) = self.resolve_cached_typeface(fam, false, false) {
+                            font.set_typeface(tf);
+                        }
+                        font.set_size(font_px.clamp(1.5, 256.0));
+                        let wf = if ct.width_factor.is_finite() && ct.width_factor > 0.05 {
+                            ct.width_factor
+                        } else {
+                            1.0
+                        };
+                        let shear = -ct.oblique_angle.clamp(-85.0, 85.0).to_radians().tan();
+                        let sx = wf * x_to_y;
+                        let m11 = (sx * ux_x) as f32;
+                        let m12 = (sx * ux_y) as f32;
+                        let m21 = (shear * ux_x + uy_x) as f32;
+                        let m22 = (shear * ux_y + uy_y) as f32;
+                        let s = frame.viewport.world_to_screen(ct.origin);
+                        let is_id = (m11 - 1.0).abs() <= 1e-3
+                            && m12.abs() <= 1e-3
+                            && m21.abs() <= 1e-3
+                            && (m22 - 1.0).abs() <= 1e-3;
+                        if is_id {
+                            canvas.draw_str(
+                                &ct.content,
+                                (s.x as f32, s.y as f32),
+                                font,
+                                text_paint,
+                            );
+                        } else {
+                            canvas.save();
+                            let mat = SkMatrix::from_affine(&[
+                                m11, m12, m21, m22, s.x as f32, s.y as f32,
+                            ]);
+                            canvas.concat(&mat);
+                            canvas.draw_str(&ct.content, (0.0, 0.0), font, text_paint);
+                            canvas.restore();
+                        }
+                    }
+                }
+            } else if let Some(ref text) = item.text {
+                text_paint.set_color(Color::new(base_argb));
+                font.set_size(12.0);
+                let origin = item.source_to_world.point(Vec3::ZERO);
+                let s = frame.viewport.world_to_screen(origin);
+                canvas.draw_str(text, (s.x as f32, s.y as f32), font, text_paint);
+            }
+            if text_clipped {
+                canvas.restore();
+            }
+        }
+
+        for _ in 0..clipped_depth {
+            canvas.restore();
+        }
+    }
+
+    #[cfg(feature = "skia-native")]
     fn rasterize_with_skia_native(
         &self,
         scene: &RenderScene,
         frame: &RenderFrame,
     ) -> Option<Vec<u8>> {
-        use skia_safe::shader::GradientShaderColors;
+        use skia_safe::paint::{Cap, Join};
         use skia_safe::{
-            surfaces, AlphaType, Color, ColorType, Data, Font, ImageInfo, Matrix as SkMatrix,
-            Paint, PaintStyle, PathBuilder, PathFillType, Rect, Shader, TileMode,
+            surfaces, AlphaType, Color, ColorType, Font, ImageInfo, Matrix as SkMatrix, Paint,
+            PaintStyle, PathBuilder,
         };
         let w = (frame.viewport.width.max(1.0) as i32).min(4096);
         let h = (frame.viewport.height.max(1.0) as i32).min(4096);
@@ -107,568 +795,265 @@ impl SkiaRenderBackend {
             let canvas = surface.canvas();
             canvas.clear(Color::new(frame.background_argb));
 
-        let sel_set: HashSet<&str> = if frame.selection.is_empty() {
-            HashSet::new()
-        } else {
-            frame.selection.iter().map(String::as_str).collect()
-        };
+            let sel_set: HashSet<&str> = if frame.selection.is_empty() {
+                HashSet::new()
+            } else {
+                frame.selection.iter().map(String::as_str).collect()
+            };
 
-        // Hoist reusable Paint & Font instances outside item loops
-        let mut fill_paint = Paint::default();
-        fill_paint.set_anti_alias(true);
-        fill_paint.set_style(PaintStyle::Fill);
+            // Hoist reusable Paint & Font instances outside item loops (Round cap & join parity!)
+            let mut fill_paint = Paint::default();
+            fill_paint.set_anti_alias(true);
+            fill_paint.set_style(PaintStyle::Fill);
 
-        let mut stroke_paint = Paint::default();
-        stroke_paint.set_anti_alias(true);
+            let mut stroke_paint = Paint::default();
+            stroke_paint.set_anti_alias(true);
+            stroke_paint.set_stroke_cap(Cap::Round);
+            stroke_paint.set_stroke_join(Join::Round);
 
-        let mut dot_paint = Paint::default();
-        dot_paint.set_anti_alias(true);
-        dot_paint.set_style(PaintStyle::Fill);
+            let mut dot_paint = Paint::default();
+            dot_paint.set_anti_alias(true);
+            dot_paint.set_style(PaintStyle::Fill);
 
-        let mut text_paint = Paint::default();
-        text_paint.set_anti_alias(true);
+            let mut text_paint = Paint::default();
+            text_paint.set_anti_alias(true);
 
-        let mut rule_paint = Paint::default();
-        rule_paint.set_anti_alias(true);
-        rule_paint.set_style(PaintStyle::Stroke);
+            let mut rule_paint = Paint::default();
+            rule_paint.set_anti_alias(true);
+            rule_paint.set_style(PaintStyle::Stroke);
+            rule_paint.set_stroke_cap(Cap::Round);
+            rule_paint.set_stroke_join(Join::Round);
 
-        let mut img_paint = Paint::default();
-        let mut font = Font::default();
-        let font_mgr = skia_safe::FontMgr::new();
-        let mut typeface_cache: HashMap<(String, bool, bool), Option<skia_safe::Typeface>> =
-            HashMap::new();
-        let mut resolved_sk_images: HashMap<&str, Option<skia_safe::Image>> = HashMap::new();
+            let mut img_paint = Paint::default();
+            img_paint.set_anti_alias(true);
+            let mut font = Font::default();
+            let mut resolved_sk_images: HashMap<&str, Option<skia_safe::Image>> = HashMap::new();
 
-        // Batch consecutive unclipped same-(color, width_tenths) stroke-only items into one PathBuilder.
-        let mut pending_stroke_key: Option<(u32, u32)> = None;
-        let mut pending_stroke_builder = PathBuilder::new();
-        let mut flush_pending_strokes = |canvas: &skia_safe::Canvas,
-                                         key_slot: &mut Option<(u32, u32)>,
-                                         builder: &mut PathBuilder,
-                                         paint: &mut Paint| {
-            if let Some((argb, wt)) = key_slot.take() {
-                paint.set_style(PaintStyle::Stroke);
-                paint.set_color(Color::new(argb));
-                paint.set_stroke_width((wt as f32) * 0.1);
-                let path = std::mem::replace(builder, PathBuilder::new()).detach();
-                if !path.is_empty() {
-                    canvas.draw_path(&path, paint);
+            // Retained origin-centered world-space SkPath fast path (porting `.NET` SkiaRenderBackend.Items.cs)
+            let ppu = frame.viewport.zoom;
+            let use_retained = frame.selection.is_empty()
+                && ppu > 1e-6
+                && ppu < 1e6
+                && self.ensure_retained_world_scene(scene);
+            let mut drew_retained = false;
+            if use_retained {
+                if let Ok(guard) = self.retained_world_scene.lock() {
+                    if let Some(ref retained) = *guard {
+                        let tx = (retained.origin.x - frame.viewport.center.x) * ppu
+                            + frame.viewport.width * 0.5;
+                        let ty = frame.viewport.height * 0.5
+                            - (retained.origin.y - frame.viewport.center.y) * ppu;
+                        let world_to_screen = SkMatrix::from_affine(&[
+                            ppu as f32,
+                            0.0,
+                            0.0,
+                            -ppu as f32,
+                            tx as f32,
+                            ty as f32,
+                        ]);
+                        let mut world_pushed = false;
+                        for step in &retained.steps {
+                            match *step {
+                                RetainedSkiaDrawStep::Batch(b_idx) => {
+                                    let batch = &retained.batches[b_idx];
+                                    if !bounds_in_viewport(batch.bounds, frame.viewport, wf, hf) {
+                                        continue;
+                                    }
+                                    if !world_pushed {
+                                        canvas.save();
+                                        canvas.concat(&world_to_screen);
+                                        world_pushed = true;
+                                    }
+                                    stroke_paint.set_style(PaintStyle::Stroke);
+                                    stroke_paint.set_color(Color::new(batch.argb));
+                                    stroke_paint
+                                        .set_stroke_width((f64::from(batch.screen_width) / ppu) as f32);
+                                    canvas.draw_path(&batch.path, &stroke_paint);
+                                }
+                                RetainedSkiaDrawStep::Item(idx) => {
+                                    let item = &scene.items[idx];
+                                    if !item_in_viewport(item, frame.viewport, wf, hf) {
+                                        continue;
+                                    }
+                                    if world_pushed {
+                                        canvas.restore();
+                                        world_pushed = false;
+                                    }
+                                    self.draw_native_item(
+                                        canvas,
+                                        item,
+                                        frame,
+                                        &sel_set,
+                                        &mut fill_paint,
+                                        &mut stroke_paint,
+                                        &mut dot_paint,
+                                        &mut text_paint,
+                                        &mut rule_paint,
+                                        &mut img_paint,
+                                        &mut font,
+                                        &mut resolved_sk_images,
+                                    );
+                                }
+                            }
+                        }
+                        if world_pushed {
+                            canvas.restore();
+                        }
+                        drew_retained = true;
+                    }
                 }
             }
-        };
 
-        for item in &scene.items {
-            // Frustum cull offscreen items
-            if !item_in_viewport(item, frame.viewport, wf, hf) {
-                continue;
-            }
+            // Fallback streaming path (used for small scenes, extreme zoom, or active selection)
+            if !drew_retained {
+                let mut pending_stroke_key: Option<(u32, u32)> = None;
+                let mut pending_stroke_builder = PathBuilder::new();
+                let flush_pending_strokes = |canvas: &skia_safe::Canvas,
+                                             key_slot: &mut Option<(u32, u32)>,
+                                             builder: &mut PathBuilder,
+                                             paint: &mut Paint| {
+                    if let Some((argb, wt)) = key_slot.take() {
+                        paint.set_style(PaintStyle::Stroke);
+                        paint.set_color(Color::new(argb));
+                        paint.set_stroke_width((wt as f32) * 0.1);
+                        let path = std::mem::replace(builder, PathBuilder::new()).detach();
+                        if !path.is_empty() {
+                            canvas.draw_path(&path, paint);
+                        }
+                    }
+                };
 
-            let is_selected = !sel_set.is_empty()
-                && (sel_set.contains(item.key.as_str()) || sel_set.contains(item.entity.as_str()));
-            let base_argb = if is_selected && frame.selection_color != 0 {
-                frame.selection_color
-            } else {
-                item.paint.argb
-            };
+                for item in &scene.items {
+                    if !item_in_viewport(item, frame.viewport, wf, hf) {
+                        continue;
+                    }
+                    let is_selected = !sel_set.is_empty()
+                        && (sel_set.contains(item.key.as_str())
+                            || sel_set.contains(item.entity.as_str()));
+                    let base_argb = if is_selected && frame.selection_color != 0 {
+                        frame.selection_color
+                    } else {
+                        item.paint.argb
+                    };
+                    let clip_slice = if !item.clips.is_empty() {
+                        item.clips.as_slice()
+                    } else if let Some(ref c) = item.clip {
+                        std::slice::from_ref(c)
+                    } else {
+                        &[]
+                    };
+                    let sw = if is_selected {
+                        2.4_f32
+                    } else {
+                        (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0) as f32
+                    };
+                    let width_tenths = (sw * 10.0).round().max(10.0) as u32;
 
-            let clip_slice = if !item.clips.is_empty() {
-                item.clips.as_slice()
-            } else if let Some(ref c) = item.clip {
-                std::slice::from_ref(c)
-            } else {
-                &[]
-            };
-            let sw = if is_selected {
-                2.4_f32
-            } else {
-                (item.paint.lineweight * 96.0 / 25.4).max(1.0) as f32
-            };
-            let width_tenths = (sw * 10.0).round().max(10.0) as u32;
+                    let is_simple_unclipped_stroke = clip_slice.is_empty()
+                        && !item.filled
+                        && item.regions.is_empty()
+                        && item.stroke_groups.is_empty()
+                        && item.cad_image.is_none()
+                        && item.image.is_none()
+                        && item.cad_text.is_none()
+                        && item.text.is_none();
 
-            // Fast path: batch consecutive unclipped stroke-only items with matching color & width.
-            let is_simple_unclipped_stroke = clip_slice.is_empty()
-                && !item.filled
-                && item.regions.is_empty()
-                && item.stroke_groups.is_empty()
-                && item.cad_image.is_none()
-                && item.image.is_none()
-                && item.cad_text.is_none()
-                && item.text.is_none();
+                    if is_simple_unclipped_stroke {
+                        let batch_key = (base_argb, width_tenths);
+                        if pending_stroke_key != Some(batch_key) {
+                            flush_pending_strokes(
+                                canvas,
+                                &mut pending_stroke_key,
+                                &mut pending_stroke_builder,
+                                &mut stroke_paint,
+                            );
+                            pending_stroke_key = Some(batch_key);
+                        }
+                        dot_paint.set_color(Color::new(base_argb));
+                        let use_pattern = item.paint.pattern.as_ref().is_some_and(|pat| {
+                            !pat.dashes.is_empty()
+                                && pat
+                                    .dashes
+                                    .iter()
+                                    .map(|d| d.abs() * frame.viewport.zoom)
+                                    .sum::<f64>()
+                                    >= 2.5
+                        });
+                        if use_pattern {
+                            if let Some(ref pat) = item.paint.pattern {
+                                for c in item.contours.iter().chain(item.strokes.iter()) {
+                                    for styled in pat.apply(c) {
+                                        if styled.points.len() == 1
+                                            || (styled.points.len() == 2
+                                                && Vec3::distance(
+                                                    styled.points[0],
+                                                    styled.points[1],
+                                                ) <= 1e-9)
+                                        {
+                                            let s =
+                                                frame.viewport.world_to_screen(styled.points[0]);
+                                            canvas.draw_circle(
+                                                (s.x as f32, s.y as f32),
+                                                1.2,
+                                                &dot_paint,
+                                            );
+                                        } else if styled.points.len() >= 2 {
+                                            add_skia_contour(
+                                                &mut pending_stroke_builder,
+                                                &styled,
+                                                frame,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for c in item.contours.iter().chain(item.strokes.iter()) {
+                                if c.points.is_empty() {
+                                    continue;
+                                }
+                                if c.points.len() == 1
+                                    || (c.points.len() == 2
+                                        && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+                                {
+                                    let s = frame.viewport.world_to_screen(c.points[0]);
+                                    canvas.draw_circle((s.x as f32, s.y as f32), 1.2, &dot_paint);
+                                    continue;
+                                }
+                                add_skia_contour(&mut pending_stroke_builder, c, frame);
+                            }
+                        }
+                        continue;
+                    }
 
-            if is_simple_unclipped_stroke {
-                let batch_key = (base_argb, width_tenths);
-                if pending_stroke_key != Some(batch_key) {
                     flush_pending_strokes(
                         canvas,
                         &mut pending_stroke_key,
                         &mut pending_stroke_builder,
                         &mut stroke_paint,
                     );
-                    pending_stroke_key = Some(batch_key);
-                }
-                dot_paint.set_color(Color::new(base_argb));
-                let use_pattern = item.paint.pattern.as_ref().is_some_and(|pat| {
-                    !pat.dashes.is_empty()
-                        && pat.dashes.iter().map(|d| d.abs() * frame.viewport.zoom).sum::<f64>()
-                            >= 2.5
-                });
-                if use_pattern {
-                    if let Some(ref pat) = item.paint.pattern {
-                        for c in item.contours.iter().chain(item.strokes.iter()) {
-                            for styled in pat.apply(c) {
-                                if styled.points.len() == 1
-                                    || (styled.points.len() == 2
-                                        && Vec3::distance(styled.points[0], styled.points[1])
-                                            <= 1e-9)
-                                {
-                                    let s = frame.viewport.world_to_screen(styled.points[0]);
-                                    canvas.draw_circle((s.x as f32, s.y as f32), 1.2, &dot_paint);
-                                } else if styled.points.len() >= 2 {
-                                    add_skia_contour(&mut pending_stroke_builder, &styled, frame);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    for c in item.contours.iter().chain(item.strokes.iter()) {
-                        if c.points.is_empty() {
-                            continue;
-                        }
-                        if c.points.len() == 1
-                            || (c.points.len() == 2
-                                && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
-                        {
-                            let s = frame.viewport.world_to_screen(c.points[0]);
-                            canvas.draw_circle((s.x as f32, s.y as f32), 1.2, &dot_paint);
-                            continue;
-                        }
-                        add_skia_contour(&mut pending_stroke_builder, c, frame);
-                    }
-                }
-                continue;
-            }
-
-            flush_pending_strokes(
-                canvas,
-                &mut pending_stroke_key,
-                &mut pending_stroke_builder,
-                &mut stroke_paint,
-            );
-
-            // Apply full clip chain (polygonal or rectangular, honoring clip.inverted in both!)
-            let mut clipped_depth = 0usize;
-            for clip in clip_slice {
-                let clip_op = if clip.inverted {
-                    skia_safe::ClipOp::Difference
-                } else {
-                    skia_safe::ClipOp::Intersect
-                };
-                if clip.polygon.len() >= 3 {
-                    let mut cb = PathBuilder::new();
-                    for (i, &p) in clip.polygon.iter().enumerate() {
-                        let s = frame.viewport.world_to_screen(p);
-                        if i == 0 {
-                            cb.move_to((s.x as f32, s.y as f32));
-                        } else {
-                            cb.line_to((s.x as f32, s.y as f32));
-                        }
-                    }
-                    cb.close();
-                    canvas.save();
-                    canvas.clip_path(&cb.detach(), Some(clip_op), true);
-                    clipped_depth += 1;
-                } else if !clip.bounds.is_empty() {
-                    let c0 = frame
-                        .viewport
-                        .world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
-                    let c1 = frame
-                        .viewport
-                        .world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
-                    let r = Rect::from_ltrb(
-                        c0.x.min(c1.x) as f32,
-                        c0.y.min(c1.y) as f32,
-                        c0.x.max(c1.x) as f32,
-                        c0.y.max(c1.y) as f32,
-                    );
-                    canvas.save();
-                    canvas.clip_rect(r, Some(clip_op), true);
-                    clipped_depth += 1;
-                }
-            }
-
-            // Raster image blit (affine quad via corners, clip_polygon + clip_outside, brightness/contrast/fade filter)
-            let img_name = item
-                .cad_image
-                .as_ref()
-                .filter(|ci| ci.visible && !ci.file_name.is_empty())
-                .map(|ci| ci.file_name.as_str())
-                .or(item.image.as_deref());
-            if let Some(image_file) = img_name {
-                let sk_img_opt = resolved_sk_images
-                    .entry(image_file)
-                    .or_insert_with(|| {
-                        let (iw, ih, rgba) = self.resolve_image(image_file)?;
-                        let img_info = ImageInfo::new(
-                            (iw as i32, ih as i32),
-                            ColorType::RGBA8888,
-                            AlphaType::Unpremul,
-                            None,
-                        );
-                        let data = Data::new_copy(&rgba);
-                        skia_safe::images::raster_from_data(&img_info, data, (iw as usize) * 4)
-                    });
-                if let Some(ref sk_img) = *sk_img_opt {
-                    if let Some(ref ci) = item.cad_image {
-                        if ci.corners.len() >= 4 {
-                            let s0 = frame.viewport.world_to_screen(ci.corners[0]);
-                            let s1 = frame.viewport.world_to_screen(ci.corners[1]);
-                            let s3 = frame.viewport.world_to_screen(ci.corners[3]);
-                            let iw = (sk_img.width() as f32).max(1.0);
-                            let ih = (sk_img.height() as f32).max(1.0);
-                            let mat = SkMatrix::from_affine(&[
-                                ((s1.x - s0.x) as f32) / iw,
-                                ((s1.y - s0.y) as f32) / iw,
-                                ((s0.x - s3.x) as f32) / ih,
-                                ((s0.y - s3.y) as f32) / ih,
-                                s3.x as f32,
-                                s3.y as f32,
-                            ]);
-                            if ci.brightness != 50 || ci.contrast != 50 || ci.fade != 0 {
-                                let contrast = (f32::from(ci.contrast.clamp(0, 100)) / 50.0).clamp(0.0, 2.0);
-                                let fade = f32::from(ci.fade.clamp(0, 100)) / 100.0;
-                                let bright = (f32::from(ci.brightness.clamp(0, 100)) - 50.0) / 100.0;
-                                let gain = contrast * (1.0 - fade);
-                                let offset = (0.5 * (1.0 - contrast) + bright) * (1.0 - fade);
-                                let bg_r = (((frame.background_argb >> 16) & 0xFF) as f32) / 255.0;
-                                let bg_g = (((frame.background_argb >> 8) & 0xFF) as f32) / 255.0;
-                                let bg_b = ((frame.background_argb & 0xFF) as f32) / 255.0;
-                                let cm = [
-                                    gain, 0.0, 0.0, 0.0, offset + fade * bg_r,
-                                    0.0, gain, 0.0, 0.0, offset + fade * bg_g,
-                                    0.0, 0.0, gain, 0.0, offset + fade * bg_b,
-                                    0.0, 0.0, 0.0, 1.0, 0.0,
-                                ];
-                                img_paint.set_color_filter(
-                                    skia_safe::color_filters::matrix_row_major(&cm),
-                                );
-                            } else {
-                                img_paint.set_color_filter(None);
-                            }
-                            canvas.save();
-                            if ci.clip_polygon.len() >= 3 {
-                                let mut icb = PathBuilder::new();
-                                for (i, &p) in ci.clip_polygon.iter().enumerate() {
-                                    let sp = frame.viewport.world_to_screen(p);
-                                    if i == 0 {
-                                        icb.move_to((sp.x as f32, sp.y as f32));
-                                    } else {
-                                        icb.line_to((sp.x as f32, sp.y as f32));
-                                    }
-                                }
-                                icb.close();
-                                let op = if ci.clip_outside {
-                                    skia_safe::ClipOp::Difference
-                                } else {
-                                    skia_safe::ClipOp::Intersect
-                                };
-                                canvas.clip_path(&icb.detach(), Some(op), true);
-                            }
-                            canvas.concat(&mat);
-                            canvas.draw_image(sk_img, (0.0, 0.0), Some(&img_paint));
-                            canvas.restore();
-                            img_paint.set_color_filter(None);
-                        }
-                    } else if !item.bounds.is_empty() {
-                        let p0 = frame
-                            .viewport
-                            .world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.max_y));
-                        let p1 = frame
-                            .viewport
-                            .world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.min_y));
-                        let dst = Rect::from_ltrb(
-                            p0.x.min(p1.x) as f32,
-                            p0.y.min(p1.y) as f32,
-                            p0.x.max(p1.x) as f32,
-                            p0.y.max(p1.y) as f32,
-                        );
-                        canvas.draw_image_rect(sk_img, None, dst, &img_paint);
-                    }
-                }
-            }
-
-            // Filled regions (with native Skia linear/radial gradient support!)
-            for region in &item.regions {
-                if region.contours.is_empty() {
-                    continue;
-                }
-                if let Some(ref grad) = region.gradient {
-                    let alpha = ((base_argb >> 24) & 0xFF) as u8;
-                    let plan = GradientPlan::from_cad_gradient(
-                        grad,
-                        if alpha == 0 { 255 } else { alpha },
-                    );
-                    let colors: Vec<Color> = plan.colors.iter().map(|&c| Color::new(c)).collect();
-                    let pos: Vec<f32> = plan.positions.iter().map(|&p| p as f32).collect();
-                    let s0 = frame.viewport.world_to_screen(grad.frame.point(plan.start));
-                    let s1 = frame.viewport.world_to_screen(grad.frame.point(plan.end));
-                    let shader = if plan.radial {
-                        let rad = (grad.frame.direction(Vec3::xy(plan.radius, 0.0)).length()
-                            * frame.viewport.zoom)
-                            .max(1e-3) as f32;
-                        Shader::radial_gradient(
-                            (s0.x as f32, s0.y as f32),
-                            rad,
-                            GradientShaderColors::Colors(&colors),
-                            Some(pos.as_slice()),
-                            TileMode::Clamp,
-                            None,
-                            None::<&SkMatrix>,
-                        )
-                    } else {
-                        Shader::linear_gradient(
-                            ((s0.x as f32, s0.y as f32), (s1.x as f32, s1.y as f32)),
-                            GradientShaderColors::Colors(&colors),
-                            Some(pos.as_slice()),
-                            TileMode::Clamp,
-                            None,
-                            None::<&SkMatrix>,
-                        )
-                    };
-                    fill_paint.set_shader(shader);
-                } else {
-                    fill_paint.set_shader(None);
-                    fill_paint.set_color(Color::new(resolve_argb_alpha(region.argb, base_argb)));
-                }
-                let mut builder = PathBuilder::new_with_fill_type(match region.fill_rule {
-                    CadFillRule::EvenOdd => PathFillType::EvenOdd,
-                    CadFillRule::NonZero => PathFillType::Winding,
-                });
-                for c in &region.contours {
-                    add_skia_contour(&mut builder, c, frame);
-                }
-                let path = builder.detach();
-                canvas.draw_path(&path, &fill_paint);
-            }
-            fill_paint.set_shader(None);
-
-            // Strokes & contours batched into ONE PathBuilder per item (zero unnecessary cloning!)
-            stroke_paint.set_color(Color::new(base_argb));
-            stroke_paint.set_style(if item.filled {
-                PaintStyle::StrokeAndFill
-            } else {
-                PaintStyle::Stroke
-            });
-            let sw = if is_selected {
-                2.4_f32
-            } else {
-                (item.paint.lineweight * 96.0 / 25.4).max(1.0) as f32
-            };
-            stroke_paint.set_stroke_width(sw);
-            dot_paint.set_color(Color::new(base_argb));
-
-            let use_pattern = if let Some(ref pat) = item.paint.pattern {
-                if !pat.dashes.is_empty() && !item.filled {
-                    let period_px: f64 =
-                        pat.dashes.iter().map(|d| d.abs() * frame.viewport.zoom).sum();
-                    period_px >= 2.5
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            let mut item_builder = PathBuilder::new();
-            let mut has_path = false;
-            if use_pattern {
-                if let Some(ref pat) = item.paint.pattern {
-                    for c in item.contours.iter().chain(item.strokes.iter()) {
-                        for styled in pat.apply(c) {
-                            if styled.points.len() == 1
-                                || (styled.points.len() == 2
-                                    && Vec3::distance(styled.points[0], styled.points[1]) <= 1e-9)
-                            {
-                                let s = frame.viewport.world_to_screen(styled.points[0]);
-                                canvas.draw_circle((s.x as f32, s.y as f32), 1.2, &dot_paint);
-                            } else if styled.points.len() >= 2 {
-                                add_skia_contour(&mut item_builder, &styled, frame);
-                                has_path = true;
-                            }
-                        }
-                    }
-                }
-            } else {
-                for c in item.contours.iter().chain(item.strokes.iter()) {
-                    if c.points.is_empty() {
-                        continue;
-                    }
-                    if c.points.len() == 1
-                        || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
-                    {
-                        let s = frame.viewport.world_to_screen(c.points[0]);
-                        canvas.draw_circle((s.x as f32, s.y as f32), 1.2, &dot_paint);
-                        continue;
-                    }
-                    add_skia_contour(&mut item_builder, c, frame);
-                    has_path = true;
-                }
-            }
-            if has_path {
-                canvas.draw_path(&item_builder.detach(), &stroke_paint);
-            }
-
-            // Stroke groups batched into 1 PathBuilder per group
-            stroke_paint.set_style(PaintStyle::Stroke);
-            for group in &item.stroke_groups {
-                if group.contours.is_empty() {
-                    continue;
-                }
-                let g_argb = if is_selected && frame.selection_color != 0 {
-                    frame.selection_color
-                } else {
-                    resolve_argb_alpha(group.argb, item.paint.argb)
-                };
-                stroke_paint.set_color(Color::new(g_argb));
-                let mut gb = PathBuilder::new();
-                let mut g_any = false;
-                for c in &group.contours {
-                    if c.points.len() >= 2 {
-                        add_skia_contour(&mut gb, c, frame);
-                        g_any = true;
-                    }
-                }
-                if g_any {
-                    canvas.draw_path(&gb.detach(), &stroke_paint);
-                }
-            }
-
-            // Text runs & rules (full font_family, bold, italic, width_factor, oblique_degrees,
-            // and mirrored/non-uniform x_axis/y_axis affine matrix)
-            if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
-                let x_len = ct.x_axis.length().max(1e-6);
-                let y_len = ct.y_axis.length().max(1e-6);
-                let ux_x = ct.x_axis.x / x_len;
-                let ux_y = -ct.x_axis.y / x_len;
-                let uy_x = -ct.y_axis.x / y_len;
-                let uy_y = ct.y_axis.y / y_len;
-                let x_to_y = x_len / y_len;
-                for run in &layout.runs {
-                    if run.text.is_empty() {
-                        continue;
-                    }
-                    let font_px = (run.style.height * y_len * frame.viewport.zoom) as f32;
-                    if font_px < 1.2 {
-                        continue;
-                    }
-                    let r_argb = if is_selected && frame.selection_color != 0 {
-                        frame.selection_color
-                    } else {
-                        resolve_argb_alpha(run.style.argb, item.paint.argb)
-                    };
-                    text_paint.set_color(Color::new(r_argb));
-                    let fam_key = (
-                        if run.style.font_family.is_empty() {
-                            "Arial".to_string()
-                        } else {
-                            run.style.font_family.clone()
-                        },
-                        run.style.bold,
-                        run.style.italic,
-                    );
-                    let tf_opt = typeface_cache.entry(fam_key.clone()).or_insert_with(|| {
-                        let weight = if fam_key.1 {
-                            skia_safe::font_style::Weight::BOLD
-                        } else {
-                            skia_safe::font_style::Weight::NORMAL
-                        };
-                        let slant = if fam_key.2 {
-                            skia_safe::font_style::Slant::Italic
-                        } else {
-                            skia_safe::font_style::Slant::Upright
-                        };
-                        let style = skia_safe::FontStyle::new(
-                            weight,
-                            skia_safe::font_style::Width::NORMAL,
-                            slant,
-                        );
-                        font_mgr.match_family_style(&fam_key.0, style)
-                    });
-                    if let Some(ref tf) = *tf_opt {
-                        font.set_typeface(tf.clone());
-                    }
-                    font.set_size(font_px.clamp(1.5, 256.0));
-                    let wf = if run.style.width_factor.is_finite() && run.style.width_factor > 0.05 {
-                        run.style.width_factor
-                    } else {
-                        1.0
-                    };
-                    let shear = -run
-                        .style
-                        .oblique_degrees
-                        .clamp(-85.0, 85.0)
-                        .to_radians()
-                        .tan();
-                    let sx = wf * x_to_y;
-                    let m11 = (sx * ux_x) as f32;
-                    let m12 = (sx * ux_y) as f32;
-                    let m21 = (shear * ux_x + uy_x) as f32;
-                    let m22 = (shear * ux_y + uy_y) as f32;
-                    let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
-                    let s = frame.viewport.world_to_screen(world_base);
-                    let is_id = (m11 - 1.0).abs() <= 1e-3
-                        && m12.abs() <= 1e-3
-                        && m21.abs() <= 1e-3
-                        && (m22 - 1.0).abs() <= 1e-3;
-                    if is_id {
-                        canvas.draw_str(&run.text, (s.x as f32, s.y as f32), &font, &text_paint);
-                    } else {
-                        canvas.save();
-                        let mat = SkMatrix::from_affine(&[
-                            m11, m12, m21, m22, s.x as f32, s.y as f32,
-                        ]);
-                        canvas.concat(&mat);
-                        canvas.draw_str(&run.text, (0.0, 0.0), &font, &text_paint);
-                        canvas.restore();
-                    }
-                }
-                for rule in &layout.rules {
-                    let wa = ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1;
-                    let wb = ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2;
-                    let sa = frame.viewport.world_to_screen(wa);
-                    let sb = frame.viewport.world_to_screen(wb);
-                    let r_argb = if is_selected && frame.selection_color != 0 {
-                        frame.selection_color
-                    } else {
-                        resolve_argb_alpha(rule.color, item.paint.argb)
-                    };
-                    rule_paint.set_color(Color::new(r_argb));
-                    rule_paint.set_stroke_width(
-                        (rule.thickness * y_len * frame.viewport.zoom).clamp(0.7, 6.0) as f32,
-                    );
-                    canvas.draw_line(
-                        (sa.x as f32, sa.y as f32),
-                        (sb.x as f32, sb.y as f32),
-                        &rule_paint,
+                    self.draw_native_item(
+                        canvas,
+                        item,
+                        frame,
+                        &sel_set,
+                        &mut fill_paint,
+                        &mut stroke_paint,
+                        &mut dot_paint,
+                        &mut text_paint,
+                        &mut rule_paint,
+                        &mut img_paint,
+                        &mut font,
+                        &mut resolved_sk_images,
                     );
                 }
-            } else if let Some(ref text) = item.text {
-                text_paint.set_color(Color::new(base_argb));
-                font.set_size(12.0);
-                let origin = item.source_to_world.point(Vec3::ZERO);
-                let s = frame.viewport.world_to_screen(origin);
-                canvas.draw_str(text, (s.x as f32, s.y as f32), &font, &text_paint);
+                flush_pending_strokes(
+                    canvas,
+                    &mut pending_stroke_key,
+                    &mut pending_stroke_builder,
+                    &mut stroke_paint,
+                );
             }
-
-            for _ in 0..clipped_depth {
-                canvas.restore();
-            }
-        }
-        flush_pending_strokes(
-            canvas,
-            &mut pending_stroke_key,
-            &mut pending_stroke_builder,
-            &mut stroke_paint,
-        );
         }
         Some(pixels)
     }
@@ -716,6 +1101,12 @@ impl SkiaRenderBackend {
                     .entry(image_file)
                     .or_insert_with(|| self.resolve_image(image_file));
                 if let Some((iw, ih, ref rgba)) = *entry {
+                    let mut img_clip_rect = clip_rect;
+                    let mut img_clip_polys = clip_polys.clone();
+                    if let Some(ref ic) = item.image_clip {
+                        img_clip_rect = combine_clip_screen_rect(img_clip_rect, ic, frame.viewport);
+                        append_clip_screen_polygon(&mut img_clip_polys, ic, frame.viewport);
+                    }
                     if let Some(ref ci) = item.cad_image {
                         if ci.corners.len() >= 4 {
                             blit_cad_image_affine_rgba(
@@ -728,8 +1119,8 @@ impl SkiaRenderBackend {
                                 ci,
                                 frame.viewport,
                                 bg,
-                                clip_rect,
-                                &clip_polys,
+                                img_clip_rect,
+                                &img_clip_polys,
                             );
                         } else {
                             blit_image_rgba(
@@ -741,8 +1132,8 @@ impl SkiaRenderBackend {
                                 rgba,
                                 item,
                                 frame,
-                                clip_rect,
-                                &clip_polys,
+                                img_clip_rect,
+                                &img_clip_polys,
                             );
                         }
                     } else {
@@ -755,16 +1146,21 @@ impl SkiaRenderBackend {
                             rgba,
                             item,
                             frame,
-                            clip_rect,
-                            &clip_polys,
+                            img_clip_rect,
+                            &img_clip_polys,
                         );
                     }
                 }
             }
 
-            // Fill closed regions using AET scanline (respecting fill_rule, gradient, & polygonal clips)
+            // Fill closed non-mask regions using AET scanline (respecting fill_rule, gradient, & polygonal clips)
+            let mut has_bg_masks = false;
             for region in &item.regions {
                 if region.contours.is_empty() {
+                    continue;
+                }
+                if region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB) {
+                    has_bg_masks = true;
                     continue;
                 }
                 if let Some(ref grad) = region.gradient {
@@ -870,8 +1266,136 @@ impl SkiaRenderBackend {
                     );
                 }
             }
+
+            // Background mask regions rendered AFTER strokes and BEFORE text
+            if has_bg_masks {
+                for region in &item.regions {
+                    if region.contours.is_empty() {
+                        continue;
+                    }
+                    if !(region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB)) {
+                        continue;
+                    }
+                    let mask_argb = match region.argb {
+                        Some(c) if c != BACKGROUND_MASK_ARGB => {
+                            resolve_argb_alpha(Some(c), base_argb)
+                        }
+                        _ => frame.background_argb,
+                    };
+                    fill_contours_aet_rgba(
+                        &mut pixels,
+                        w,
+                        h,
+                        &region.contours,
+                        region.fill_rule,
+                        frame,
+                        unpack_argb_to_rgba(mask_argb),
+                        clip_rect,
+                        &clip_polys,
+                    );
+                }
+            }
         }
         pixels
+    }
+}
+
+#[cfg(feature = "skia-native")]
+#[inline]
+fn bounds_in_viewport(bounds: Bounds2, vp: Viewport, w: f64, h: f64) -> bool {
+    if bounds.is_empty() {
+        return true;
+    }
+    let s0 = vp.world_to_screen(Vec3::xy(bounds.min_x, bounds.min_y));
+    let s1 = vp.world_to_screen(Vec3::xy(bounds.max_x, bounds.max_y));
+    let sx_min = s0.x.min(s1.x);
+    let sx_max = s0.x.max(s1.x);
+    let sy_min = s0.y.min(s1.y);
+    let sy_max = s0.y.max(s1.y);
+    !(sx_max < -16.0 || sx_min > w + 16.0 || sy_max < -16.0 || sy_min > h + 16.0)
+}
+
+#[cfg(feature = "skia-native")]
+fn is_retained_batchable_stroke(item: &RenderItem) -> bool {
+    if !item.clips.is_empty()
+        || item.clip.is_some()
+        || !item.regions.is_empty()
+        || item.filled
+        || !item.stroke_groups.is_empty()
+        || item.cad_image.is_some()
+        || item.image.is_some()
+        || item.cad_text.is_some()
+        || item.text.is_some()
+    {
+        return false;
+    }
+    if item
+        .paint
+        .pattern
+        .as_ref()
+        .is_some_and(|p| !p.dashes.is_empty())
+    {
+        return false;
+    }
+    let alpha = (item.paint.argb >> 24) & 0xFF;
+    if alpha != 0 && alpha != 0xFF {
+        return false;
+    }
+    let mut has_contour = false;
+    for c in item.contours.iter().chain(item.strokes.iter()) {
+        if c.points.is_empty() {
+            continue;
+        }
+        if c.points.len() == 1
+            || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+        {
+            return false;
+        }
+        has_contour = true;
+    }
+    has_contour
+}
+
+#[cfg(feature = "skia-native")]
+fn apply_skia_clip(canvas: &skia_safe::Canvas, clip: &RenderClip, frame: &RenderFrame) -> bool {
+    use skia_safe::{ClipOp, PathBuilder, Rect};
+    let clip_op = if clip.inverted {
+        ClipOp::Difference
+    } else {
+        ClipOp::Intersect
+    };
+    if clip.polygon.len() >= 3 {
+        let mut cb = PathBuilder::new();
+        for (i, &p) in clip.polygon.iter().enumerate() {
+            let s = frame.viewport.world_to_screen(p);
+            if i == 0 {
+                cb.move_to((s.x as f32, s.y as f32));
+            } else {
+                cb.line_to((s.x as f32, s.y as f32));
+            }
+        }
+        cb.close();
+        canvas.save();
+        canvas.clip_path(&cb.detach(), Some(clip_op), true);
+        true
+    } else if !clip.bounds.is_empty() {
+        let c0 = frame
+            .viewport
+            .world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
+        let c1 = frame
+            .viewport
+            .world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
+        let r = Rect::from_ltrb(
+            c0.x.min(c1.x) as f32,
+            c0.y.min(c1.y) as f32,
+            c0.x.max(c1.x) as f32,
+            c0.y.max(c1.y) as f32,
+        );
+        canvas.save();
+        canvas.clip_rect(r, Some(clip_op), true);
+        true
+    } else {
+        false
     }
 }
 
@@ -903,6 +1427,46 @@ fn fill_rgba_fast(buf: &mut [u8], px: [u8; 4]) {
     }
 }
 
+fn combine_clip_screen_rect(
+    acc: Option<(f64, f64, f64, f64)>,
+    clip: &RenderClip,
+    vp: Viewport,
+) -> Option<(f64, f64, f64, f64)> {
+    if clip.inverted || clip.bounds.is_empty() {
+        return acc;
+    }
+    let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
+    let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
+    let r = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
+    Some(match acc {
+        Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
+        None => r,
+    })
+}
+
+fn append_clip_screen_polygon(
+    out: &mut Vec<(Vec<(f64, f64)>, bool)>,
+    clip: &RenderClip,
+    vp: Viewport,
+) {
+    if clip.polygon.len() >= 3 {
+        let poly: Vec<(f64, f64)> = clip
+            .polygon
+            .iter()
+            .map(|&p| {
+                let s = vp.world_to_screen(p);
+                (s.x, s.y)
+            })
+            .collect();
+        out.push((poly, clip.inverted));
+    } else if clip.inverted && !clip.bounds.is_empty() {
+        let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
+        let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
+        let (x0, y0, x1, y1) = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
+        out.push((vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true));
+    }
+}
+
 fn item_clip_screen_rect(item: &RenderItem, vp: Viewport) -> Option<(f64, f64, f64, f64)> {
     let mut acc: Option<(f64, f64, f64, f64)> = None;
     let slice = if !item.clips.is_empty() {
@@ -913,16 +1477,7 @@ fn item_clip_screen_rect(item: &RenderItem, vp: Viewport) -> Option<(f64, f64, f
         &[]
     };
     for clip in slice {
-        if clip.inverted || clip.bounds.is_empty() {
-            continue;
-        }
-        let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
-        let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
-        let r = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
-        acc = Some(match acc {
-            Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
-            None => r,
-        });
+        acc = combine_clip_screen_rect(acc, clip, vp);
     }
     acc
 }
@@ -937,22 +1492,7 @@ fn item_clip_screen_polygons(item: &RenderItem, vp: Viewport) -> Vec<(Vec<(f64, 
         &[]
     };
     for clip in slice {
-        if clip.polygon.len() >= 3 {
-            let poly: Vec<(f64, f64)> = clip
-                .polygon
-                .iter()
-                .map(|&p| {
-                    let s = vp.world_to_screen(p);
-                    (s.x, s.y)
-                })
-                .collect();
-            out.push((poly, clip.inverted));
-        } else if clip.inverted && !clip.bounds.is_empty() {
-            let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
-            let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
-            let (x0, y0, x1, y1) = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
-            out.push((vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true));
-        }
+        append_clip_screen_polygon(&mut out, clip, vp);
     }
     out
 }
@@ -1013,6 +1553,21 @@ fn add_skia_contour(path: &mut skia_safe::PathBuilder, c: &RenderContour, frame:
     for &p in &c.points[1..] {
         let s = frame.viewport.world_to_screen(p);
         path.line_to((s.x as f32, s.y as f32));
+    }
+    if c.closed {
+        path.close();
+    }
+}
+
+#[cfg(feature = "skia-native")]
+fn add_skia_contour_local(path: &mut skia_safe::PathBuilder, c: &RenderContour, origin: Vec3) {
+    if c.points.len() < 2 {
+        return;
+    }
+    let p0 = c.points[0];
+    path.move_to(((p0.x - origin.x) as f32, (p0.y - origin.y) as f32));
+    for &p in &c.points[1..] {
+        path.line_to(((p.x - origin.x) as f32, (p.y - origin.y) as f32));
     }
     if c.closed {
         path.close();

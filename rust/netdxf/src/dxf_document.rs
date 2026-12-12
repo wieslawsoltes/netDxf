@@ -641,8 +641,17 @@ impl DxfDocument {
                     break;
                 }
                 if dim.block_name.is_empty() {
-                    let bname = format!("*D{next_idx}");
-                    next_idx += 1;
+                    let bname = loop {
+                        let candidate = format!("*D{next_idx}");
+                        next_idx += 1;
+                        if self.blocks.get(&candidate).is_none()
+                            && !new_blocks
+                                .iter()
+                                .any(|b: &Block| b.name().eq_ignore_ascii_case(&candidate))
+                        {
+                            break candidate;
+                        }
+                    };
                     let style = self
                         .dimension_styles
                         .get(&dim.style)
@@ -712,8 +721,17 @@ impl DxfDocument {
         for ent in self.entities.all_mut() {
             if let EntityObject::Dimension(dim) = ent {
                 if dim.block_name.is_empty() {
-                    let bname = format!("*D{next_idx}");
-                    next_idx += 1;
+                    let bname = loop {
+                        let candidate = format!("*D{next_idx}");
+                        next_idx += 1;
+                        if self.blocks.get(&candidate).is_none()
+                            && !new_blocks
+                                .iter()
+                                .any(|b: &Block| b.name().eq_ignore_ascii_case(&candidate))
+                        {
+                            break candidate;
+                        }
+                    };
                     let style = self
                         .dimension_styles
                         .get(&dim.style)

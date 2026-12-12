@@ -47,6 +47,14 @@ impl CadTextProjection {
             return None;
         }
 
+        // Embedded multiline attribute text: support both structured `MText` (from Rust capture)
+        // and DXF-packet `TextData.Content` (matching `.NET` `CadTextProjection.Embedded`).
+        if matches!(ty, "Attribute" | "AttributeDefinition") {
+            if let Some(embedded) = Self::read_embedded_attribute_mtext(&r) {
+                return Some(embedded);
+            }
+        }
+
         let is_mtext = ty == "MText" || r.field("HasMText").boolean(false);
         let content = r.field("Value").text().to_string();
         let origin = r.field("Position").vector(Vec3::ZERO);
@@ -154,7 +162,8 @@ impl CadTextProjection {
             let natural_w = (char_count * height * 0.6 * width_factor).max(1e-6);
             if span_len > 1e-6 {
                 let dir = span_vec / span_len;
-                let angle = dir.y.atan2(dir.x);
+                let basis = Affine3::object_coordinates(normal);
+                let angle = Vec3::dot(dir, basis.y).atan2(Vec3::dot(dir, basis.x));
                 eff_frame = Self::build_frame(origin, normal, angle);
                 if alignment.eq_ignore_ascii_case("Aligned") {
                     let ratio = span_len / natural_w;
@@ -234,6 +243,194 @@ impl CadTextProjection {
             background_argb: bg_argb,
             background_border_factor: bg_border_factor,
             has_text_frame,
+        })
+    }
+
+    fn read_embedded_attribute_mtext(r: &netdxf_shadow::ShadowReader<'_>) -> Option<CadTextSource> {
+        const ATTACHMENTS: [&str; 9] = [
+            "TopLeft",
+            "TopCenter",
+            "TopRight",
+            "MiddleLeft",
+            "MiddleCenter",
+            "MiddleRight",
+            "BottomLeft",
+            "BottomCenter",
+            "BottomRight",
+        ];
+
+        // 1. Check `TextData.Content` packet (matching `.NET` `AttributeTextData`/`AttributeMText`)
+        let td_content = r.field("TextData").field("Content");
+        if td_content.exists() {
+            let mut fields: std::collections::HashMap<i32, f64> = std::collections::HashMap::new();
+            let mut order: Vec<i32> = Vec::new();
+            for tag in td_content.field("Fields").items() {
+                let code = tag.field("Code").number(f64::NAN);
+                if code.is_finite() {
+                    let ci = code as i32;
+                    let val = tag.field("Value").number(f64::NAN);
+                    if val.is_finite() {
+                        fields.insert(ci, val);
+                        order.push(ci);
+                    }
+                }
+            }
+            let num = |code: i32, fallback: f64| -> f64 {
+                fields.get(&code).copied().unwrap_or(fallback)
+            };
+            let vec3_code = |code: i32, fallback: Vec3| -> Vec3 {
+                if fields.contains_key(&code)
+                    || fields.contains_key(&(code + 10))
+                    || fields.contains_key(&(code + 20))
+                {
+                    Vec3::new(num(code, 0.0), num(code + 10, 0.0), num(code + 20, 0.0))
+                } else {
+                    fallback
+                }
+            };
+            let raw_normal = vec3_code(210, Vec3::UNIT_Z);
+            let normal = if raw_normal.length() > 1e-12 {
+                raw_normal.normalized()
+            } else {
+                Vec3::UNIT_Z
+            };
+            let basis = Affine3::object_coordinates(normal);
+            let text_dir = vec3_code(11, Vec3::UNIT_X);
+            let mut rotation = num(50, 0.0);
+            if fields.contains_key(&11) && text_dir.length() > 1e-12 {
+                let p11 = order.iter().position(|&c| c == 11);
+                let p50 = order.iter().position(|&c| c == 50);
+                if p50.is_none() || p11 > p50 {
+                    rotation = Vec3::dot(text_dir, basis.y)
+                        .atan2(Vec3::dot(text_dir, basis.x))
+                        .to_degrees();
+                }
+            }
+            let axes = basis * Affine3::rotate_z(rotation.to_radians());
+            let origin = vec3_code(10, Vec3::ZERO);
+            let height = num(40, 2.5).max(1e-6);
+            let width = num(41, 0.0).max(0.0);
+            let attach_idx = (num(71, 1.0).round() as usize).clamp(1, 9) - 1;
+            let factor = num(44, 1.0).clamp(0.25, 4.0);
+            let exact = num(73, 1.0).round() as i32 == 2;
+            let flow = num(72, 5.0).round() as i16;
+            let style_reader = td_content.field("Style");
+            let style_name = if style_reader.exists() {
+                style_reader.field("Name").text().to_string()
+            } else {
+                "Standard".to_string()
+            };
+            let font = style_reader.field("FontFile").text().to_string();
+            let fam = style_reader.field("FontFamilyName").text().to_string();
+            let font_family = if fam.is_empty() { font.clone() } else { fam };
+            let bg_flags = num(90, 0.0) as i32;
+            let has_background = fields.contains_key(&90) && (bg_flags & 3) != 0;
+            let bg_use_canvas = (bg_flags & 2) != 0;
+            let has_text_frame = (bg_flags & 16) != 0;
+            let bg_border_factor = num(45, 1.5).clamp(1.0, 5.0);
+            let bg_argb = fields
+                .get(&421)
+                .map(|&tc| 0xFF00_0000 | ((tc as u32) & 0x00FF_FFFF));
+            return Some(CadTextSource {
+                text: CadText {
+                    content: td_content.field("Value").text().to_string(),
+                    origin,
+                    x_axis: axes.x,
+                    y_axis: axes.y,
+                    height,
+                    width,
+                    width_factor: 1.0,
+                    oblique_angle: 0.0,
+                    font,
+                    font_family,
+                    alignment: ATTACHMENTS[attach_idx].to_string(),
+                    is_mtext: true,
+                    multiline: true,
+                    line_spacing: CadLineSpacing { factor, exact },
+                },
+                normal,
+                rotation,
+                style_name: style_name.clone(),
+                style: style_name,
+                drawing_direction: flow,
+                has_background,
+                background_use_canvas: bg_use_canvas,
+                background_argb: bg_argb,
+                background_border_factor: bg_border_factor,
+                has_text_frame,
+            });
+        }
+
+        // 2. Check structured `MText` field (captured from `Attribute.mtext` in `shadow_session.rs`)
+        let mt = r.field("MText");
+        if !mt.exists() {
+            return None;
+        }
+        let content = mt.field("Value").text().to_string();
+        if content.is_empty() {
+            return None;
+        }
+        let origin = mt.field("Position").vector(r.field("Position").vector(Vec3::ZERO));
+        let raw_normal = mt.field("Normal").vector(r.field("Normal").vector(Vec3::UNIT_Z));
+        let normal = if raw_normal.length() > 1e-12 {
+            raw_normal.normalized()
+        } else {
+            Vec3::UNIT_Z
+        };
+        let rotation = mt.field("Rotation").number(0.0);
+        let frame = Self::build_frame(origin, normal, rotation.to_radians());
+        let style_reader = if mt.field("Style").exists() {
+            mt.field("Style")
+        } else {
+            r.field("Style")
+        };
+        let style_name = if style_reader.exists() {
+            style_reader.field("Name").text().to_string()
+        } else {
+            "Standard".to_string()
+        };
+        let font = style_reader.field("FontFile").text().to_string();
+        let fam = style_reader.field("FontFamilyName").text().to_string();
+        let font_family = if fam.is_empty() { font.clone() } else { fam };
+        let height = mt.field("Height").number(r.field("Height").number(2.5)).max(1e-6);
+        let width = mt.field("RectangleWidth").number(0.0).max(0.0);
+        let alignment = {
+            let ap = mt.field("AttachmentPoint").text().to_string();
+            if ap.is_empty() { "TopLeft".to_string() } else { ap }
+        };
+        let factor = mt.field("LineSpacingFactor").number(1.0).clamp(0.25, 4.0);
+        let exact = mt
+            .field("LineSpacingStyle")
+            .text()
+            .eq_ignore_ascii_case("Exact");
+        let flow = mt.field("DrawingDirection").number(5.0) as i16;
+        Some(CadTextSource {
+            text: CadText {
+                content,
+                origin,
+                x_axis: frame.x,
+                y_axis: frame.y,
+                height,
+                width,
+                width_factor: 1.0,
+                oblique_angle: 0.0,
+                font,
+                font_family,
+                alignment,
+                is_mtext: true,
+                multiline: true,
+                line_spacing: CadLineSpacing { factor, exact },
+            },
+            normal,
+            rotation,
+            style_name: style_name.clone(),
+            style: style_name,
+            drawing_direction: flow,
+            has_background: false,
+            background_use_canvas: false,
+            background_argb: None,
+            background_border_factor: 1.5,
+            has_text_frame: false,
         })
     }
 
