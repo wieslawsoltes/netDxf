@@ -28,11 +28,23 @@ pub struct SpatialIndex {
 
 impl SpatialIndex {
     pub fn build(occurrences: &[CadOccurrence]) -> Self {
-        let mut items: Vec<(Bounds2, usize)> = occurrences
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| !o.bounds.is_empty())
-            .map(|(i, o)| (o.bounds, i))
+        Self::from_bounds(
+            occurrences
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| !o.bounds.is_empty())
+                .map(|(i, o)| (o.bounds, i)),
+        )
+    }
+
+    /// Builds a 2D BVH spatial index directly from `(bounds, item_index)` pairs.
+    pub fn from_bounds<I>(bounds: I) -> Self
+    where
+        I: IntoIterator<Item = (Bounds2, usize)>,
+    {
+        let mut items: Vec<(Bounds2, usize)> = bounds
+            .into_iter()
+            .filter(|(b, _)| !b.is_empty())
             .collect();
         let nodes = build_bvh(&mut items);
         Self {
@@ -40,6 +52,16 @@ impl SpatialIndex {
             nodes,
             refit_count: 0,
         }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
     }
 
     #[inline]
@@ -56,6 +78,11 @@ impl SpatialIndex {
             .collect();
         self.nodes = build_bvh(&mut self.items);
         self.refit_count += 1;
+    }
+
+    #[inline]
+    pub fn query_bounds(&self, region: Bounds2) -> Vec<usize> {
+        self.query(region)
     }
 
     pub fn query(&self, region: Bounds2) -> Vec<usize> {

@@ -276,6 +276,12 @@ public sealed partial class StandardEntityProjector
                 var knots = edge["Knots"].Items.Select(v => v.Number()).ToImmutableArray();
                 var degree = (int)edge["Degree"].Number();
                 var periodic = edge["IsPeriodic"].Boolean();
+                if (raw.Length < 2)
+                {
+                    var fits = edge["FitPoints"].Items.Select(v => v.Vector() with { Z = 0 }).ToArray();
+                    if (fits.Length == 2) { yield return new LineCurve(fits[0], fits[1]); break; }
+                    if (fits.Length >= 3) { yield return InterpolateCubicSpline(fits, periodic); break; }
+                }
                 if (degree < 1 || degree > 32) throw new ArgumentException("Invalid hatch spline degree.");
                 if (periodic && knots.Length == raw.Length + 2 * degree + 1)
                 {

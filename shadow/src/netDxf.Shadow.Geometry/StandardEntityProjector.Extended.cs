@@ -510,6 +510,25 @@ public sealed partial class StandardEntityProjector
             regions.Add(new([tri], CadFillRule.EvenOdd));
     }
 
+    private static int? ReadCustomHeaderInt(ShadowReader doc, string varName)
+    {
+        if (!doc.Exists) return null;
+        var custom = doc["DrawingVariables"]["CustomVariables"];
+        if (!custom.Exists) return null;
+        foreach (var item in custom.Items)
+        {
+            if (string.Equals(item["Name"].Text, varName, StringComparison.OrdinalIgnoreCase))
+            {
+                var val = item["Value"];
+                var n = val.Number(double.NaN);
+                if (double.IsFinite(n)) return (int)Math.Round(n);
+                if (int.TryParse(val.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsed))
+                    return parsed;
+            }
+        }
+        return null;
+    }
+
     private static CadGeometry ProjectUnderlay(ShadowReader entity, Affine3 basis)
     {
         var pos = entity["Position"].Vector();
@@ -518,8 +537,52 @@ public sealed partial class StandardEntityProjector
         var sy = Math.Max(1e-6, Math.Abs(scale.Y));
         var rot = entity["Rotation"].Number(0) * Degrees;
         var xform = Affine3.Move(pos) * basis * Affine3.RotateZ(rot) * Affine3.Scale(new(sx, sy, 1));
+
+        var disp = entity["DisplayOptions"];
+        var dispText = disp.Text;
+        var dispBits = int.TryParse(dispText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedBits)
+            ? parsedBits
+            : (int)Math.Round(disp.Number(0));
+        bool HasDispFlag(string name, int bit) =>
+            (dispBits & bit) != 0 || dispText.Split(',', StringSplitOptions.TrimEntries)
+                .Any(part => part.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+        var showUnderlay = entity["ShowUnderlay"].Exists
+            ? entity["ShowUnderlay"].Boolean(true)
+            : (!disp.Exists || HasDispFlag("ShowUnderlay", 2));
+        var clippingOn = entity["ClippingOn"].Exists
+            ? entity["ClippingOn"].Boolean(false)
+            : (!disp.Exists || HasDispFlag("ClippingOn", 1));
+        var monochrome = entity["Monochrome"].Exists
+            ? entity["Monochrome"].Boolean(false)
+            : (disp.Exists && HasDispFlag("Monochrome", 4));
+        var contrast = Math.Clamp(entity["Contrast"].Number(100), 20, 100);
+        var fade = Math.Clamp(entity["Fade"].Number(0), 0, 80);
+
+        // Honor $PDFFRAME / $DGNFRAME / $DWFFRAME frame visibility variables
+        var showFrame = true;
+        if (entity.Snapshot is { } snap)
+        {
+            var doc = entity.Resolve(snap.Root);
+            if (doc.Exists)
+            {
+                var uType = entity["UnderlayType"].Exists
+                    ? entity["UnderlayType"].Text
+                    : entity["Definition"]["Type"].Text;
+                var isDgn = entity.Type == "DgnUnderlay" || string.Equals(uType, "DGN", StringComparison.OrdinalIgnoreCase);
+                var isDwf = entity.Type == "DwfUnderlay" || string.Equals(uType, "DWF", StringComparison.OrdinalIgnoreCase);
+                var directName = isDgn ? "DgnFrame" : isDwf ? "DwfFrame" : "PdfFrame";
+                var headerName = isDgn ? "$DGNFRAME" : isDwf ? "$DWFFRAME" : "$PDFFRAME";
+                if (doc[directName].Exists)
+                    showFrame = (int)Math.Round(doc[directName].Number(1)) != 0;
+                else if (ReadCustomHeaderInt(doc, headerName) is { } frameVal)
+                    showFrame = frameVal != 0;
+            }
+        }
+        if (!showFrame && !showUnderlay) return CadGeometry.Empty;
+
         var boundary = entity["ClippingBoundary"];
-        var rawPts = boundary.Exists
+        var rawPts = clippingOn && boundary.Exists
             ? (boundary["Vertexes"].Exists ? boundary["Vertexes"].Items : boundary.Items).Select(v => v.Vector()).ToArray()
             : [];
         Vec3[] localPts;
@@ -529,13 +592,61 @@ public sealed partial class StandardEntityProjector
             localPts = [new(a.X, a.Y), new(b.X, a.Y), new(b.X, b.Y), new(a.X, b.Y)];
         }
         else if (rawPts.Length >= 3) localPts = rawPts;
-        else localPts = [new(0, 0), new(1, 0), new(1, 1), new(0, 1)];
+        else
+        {
+            var w = Math.Max(1e-6, entity["Width"].Number(1));
+            var h = Math.Max(1e-6, entity["Height"].Number(1));
+            localPts = [new(0, 0), new(w, 0), new(w, h), new(0, h)];
+        }
         var worldPts = localPts.Select(xform.Point).ToArray();
         var contours = ImmutableArray.CreateBuilder<CadContour>();
-        contours.Add(Polyline(worldPts, true).Contours[0]);
-        if (worldPts.Length == 4)
-            contours.Add(new([new LineCurve(worldPts[0], worldPts[2])], false));
-        return new(contours.ToImmutable());
+        var strokeGroups = ImmutableArray.CreateBuilder<CadStrokeGroup>();
+        if (showFrame && worldPts.Length >= 3)
+            contours.Add(Polyline(worldPts, true).Contours[0]);
+        if (showUnderlay && worldPts.Length >= 4)
+        {
+            var interior = new CadContour([new LineCurve(worldPts[0], worldPts[2])], false);
+            if (monochrome || fade > 0.5 || Math.Abs(contrast - 100.0) > 0.5)
+            {
+                var alpha = (uint)Math.Round(Math.Clamp(1.0 - fade / 100.0, 0.15, 1.0) * 255.0);
+                var lum = (uint)Math.Round(Math.Clamp(128.0 + (contrast - 50.0) * 1.2, 40.0, 235.0));
+                uint argb = monochrome
+                    ? (alpha << 24) | (lum << 16) | (lum << 8) | lum
+                    : (alpha << 24) | (Math.Min(255u, lum * 9u / 10u) << 16) | (Math.Min(255u, lum * 95u / 100u) << 8) | Math.Min(255u, lum);
+                strokeGroups.Add(new([interior], argb));
+            }
+            else
+            {
+                contours.Add(interior);
+            }
+        }
+        if (contours.Count == 0 && strokeGroups.Count == 0) return CadGeometry.Empty;
+        return new(contours.ToImmutable()) { Strokes = strokeGroups.ToImmutable() };
+    }
+
+    private static CadGeometry ProjectShapeFallback(ShadowReader entity, Affine3 basis)
+    {
+        var pos = entity["Position"].Vector();
+        var size = Math.Max(1e-3, Math.Abs(entity["Size"].Number(entity["Height"].Number(1.0))));
+        var widthFactor = Math.Clamp(Math.Abs(entity["WidthFactor"].Number(1.0)), 0.1, 10.0);
+        var rot = entity["Rotation"].Number(0) * Degrees;
+        var frame = basis * Affine3.RotateZ(rot);
+        var halfY = size * 0.5;
+        var halfX = halfY * widthFactor;
+        var top = pos + frame.Y * halfY;
+        var right = pos + frame.X * halfX;
+        var bottom = pos - frame.Y * halfY;
+        var left = pos - frame.X * halfX;
+        var cx = frame.X * (halfX * 0.6);
+        var cy = frame.Y * (halfY * 0.6);
+        return new([
+            new([
+                new LineCurve(top, right), new LineCurve(right, bottom),
+                new LineCurve(bottom, left), new LineCurve(left, top)
+            ], true),
+            new([new LineCurve(pos - cx, pos + cx)], false),
+            new([new LineCurve(pos - cy, pos + cy)], false)
+        ]);
     }
 
     private static CadGeometry ProjectPolygonMesh(ShadowReader entity)
@@ -1032,8 +1143,10 @@ public sealed partial class StandardEntityProjector
         {
             var (r, c) = kv.Key;
             var cell = kv.Value;
-            var rs = Math.Clamp((int)Math.Round(cell["RowSpan"].Number(1)), 1, nRows - r);
-            var cs = Math.Clamp((int)Math.Round(cell["ColumnSpan"].Number(1)), 1, nCols - c);
+            var rsVal = cell["RowSpan"].Exists ? cell["RowSpan"].Number(1) : ReadCellTagNumber(cell, 176, 1);
+            var csVal = cell["ColumnSpan"].Exists ? cell["ColumnSpan"].Number(1) : ReadCellTagNumber(cell, 175, 1);
+            var rs = Math.Clamp((int)Math.Round(rsVal), 1, nRows - r);
+            var cs = Math.Clamp((int)Math.Round(csVal), 1, nCols - c);
             if (rs > 1 || cs > 1)
             {
                 spans[(r, c)] = (rs, cs);
@@ -1044,6 +1157,7 @@ public sealed partial class StandardEntityProjector
         }
 
         var contours = ImmutableArray.CreateBuilder<CadContour>();
+        var borderStrokes = ImmutableArray.CreateBuilder<CadStrokeGroup>();
         var bgRegions = ImmutableArray.CreateBuilder<CadRegion>();
         var components = ImmutableArray.CreateBuilder<CadComponent>();
         var cellIdx = 0;
@@ -1064,18 +1178,28 @@ public sealed partial class StandardEntityProjector
                 var bl = pos + xDir * x0 - yDir * y1;
 
                 var hasCell = cellMap.TryGetValue((r, c), out var cell);
-                var bTop = !hasCell || cell["BorderTop"].Boolean(true);
-                var bRight = !hasCell || cell["BorderRight"].Boolean(true);
-                var bBottom = !hasCell || cell["BorderBottom"].Boolean(true);
-                var bLeft = !hasCell || cell["BorderLeft"].Boolean(true);
-                if (bTop) contours.Add(new([new LineCurve(tl, tr)], false));
-                if (bRight) contours.Add(new([new LineCurve(tr, br)], false));
-                if (bBottom) contours.Add(new([new LineCurve(br, bl)], false));
-                if (bLeft) contours.Add(new([new LineCurve(bl, tl)], false));
-
-                if (hasCell && cell["BackgroundColorArgb"].Exists)
+                var bTop = !hasCell || ReadCellBorderVisible(cell, "BorderTop", 275);
+                var bRight = !hasCell || ReadCellBorderVisible(cell, "BorderRight", 276);
+                var bBottom = !hasCell || ReadCellBorderVisible(cell, "BorderBottom", 277);
+                var bLeft = !hasCell || ReadCellBorderVisible(cell, "BorderLeft", 278);
+                var commonBorderArgb = hasCell && cell["BorderColorArgb"].Exists ? (uint)cell["BorderColorArgb"].Number(0) : 0u;
+                void EmitBorder(bool visible, Vec3 a, Vec3 b, string fieldName, int tagCode)
                 {
-                    var bgArgb = (uint)cell["BackgroundColorArgb"].Number(0);
+                    if (!visible) return;
+                    var seg = new CadContour([new LineCurve(a, b)], false);
+                    var colorArgb = hasCell ? ReadCellColorArgb(cell, fieldName, tagCode, 0) : 0u;
+                    if (colorArgb == 0) colorArgb = commonBorderArgb;
+                    if (colorArgb != 0) borderStrokes.Add(new([seg], colorArgb));
+                    else contours.Add(seg);
+                }
+                EmitBorder(bTop, tl, tr, "BorderTopColorArgb", 64);
+                EmitBorder(bRight, tr, br, "BorderRightColorArgb", 65);
+                EmitBorder(bBottom, br, bl, "BorderBottomColorArgb", 66);
+                EmitBorder(bLeft, bl, tl, "BorderLeftColorArgb", 68);
+
+                if (hasCell)
+                {
+                    var bgArgb = ReadCellBackgroundColorArgb(cell);
                     if (bgArgb != 0)
                     {
                         bgRegions.Add(new([new([
@@ -1083,48 +1207,181 @@ public sealed partial class StandardEntityProjector
                             new LineCurve(br, bl), new LineCurve(bl, tl)
                         ], true)], CadFillRule.EvenOdd) { Argb = bgArgb });
                     }
-                }
 
-                if (hasCell)
-                {
                     var lit = cell["LiteralValue"].Exists ? cell["LiteralValue"].Text : cell["Text"].Text;
                     if (!string.IsNullOrWhiteSpace(lit))
                     {
                         var cellW = x1 - x0;
                         var cellH = y1 - y0;
-                        var th = Math.Clamp(cellH * 0.45, 0.25, cellH * 0.8);
+                        var rawTh = cell["TextHeight"].Exists
+                            ? cell["TextHeight"].Number(cellH * 0.45)
+                            : ReadCellTagNumber(cell, 140, cellH * 0.45);
+                        var th = Math.Clamp(rawTh, 0.25, Math.Max(0.25, cellH * 0.85));
                         var pad = Math.Min(cellW, cellH) * 0.1;
-                        var (alignStr, ox, oy) = ResolveTableCellAlignment(cell["Alignment"], x0, x1, y0, y1, pad);
+                        var (alignStr, ox, oy) = ResolveTableCellAlignment(cell, x0, x1, y0, y1, pad);
                         var origin = pos + xDir * ox - yDir * oy;
                         var ct = new CadText(lit, origin, xDir, yDir, th, "sans-serif", alignStr, true, Math.Max(0.1, cellW - 2 * pad));
-                        components.Add(new($"cell-{cellIdx++}", new([], Text: ct)));
+                        var textArgb = ReadCellColorArgb(cell, "TextColorArgb", 62, 421);
+                        CadComponentStyle? compStyle = textArgb != 0
+                            ? new CadComponentStyle(
+                                CadStyle.Default with { Argb = textArgb },
+                                Color: CadStyleSource.Explicit,
+                                Alpha: CadStyleSource.Parent,
+                                Lineweight: CadStyleSource.Parent,
+                                Dashes: CadStyleSource.Parent,
+                                InheritLayer: true)
+                            : null;
+                        components.Add(new($"cell-{cellIdx++}", new([], Text: ct), compStyle));
                     }
                 }
             }
         }
-        components.Insert(0, new("grid", new(contours.ToImmutable()) { Regions = bgRegions.ToImmutable() }));
+        components.Insert(0, new("grid", new(contours.ToImmutable()) { Regions = bgRegions.ToImmutable(), Strokes = borderStrokes.ToImmutable() }));
         return components.Count == 1 ? components[0].Geometry : new([]) { Components = components.ToImmutable() };
     }
 
+    private static double ReadCellTagNumber(ShadowReader cell, int code, double fallback)
+    {
+        var tags = cell["Tags"];
+        if (!tags.Exists) return fallback;
+        foreach (var tag in tags.Items)
+        {
+            if ((int)Math.Round(tag["Code"].Number(-1)) == code)
+            {
+                var v = tag["Value"].Number(double.NaN);
+                if (double.IsFinite(v)) return v;
+                if (double.TryParse(tag["Value"].Text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed) && double.IsFinite(parsed))
+                    return parsed;
+            }
+        }
+        return fallback;
+    }
+
+    private static bool ReadCellBorderVisible(ShadowReader cell, string fieldName, int tagCode)
+    {
+        if (cell[fieldName].Exists) return cell[fieldName].Boolean(true);
+        var tags = cell["Tags"];
+        if (tags.Exists)
+        {
+            foreach (var tag in tags.Items)
+            {
+                if ((int)Math.Round(tag["Code"].Number(-1)) == tagCode)
+                {
+                    var text = tag["Value"].Text.Trim();
+                    return text != "0" && !text.Equals("false", StringComparison.OrdinalIgnoreCase);
+                }
+            }
+        }
+        return true;
+    }
+
+    private static uint ReadCellColorArgb(ShadowReader cell, string fieldName, int aciTagCode, int trueColorTagCode)
+    {
+        if (cell[fieldName].Exists)
+        {
+            var n = (uint)cell[fieldName].Number(0);
+            if (n != 0) return n;
+        }
+        var tags = cell["Tags"];
+        if (!tags.Exists) return 0u;
+        uint trueColor = 0u;
+        int aci = 0;
+        foreach (var tag in tags.Items)
+        {
+            var code = (int)Math.Round(tag["Code"].Number(-1));
+            if (trueColorTagCode != 0 && code == trueColorTagCode)
+            {
+                var v = tag["Value"].Number(double.NaN);
+                if (double.IsFinite(v) && v >= 0) trueColor = 0xff000000u | ((uint)v & 0x00ffffffu);
+            }
+            else if (aciTagCode != 0 && code == aciTagCode)
+            {
+                var v = (int)Math.Round(tag["Value"].Number(0));
+                if (v is >= 1 and <= 255) aci = v;
+            }
+        }
+        if (trueColor != 0) return trueColor;
+        return aci is >= 1 and <= 255 ? ResolveBasicAciArgb(aci) : 0u;
+    }
+
+    private static uint ReadCellBackgroundColorArgb(ShadowReader cell)
+    {
+        if (cell["BackgroundColorArgb"].Exists)
+        {
+            var n = (uint)cell["BackgroundColorArgb"].Number(0);
+            if (n != 0) return n;
+        }
+        var tags = cell["Tags"];
+        if (!tags.Exists) return 0u;
+        var fillEnabled = false;
+        uint trueColor = 0u;
+        int aci = 0;
+        foreach (var tag in tags.Items)
+        {
+            var code = (int)Math.Round(tag["Code"].Number(-1));
+            if (code == 283)
+            {
+                var s = tag["Value"].Text.Trim();
+                fillEnabled = s == "1" || s.Equals("true", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (code == 420)
+            {
+                var v = tag["Value"].Number(double.NaN);
+                if (double.IsFinite(v) && v >= 0) trueColor = 0xff000000u | ((uint)v & 0x00ffffffu);
+            }
+            else if (code == 63)
+            {
+                var v = (int)Math.Round(tag["Value"].Number(0));
+                if (v is >= 1 and <= 255) aci = v;
+            }
+        }
+        if (!fillEnabled) return 0u;
+        if (trueColor != 0) return trueColor;
+        return aci is >= 1 and <= 255 ? ResolveBasicAciArgb(aci) : 0u;
+    }
+
     private static (string Alignment, double X, double Y) ResolveTableCellAlignment(
-        ShadowReader alignField, double x0, double x1, double y0, double y1, double pad)
+        ShadowReader cell, double x0, double x1, double y0, double y1, double pad)
     {
         var cx = (x0 + x1) * 0.5;
         var cy = (y0 + y1) * 0.5;
-        if (!alignField.Exists) return ("MiddleCenter", cx, cy);
-        var code = (int)Math.Round(alignField.Number(5));
-        return code switch
+        var alignField = cell["Alignment"];
+        string rawText;
+        if (alignField.Exists)
         {
-            1 => ("TopLeft", x0 + pad, y0 + pad),
-            2 => ("TopCenter", cx, y0 + pad),
-            3 => ("TopRight", x1 - pad, y0 + pad),
-            4 => ("MiddleLeft", x0 + pad, cy),
-            6 => ("MiddleRight", x1 - pad, cy),
-            7 => ("BottomLeft", x0 + pad, y1 - pad),
-            8 => ("BottomCenter", cx, y1 - pad),
-            9 => ("BottomRight", x1 - pad, y1 - pad),
-            _ => ("MiddleCenter", cx, cy),
-        };
+            rawText = alignField.Text.Trim();
+        }
+        else
+        {
+            var tagCode = (int)Math.Round(ReadCellTagNumber(cell, 170, 5));
+            rawText = tagCode.ToString(CultureInfo.InvariantCulture);
+        }
+        if (string.IsNullOrEmpty(rawText)) return ("MiddleCenter", cx, cy);
+        if (int.TryParse(rawText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var code))
+        {
+            return code switch
+            {
+                1 => ("TopLeft", x0 + pad, y0 + pad),
+                2 => ("TopCenter", cx, y0 + pad),
+                3 => ("TopRight", x1 - pad, y0 + pad),
+                4 => ("MiddleLeft", x0 + pad, cy),
+                6 => ("MiddleRight", x1 - pad, cy),
+                7 => ("BottomLeft", x0 + pad, y1 - pad),
+                8 => ("BottomCenter", cx, y1 - pad),
+                9 => ("BottomRight", x1 - pad, y1 - pad),
+                _ => ("MiddleCenter", cx, cy),
+            };
+        }
+        var norm = rawText.ToLowerInvariant();
+        if (norm.Contains("topleft")) return ("TopLeft", x0 + pad, y0 + pad);
+        if (norm.Contains("topcenter")) return ("TopCenter", cx, y0 + pad);
+        if (norm.Contains("topright")) return ("TopRight", x1 - pad, y0 + pad);
+        if (norm.Contains("middleleft")) return ("MiddleLeft", x0 + pad, cy);
+        if (norm.Contains("middleright")) return ("MiddleRight", x1 - pad, cy);
+        if (norm.Contains("bottomleft")) return ("BottomLeft", x0 + pad, y1 - pad);
+        if (norm.Contains("bottomcenter")) return ("BottomCenter", cx, y1 - pad);
+        if (norm.Contains("bottomright")) return ("BottomRight", x1 - pad, y1 - pad);
+        return ("MiddleCenter", cx, cy);
     }
 
     private static CadGeometry ProjectSingleText(ShadowReader entity, CadTextSource source)

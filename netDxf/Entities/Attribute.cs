@@ -503,7 +503,7 @@ namespace netDxf.Entities
             }
             else
             {
-                mirrText = this.Owner.Owner.Record.Owner.Owner.DrawingVariables.MirrText;
+                mirrText = this.Owner.Owner.Record?.Owner?.Owner?.DrawingVariables.MirrText ?? Text.DefaultMirrText;
             }
 
             this.TransformBy(transformation, translation, mirrText);

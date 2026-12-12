@@ -28,6 +28,21 @@ bitflags! {
     }
 }
 
+bitflags! {
+    /// Vertex flags (group code 70 on `VERTEX`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct VertexTypeFlags: i16 {
+        const NONE = 0;
+        const CURVE_FIT_VERTEX = 1;
+        const CURVE_FIT_TANGENT_DEFINED = 2;
+        const SPLINE_VERTEX_CREATED = 8;
+        const SPLINE_CONTROL_FRAME = 16;
+        const POLYLINE_3D_VERTEX = 32;
+        const POLYGON_MESH_VERTEX = 64;
+        const POLYFACE_MESH_VERTEX = 128;
+    }
+}
+
 /// Smooth surface type for polylines.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[repr(i16)]
@@ -53,7 +68,7 @@ impl PolylineSmoothType {
     }
 }
 
-/// Represents a DXF lightweight 2D polyline (`LWPOLYLINE`).
+/// Represents a DXF lightweight (`LWPOLYLINE`) or heavyweight 2D (`POLYLINE`) polyline.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Polyline2D {
     pub common: EntityCommon,
@@ -65,6 +80,13 @@ pub struct Polyline2D {
     pub legacy_default_start_width: f64,
     pub legacy_default_end_width: f64,
     pub end_sequence_handle: Option<String>,
+    pub smooth_type: PolylineSmoothType,
+    pub is_heavyweight: bool,
+    pub is_curve_fit: bool,
+    pub is_spline_fit: bool,
+    pub vertex_tangents: Vec<Option<f64>>,
+    pub vertex_flags: Vec<i16>,
+    pub spline_control_vertexes: Vec<Polyline2DVertex>,
 }
 
 impl Polyline2D {
@@ -81,6 +103,13 @@ impl Polyline2D {
             legacy_default_start_width: 0.0,
             legacy_default_end_width: 0.0,
             end_sequence_handle: None,
+            smooth_type: PolylineSmoothType::NoSmooth,
+            is_heavyweight: false,
+            is_curve_fit: false,
+            is_spline_fit: false,
+            vertex_tangents: Vec::new(),
+            vertex_flags: Vec::new(),
+            spline_control_vertexes: Vec::new(),
         }
     }
 
@@ -151,7 +180,53 @@ impl Polyline2D {
 
     #[inline]
     pub fn smooth_type(&self) -> PolylineSmoothType {
-        PolylineSmoothType::NoSmooth
+        self.smooth_type
+    }
+
+    #[inline]
+    pub fn vertex_tangent(&self, index: usize) -> Option<f64> {
+        self.vertex_tangents.get(index).copied().flatten()
+    }
+
+    pub fn set_vertex_tangent(&mut self, index: usize, tangent: Option<f64>) -> bool {
+        if index >= self.vertexes.len() {
+            return false;
+        }
+        if self.vertex_tangents.len() < self.vertexes.len() {
+            self.vertex_tangents.resize(self.vertexes.len(), None);
+        }
+        self.vertex_tangents[index] = tangent;
+        if tangent.is_some() {
+            if self.vertex_flags.len() < self.vertexes.len() {
+                self.vertex_flags.resize(self.vertexes.len(), 0);
+            }
+            self.vertex_flags[index] |= VertexTypeFlags::CURVE_FIT_TANGENT_DEFINED.bits();
+        }
+        true
+    }
+
+    #[inline]
+    pub fn vertex_flags_at(&self, index: usize) -> i16 {
+        self.vertex_flags.get(index).copied().unwrap_or(0)
+    }
+
+    pub fn set_vertex_flags(&mut self, index: usize, flags: i16) -> bool {
+        if index >= self.vertexes.len() {
+            return false;
+        }
+        if self.vertex_flags.len() < self.vertexes.len() {
+            self.vertex_flags.resize(self.vertexes.len(), 0);
+        }
+        self.vertex_flags[index] = flags;
+        true
+    }
+
+    #[inline]
+    pub fn uses_heavyweight_format(&self) -> bool {
+        self.is_heavyweight
+            || self.smooth_type != PolylineSmoothType::NoSmooth
+            || self.is_curve_fit
+            || self.is_spline_fit
     }
 
     #[inline]
@@ -288,6 +363,15 @@ impl Polyline2D {
             new_verts.push(v);
         }
         self.vertexes = new_verts;
+        if !self.vertex_tangents.is_empty() {
+            self.vertex_tangents.resize(n, None);
+            self.vertex_tangents.reverse();
+        }
+        if !self.vertex_flags.is_empty() {
+            self.vertex_flags.resize(n, 0);
+            self.vertex_flags.reverse();
+        }
+        self.spline_control_vertexes.reverse();
     }
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
@@ -316,6 +400,20 @@ impl Polyline2D {
                 v.end_width *= planar_scale;
             }
             elev_sum += elev;
+        }
+        for v in &mut self.spline_control_vertexes {
+            let wcs = transformation
+                * MathHelper::transform_ocs_to_wcs(v.position, old_normal, self.elevation)
+                + translation;
+            let (ocs, _) = MathHelper::transform_wcs_to_ocs(wcs, new_normal);
+            v.position = ocs;
+            if reflected {
+                v.bulge = -v.bulge;
+            }
+            if planar_scale > f64::EPSILON {
+                v.start_width *= planar_scale;
+                v.end_width *= planar_scale;
+            }
         }
         self.common.normal = new_normal;
         if normal_scale > f64::EPSILON {

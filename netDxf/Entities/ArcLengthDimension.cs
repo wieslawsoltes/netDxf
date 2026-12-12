@@ -416,7 +416,8 @@ namespace netDxf.Entities
             Matrix3 transOW = MathHelper.ArbitraryAxis(this.Normal);
             Matrix3 transWO = MathHelper.ArbitraryAxis(newNormal).Transpose();
 
-            Vector3 newCenter = transOW * new Vector3(this.CenterPoint.X, this.CenterPoint.Y, this.Elevation);
+            double oldElevation = this.Elevation;
+            Vector3 newCenter = transOW * new Vector3(this.CenterPoint.X, this.CenterPoint.Y, oldElevation);
             newCenter = transformation * newCenter + translation;
             newCenter = transWO * newCenter;
 
@@ -463,13 +464,13 @@ namespace netDxf.Entities
             Vector3 v;
             if (this.TextPositionManuallySet)
             {
-                v = transOW * new Vector3(this.textRefPoint.X, this.textRefPoint.Y, this.Elevation);
+                v = transOW * new Vector3(this.textRefPoint.X, this.textRefPoint.Y, oldElevation);
                 v = transformation * v + translation;
                 v = transWO * v;
                 this.textRefPoint = new Vector2(v.X, v.Y);
             }
 
-            v = transOW * new Vector3(this.defPoint.X, this.defPoint.Y, this.Elevation);
+            v = transOW * new Vector3(this.defPoint.X, this.defPoint.Y, oldElevation);
             v = transformation * v + translation;
             v = transWO * v;
             this.defPoint = new Vector2(v.X, v.Y);

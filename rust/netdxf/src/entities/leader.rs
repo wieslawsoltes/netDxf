@@ -2,6 +2,7 @@ use crate::aci_color::AciColor;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::entity_object::EntityCommon;
 use crate::entities::entity_type::EntityType;
+use crate::math_helper::MathHelper;
 use crate::matrix3::Matrix3;
 use crate::tables::DimensionStyle;
 use crate::vector2::Vector2;
@@ -79,23 +80,48 @@ impl Leader {
     }
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
-        let new_normal = Vector3::normalize(transformation * self.common.normal);
-        if !Vector3::is_nan(new_normal) {
-            self.common.normal = new_normal;
-        }
-        let mut new_elev = self.elevation;
+        let old_normal = self.common.normal;
+        let new_normal = Vector3::normalize_finite_direction(transformation * old_normal)
+            .unwrap_or(Vector3::UNIT_Z);
+        let mut elev_sum = 0.0;
+        let count = self.vertexes.len();
         for v in &mut self.vertexes {
-            let p = transformation * Vector3::new(v.x, v.y, self.elevation) + translation;
-            v.x = p.x;
-            v.y = p.y;
-            new_elev = p.z;
+            let wcs = transformation
+                * MathHelper::transform_ocs_to_wcs(*v, old_normal, self.elevation)
+                + translation;
+            let (ocs, elev) = MathHelper::transform_wcs_to_ocs(wcs, new_normal);
+            *v = ocs;
+            elev_sum += elev;
         }
-        self.elevation = new_elev;
-        let dir3 = transformation * Vector3::new(self.direction.x, self.direction.y, 0.0);
-        let dir2 = Vector2::normalize(Vector2::new(dir3.x, dir3.y));
-        if !Vector2::is_nan(dir2) {
-            self.direction = dir2;
+        if count > 0 {
+            self.elevation = elev_sum / count as f64;
+        } else {
+            let origin_wcs = transformation
+                * MathHelper::transform_ocs_to_wcs(Vector2::ZERO, old_normal, self.elevation)
+                + translation;
+            let (_, elev) = MathHelper::transform_wcs_to_ocs(origin_wcs, new_normal);
+            self.elevation = elev;
         }
+        let base_h = if self.horizontal_direction != Vector3::UNIT_X
+            || self.direction == Vector2::UNIT_X
+        {
+            self.horizontal_direction
+        } else {
+            MathHelper::transform_ocs_to_wcs(self.direction, old_normal, 0.0)
+        };
+        if let Some(h) = Vector3::normalize_finite_direction(transformation * base_h) {
+            self.horizontal_direction = h;
+            self.direction = Vector2::new(h.x, h.y);
+        }
+        if self.offset != Vector2::ZERO {
+            let off_wcs =
+                transformation * MathHelper::transform_ocs_to_wcs(self.offset, old_normal, 0.0);
+            let (off_ocs, _) = MathHelper::transform_wcs_to_ocs(off_wcs, new_normal);
+            self.offset = off_ocs;
+        }
+        self.block_offset = transformation * self.block_offset;
+        self.annotation_offset = transformation * self.annotation_offset;
+        self.common.normal = new_normal;
     }
 
     #[inline] pub fn annotation(&self) -> Option<&str> { self.annotation_handle.as_deref() }

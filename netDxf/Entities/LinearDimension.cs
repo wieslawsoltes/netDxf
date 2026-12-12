@@ -325,7 +325,7 @@ namespace netDxf.Entities
             this.defPoint = new Vector2(v.X, v.Y);
 
             Vector2 refAxis = Vector2.Rotate(Vector2.UnitX, this.Rotation * MathHelper.DegToRad);
-            v = transOW * new Vector3(refAxis.X, refAxis.Y, this.Elevation);
+            v = transOW * new Vector3(refAxis.X, refAxis.Y, 0.0);
             v = transformation * v;
             v = transWO * v;
             Vector2 axis = new Vector2(v.X, v.Y);

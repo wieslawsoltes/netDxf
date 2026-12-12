@@ -1,9 +1,11 @@
 use crate::shadow_capture::ShadowCaptureOptions;
 use crate::shadow_source_validation_mode::ShadowSourceValidationMode;
 use netdxf::entities::{
-    Attribute, AttributeFlags, EntityObject, HatchBoundaryPathEdge, HatchFillType, HatchStyle,
-    ImageDisplayFlags, MLineFlags, MTextBackgroundFillFlags, SplineTypeFlags,
+    AcisEntityData, Attribute, AttributeFlags, EntityObject, HatchBoundaryPathEdge, HatchFillType,
+    HatchStyle, ImageDisplayFlags, MLineFlags, MTextBackgroundFillFlags, SplineTypeFlags,
+    UnderlayDisplayFlags, UnderlayType,
 };
+use netdxf::header::{HeaderVariableValue, HeaderVariables};
 use netdxf::objects::{DxfDatabaseObjectPayload, MLineStyleFlags};
 use netdxf::tables::{DimensionStyleOverrideValue, LinetypeSegment};
 use netdxf::{AciColor, DxfDocument, Lineweight, Transparency, Vector3};
@@ -52,6 +54,76 @@ fn lineweight_raw(lw: Lineweight) -> i16 {
 
 fn transparency_raw(t: Transparency) -> i16 {
     t.value()
+}
+
+fn read_custom_header_i32(vars: &HeaderVariables, name: &str) -> Option<i32> {
+    let hv = vars.try_get_custom_variable(name)?;
+    match &hv.value {
+        HeaderVariableValue::Int16(v) => Some(*v as i32),
+        HeaderVariableValue::Int32(v) => Some(*v),
+        HeaderVariableValue::Int64(v) => Some(*v as i32),
+        HeaderVariableValue::Float(v) => v.is_finite().then_some(v.round() as i32),
+        HeaderVariableValue::Bool(v) => Some(if *v { 1 } else { 0 }),
+        HeaderVariableValue::String(s) => s.trim().parse::<i32>().ok(),
+        HeaderVariableValue::Vector3(_) => None,
+    }
+}
+
+fn capture_acis_metadata(acis: &AcisEntityData, props: &mut BTreeMap<String, ShadowValue>) {
+    props.insert(
+        "ModelerFormatVersion".into(),
+        ShadowValue::from_f64(acis.modeler_format_version as f64),
+    );
+    let sat_lines = acis.sat_lines();
+    props.insert("SatLineCount".into(), ShadowValue::from_f64(sat_lines.len() as f64));
+    props.insert(
+        "HasAcisData".into(),
+        ShadowValue::from_bool(!sat_lines.is_empty() || !acis.encoded_sat_chunks().is_empty()),
+    );
+    // Extract approximate 3D bounding box from ACIS SAT `point` records (`point ... $ x y z #`).
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut min_z = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut max_z = f64::NEG_INFINITY;
+    let mut found = false;
+    for line in sat_lines {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("point ") {
+            continue;
+        }
+        let body = trimmed.trim_end_matches('#').trim();
+        let tokens: Vec<&str> = body.split_whitespace().collect();
+        if tokens.len() >= 3 {
+            let n = tokens.len();
+            if let (Ok(x), Ok(y), Ok(z)) = (
+                tokens[n - 3].parse::<f64>(),
+                tokens[n - 2].parse::<f64>(),
+                tokens[n - 1].parse::<f64>(),
+            ) {
+                if x.is_finite() && y.is_finite() && z.is_finite() {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    min_z = min_z.min(z);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    max_z = max_z.max(z);
+                    found = true;
+                }
+            }
+        }
+    }
+    if found {
+        props.insert(
+            "AcisBoundsMin".into(),
+            ShadowValue::from_vec3(Vec3::new(min_x, min_y, min_z), false),
+        );
+        props.insert(
+            "AcisBoundsMax".into(),
+            ShadowValue::from_vec3(Vec3::new(max_x, max_y, max_z), false),
+        );
+    }
 }
 
 struct MLineStyleCapture {
@@ -1063,6 +1135,81 @@ impl ShadowSession {
             lp.insert("AssociatedBlock".into(), ShadowValue::reference(assoc_block));
             lp.insert("TabOrder".into(), ShadowValue::from_f64(layout.tab_order as f64));
             lp.insert("IsPaperSpace".into(), ShadowValue::from_bool(!is_model));
+            lp.insert(
+                "MinLimit".into(),
+                ShadowValue::from_vec3(Vec3::xy(layout.min_limit.x, layout.min_limit.y), true),
+            );
+            lp.insert(
+                "MaxLimit".into(),
+                ShadowValue::from_vec3(Vec3::xy(layout.max_limit.x, layout.max_limit.y), true),
+            );
+            let ps = &layout.plot_settings;
+            let mut margin_fields = BTreeMap::new();
+            margin_fields.insert("Left".into(), ShadowValue::from_f64(ps.paper_margin.left));
+            margin_fields.insert("Bottom".into(), ShadowValue::from_f64(ps.paper_margin.bottom));
+            margin_fields.insert("Right".into(), ShadowValue::from_f64(ps.paper_margin.right));
+            margin_fields.insert("Top".into(), ShadowValue::from_f64(ps.paper_margin.top));
+            let mut ps_fields = BTreeMap::new();
+            ps_fields.insert(
+                "PageSetupName".into(),
+                ShadowValue::from_string(ps.page_setup_name.clone()),
+            );
+            ps_fields.insert(
+                "PlotterName".into(),
+                ShadowValue::from_string(ps.plotter_name.clone()),
+            );
+            ps_fields.insert(
+                "PaperSizeName".into(),
+                ShadowValue::from_string(ps.paper_size_name.clone()),
+            );
+            ps_fields.insert(
+                "PaperSize".into(),
+                ShadowValue::from_vec3(Vec3::xy(ps.paper_size.x, ps.paper_size.y), true),
+            );
+            ps_fields.insert(
+                "PaperMargin".into(),
+                ShadowValue::Structure(Structure {
+                    type_name: "netDxf.Objects.PaperMargin".into(),
+                    fields: margin_fields,
+                }),
+            );
+            ps_fields.insert(
+                "Origin".into(),
+                ShadowValue::from_vec3(Vec3::xy(ps.origin.x, ps.origin.y), true),
+            );
+            ps_fields.insert(
+                "PaperUnits".into(),
+                ShadowValue::from_string(format!("{:?}", ps.paper_units)),
+            );
+            ps_fields.insert(
+                "PaperRotation".into(),
+                ShadowValue::from_string(format!("{:?}", ps.paper_rotation)),
+            );
+            ps_fields.insert(
+                "PaperRotationCode".into(),
+                ShadowValue::from_f64(ps.paper_rotation as i16 as f64),
+            );
+            ps_fields.insert(
+                "PlotType".into(),
+                ShadowValue::from_string(format!("{:?}", ps.plot_type)),
+            );
+            ps_fields.insert("PrintScale".into(), ShadowValue::from_f64(ps.print_scale()));
+            ps_fields.insert(
+                "PrintScaleNumerator".into(),
+                ShadowValue::from_f64(ps.print_scale_numerator),
+            );
+            ps_fields.insert(
+                "PrintScaleDenominator".into(),
+                ShadowValue::from_f64(ps.print_scale_denominator),
+            );
+            ps_fields.insert("ScaleToFit".into(), ShadowValue::from_bool(ps.scale_to_fit));
+            lp.insert(
+                "PlotSettings".into(),
+                ShadowValue::Structure(Structure {
+                    type_name: "netDxf.Objects.PlotSettings".into(),
+                    fields: ps_fields,
+                }),
+            );
             layout_refs.push(ShadowValue::reference(lid.clone()));
             objects.insert(
                 lid.clone(),
@@ -1156,6 +1303,18 @@ impl ShadowSession {
                     .map_or(1, |w| w.display_frame) as f64,
             ),
         );
+        if let Some(v) = read_custom_header_i32(&doc.drawing_variables, "$PDFFRAME") {
+            root_props.insert("PdfFrame".into(), ShadowValue::from_f64(v as f64));
+        }
+        if let Some(v) = read_custom_header_i32(&doc.drawing_variables, "$DGNFRAME") {
+            root_props.insert("DgnFrame".into(), ShadowValue::from_f64(v as f64));
+        }
+        if let Some(v) = read_custom_header_i32(&doc.drawing_variables, "$DWFFRAME") {
+            root_props.insert("DwfFrame".into(), ShadowValue::from_f64(v as f64));
+        }
+        if let Some(v) = read_custom_header_i32(&doc.drawing_variables, "$XCLIPFRAME") {
+            root_props.insert("XClipFrame".into(), ShadowValue::from_f64(v as f64));
+        }
         let mut draw_order_vals = Vec::new();
         for rec in doc.object_database.items() {
             if let DxfDatabaseObjectPayload::SortentsTable(st) = &rec.payload {
@@ -1944,6 +2103,7 @@ impl ShadowSession {
                                 is_periodic,
                                 knots,
                                 control_points,
+                                fit_points,
                                 ..
                             } => {
                                 em.insert("Kind".into(), ShadowValue::from_string("Spline"));
@@ -1975,6 +2135,19 @@ impl ShadowSession {
                                             .collect(),
                                     ),
                                 );
+                                if !fit_points.is_empty() {
+                                    em.insert(
+                                        "FitPoints".into(),
+                                        ShadowValue::sequence(
+                                            fit_points
+                                                .iter()
+                                                .map(|&p| {
+                                                    ShadowValue::from_vec3(Vec3::xy(p.x, p.y), true)
+                                                })
+                                                .collect(),
+                                        ),
+                                    );
+                                }
                             }
                             HatchBoundaryPathEdge::Polyline {
                                 vertexes,
@@ -2522,6 +2695,18 @@ impl ShadowSession {
             }
             EntityObject::Underlay(u) => {
                 props.insert(
+                    "UnderlayType".into(),
+                    ShadowValue::from_string(match u.underlay_type {
+                        UnderlayType::PDF => "PDF",
+                        UnderlayType::DGN => "DGN",
+                        UnderlayType::DWF => "DWF",
+                    }),
+                );
+                props.insert(
+                    "DefinitionName".into(),
+                    ShadowValue::from_string(u.definition_name.clone()),
+                );
+                props.insert(
                     "Position".into(),
                     ShadowValue::from_vec3(to_v3(u.position), false),
                 );
@@ -2532,6 +2717,42 @@ impl ShadowSession {
                 props.insert("Rotation".into(), ShadowValue::from_f64(u.rotation));
                 props.insert("Contrast".into(), ShadowValue::from_f64(u.contrast as f64));
                 props.insert("Fade".into(), ShadowValue::from_f64(u.fade as f64));
+                props.insert(
+                    "DisplayOptions".into(),
+                    ShadowValue::from_f64(u.display_options.bits() as f64),
+                );
+                props.insert(
+                    "ShowUnderlay".into(),
+                    ShadowValue::from_bool(
+                        u.display_options.contains(UnderlayDisplayFlags::SHOW_UNDERLAY),
+                    ),
+                );
+                props.insert(
+                    "ClippingOn".into(),
+                    ShadowValue::from_bool(
+                        u.display_options.contains(UnderlayDisplayFlags::CLIPPING_ON),
+                    ),
+                );
+                props.insert(
+                    "Monochrome".into(),
+                    ShadowValue::from_bool(
+                        u.display_options.contains(UnderlayDisplayFlags::MONOCHROME),
+                    ),
+                );
+                props.insert(
+                    "AdjustForBackground".into(),
+                    ShadowValue::from_bool(
+                        u.display_options
+                            .contains(UnderlayDisplayFlags::ADJUST_FOR_BACKGROUND),
+                    ),
+                );
+                props.insert(
+                    "ClipInsideMode".into(),
+                    ShadowValue::from_bool(
+                        u.display_options
+                            .contains(UnderlayDisplayFlags::CLIP_INSIDE_MODE),
+                    ),
+                );
                 if let Some(ref cb) = u.clipping_boundary {
                     let verts: Vec<ShadowValue> = cb
                         .vertexes
@@ -2935,11 +3156,26 @@ impl ShadowSession {
                         );
                         if let Some(ref bn) = c.block_name {
                             cf.insert("BlockName".into(), ShadowValue::from_string(bn.clone()));
+                            if !bn.is_empty() {
+                                let bcanon = lookup.canonical_block(bn);
+                                cf.insert(
+                                    "Block".into(),
+                                    ShadowValue::reference(ObjectId::new(format!(
+                                        "O:Block:{bcanon}"
+                                    ))),
+                                );
+                            }
                         }
-                        // Extract optional cell formatting tags (alignment, bg fill, borders, merge spans)
+                        // Extract optional cell formatting tags (alignment, text height, text/bg/border colors, borders, block scale/rotation, merge spans)
                         let mut fill_enabled = false;
                         let mut fill_aci: Option<i16> = None;
                         let mut fill_true: Option<u32> = None;
+                        let mut text_height: Option<f64> = None;
+                        let mut text_aci: Option<i16> = None;
+                        let mut text_true: Option<u32> = None;
+                        let mut block_scale: Option<f64> = None;
+                        let mut block_rotation: Option<f64> = None;
+                        let mut auto_fit: Option<bool> = None;
                         let mut alignment: Option<i16> = None;
                         let mut row_span: Option<usize> = None;
                         let mut col_span: Option<usize> = None;
@@ -2947,25 +3183,89 @@ impl ShadowSession {
                         let mut border_right: Option<bool> = None;
                         let mut border_bottom: Option<bool> = None;
                         let mut border_left: Option<bool> = None;
+                        let mut border_top_aci: Option<i16> = None;
+                        let mut border_right_aci: Option<i16> = None;
+                        let mut border_bottom_aci: Option<i16> = None;
+                        let mut border_left_aci: Option<i16> = None;
+                        let mut block_handle_ref: Option<String> = None;
                         for (code, val) in &c.tags {
                             let s = val.trim();
                             match *code {
+                                140 => {
+                                    if let Ok(h) = s.parse::<f64>() {
+                                        if h.is_finite() && h > 0.0 {
+                                            text_height = Some(h);
+                                        }
+                                    }
+                                }
+                                144 => {
+                                    if let Ok(sc) = s.parse::<f64>() {
+                                        if sc.is_finite() && sc > 0.0 {
+                                            block_scale = Some(sc);
+                                        }
+                                    }
+                                }
+                                145 => {
+                                    if let Ok(rot) = s.parse::<f64>() {
+                                        if rot.is_finite() {
+                                            block_rotation = Some(rot);
+                                        }
+                                    }
+                                }
                                 170 => {
                                     if let Ok(a) = s.parse::<i16>() {
                                         alignment = Some(a);
                                     }
                                 }
+                                179 | 284 => {
+                                    auto_fit = Some(s == "1" || s.eq_ignore_ascii_case("true"));
+                                }
                                 283 => {
                                     fill_enabled = s == "1" || s.eq_ignore_ascii_case("true");
+                                }
+                                62 => {
+                                    if let Ok(ci) = s.parse::<i16>() {
+                                        text_aci = Some(ci);
+                                    }
                                 }
                                 63 => {
                                     if let Ok(ci) = s.parse::<i16>() {
                                         fill_aci = Some(ci);
                                     }
                                 }
+                                64 => {
+                                    if let Ok(ci) = s.parse::<i16>() {
+                                        border_top_aci = Some(ci);
+                                    }
+                                }
+                                65 => {
+                                    if let Ok(ci) = s.parse::<i16>() {
+                                        border_right_aci = Some(ci);
+                                    }
+                                }
+                                66 => {
+                                    if let Ok(ci) = s.parse::<i16>() {
+                                        border_bottom_aci = Some(ci);
+                                    }
+                                }
+                                68 => {
+                                    if let Ok(ci) = s.parse::<i16>() {
+                                        border_left_aci = Some(ci);
+                                    }
+                                }
                                 420 => {
                                     if let Ok(tc) = s.parse::<u32>() {
                                         fill_true = Some(tc);
+                                    }
+                                }
+                                421 => {
+                                    if let Ok(tc) = s.parse::<u32>() {
+                                        text_true = Some(tc);
+                                    }
+                                }
+                                340 => {
+                                    if !s.is_empty() && s != "0" {
+                                        block_handle_ref = Some(s.to_ascii_uppercase());
                                     }
                                 }
                                 175 => {
@@ -3000,8 +3300,52 @@ impl ShadowSession {
                                 _ => {}
                             }
                         }
+                        if !cf.contains_key("Block") {
+                            if let Some(bh) = block_handle_ref {
+                                if let Some(bname) = lookup.block_handles.get(&bh) {
+                                    let bcanon = lookup.canonical_block(bname);
+                                    cf.insert(
+                                        "BlockName".into(),
+                                        ShadowValue::from_string(bname.clone()),
+                                    );
+                                    cf.insert(
+                                        "Block".into(),
+                                        ShadowValue::reference(ObjectId::new(format!(
+                                            "O:Block:{bcanon}"
+                                        ))),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(th) = text_height {
+                            cf.insert("TextHeight".into(), ShadowValue::from_f64(th));
+                        }
+                        if let Some(sc) = block_scale {
+                            cf.insert("BlockScale".into(), ShadowValue::from_f64(sc));
+                        }
+                        if let Some(rot) = block_rotation {
+                            cf.insert("BlockRotation".into(), ShadowValue::from_f64(rot));
+                        }
+                        if let Some(af) = auto_fit {
+                            cf.insert("AutoFit".into(), ShadowValue::from_bool(af));
+                        }
                         if let Some(a) = alignment {
                             cf.insert("Alignment".into(), ShadowValue::from_f64(a as f64));
+                        }
+                        if let Some(tc) = text_true {
+                            cf.insert(
+                                "TextColorArgb".into(),
+                                ShadowValue::from_f64((0xFF00_0000u32 | (tc & 0x00FF_FFFF)) as f64),
+                            );
+                        } else if let Some(aci) = text_aci {
+                            if (1..=255).contains(&aci) {
+                                if let Ok(c) = AciColor::from_index(aci) {
+                                    cf.insert(
+                                        "TextColorArgb".into(),
+                                        ShadowValue::from_f64(color_to_argb(c) as f64),
+                                    );
+                                }
+                            }
                         }
                         if fill_enabled {
                             if let Some(tc) = fill_true {
@@ -3015,6 +3359,23 @@ impl ShadowSession {
                                         "BackgroundColorArgb".into(),
                                         ShadowValue::from_f64(color_to_argb(c) as f64),
                                     );
+                                }
+                            }
+                        }
+                        for (field_name, aci_opt) in [
+                            ("BorderTopColorArgb", border_top_aci),
+                            ("BorderRightColorArgb", border_right_aci),
+                            ("BorderBottomColorArgb", border_bottom_aci),
+                            ("BorderLeftColorArgb", border_left_aci),
+                        ] {
+                            if let Some(aci) = aci_opt {
+                                if (1..=255).contains(&aci) {
+                                    if let Ok(c) = AciColor::from_index(aci) {
+                                        cf.insert(
+                                            field_name.into(),
+                                            ShadowValue::from_f64(color_to_argb(c) as f64),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -3101,7 +3462,58 @@ impl ShadowSession {
                 props.insert("BottomHeight".into(), ShadowValue::from_f64(sec.bottom_height));
                 "netDxf.Entities.Section"
             }
-            _ => "netDxf.Entities.EntityObject",
+            EntityObject::Solid3D(s) => {
+                capture_acis_metadata(&s.acis, &mut props);
+                if let Some(ref hh) = s.history_handle {
+                    props.insert("HistoryHandle".into(), ShadowValue::from_string(hh.clone()));
+                }
+                "netDxf.Entities.Solid3D"
+            }
+            EntityObject::Body(b) => {
+                capture_acis_metadata(&b.acis, &mut props);
+                "netDxf.Entities.Body"
+            }
+            EntityObject::Region(r) => {
+                capture_acis_metadata(&r.acis, &mut props);
+                "netDxf.Entities.Region"
+            }
+            EntityObject::OleFrame(ole) => {
+                props.insert(
+                    "OleVersion".into(),
+                    ShadowValue::from_f64(ole.ole_version as f64),
+                );
+                props.insert(
+                    "BinaryDataLength".into(),
+                    ShadowValue::from_f64(ole.binary_data.len() as f64),
+                );
+                "netDxf.Entities.OleFrame"
+            }
+            EntityObject::Opaque(op) => {
+                props.insert(
+                    "EntityName".into(),
+                    ShadowValue::from_string(op.entity_name.clone()),
+                );
+                props.insert(
+                    "TagCount".into(),
+                    ShadowValue::from_f64(op.raw_tags.len() as f64),
+                );
+                let upper = op.entity_name.to_ascii_uppercase();
+                if matches!(
+                    upper.as_str(),
+                    "SURFACE"
+                        | "PLANESURFACE"
+                        | "EXTRUDEDSURFACE"
+                        | "LOFTEDSURFACE"
+                        | "REVOLVEDSURFACE"
+                        | "SWEPTSURFACE"
+                        | "NURBSURFACE"
+                ) {
+                    props.insert("SurfaceType".into(), ShadowValue::from_string(upper));
+                    "netDxf.Entities.Surface"
+                } else {
+                    "netDxf.Entities.EntityObject"
+                }
+            }
         };
 
         let writable: BTreeSet<String> = props.keys().cloned().collect();

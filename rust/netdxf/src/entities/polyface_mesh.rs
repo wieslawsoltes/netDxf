@@ -3,7 +3,9 @@ use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::entity_object::{EntityCommon, EntityObject};
 use crate::entities::entity_type::EntityType;
 use crate::entities::face3d::{Face3D, Face3DEdgeFlags};
+use crate::lineweight::Lineweight;
 use crate::matrix3::Matrix3;
+use crate::transparency::Transparency;
 use crate::vector3::Vector3;
 
 /// Represents a face in a `PolyfaceMesh` (1-based vertex indices; negative means invisible edge).
@@ -12,6 +14,10 @@ pub struct PolyfaceMeshFace {
     pub vertex_indexes: Vec<i16>,
     pub face_color: Option<crate::AciColor>,
     pub face_layer: Option<String>,
+    pub face_linetype: Option<String>,
+    pub face_lineweight: Option<Lineweight>,
+    pub face_color_name: Option<String>,
+    pub face_transparency: Option<Transparency>,
 }
 
 impl PolyfaceMeshFace {
@@ -20,6 +26,10 @@ impl PolyfaceMeshFace {
             vertex_indexes,
             face_color: None,
             face_layer: None,
+            face_linetype: None,
+            face_lineweight: None,
+            face_color_name: None,
+            face_transparency: None,
         }
     }
 
@@ -29,6 +39,22 @@ impl PolyfaceMeshFace {
 
     pub fn layer(&self) -> Option<&str> {
         self.face_layer.as_deref()
+    }
+
+    pub fn linetype(&self) -> Option<&str> {
+        self.face_linetype.as_deref()
+    }
+
+    pub fn lineweight(&self) -> Option<Lineweight> {
+        self.face_lineweight
+    }
+
+    pub fn color_name(&self) -> Option<&str> {
+        self.face_color_name.as_deref()
+    }
+
+    pub fn transparency(&self) -> Option<Transparency> {
+        self.face_transparency
     }
 }
 

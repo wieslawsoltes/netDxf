@@ -39,6 +39,8 @@ pub struct PaperViewportProjection {
     pub scale: f64,
     pub perspective: Option<PerspectiveCamera>,
     pub clip: RenderClip,
+    #[serde(default)]
+    pub clip_contours: Vec<RenderClip>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -46,6 +48,8 @@ pub struct PaperSpaceOptions {
     pub include_viewport_borders: bool,
     pub respect_layer_overrides: bool,
     pub perspective: bool,
+    #[serde(default)]
+    pub perspective_fov: PerspectiveFieldOfView,
     pub maximum_viewports: usize,
     pub maximum_items: usize,
     pub maximum_candidates: usize,

@@ -81,6 +81,26 @@ impl RenderScene {
     pub fn index(&self) -> usize {
         self.items.len()
     }
+
+    /// Builds a 2D AABB BVH [`SpatialIndex`](netdxf_shadow_geometry::SpatialIndex) over all
+    /// render items with non-empty bounds for fast viewport culling and pick-box queries.
+    pub fn spatial_index(&self) -> netdxf_shadow_geometry::SpatialIndex {
+        netdxf_shadow_geometry::SpatialIndex::from_bounds(
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !item.bounds.is_empty())
+                .map(|(i, item)| (item.bounds, i)),
+        )
+    }
+
+    /// Queries indices of render items whose bounds intersect `region` via BVH acceleration.
+    pub fn query_bounds(&self, region: Bounds2) -> Vec<usize> {
+        if self.items.is_empty() || region.is_empty() {
+            return Vec::new();
+        }
+        self.spatial_index().query_bounds(region)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

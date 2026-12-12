@@ -11,4 +11,7 @@ pub trait ICodeValueWriter {
     fn write_byte(&mut self, code: i16, value: u8) -> Result<()>;
     fn write_bytes(&mut self, code: i16, value: &[u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
+    fn is_binary(&self) -> bool {
+        false
+    }
 }

@@ -240,7 +240,13 @@ impl ProGpuRenderBackend {
         let mut buf = vec![0u8; w * h * 4];
         fill_rgba_fast(&mut buf, bg_px);
 
-        // 1. Resolved raster images (affine quad + brightness/contrast/fade + clip polygon + item.image_clip support)
+        // 1. Raster images (affine quad + brightness/contrast/fade + alpha opacity + clip polygon +
+        //    item.image_clip + unresolved fallback boundary outline)
+        let img_sel_set: HashSet<&str> = if frame.selection.is_empty() {
+            HashSet::new()
+        } else {
+            frame.selection.iter().map(String::as_str).collect()
+        };
         type CachedRgbaImage = (u32, u32, Vec<u8>);
         let mut resolved_images: HashMap<&str, Option<CachedRgbaImage>> = HashMap::new();
         for item in &scene.items {
@@ -251,18 +257,19 @@ impl ProGpuRenderBackend {
                 .map(|ci| ci.file_name.as_str())
                 .or(item.image.as_deref());
             if let Some(img) = img_name {
+                let mut clip_rect = item_clip_screen_rect(item, frame.viewport);
+                let mut clip_polys = item_clip_screen_polygons(item, frame.viewport);
+                if let Some(ref ic) = item.image_clip {
+                    clip_rect = combine_clip_screen_rect(clip_rect, ic, frame.viewport);
+                    append_clip_screen_polygon(&mut clip_polys, ic, frame.viewport);
+                }
+                let img_alpha = ((resolve_argb_alpha(None, item.paint.argb) >> 24) & 0xFF) as u8;
                 let entry = resolved_images
                     .entry(img)
                     .or_insert_with(|| self.resolve_image(img));
+                let mut blitted = false;
                 if let Some((iw, ih, ref rgba)) = *entry {
                     if iw > 0 && ih > 0 {
-                        let mut clip_rect = item_clip_screen_rect(item, frame.viewport);
-                        let mut clip_polys = item_clip_screen_polygons(item, frame.viewport);
-                        if let Some(ref ic) = item.image_clip {
-                            clip_rect =
-                                combine_clip_screen_rect(clip_rect, ic, frame.viewport);
-                            append_clip_screen_polygon(&mut clip_polys, ic, frame.viewport);
-                        }
                         if let Some(ref ci) = item.cad_image {
                             if ci.corners.len() >= 4 {
                                 blit_rgba_affine_quad(
@@ -275,13 +282,14 @@ impl ProGpuRenderBackend {
                                     ci,
                                     frame.viewport,
                                     bg_px,
+                                    img_alpha,
                                     clip_rect,
                                     &clip_polys,
                                 );
-                                continue;
+                                blitted = true;
                             }
                         }
-                        if !item.bounds.is_empty() {
+                        if !blitted && !item.bounds.is_empty() {
                             let p0 = frame
                                 .viewport
                                 .world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.max_y));
@@ -299,10 +307,69 @@ impl ProGpuRenderBackend {
                                 p0.y,
                                 p1.x,
                                 p1.y,
+                                img_alpha,
+                                clip_rect,
+                                &clip_polys,
+                            );
+                            blitted = true;
+                        }
+                    }
+                }
+                if !blitted {
+                    let is_selected = !img_sel_set.is_empty()
+                        && (img_sel_set.contains(item.key.as_str())
+                            || img_sel_set.contains(item.entity.as_str()));
+                    let outline_argb = resolve_argb_alpha(
+                        None,
+                        if is_selected && frame.selection_color != 0 {
+                            frame.selection_color
+                        } else {
+                            item.paint.argb
+                        },
+                    );
+                    let outline_w = if is_selected {
+                        2.4
+                    } else {
+                        (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0)
+                    };
+                    if let Some(ref ci) = item.cad_image {
+                        if ci.corners.len() >= 4 {
+                            let outline_pts = if !ci.clip_outside && ci.clip_polygon.len() >= 3 {
+                                ci.clip_polygon.as_slice()
+                            } else {
+                                &ci.corners[..4]
+                            };
+                            draw_closed_world_outline_rgba(
+                                &mut buf,
+                                w,
+                                h,
+                                outline_pts,
+                                frame.viewport,
+                                outline_argb,
+                                outline_w,
                                 clip_rect,
                                 &clip_polys,
                             );
                         }
+                    } else if !item.bounds.is_empty() {
+                        let b = item.bounds;
+                        let corners = [
+                            Vec3::xy(b.min_x, b.min_y),
+                            Vec3::xy(b.max_x, b.min_y),
+                            Vec3::xy(b.max_x, b.max_y),
+                            Vec3::xy(b.min_x, b.max_y),
+                        ];
+                        draw_closed_world_outline_rgba(
+                            &mut buf,
+                            w,
+                            h,
+                            &corners,
+                            frame.viewport,
+                            outline_argb,
+                            outline_w,
+                            clip_rect,
+                            &clip_polys,
+                        );
                     }
                 }
             }
@@ -695,13 +762,13 @@ fn passes_poly_clips(x: f64, y: f64, clip_polys: &[(Vec<(f64, f64)>, bool)]) -> 
 
 #[inline]
 fn resolve_argb_alpha(local: Option<u32>, inherited: u32) -> u32 {
+    let ia = (inherited >> 24) & 0xFF;
+    let ia_eff = if ia == 0 { 255 } else { ia };
     let Some(c) = local else {
-        return inherited;
+        return (inherited & 0x00FF_FFFF) | (ia_eff << 24);
     };
     let la = (c >> 24) & 0xFF;
-    let ia = (inherited >> 24) & 0xFF;
     let la_eff = if la == 0 { 255 } else { la };
-    let ia_eff = if ia == 0 { 255 } else { ia };
     let a = ((la_eff * ia_eff + 127) / 255).min(255);
     (c & 0x00FF_FFFF) | (a << 24)
 }
@@ -746,11 +813,14 @@ fn compile_scene_batches(
 
         let is_selected = !sel_set.is_empty()
             && (sel_set.contains(item.key.as_str()) || sel_set.contains(item.entity.as_str()));
-        let base_argb = if is_selected && selection_color != 0 {
-            selection_color
-        } else {
-            item.paint.argb
-        };
+        let base_argb = resolve_argb_alpha(
+            None,
+            if is_selected && selection_color != 0 {
+                selection_color
+            } else {
+                item.paint.argb
+            },
+        );
         let stroke_width = if is_selected {
             2.4
         } else {
@@ -815,30 +885,32 @@ fn compile_scene_batches(
             );
         }
 
-        // 2. Contours & strokes (with analytic dash splitting when visible)
+        // 2. Contours & strokes (with analytic dash splitting when visible; never dash filled items)
         let dot_r = (stroke_width * 0.75).max(1.0);
         for c in item.contours.iter().chain(item.strokes.iter()) {
-            if let Some(ref pat) = item.paint.pattern {
-                if !pat.dashes.is_empty() {
-                    let period_px: f64 = pat.dashes.iter().map(|d| d.abs() * vp.zoom).sum();
-                    if period_px >= 2.5 {
-                        for styled in pat.apply(c) {
-                            push_contour_into_batches(
-                                &styled,
-                                vp,
-                                clip_key,
-                                clip_rect,
-                                clip_poly_hash,
-                                &clip_polys,
-                                base_argb,
-                                width_tenths,
-                                dot_r,
-                                &mut stroke_map,
-                                &mut out.dots,
-                                &mut out.stats,
-                            );
+            if !item.filled {
+                if let Some(ref pat) = item.paint.pattern {
+                    if !pat.dashes.is_empty() {
+                        let period_px: f64 = pat.dashes.iter().map(|d| d.abs() * vp.zoom).sum();
+                        if period_px >= 2.5 {
+                            for styled in pat.apply(c) {
+                                push_contour_into_batches(
+                                    &styled,
+                                    vp,
+                                    clip_key,
+                                    clip_rect,
+                                    clip_poly_hash,
+                                    &clip_polys,
+                                    base_argb,
+                                    width_tenths,
+                                    dot_r,
+                                    &mut stroke_map,
+                                    &mut out.dots,
+                                    &mut out.stats,
+                                );
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
             }
@@ -997,6 +1069,39 @@ fn compile_scene_batches(
                         italic: false,
                         width_factor: wf,
                         oblique_degrees: ob_deg,
+                        argb: base_argb,
+                        clip_rect: text_clip_rect,
+                        clip_polygons: text_clip_polys,
+                    });
+                }
+            }
+        } else if let Some(ref text) = item.text {
+            if !text.trim().is_empty() {
+                let world_base = if !item.bounds.is_empty() {
+                    Vec3::xy(item.bounds.min_x, item.bounds.min_y)
+                } else {
+                    item.source_to_world.point(Vec3::ZERO)
+                };
+                let font_px = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
+                    item.bounds.height() * vp.zoom
+                } else {
+                    (2.5 * vp.zoom).max(10.0)
+                };
+                if font_px.is_finite() && font_px >= 1.4 {
+                    let s = vp.world_to_screen(world_base);
+                    out.text_runs.push(ProGpuTextRunBatch {
+                        text: text.clone(),
+                        x: s.x,
+                        y: s.y,
+                        font_px: font_px.clamp(1.5, 256.0),
+                        angle_rad: 0.0,
+                        x_axis: (1.0, 0.0),
+                        y_axis: (0.0, 1.0),
+                        font_family: String::new(),
+                        bold: false,
+                        italic: false,
+                        width_factor: 1.0,
+                        oblique_degrees: 0.0,
                         argb: base_argb,
                         clip_rect: text_clip_rect,
                         clip_polygons: text_clip_polys,
@@ -1239,6 +1344,40 @@ fn clip_line_liang_barsky(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_closed_world_outline_rgba(
+    buf: &mut [u8],
+    w: usize,
+    h: usize,
+    world_pts: &[Vec3],
+    vp: Viewport,
+    argb: u32,
+    width: f64,
+    clip_rect: Option<(f64, f64, f64, f64)>,
+    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+) {
+    if world_pts.len() < 3 {
+        return;
+    }
+    for i in 0..world_pts.len() {
+        let a = vp.world_to_screen(world_pts[i]);
+        let b = vp.world_to_screen(world_pts[(i + 1) % world_pts.len()]);
+        draw_line_clipped_rgba(
+            buf,
+            w,
+            h,
+            a.x,
+            a.y,
+            b.x,
+            b.y,
+            argb,
+            width,
+            clip_rect,
+            clip_polygons,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn blit_rgba_affine_quad(
     dst: &mut [u8],
     dw: usize,
@@ -1249,9 +1388,13 @@ fn blit_rgba_affine_quad(
     ci: &netdxf_shadow_geometry::CadImage,
     vp: Viewport,
     bg_px: [u8; 4],
+    img_alpha: u8,
     clip_rect: Option<(f64, f64, f64, f64)>,
     clip_polygons: &[(Vec<(f64, f64)>, bool)],
 ) {
+    if img_alpha == 0 {
+        return;
+    }
     let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(dw, dh, clip_rect) else {
         return;
     };
@@ -1269,9 +1412,17 @@ fn blit_rgba_affine_quad(
     if min_x > max_x || min_y > max_y {
         return;
     }
-    // Affine basis from top-left s3: u along (s1 - s0), v along (s0 - s3)
-    let ux = s1.x - s0.x;
-    let uy = s1.y - s0.y;
+    // Affine basis from top-left s3: u along (s2 - s3) when non-degenerate, else (s1 - s0);
+    // v along (s0 - s3).
+    let (ux, uy) = {
+        let top_x = s2.x - s3.x;
+        let top_y = s2.y - s3.y;
+        if top_x.hypot(top_y) > 1e-6 {
+            (top_x, top_y)
+        } else {
+            (s1.x - s0.x, s1.y - s0.y)
+        }
+    };
     let vx = s0.x - s3.x;
     let vy = s0.y - s3.y;
     let det = ux * vy - uy * vx;
@@ -1321,7 +1472,12 @@ fn blit_rgba_affine_quad(
                     let sy = ((v * sh_f) as usize).min(sh - 1);
                     let s_idx = (sy * sw + sx) * 4;
                     if s_idx + 3 < src.len() {
-                        let sa = src[s_idx + 3];
+                        let raw_sa = src[s_idx + 3];
+                        let sa = if img_alpha == 255 {
+                            raw_sa
+                        } else {
+                            div255(u32::from(raw_sa) * u32::from(img_alpha))
+                        };
                         if sa > 0 {
                             let (mut sr, mut sg, mut sb) =
                                 (src[s_idx], src[s_idx + 1], src[s_idx + 2]);
@@ -1404,9 +1560,13 @@ fn blit_rgba_nearest(
     y0: f64,
     x1: f64,
     y1: f64,
+    img_alpha: u8,
     clip_rect: Option<(f64, f64, f64, f64)>,
     clip_polygons: &[(Vec<(f64, f64)>, bool)],
 ) {
+    if img_alpha == 0 {
+        return;
+    }
     let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(dw, dh, clip_rect) else {
         return;
     };
@@ -1439,7 +1599,12 @@ fn blit_rgba_nearest(
                 .clamp(0, sw as isize - 1) as usize;
             let s_idx = (src_row + sx) * 4;
             if s_idx + 3 < src.len() {
-                let sa = src[s_idx + 3];
+                let raw_sa = src[s_idx + 3];
+                let sa = if img_alpha == 255 {
+                    raw_sa
+                } else {
+                    div255(u32::from(raw_sa) * u32::from(img_alpha))
+                };
                 if sa == 0 {
                     continue;
                 }

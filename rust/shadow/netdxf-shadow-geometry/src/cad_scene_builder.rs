@@ -867,8 +867,19 @@ impl CadSceneBuilder {
             let unit_factor = DrawingUnitConversion::convert_factor(block_units, parent_units);
             let scale = raw_scale * unit_factor;
             let child_units = if block_units > 0 { block_units } else { parent_units };
-            let cols = (reader.field("ColumnCount").number(1.0).round() as usize).clamp(1, 256);
-            let rows = (reader.field("RowCount").number(1.0).round() as usize).clamp(1, 256);
+            let max_occ = options.maximum_occurrences.max(1);
+            let raw_cols = reader.field("ColumnCount").number(1.0).round();
+            let raw_rows = reader.field("RowCount").number(1.0).round();
+            let cols = if raw_cols.is_finite() && raw_cols >= 1.0 {
+                (raw_cols as usize).min(max_occ)
+            } else {
+                1
+            };
+            let rows = if raw_rows.is_finite() && raw_rows >= 1.0 {
+                (raw_rows as usize).min(max_occ)
+            } else {
+                1
+            };
             let col_sp = reader.field("ColumnSpacing").number(0.0);
             let row_sp = reader.field("RowSpacing").number(0.0);
             let rot_m = Affine3::rotate_z(rot);
@@ -878,13 +889,18 @@ impl CadSceneBuilder {
             next_path.push(entity_id.clone());
 
             // Read optional Insert XCLIP / SPATIAL_FILTER clip boundary polygon (including
-            // Origin, Normal, ClipBoundaryTransform, InverseInsertTransform, and Inverted flag)
-            let mut insert_clip_local: Option<(Vec<Vec3>, bool)> = None;
+            // Origin, Normal, ClipBoundaryTransform, InverseInsertTransform, Inverted, and DisplayBoundary / $XCLIPFRAME)
+            let mut insert_clip_local: Option<(Vec<Vec3>, bool, bool)> = None;
             let sf = reader.field("SpatialFilter");
             if sf.exists() && sf.field("Enabled").boolean(sf.field("IsClippingEnabled").boolean(true)) {
                 let inverted = sf
                     .field("Inverted")
                     .boolean(sf.field("IsInverted").boolean(false));
+                let xclip_frame_field = snapshot.document().field("XClipFrame");
+                let xclip_frame_on = xclip_frame_field.exists()
+                    && xclip_frame_field.number(0.0).round() as i32 != 0;
+                let display_boundary =
+                    sf.field("DisplayBoundary").boolean(false) || xclip_frame_on;
                 let sf_origin = sf.field("Origin").vector(Vec3::ZERO);
                 let sf_raw_n = sf.field("Normal").vector(Vec3::UNIT_Z);
                 let sf_normal = if sf_raw_n.length() > 1e-12 {
@@ -924,7 +940,7 @@ impl CadSceneBuilder {
                         .into_iter()
                         .map(|p| clip_to_block.point(Vec3::xy(p.x, p.y)))
                         .collect();
-                    insert_clip_local = Some((local_pts, inverted));
+                    insert_clip_local = Some((local_pts, inverted, display_boundary));
                 }
             }
 
@@ -934,7 +950,13 @@ impl CadSceneBuilder {
                     let children = block_reader.field("Entities").items();
 
                     for r in 0..rows {
+                        if occurrences.len() >= max_occ {
+                            break;
+                        }
                         for c in 0..cols {
+                            if occurrences.len() >= max_occ {
+                                break;
+                            }
                             let grid_offset_ocs =
                                 Vec3::xy(c as f64 * col_sp, r as f64 * row_sp);
                             let grid_offset_world =
@@ -945,14 +967,6 @@ impl CadSceneBuilder {
                                 * Affine3::scale(scale)
                                 * Affine3::move_by(-block_origin);
                             let combined = transform * local;
-                            let mut child_clips = clip_polygons.to_vec();
-                            let mut child_clip_inv = clip_inversions.to_vec();
-                            if let Some((ref clip_local, inverted)) = insert_clip_local {
-                                let clip_world: Vec<Vec3> =
-                                    clip_local.iter().map(|&p| combined.point(p)).collect();
-                                child_clips.push(clip_world);
-                                child_clip_inv.push(inverted);
-                            }
                             let cell_prefix = if rows > 1 || cols > 1 {
                                 if key_prefix.is_empty() {
                                     format!("{}[{r},{c}]/", entity_id.as_str())
@@ -964,6 +978,49 @@ impl CadSceneBuilder {
                             } else {
                                 format!("{key_prefix}{}/", entity_id.as_str())
                             };
+                            let mut child_clips = clip_polygons.to_vec();
+                            let mut child_clip_inv = clip_inversions.to_vec();
+                            if let Some((ref clip_local, inverted, display_boundary)) =
+                                insert_clip_local
+                            {
+                                let clip_world: Vec<Vec3> =
+                                    clip_local.iter().map(|&p| combined.point(p)).collect();
+                                if display_boundary
+                                    && clip_world.len() >= 3
+                                    && occurrences.len() < max_occ
+                                {
+                                    let mut curves = Vec::with_capacity(clip_world.len());
+                                    let mut cb = Bounds2::EMPTY;
+                                    for i in 0..clip_world.len() {
+                                        let a = clip_world[i];
+                                        let b = clip_world[(i + 1) % clip_world.len()];
+                                        cb = cb.include(a);
+                                        curves.push(Curve3::Line(LineCurve { a, b }));
+                                    }
+                                    *scene_bounds = scene_bounds.union(cb);
+                                    occurrences.push(CadOccurrence {
+                                        key: format!("{cell_prefix}xclip-boundary"),
+                                        entity: entity_id.clone(),
+                                        insert_path: next_path.clone(),
+                                        transform: Affine3::IDENTITY,
+                                        style: style.clone(),
+                                        geometry: CadGeometry {
+                                            contours: vec![CadContour {
+                                                curves,
+                                                closed: true,
+                                                restart_linetype_at_curves: false,
+                                            }],
+                                            ..Default::default()
+                                        },
+                                        bounds: cb,
+                                        components: Vec::new(),
+                                        clip_polygons: clip_polygons.to_vec(),
+                                        clip_inversions: clip_inversions.to_vec(),
+                                    });
+                                }
+                                child_clips.push(clip_world);
+                                child_clip_inv.push(inverted);
+                            }
                             for child in &children {
                                 if let Some(child_id) = child.id() {
                                     self.emit_entity(
@@ -1102,6 +1159,228 @@ impl CadSceneBuilder {
                         }
                         active_blocks.pop();
                         return;
+                    }
+                }
+            }
+            // Fallback: expand block-type table cells (`CellType == 2` / `BlockName`) scaled and
+            // positioned into their cell bounds when no `*T` anonymous block was expanded above.
+            if ty == "Table" || ty == "StoredTable" {
+                let row_heights: Vec<f64> = reader
+                    .field("RowHeights")
+                    .items()
+                    .iter()
+                    .map(|r| r.number(5.0).max(0.5))
+                    .collect();
+                let col_widths: Vec<f64> = reader
+                    .field("ColumnWidths")
+                    .items()
+                    .iter()
+                    .map(|r| r.number(20.0).max(1.0))
+                    .collect();
+                let nrows = row_heights.len();
+                let ncols = col_widths.len();
+                if nrows > 0 && ncols > 0 {
+                    let raw_n = reader.field("Normal").vector(Vec3::UNIT_Z);
+                    let normal = if raw_n.length() > 1e-12 {
+                        raw_n.normalized()
+                    } else {
+                        Vec3::UNIT_Z
+                    };
+                    let basis = Affine3::object_coordinates(normal);
+                    let pos = reader.field("Position").vector(Vec3::ZERO);
+                    let h_dir_raw = reader.field("HorizontalDirection").vector(basis.x);
+                    let x_dir = if h_dir_raw.length() > 1e-12 {
+                        h_dir_raw.normalized()
+                    } else {
+                        basis.x
+                    };
+                    let y_dir = Vec3::cross(basis.z, x_dir).normalized();
+                    let cell_basis = Affine3::new(x_dir, y_dir, basis.z, Vec3::ZERO);
+
+                    let mut row_y = Vec::with_capacity(nrows + 1);
+                    row_y.push(0.0);
+                    for &rh in &row_heights {
+                        row_y.push(*row_y.last().unwrap() + rh);
+                    }
+                    let mut col_x = Vec::with_capacity(ncols + 1);
+                    col_x.push(0.0);
+                    for &cw in &col_widths {
+                        col_x.push(*col_x.last().unwrap() + cw);
+                    }
+
+                    let cell_items = reader.field("Cells").items();
+                    let mut cell_grid: Vec<Option<usize>> = vec![None; nrows * ncols];
+                    for (idx, cell) in cell_items.iter().enumerate() {
+                        let (r, c) = if cell.field("Row").exists() || cell.field("Column").exists() {
+                            (
+                                cell.field("Row").number(0.0).round().max(0.0) as usize,
+                                cell.field("Column").number(0.0).round().max(0.0) as usize,
+                            )
+                        } else {
+                            (idx / ncols, idx % ncols)
+                        };
+                        if r < nrows && c < ncols {
+                            cell_grid[r * ncols + c] = Some(idx);
+                        }
+                    }
+
+                    let mut covered = vec![false; nrows * ncols];
+                    let mut next_path = insert_path.to_vec();
+                    next_path.push(entity_id.clone());
+
+                    for r in 0..nrows {
+                        for c in 0..ncols {
+                            if covered[r * ncols + c] {
+                                continue;
+                            }
+                            let Some(cell) = cell_grid[r * ncols + c].and_then(|i| cell_items.get(i))
+                            else {
+                                continue;
+                            };
+                            let r_span = (cell.field("RowSpan").number(1.0).round() as usize)
+                                .max(1)
+                                .min(nrows - r);
+                            let c_span = (cell.field("ColumnSpan").number(1.0).round() as usize)
+                                .max(1)
+                                .min(ncols - c);
+                            for dr in 0..r_span {
+                                for dc in 0..c_span {
+                                    if dr != 0 || dc != 0 {
+                                        covered[(r + dr) * ncols + (c + dc)] = true;
+                                    }
+                                }
+                            }
+                            let cell_type = cell.field("CellType").number(1.0).round() as i32;
+                            let block_name = cell.field("BlockName").text().to_string();
+                            let block_field = cell.field("Block");
+                            if cell_type != 2 && block_name.is_empty() && block_field.id().is_none()
+                            {
+                                continue;
+                            }
+                            let resolved_block_id = block_field.id().cloned().or_else(|| {
+                                if block_name.is_empty() {
+                                    None
+                                } else {
+                                    snapshot.document().field("Blocks").items().into_iter().find_map(
+                                        |b| {
+                                            if b.field("Name")
+                                                .text()
+                                                .eq_ignore_ascii_case(&block_name)
+                                            {
+                                                b.id().cloned()
+                                            } else {
+                                                None
+                                            }
+                                        },
+                                    )
+                                }
+                            });
+                            let Some(cell_blk_id) = resolved_block_id else {
+                                continue;
+                            };
+                            if active_blocks.contains(&cell_blk_id) {
+                                continue;
+                            }
+                            let blk_reader = snapshot.read(cell_blk_id.clone());
+                            let blk_children = blk_reader.field("Entities").items();
+                            if blk_children.is_empty() {
+                                continue;
+                            }
+
+                            // Compute block local bounds to auto-fit and center inside cell rectangle.
+                            let mut blk_bounds = Bounds2::EMPTY;
+                            for child in &blk_children {
+                                if let Some(cid) = child.id() {
+                                    for projector in self.projectors.iter().rev() {
+                                        if let Some(g) = projector.project(snapshot, cid) {
+                                            blk_bounds =
+                                                blk_bounds.union(Self::compute_geometry_bounds(&g));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let x0 = col_x[c];
+                            let x1 = col_x[c + c_span];
+                            let y0 = row_y[r];
+                            let y1 = row_y[r + r_span];
+                            let cw = (x1 - x0).max(1e-6);
+                            let rh = (y1 - y0).max(1e-6);
+                            let pad = cw.min(rh) * 0.08;
+                            let avail_w = (cw - 2.0 * pad).max(1e-6);
+                            let avail_h = (rh - 2.0 * pad).max(1e-6);
+                            let explicit_scale = cell.field("BlockScale").number(0.0);
+                            let auto_fit = cell.field("AutoFit").boolean(explicit_scale <= 1e-9);
+                            let fit_scale = if !auto_fit && explicit_scale > 1e-9 && explicit_scale.is_finite() {
+                                explicit_scale
+                            } else if !blk_bounds.is_empty()
+                                && (blk_bounds.width() > 1e-9 || blk_bounds.height() > 1e-9)
+                            {
+                                let sx = if blk_bounds.width() > 1e-9 {
+                                    avail_w / blk_bounds.width()
+                                } else {
+                                    f64::INFINITY
+                                };
+                                let sy = if blk_bounds.height() > 1e-9 {
+                                    avail_h / blk_bounds.height()
+                                } else {
+                                    f64::INFINITY
+                                };
+                                let s = sx.min(sy);
+                                if s.is_finite() && s > 1e-9 { s } else { 1.0 }
+                            } else {
+                                1.0
+                            };
+                            let blk_center = if !blk_bounds.is_empty() {
+                                Vec3::xy(
+                                    0.5 * (blk_bounds.min_x + blk_bounds.max_x),
+                                    0.5 * (blk_bounds.min_y + blk_bounds.max_y),
+                                )
+                            } else {
+                                blk_reader.field("Origin").vector(Vec3::ZERO)
+                            };
+                            let cell_center =
+                                pos + x_dir * (0.5 * (x0 + x1)) - y_dir * (0.5 * (y0 + y1));
+                            let blk_rot = cell.field("BlockRotation").number(0.0);
+                            let cell_xform = transform
+                                * Affine3::move_by(cell_center)
+                                * cell_basis
+                                * Affine3::rotate_z(blk_rot)
+                                * Affine3::scale(Vec3::new(fit_scale, fit_scale, fit_scale))
+                                * Affine3::move_by(-blk_center);
+                            let cell_prefix = if key_prefix.is_empty() {
+                                format!("{}/cell[{r},{c}]/", entity_id.as_str())
+                            } else {
+                                format!("{key_prefix}{}/cell[{r},{c}]/", entity_id.as_str())
+                            };
+                            active_blocks.push(cell_blk_id);
+                            for child in &blk_children {
+                                if let Some(cid) = child.id() {
+                                    self.emit_entity(
+                                        snapshot,
+                                        cid,
+                                        cell_xform,
+                                        Some(&style),
+                                        &next_path,
+                                        &cell_prefix,
+                                        clip_polygons,
+                                        clip_inversions,
+                                        active_blocks,
+                                        depth + 1,
+                                        doc_lt_scale,
+                                        parent_units,
+                                        mirr_text,
+                                        att_mode,
+                                        doc_plinegen,
+                                        options,
+                                        caches,
+                                        occurrences,
+                                        scene_bounds,
+                                    );
+                                }
+                            }
+                            active_blocks.pop();
+                        }
                     }
                 }
             }

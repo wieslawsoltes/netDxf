@@ -288,7 +288,11 @@ namespace netDxf.Entities
             }
             else
             {
-                insUnits = this.Owner.Record.Layout == null ? this.Owner.Record.Units : this.Owner.Record.Owner.Owner.DrawingVariables.InsUnits;
+                insUnits = this.Owner.Record == null
+                    ? DefaultInsUnits
+                    : this.Owner.Record.Layout == null
+                        ? this.Owner.Record.Units
+                        : this.Owner.Record.Owner?.Owner?.DrawingVariables.InsUnits ?? DefaultInsUnits;
             }
 
             double docScale = UnitHelper.ConversionFactor(this.Block.Record.Units, insUnits);

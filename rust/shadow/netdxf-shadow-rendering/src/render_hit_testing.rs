@@ -14,10 +14,31 @@ pub struct RenderHitTesting;
 
 impl RenderHitTesting {
     pub fn hit_test(scene: &RenderScene, point: Vec3, tolerance: f64) -> Vec<ObjectId> {
+        let index = scene.spatial_index();
+        Self::hit_test_with_index(scene, &index, point, tolerance)
+    }
+
+    /// Performs BVH-accelerated hit-testing using a pre-built [`netdxf_shadow_geometry::SpatialIndex`].
+    pub fn hit_test_with_index(
+        scene: &RenderScene,
+        index: &netdxf_shadow_geometry::SpatialIndex,
+        point: Vec3,
+        tolerance: f64,
+    ) -> Vec<ObjectId> {
         let tol = tolerance.max(0.0);
-        scene
-            .items
-            .iter()
+        let mut candidates = index.query_point(point, tol);
+        if index.len() < scene.items.len() {
+            for (i, item) in scene.items.iter().enumerate() {
+                if item.bounds.is_empty() {
+                    candidates.push(i);
+                }
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates
+            .into_iter()
+            .filter_map(|idx| scene.items.get(idx))
             .filter(|item| Self::contains(item, point, tol))
             .map(|item| item.entity.clone())
             .collect()

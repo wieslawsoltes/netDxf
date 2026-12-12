@@ -44,6 +44,7 @@ namespace netDxf.Blocks
         private DrawingUnits units;
         private bool allowExploding;
         private bool scaleUniformly;
+        private byte[] previewIcon;
 
         #endregion
 
@@ -134,6 +135,15 @@ namespace netDxf.Blocks
         {
             get { return this.scaleUniformly; }
             set { this.scaleUniformly = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional block preview icon bitmap data (DXF group code 310).
+        /// </summary>
+        public byte[] PreviewIcon
+        {
+            get { return this.previewIcon; }
+            set { this.previewIcon = value; }
         }
 
         /// <summary>

@@ -4,8 +4,11 @@ use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::attribute::Attribute;
 use crate::entities::entity_object::{EntityCommon, EntityObject};
 use crate::entities::entity_type::EntityType;
+use crate::entities::text::Text;
+use crate::lineweight::Lineweight;
 use crate::math_helper::MathHelper;
 use crate::matrix3::Matrix3;
+use crate::tables::{Layer, Linetype};
 use crate::units::DrawingUnits;
 use crate::vector3::Vector3;
 
@@ -137,18 +140,102 @@ impl Insert {
         self.position + ocs_to_wcs * (rot * grid_local)
     }
 
+    fn resolve_by_block(&self, common: &mut EntityCommon, inherit_layer_zero: bool) {
+        if common.color.is_by_block() {
+            common.color = self.common.color;
+            if !self.common.color_name.is_empty() {
+                common.color_name = self.common.color_name.clone();
+            }
+        }
+        if common.linetype.eq_ignore_ascii_case(Linetype::BY_BLOCK_NAME) {
+            common.linetype = self.common.linetype.clone();
+        }
+        if common.lineweight == Lineweight::ByBlock {
+            common.lineweight = self.common.lineweight;
+        }
+        if common.transparency.is_by_block() {
+            common.transparency = self.common.transparency;
+        }
+        if inherit_layer_zero && common.layer.eq_ignore_ascii_case(Layer::DEFAULT_NAME) {
+            common.layer = self.common.layer.clone();
+        }
+    }
+
+    fn explode_attribute(&self, attr: &Attribute, grid_offset: Vector3) -> EntityObject {
+        if let Some(ref am) = attr.mtext {
+            let mut mt = am.to_mtext();
+            if mt.value.is_empty() && !attr.value.is_empty() {
+                mt.value = attr.value.clone();
+            }
+            mt.position += grid_offset;
+            mt.common.layer = attr.layer.clone();
+            mt.common.color = attr.color;
+            mt.common.color_name = attr.color_name.clone();
+            mt.common.linetype = attr.linetype.clone();
+            mt.common.lineweight = attr.lineweight;
+            mt.common.transparency = attr.transparency;
+            mt.common.linetype_scale = attr.linetype_scale_value;
+            mt.common.is_visible = attr.is_entity_visible && attr.is_visible();
+            mt.common.is_paper_space = attr.is_paper_space || self.common.is_paper_space;
+            mt.common.shadow_mode = attr.shadow_mode_value;
+            mt.common.material_handle = attr.material_handle.clone();
+            mt.common.plot_style_handle = attr.plot_style_handle.clone();
+            mt.common.object.x_data = attr.object.x_data.clone();
+            self.resolve_by_block(&mut mt.common, false);
+            EntityObject::MText(Box::new(mt))
+        } else {
+            let mut txt = Text::new(attr.value.clone(), attr.position + grid_offset, attr.height);
+            txt.width_factor = attr.width_factor;
+            txt.oblique_angle = attr.oblique_angle;
+            txt.rotation = attr.rotation;
+            txt.alignment = attr.alignment;
+            txt.is_backward = attr.is_backward;
+            txt.is_upside_down = attr.is_upside_down;
+            txt.style = attr.style.clone();
+            txt.thickness = attr.thickness;
+            txt.second_alignment_point = attr.second_alignment_point.map(|p2| {
+                if grid_offset == Vector3::ZERO {
+                    p2
+                } else {
+                    let (off_ocs, _) = MathHelper::transform_wcs_to_ocs(grid_offset, attr.normal);
+                    p2 + off_ocs
+                }
+            });
+            txt.common.normal = attr.normal;
+            txt.common.layer = attr.layer.clone();
+            txt.common.color = attr.color;
+            txt.common.color_name = attr.color_name.clone();
+            txt.common.linetype = attr.linetype.clone();
+            txt.common.lineweight = attr.lineweight;
+            txt.common.transparency = attr.transparency;
+            txt.common.linetype_scale = attr.linetype_scale_value;
+            txt.common.is_visible = attr.is_entity_visible && attr.is_visible();
+            txt.common.is_paper_space = attr.is_paper_space || self.common.is_paper_space;
+            txt.common.shadow_mode = attr.shadow_mode_value;
+            txt.common.material_handle = attr.material_handle.clone();
+            txt.common.plot_style_handle = attr.plot_style_handle.clone();
+            txt.common.object.x_data = attr.object.x_data.clone();
+            self.resolve_by_block(&mut txt.common, false);
+            EntityObject::Text(Box::new(txt))
+        }
+    }
+
     pub fn explode_cell(&self, block: &Block, row: usize, column: usize) -> Vec<EntityObject> {
         let lin = self.get_transformation();
-        let translation = self.get_grid_position(row, column) - (lin * block.origin);
-        block
-            .entities
-            .iter()
-            .map(|ent| {
-                let mut cloned = ent.clone();
-                cloned.transform_by(lin, translation);
-                cloned
-            })
-            .collect()
+        let grid_pos = self.get_grid_position(row, column);
+        let grid_offset = grid_pos - self.position;
+        let translation = grid_pos - (lin * block.origin);
+        let mut out = Vec::with_capacity(block.entities.len() + self.attributes.len());
+        for ent in &block.entities {
+            let mut cloned = ent.clone();
+            cloned.transform_by(lin, translation);
+            self.resolve_by_block(cloned.common_mut(), true);
+            out.push(cloned);
+        }
+        for attr in &self.attributes {
+            out.push(self.explode_attribute(attr, grid_offset));
+        }
+        out
     }
 
     pub fn explode_enumerable(&self, block: &Block) -> Vec<EntityObject> {
@@ -182,7 +269,7 @@ impl Insert {
     }
 
     /// Explodes this `Insert` against its `Block` definition into world-space entities
-    /// (including `row_count x column_count` MINSERT grid instances).
+    /// (including `row_count x column_count` MINSERT grid instances and attached attributes).
     pub fn explode(&self, block: &Block) -> Vec<EntityObject> {
         let ocs_to_wcs = MathHelper::arbitrary_axis(self.common.normal);
         let rot = Matrix3::rotation_z(self.rotation * MathHelper::DEG_TO_RAD);
@@ -191,7 +278,8 @@ impl Insert {
 
         let rows = self.row_count.max(1) as usize;
         let cols = self.column_count.max(1) as usize;
-        let mut out = Vec::with_capacity(block.entities.len() * rows * cols);
+        let mut out =
+            Vec::with_capacity((block.entities.len() + self.attributes.len()) * rows * cols);
 
         for r in 0..rows {
             for c in 0..cols {
@@ -205,7 +293,11 @@ impl Insert {
                 for ent in &block.entities {
                     let mut cloned = ent.clone();
                     cloned.transform_by(lin, translation);
+                    self.resolve_by_block(cloned.common_mut(), true);
                     out.push(cloned);
+                }
+                for attr in &self.attributes {
+                    out.push(self.explode_attribute(attr, grid_offset));
                 }
             }
         }

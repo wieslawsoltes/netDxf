@@ -675,6 +675,10 @@ pub struct StudioDocumentTab {
     cached_spatial_grid: SceneSpatialGrid,
     cached_selection_vec: Vec<ObjectId>,
     cached_selection_set: Arc<BTreeSet<ObjectId>>,
+    cached_world_grips_key: Option<(String, i64, u64)>,
+    cached_world_grips: Vec<(ObjectId, usize, &'static str, Vec3)>,
+    cached_graph_edges_key: Option<(String, i64, String)>,
+    cached_graph_edges: Vec<(Vec3, Vec3)>,
 }
 
 /// Lightweight uniform 2D spatial grid over `RenderScene::items` bounds for O(1) OSNAP & pickbox queries.
@@ -773,6 +777,17 @@ impl SceneSpatialGrid {
     }
 }
 
+fn hash_object_ids(ids: &[ObjectId]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    ids.len().hash(&mut h);
+    for id in ids {
+        id.hash(&mut h);
+    }
+    h.finish()
+}
+
 fn build_entity_item_index(scene: &RenderScene) -> HashMap<ObjectId, Vec<usize>> {
     let mut map: HashMap<ObjectId, Vec<usize>> = HashMap::with_capacity(scene.items.len());
     for (idx, item) in scene.items.iter().enumerate() {
@@ -816,6 +831,10 @@ impl StudioDocumentTab {
             cached_spatial_grid: spatial_grid,
             cached_selection_vec: Vec::new(),
             cached_selection_set: Arc::new(BTreeSet::new()),
+            cached_world_grips_key: None,
+            cached_world_grips: Vec::new(),
+            cached_graph_edges_key: None,
+            cached_graph_edges: Vec::new(),
         }
     }
 
@@ -859,6 +878,10 @@ impl StudioDocumentTab {
             cached_spatial_grid: spatial_grid,
             cached_selection_vec: Vec::new(),
             cached_selection_set: Arc::new(BTreeSet::new()),
+            cached_world_grips_key: None,
+            cached_world_grips: Vec::new(),
+            cached_graph_edges_key: None,
+            cached_graph_edges: Vec::new(),
         })
     }
 
@@ -870,6 +893,72 @@ impl StudioDocumentTab {
             self.cached_selection_set = Arc::new(self.studio.selection.iter().cloned().collect());
         }
         Arc::clone(&self.cached_selection_set)
+    }
+
+    /// Returns cached world-space typed grips for the active selection, keyed by
+    /// `(doc_id, revision, selection_hash)` so pan/zoom frames only project cached world points.
+    fn world_typed_grips(&mut self) -> &[(ObjectId, usize, &'static str, Vec3)] {
+        if self.studio.selection.is_empty() {
+            if !self.cached_world_grips.is_empty() || self.cached_world_grips_key.is_some() {
+                self.cached_world_grips.clear();
+                self.cached_world_grips_key = None;
+            }
+            return &[];
+        }
+        let rev = self.studio.current_snapshot().revision;
+        let sel_hash = hash_object_ids(&self.studio.selection);
+        let hit = match self.cached_world_grips_key {
+            Some((ref doc_id, cached_rev, cached_hash)) => {
+                cached_rev == rev && cached_hash == sel_hash && doc_id == &self.id
+            }
+            None => false,
+        };
+        if !hit {
+            self.cached_world_grips.clear();
+            for id in &self.studio.selection {
+                for (idx, (kind, g)) in self.studio.cad_typed_grips(id).into_iter().enumerate() {
+                    self.cached_world_grips.push((id.clone(), idx, kind, g));
+                }
+            }
+            self.cached_world_grips_key = Some((self.id.clone(), rev, sel_hash));
+        }
+        &self.cached_world_grips
+    }
+
+    /// Returns cached world-space topology graph reference edges keyed by
+    /// `(doc_id, revision, active_layout)` instead of scanning `snap.objects` every render frame.
+    fn world_graph_edges(&mut self, scene: &RenderScene) -> &[(Vec3, Vec3)] {
+        let rev = self.studio.current_snapshot().revision;
+        let hit = match self.cached_graph_edges_key {
+            Some((ref doc_id, cached_rev, ref layout)) => {
+                cached_rev == rev && doc_id == &self.id && layout == &self.active_layout
+            }
+            None => false,
+        };
+        if !hit {
+            self.cached_graph_edges.clear();
+            let mut centers: HashMap<&ObjectId, Vec3> = HashMap::with_capacity(scene.items.len());
+            for item in &scene.items {
+                if !item.bounds.is_empty() {
+                    centers.insert(&item.entity, item.bounds.center());
+                }
+            }
+            let snap = self.studio.current_snapshot();
+            for (oid, obj) in &snap.objects {
+                let Some(&from_pt) = centers.get(oid) else {
+                    continue;
+                };
+                for val in obj.properties.values() {
+                    if let ShadowValue::Reference(r) = val {
+                        if let Some(&to_pt) = centers.get(&r.id) {
+                            self.cached_graph_edges.push((from_pt, to_pt));
+                        }
+                    }
+                }
+            }
+            self.cached_graph_edges_key = Some((self.id.clone(), rev, self.active_layout.clone()));
+        }
+        &self.cached_graph_edges
     }
 
     /// Commits a batch of upserts/removals onto the active snapshot with full Undo/Redo history.
@@ -931,6 +1020,10 @@ impl StudioDocumentTab {
         self.cached_scene = None;
         self.cached_entity_items.clear();
         self.cached_spatial_grid = SceneSpatialGrid::empty();
+        self.cached_world_grips_key = None;
+        self.cached_world_grips.clear();
+        self.cached_graph_edges_key = None;
+        self.cached_graph_edges.clear();
     }
 
     pub fn zoom_extents(&mut self) {
@@ -2354,8 +2447,27 @@ impl StudioController {
             return;
         }
 
-        let world = self.resolve_world_point(screen_x, screen_y);
-        self.cursor_world = world;
+        // Skip the 9-mode OSNAP scan when idle in Select with no grip drag or active pick prompt.
+        let idle_select = self.active_tool == ActiveTool::Select
+            && self.dragging_grip.is_none()
+            && !self.copy_base_pending
+            && !self.paste_clip_pending
+            && self.pending_sysvar_prompt.is_none()
+            && self.pending_tool_option_prompt.is_none()
+            && self.one_shot_osnap.is_none()
+            && self.tool_points.is_empty()
+            && !self.is_awaiting_pick_object();
+        if idle_select {
+            self.cursor_world = self
+                .active_doc()
+                .viewport
+                .screen_to_world(Vec3::xy(screen_x, screen_y));
+            self.active_snap = None;
+            self.polar_guide_world = None;
+        } else {
+            let world = self.resolve_world_point(screen_x, screen_y);
+            self.cursor_world = world;
+        }
 
         // Live hover entity highlight, rollover tooltip target & selection-cycling overlap badge
         if (self.active_tool == ActiveTool::Select || self.is_awaiting_pick_object())
@@ -5449,24 +5561,36 @@ impl StudioController {
     /// Builds all scene geometry + CAD overlays needed to render one frame of the viewport.
     pub fn viewport_frame_data(&mut self, width: f64, height: f64) -> ViewportFrameData {
         self.resize_viewport(width, height);
-        let (scene, selection) = {
+        let need_graph = self.aids.graph_overlay;
+        let (scene, selection, grips, grip_kinds, graph_edges) = {
             let tab = self.active_doc_mut();
             let s = tab.render_scene();
             let sel = tab.selection_set();
-            (s, sel)
+            let vp = tab.viewport;
+            let world_grips = tab.world_typed_grips();
+            let mut grips = Vec::with_capacity(world_grips.len());
+            let mut grip_kinds = Vec::with_capacity(world_grips.len());
+            for (id, idx, kind, g) in world_grips {
+                let pt = vp.world_to_screen(*g);
+                grips.push((id.clone(), *idx, pt.x, pt.y));
+                grip_kinds.push(*kind);
+            }
+            let graph_edges = if need_graph {
+                let we = tab.world_graph_edges(&s);
+                let mut out = Vec::with_capacity(we.len());
+                for &(a, b) in we {
+                    let sa = vp.world_to_screen(a);
+                    let sb = vp.world_to_screen(b);
+                    out.push(((sa.x, sa.y), (sb.x, sb.y)));
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            (s, sel, grips, grip_kinds, graph_edges)
         };
         let tab = self.active_doc();
         let vp = tab.viewport;
-
-        let mut grips = Vec::new();
-        let mut grip_kinds = Vec::new();
-        for id in &tab.studio.selection {
-            for (idx, (kind, g)) in tab.studio.cad_typed_grips(id).into_iter().enumerate() {
-                let s = vp.world_to_screen(g);
-                grips.push((id.clone(), idx, s.x, s.y));
-                grip_kinds.push(kind);
-            }
-        }
 
         // Rubber-band drafting preview
         let mut preview_segments = Vec::new();
@@ -5919,31 +6043,6 @@ impl StudioController {
             ));
             ((os.x, os.y), (target_s.x, target_s.y))
         });
-
-        // Optional topology graph overlay connecting referencing entity centers
-        let mut graph_edges = Vec::new();
-        if self.aids.graph_overlay {
-            let mut centers: HashMap<&ObjectId, (f64, f64)> = HashMap::with_capacity(scene.items.len());
-            for item in &scene.items {
-                if !item.bounds.is_empty() {
-                    let s = vp.world_to_screen(item.bounds.center());
-                    centers.insert(&item.entity, (s.x, s.y));
-                }
-            }
-            let snap = tab.studio.current_snapshot();
-            for (oid, obj) in &snap.objects {
-                let Some(&from_pt) = centers.get(oid) else {
-                    continue;
-                };
-                for val in obj.properties.values() {
-                    if let ShadowValue::Reference(r) = val {
-                        if let Some(&to_pt) = centers.get(&r.id) {
-                            graph_edges.push((from_pt, to_pt));
-                        }
-                    }
-                }
-            }
-        }
 
         let (diff_added, diff_changed, diff_removed) = match &self.active_edit_preview {
             Some(ep) => (

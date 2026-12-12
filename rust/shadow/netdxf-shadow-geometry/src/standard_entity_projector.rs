@@ -362,6 +362,26 @@ impl StandardEntityProjector {
                             knots,
                             weights,
                         }));
+                    } else {
+                        let fits: Vec<Vec3> = edge
+                            .field("FitPoints")
+                            .items()
+                            .iter()
+                            .map(|r| {
+                                let p = r.vector(Vec3::ZERO);
+                                Vec3::new(p.x, p.y, elevation)
+                            })
+                            .collect();
+                        if fits.len() == 2 {
+                            curves.push(Curve3::Line(LineCurve {
+                                a: fits[0],
+                                b: fits[1],
+                            }));
+                        } else if fits.len() >= 3 {
+                            if let Some(nurbs) = interpolate_cubic_spline(&fits, periodic) {
+                                curves.push(Curve3::Nurbs(nurbs));
+                            }
+                        }
                     }
                 }
                 "Polyline" => {
@@ -1681,12 +1701,74 @@ impl IEntityProjector for StandardEntityProjector {
                     * basis
                     * Affine3::rotate_z(rot)
                     * Affine3::scale(Vec3::new(scale.x.abs().max(1e-6), scale.y.abs().max(1e-6), 1.0));
-                let raw_clip: Vec<Vec3> = reader
-                    .field("ClippingBoundary")
-                    .items()
-                    .iter()
-                    .map(|p| p.vector(Vec3::ZERO))
-                    .collect();
+
+                // Parse DisplayOptions (numeric bitmask or comma-separated enum flags) + explicit bools
+                let disp_field = reader.field("DisplayOptions");
+                let disp_text = disp_field.text();
+                let disp_bits = disp_field.number(0.0).round() as i32;
+                let has_disp = disp_field.exists();
+                let has_flag = |name: &str, bit: i32| -> bool {
+                    (disp_bits & bit) != 0
+                        || disp_text
+                            .split(',')
+                            .any(|p| p.trim().eq_ignore_ascii_case(name))
+                };
+                let show_underlay = if reader.field("ShowUnderlay").exists() {
+                    reader.field("ShowUnderlay").boolean(true)
+                } else if has_disp {
+                    has_flag("ShowUnderlay", 2)
+                } else {
+                    true
+                };
+                let clipping_on = if reader.field("ClippingOn").exists() {
+                    reader.field("ClippingOn").boolean(false)
+                } else if has_disp {
+                    has_flag("ClippingOn", 1)
+                } else {
+                    // Legacy snapshots without DisplayOptions apply ClippingBoundary if present.
+                    true
+                };
+                let monochrome = if reader.field("Monochrome").exists() {
+                    reader.field("Monochrome").boolean(false)
+                } else if has_disp {
+                    has_flag("Monochrome", 4)
+                } else {
+                    false
+                };
+                let contrast = reader.field("Contrast").number(100.0).clamp(20.0, 100.0);
+                let fade = reader.field("Fade").number(0.0).clamp(0.0, 80.0);
+
+                // Resolve document frame visibility variable ($PDFFRAME / $DGNFRAME / $DWFFRAME)
+                let doc = snapshot.document();
+                let underlay_type = reader.field("UnderlayType").text().to_ascii_uppercase();
+                let frame_var_name = if entity_type == "DgnUnderlay" || underlay_type == "DGN" {
+                    "DgnFrame"
+                } else if entity_type == "DwfUnderlay" || underlay_type == "DWF" {
+                    "DwfFrame"
+                } else {
+                    "PdfFrame"
+                };
+                let frame_field = doc.field(frame_var_name);
+                let show_frame = if frame_field.exists() {
+                    frame_field.number(1.0).round() as i32 != 0
+                } else {
+                    true
+                };
+
+                if !show_frame && !show_underlay {
+                    return None;
+                }
+
+                let raw_clip: Vec<Vec3> = if clipping_on {
+                    reader
+                        .field("ClippingBoundary")
+                        .items()
+                        .iter()
+                        .map(|p| p.vector(Vec3::ZERO))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let poly_local = if raw_clip.len() == 2 {
                     let a = raw_clip[0];
                     let b = raw_clip[1];
@@ -1709,28 +1791,53 @@ impl IEntityProjector for StandardEntityProjector {
                     ]
                 };
                 let pts: Vec<Vec3> = poly_local.into_iter().map(|p| xform.point(p)).collect();
-                let mut curves = Vec::with_capacity(pts.len());
-                for i in 0..pts.len() {
-                    curves.push(Curve3::Line(LineCurve {
-                        a: pts[i],
-                        b: pts[(i + 1) % pts.len()],
-                    }));
-                }
-                let mut contours = vec![CadContour {
-                    curves,
-                    closed: true,
-                    restart_linetype_at_curves: false,
-                }];
-                if pts.len() == 4 {
-                    // Light diagonal placeholder cross inside underlay boundary
+                let mut contours = Vec::new();
+                let mut stroke_groups = Vec::new();
+                if show_frame && pts.len() >= 3 {
+                    let mut curves = Vec::with_capacity(pts.len());
+                    for i in 0..pts.len() {
+                        curves.push(Curve3::Line(LineCurve {
+                            a: pts[i],
+                            b: pts[(i + 1) % pts.len()],
+                        }));
+                    }
                     contours.push(CadContour {
-                        curves: vec![Curve3::Line(LineCurve { a: pts[0], b: pts[2] })],
-                        closed: false,
+                        curves,
+                        closed: true,
                         restart_linetype_at_curves: false,
                     });
                 }
+                if show_underlay && pts.len() >= 4 {
+                    let interior = CadContour {
+                        curves: vec![Curve3::Line(LineCurve { a: pts[0], b: pts[2] })],
+                        closed: false,
+                        restart_linetype_at_curves: false,
+                    };
+                    if monochrome || fade > 0.5 || (contrast - 100.0).abs() > 0.5 {
+                        let alpha = ((1.0 - fade / 100.0).clamp(0.15, 1.0) * 255.0).round() as u32;
+                        let lum = (128.0 + (contrast - 50.0) * 1.2).clamp(40.0, 235.0).round() as u32;
+                        let argb = if monochrome {
+                            (alpha << 24) | (lum << 16) | (lum << 8) | lum
+                        } else {
+                            let r = (lum * 9 / 10).min(255);
+                            let g = (lum * 95 / 100).min(255);
+                            let b = lum.min(255);
+                            (alpha << 24) | (r << 16) | (g << 8) | b
+                        };
+                        stroke_groups.push(CadStrokeGroup {
+                            contours: vec![interior],
+                            argb: Some(argb),
+                        });
+                    } else {
+                        contours.push(interior);
+                    }
+                }
+                if contours.is_empty() && stroke_groups.is_empty() {
+                    return None;
+                }
                 Some(CadGeometry {
                     contours,
+                    stroke_groups,
                     ..Default::default()
                 })
             }
@@ -2610,6 +2717,7 @@ impl IEntityProjector for StandardEntityProjector {
 
                 let mut covered = vec![false; nrows * ncols];
                 let mut contours = Vec::new();
+                let mut stroke_groups = Vec::new();
                 let mut regions = Vec::new();
                 let mut texts = Vec::new();
                 let cell_pt = |cx: f64, cy: f64| pos + x_dir * cx - y_dir * cy;
@@ -2660,34 +2768,38 @@ impl IEntityProjector for StandardEntityProjector {
                         } else {
                             (true, true, true, true)
                         };
+                        let common_border_argb = cell_opt
+                            .map(|cell| cell.field("BorderColorArgb").number(0.0) as u32)
+                            .unwrap_or(0);
+                        let edge_color = |field_name: &str| -> u32 {
+                            cell_opt
+                                .map(|cell| cell.field(field_name).number(0.0) as u32)
+                                .filter(|&v| v != 0)
+                                .unwrap_or(common_border_argb)
+                        };
 
-                        if b_top {
-                            contours.push(CadContour {
-                                curves: vec![Curve3::Line(LineCurve { a: p_tl, b: p_tr })],
+                        for (visible, a, b, col_argb) in [
+                            (b_top, p_tl, p_tr, edge_color("BorderTopColorArgb")),
+                            (b_right, p_tr, p_br, edge_color("BorderRightColorArgb")),
+                            (b_bottom, p_br, p_bl, edge_color("BorderBottomColorArgb")),
+                            (b_left, p_bl, p_tl, edge_color("BorderLeftColorArgb")),
+                        ] {
+                            if !visible {
+                                continue;
+                            }
+                            let seg = CadContour {
+                                curves: vec![Curve3::Line(LineCurve { a, b })],
                                 closed: false,
                                 restart_linetype_at_curves: false,
-                            });
-                        }
-                        if b_right {
-                            contours.push(CadContour {
-                                curves: vec![Curve3::Line(LineCurve { a: p_tr, b: p_br })],
-                                closed: false,
-                                restart_linetype_at_curves: false,
-                            });
-                        }
-                        if b_bottom {
-                            contours.push(CadContour {
-                                curves: vec![Curve3::Line(LineCurve { a: p_br, b: p_bl })],
-                                closed: false,
-                                restart_linetype_at_curves: false,
-                            });
-                        }
-                        if b_left {
-                            contours.push(CadContour {
-                                curves: vec![Curve3::Line(LineCurve { a: p_bl, b: p_tl })],
-                                closed: false,
-                                restart_linetype_at_curves: false,
-                            });
+                            };
+                            if col_argb != 0 {
+                                stroke_groups.push(CadStrokeGroup {
+                                    contours: vec![seg],
+                                    argb: Some(col_argb),
+                                });
+                            } else {
+                                contours.push(seg);
+                            }
                         }
 
                         if let Some(cell) = cell_opt {
@@ -2736,8 +2848,17 @@ impl IEntityProjector for StandardEntityProjector {
                                 } else {
                                     0.5 * (y0 + y1)
                                 };
+                                let text_argb = cell.field("TextColorArgb").number(0.0) as u32;
+                                let content = if text_argb != 0 {
+                                    let bgr = ((text_argb >> 16) & 0xFF)
+                                        | (text_argb & 0xFF00)
+                                        | ((text_argb & 0xFF) << 16);
+                                    format!("\\c{bgr};{val}")
+                                } else {
+                                    val
+                                };
                                 texts.push(CadText {
-                                    content: val,
+                                    content,
                                     origin: cell_pt(tx, ty),
                                     x_axis: x_dir,
                                     y_axis: y_dir,
@@ -2755,6 +2876,7 @@ impl IEntityProjector for StandardEntityProjector {
                 }
                 Some(CadGeometry {
                     contours,
+                    stroke_groups,
                     regions,
                     texts,
                     ..Default::default()
@@ -2938,6 +3060,58 @@ impl IEntityProjector for StandardEntityProjector {
             | "OrdinateDimension"
             | "ArcLengthDimension" => {
                 Self::project_dimension_fallback(snapshot, &reader, entity_type)
+            }
+            "Shape" => {
+                // Fallback cross + diamond marker when no SHX shape projector handles this entity.
+                let basis = Self::entity_ocs_basis(&reader);
+                let pos = reader.field("Position").vector(Vec3::ZERO);
+                let size = reader
+                    .field("Size")
+                    .number(reader.field("Height").number(1.0))
+                    .abs()
+                    .max(1e-3);
+                let width_factor = reader.field("WidthFactor").number(1.0).abs().clamp(0.1, 10.0);
+                let rot = reader.field("Rotation").number(0.0).to_radians();
+                let frame = basis * Affine3::rotate_z(rot);
+                let half_y = size * 0.5;
+                let half_x = half_y * width_factor;
+                let top = pos + frame.y * half_y;
+                let right = pos + frame.x * half_x;
+                let bottom = pos - frame.y * half_y;
+                let left = pos - frame.x * half_x;
+                let cx = frame.x * (half_x * 0.6);
+                let cy = frame.y * (half_y * 0.6);
+                Some(CadGeometry {
+                    contours: vec![
+                        CadContour {
+                            curves: vec![
+                                Curve3::Line(LineCurve { a: top, b: right }),
+                                Curve3::Line(LineCurve { a: right, b: bottom }),
+                                Curve3::Line(LineCurve { a: bottom, b: left }),
+                                Curve3::Line(LineCurve { a: left, b: top }),
+                            ],
+                            closed: true,
+                            restart_linetype_at_curves: false,
+                        },
+                        CadContour {
+                            curves: vec![Curve3::Line(LineCurve {
+                                a: pos - cx,
+                                b: pos + cx,
+                            })],
+                            closed: false,
+                            restart_linetype_at_curves: false,
+                        },
+                        CadContour {
+                            curves: vec![Curve3::Line(LineCurve {
+                                a: pos - cy,
+                                b: pos + cy,
+                            })],
+                            closed: false,
+                            restart_linetype_at_curves: false,
+                        },
+                    ],
+                    ..Default::default()
+                })
             }
             _ => None,
         }
@@ -3797,6 +3971,99 @@ mod tests {
                 Vec3::distance(p, fit) < 1e-5,
                 "fit point {i} mismatch: got {p:?}, expected {fit:?}"
             );
+        }
+    }
+
+    #[test]
+    fn fit_point_only_hatch_spline_edge_projects_interpolated_nurbs() {
+        use netdxf_shadow::{ShadowObject, ShadowObjectKind, ShadowValue, Structure};
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::sync::Arc;
+
+        let root_id = ObjectId::new("O:Document");
+        let hatch_id = ObjectId::new("H:10");
+
+        let mut edge_fields = BTreeMap::new();
+        edge_fields.insert("Kind".into(), ShadowValue::from_string("Spline"));
+        edge_fields.insert("Degree".into(), ShadowValue::from_f64(3.0));
+        edge_fields.insert("IsPeriodic".into(), ShadowValue::from_bool(false));
+        edge_fields.insert("ControlPoints".into(), ShadowValue::sequence(Vec::new()));
+        edge_fields.insert(
+            "FitPoints".into(),
+            ShadowValue::sequence(vec![
+                ShadowValue::from_vec3(Vec3::xy(0.0, 0.0), true),
+                ShadowValue::from_vec3(Vec3::xy(10.0, 12.0), true),
+                ShadowValue::from_vec3(Vec3::xy(20.0, 0.0), true),
+                ShadowValue::from_vec3(Vec3::xy(30.0, 10.0), true),
+            ]),
+        );
+        let spline_edge = ShadowValue::Structure(Structure {
+            type_name: "netDxf.Entities.HatchBoundaryPathEdge".into(),
+            fields: edge_fields,
+        });
+
+        let mut line_fields = BTreeMap::new();
+        line_fields.insert("Kind".into(), ShadowValue::from_string("Line"));
+        line_fields.insert(
+            "Start".into(),
+            ShadowValue::from_vec3(Vec3::xy(30.0, 10.0), true),
+        );
+        line_fields.insert(
+            "End".into(),
+            ShadowValue::from_vec3(Vec3::xy(0.0, 0.0), true),
+        );
+        let close_edge = ShadowValue::Structure(Structure {
+            type_name: "netDxf.Entities.HatchBoundaryPathEdge".into(),
+            fields: line_fields,
+        });
+
+        let mut bp_fields = BTreeMap::new();
+        bp_fields.insert(
+            "Edges".into(),
+            ShadowValue::sequence(vec![spline_edge, close_edge]),
+        );
+        let bp = ShadowValue::Structure(Structure {
+            type_name: "netDxf.Entities.HatchBoundaryPath".into(),
+            fields: bp_fields,
+        });
+
+        let mut pat_fields = BTreeMap::new();
+        pat_fields.insert("Name".into(), ShadowValue::from_string("SOLID"));
+        pat_fields.insert("Fill".into(), ShadowValue::from_string("SolidFill"));
+        let pattern = ShadowValue::Structure(Structure {
+            type_name: "netDxf.Entities.HatchPattern".into(),
+            fields: pat_fields,
+        });
+
+        let mut hatch_obj = ShadowObject::new(hatch_id.clone(), "netDxf.Entities.Hatch");
+        hatch_obj.kind = ShadowObjectKind::ENTITY;
+        hatch_obj
+            .properties
+            .insert("BoundaryPaths".into(), ShadowValue::sequence(vec![bp]));
+        hatch_obj.properties.insert("Pattern".into(), pattern);
+
+        let mut doc_obj = ShadowObject::new(root_id.clone(), "netDxf.DxfDocument");
+        doc_obj.kind = ShadowObjectKind::DOCUMENT;
+
+        let mut objects = BTreeMap::new();
+        objects.insert(root_id.clone(), Arc::new(doc_obj));
+        objects.insert(hatch_id.clone(), Arc::new(hatch_obj));
+        let mut entity_ids = BTreeSet::new();
+        entity_ids.insert(hatch_id.clone());
+
+        let snap = ShadowSnapshot::new("hatch-fit-test", 1, root_id, objects, entity_ids, Vec::new());
+        let geom = StandardEntityProjector
+            .project(&snap, &hatch_id)
+            .expect("hatch with fit-point-only spline should project");
+        assert_eq!(geom.regions.len(), 1);
+        assert_eq!(geom.regions[0].contours.len(), 1);
+        assert_eq!(geom.regions[0].contours[0].curves.len(), 2);
+        match &geom.regions[0].contours[0].curves[0] {
+            Curve3::Nurbs(nurbs) => {
+                assert!(Vec3::distance(nurbs.evaluate(0.0), Vec3::xy(0.0, 0.0)) < 1e-6);
+                assert!(Vec3::distance(nurbs.evaluate(1.0), Vec3::xy(30.0, 10.0)) < 1e-6);
+            }
+            other => panic!("expected interpolated Nurbs curve, got {other:?}"),
         }
     }
 }

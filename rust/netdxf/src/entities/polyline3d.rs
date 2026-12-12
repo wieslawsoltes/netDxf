@@ -13,6 +13,8 @@ use crate::vector3::Vector3;
 pub struct Polyline3D {
     pub common: EntityCommon,
     pub vertexes: Vec<Vector3>,
+    pub spline_fit_vertexes: Vec<Vector3>,
+    pub is_spline_fit: bool,
     pub is_closed: bool,
     pub smooth_type: PolylineSmoothType,
     pub linetype_generation: bool,
@@ -28,6 +30,8 @@ impl Polyline3D {
         Self {
             common: EntityCommon::new(EntityType::Polyline3D, DxfObjectCode::POLYLINE),
             vertexes,
+            spline_fit_vertexes: Vec::new(),
+            is_spline_fit: false,
             is_closed,
             smooth_type: PolylineSmoothType::NoSmooth,
             linetype_generation: false,
@@ -136,10 +140,14 @@ impl Polyline3D {
 
     pub fn reverse(&mut self) {
         self.vertexes.reverse();
+        self.spline_fit_vertexes.reverse();
     }
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
         for v in &mut self.vertexes {
+            *v = transformation * *v + translation;
+        }
+        for v in &mut self.spline_fit_vertexes {
             *v = transformation * *v + translation;
         }
     }

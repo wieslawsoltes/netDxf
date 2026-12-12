@@ -1570,7 +1570,9 @@ impl DxfReader {
                             }
                             278 => {
                                 let code_pt = reader.value().as_i16();
-                                if code_pt > 0 {
+                                if code_pt == 0 {
+                                    ds.decimal_separator = '.';
+                                } else if code_pt > 0 {
                                     if let Some(ch) = char::from_u32(code_pt as u32) {
                                         ds.decimal_separator = ch;
                                     }
@@ -2454,6 +2456,11 @@ impl DxfReader {
                 block.xref_file = xref_file;
 
                 // Read entities inside the block until ENDBLK
+                let default_text_style = if doc.drawing_variables.text_style.trim().is_empty() {
+                    TextStyle::DEFAULT_NAME.to_string()
+                } else {
+                    doc.drawing_variables.text_style.clone()
+                };
                 while !(reader.is_eof()
                     || (reader.code() == 0
                         && (reader
@@ -2468,11 +2475,11 @@ impl DxfReader {
                     if reader.code() == 0 {
                         let code_str = reader.value().as_str().to_ascii_uppercase();
                         if code_str == DxfObjectCode::ATTRIBUTE_DEFINITION {
-                            let attdef = Self::read_attdef(reader)?;
+                            let attdef = Self::read_attdef(reader, &default_text_style)?;
                             block.add_attribute_definition(attdef);
                             continue;
                         }
-                        if let Some(ent) = Self::read_entity(reader)? {
+                        if let Some(ent) = Self::read_entity(reader, &default_text_style)? {
                             block.entities.push(ent);
                             continue;
                         }
@@ -2562,9 +2569,14 @@ impl DxfReader {
                 handle_to_block.insert(h.to_ascii_uppercase(), blk.table.name.clone());
             }
         }
+        let default_text_style = if doc.drawing_variables.text_style.trim().is_empty() {
+            TextStyle::DEFAULT_NAME.to_string()
+        } else {
+            doc.drawing_variables.text_style.clone()
+        };
         while !Self::at_section_end(reader) {
             if reader.code() == 0 {
-                if let Some(ent) = Self::read_entity(reader)? {
+                if let Some(ent) = Self::read_entity(reader, &default_text_style)? {
                     let owner_block = ent
                         .common()
                         .object
@@ -2946,12 +2958,18 @@ impl DxfReader {
                             .as_ref()
                             .and_then(|h| dict_names_by_handle.get(&h.to_ascii_uppercase()).cloned())
                             .or_else(|| {
+                                obj.handle
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|h| !h.is_empty())
+                                    .map(|h| format!("__PENDING_DEF_{}", h.to_ascii_uppercase()))
+                            })
+                            .or_else(|| {
                                 std::path::Path::new(&file)
                                     .file_stem()
                                     .and_then(|s| s.to_str())
                                     .map(|s| s.to_string())
                             })
-                            .or_else(|| obj.handle.clone())
                             .unwrap_or_else(|| "ImageDef".to_string());
                         if let Ok(table) = TableObjectData::new(&def_name, DxfObjectCode::IMAGE_DEF, false) {
                             let mut def = ImageDefinition {
@@ -3014,12 +3032,18 @@ impl DxfReader {
                             .as_ref()
                             .and_then(|h| dict_names_by_handle.get(&h.to_ascii_uppercase()).cloned())
                             .or_else(|| {
+                                obj.handle
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|h| !h.is_empty())
+                                    .map(|h| format!("__PENDING_DEF_{}", h.to_ascii_uppercase()))
+                            })
+                            .or_else(|| {
                                 std::path::Path::new(&file)
                                     .file_stem()
                                     .and_then(|s| s.to_str())
                                     .map(|s| s.to_string())
                             })
-                            .or_else(|| obj.handle.clone())
                             .unwrap_or_else(|| "UnderlayDef".to_string());
                         let code_name: &'static str = match utype {
                             UnderlayType::PDF => "PDFDEFINITION",
@@ -3225,7 +3249,11 @@ impl DxfReader {
                         let mut start_angle = 90.0;
                         let mut end_angle = 90.0;
                         let mut elements = Vec::new();
-                        let mut cur_elem: Option<MLineStyleElement> = None;
+                        // (element, has_aci_62, has_true_color_420, has_linetype_6)
+                        let mut cur_elem: Option<(MLineStyleElement, bool, bool, bool)> = None;
+                        let mut in_elements = false;
+                        let mut pending_color: Option<(AciColor, bool, bool)> = None;
+                        let mut pending_linetype: Option<String> = None;
                         let mut advance = true;
                         while !advance || reader.next()? {
                             advance = true;
@@ -3243,25 +3271,72 @@ impl DxfReader {
                                 }
                                 3 => desc = reader.value().as_str().to_string(),
                                 70 => flags = MLineStyleFlags::from_bits_truncate(reader.value().as_i16()),
+                                71 => in_elements = true,
                                 62 => {
                                     let c = AciColor::from_cad_index(reader.value().as_i16());
-                                    if let Some(el) = &mut cur_elem {
-                                        el.color = c;
-                                    } else {
+                                    if !in_elements {
+                                        if !fill_color.use_true_color {
+                                            fill_color = c;
+                                        }
+                                    } else if let Some((el, has_aci, has_tc, _)) = &mut cur_elem {
+                                        if !*has_aci && !*has_tc {
+                                            el.color = c;
+                                            *has_aci = true;
+                                        } else {
+                                            pending_color = Some((c, true, false));
+                                        }
+                                    } else if !pending_color.is_some_and(|(_, _, tc)| tc) {
+                                        pending_color = Some((c, true, false));
+                                    }
+                                }
+                                420 => {
+                                    let c = AciColor::from_true_color(reader.value().as_i32());
+                                    if !in_elements {
                                         fill_color = c;
+                                    } else if let Some((el, _, has_tc, _)) = &mut cur_elem {
+                                        if !*has_tc {
+                                            el.color = c;
+                                            *has_tc = true;
+                                        } else {
+                                            pending_color = Some((c, false, true));
+                                        }
+                                    } else {
+                                        pending_color = Some((c, false, true));
                                     }
                                 }
                                 51 => start_angle = reader.value().as_f64(),
                                 52 => end_angle = reader.value().as_f64(),
                                 49 => {
-                                    if let Some(el) = cur_elem.take() {
+                                    in_elements = true;
+                                    if let Some((el, _, _, _)) = cur_elem.take() {
                                         elements.push(el);
                                     }
-                                    cur_elem = Some(MLineStyleElement::new(reader.value().as_f64()));
+                                    let mut el = MLineStyleElement::new(reader.value().as_f64());
+                                    let mut has_aci = false;
+                                    let mut has_tc = false;
+                                    let mut has_lt = false;
+                                    if let Some((c, aci, tc)) = pending_color.take() {
+                                        el.color = c;
+                                        has_aci = aci;
+                                        has_tc = tc;
+                                    }
+                                    if let Some(lt) = pending_linetype.take() {
+                                        el.linetype = lt;
+                                        has_lt = true;
+                                    }
+                                    cur_elem = Some((el, has_aci, has_tc, has_lt));
                                 }
                                 6 => {
-                                    if let Some(el) = &mut cur_elem {
-                                        el.linetype = reader.value().as_str().to_string();
+                                    let lt = reader.value().as_str().to_string();
+                                    if let Some((el, _, _, has_lt)) = &mut cur_elem {
+                                        if !*has_lt {
+                                            el.linetype = lt;
+                                            *has_lt = true;
+                                        } else {
+                                            pending_linetype = Some(lt);
+                                        }
+                                    } else {
+                                        pending_linetype = Some(lt);
                                     }
                                 }
                                 1001 => {
@@ -3278,7 +3353,7 @@ impl DxfReader {
                                 _ => {}
                             }
                         }
-                        if let Some(el) = cur_elem {
+                        if let Some((el, _, _, _)) = cur_elem {
                             elements.push(el);
                         }
                         if !name.is_empty() {
@@ -5150,6 +5225,812 @@ impl DxfReader {
                         });
                         continue;
                     }
+                    "LAYER_FILTER" => {
+                        let mut lf = DxfLayerFilter::default();
+                        let mut enabled_code5 = false;
+                        let mut in_sub = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    lf.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if lf.object.handle.is_none() => {
+                                    lf.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if !in_sub && lf.object.owner_handle.is_none() => {
+                                    lf.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if !in_sub => {
+                                    if Self::read_application_group(reader, &mut lf.object, None)? {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    let sub = reader.value().as_str().to_string();
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    if sub.eq_ignore_ascii_case("AcDbFilter")
+                                        || sub.eq_ignore_ascii_case("AcDbLayerFilter")
+                                    {
+                                        in_sub = true;
+                                    } else {
+                                        lf.extra_tags
+                                            .push(IoDxfTag::new(code, reader.value().clone()));
+                                    }
+                                }
+                                8 => lf.layer_names.push(reader.value().as_str().to_string()),
+                                _ => lf
+                                    .extra_tags
+                                    .push(IoDxfTag::new(code, reader.value().clone())),
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = lf.object.handle.clone().unwrap_or_default();
+                        let owner = lf.object.owner_handle.clone();
+                        let xdict = lf.object.extension_dictionary_handle.clone();
+                        let reactors = lf.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::LayerFilter(lf),
+                        });
+                        continue;
+                    }
+                    "OBJECT_PTR" => {
+                        let mut op = DxfObjectPtr::new();
+                        let mut enabled_code5 = false;
+                        let mut in_sub = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    op.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if op.object.handle.is_none() => {
+                                    op.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if !in_sub && op.object.owner_handle.is_none() => {
+                                    op.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if !in_sub => {
+                                    if Self::read_application_group(reader, &mut op.object, None)? {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    in_sub = true;
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    op.extra_tags
+                                        .push(IoDxfTag::new(code, reader.value().clone()));
+                                }
+                                _ => op
+                                    .extra_tags
+                                    .push(IoDxfTag::new(code, reader.value().clone())),
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = op.object.handle.clone().unwrap_or_default();
+                        let owner = op.object.owner_handle.clone();
+                        let xdict = op.object.extension_dictionary_handle.clone();
+                        let reactors = op.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::ObjectPtr(op),
+                        });
+                        continue;
+                    }
+                    "CELLSTYLEMAP" => {
+                        let mut csm = DxfCellStyleMap::new();
+                        let mut enabled_code5 = false;
+                        let mut in_sub = false;
+                        let mut saw_count = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    csm.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if csm.object.handle.is_none() => {
+                                    csm.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if !in_sub && csm.object.owner_handle.is_none() => {
+                                    csm.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if !in_sub => {
+                                    if Self::read_application_group(reader, &mut csm.object, None)?
+                                    {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    let sub = reader.value().as_str().to_string();
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    if sub.eq_ignore_ascii_case("AcDbCellStyleMap") && !in_sub {
+                                        in_sub = true;
+                                    } else {
+                                        in_sub = true;
+                                        csm.extra_tags
+                                            .push(IoDxfTag::new(code, reader.value().clone()));
+                                    }
+                                }
+                                90 if !saw_count => {
+                                    csm.cell_style_count = reader.value().as_i32();
+                                    saw_count = true;
+                                }
+                                _ => csm
+                                    .extra_tags
+                                    .push(IoDxfTag::new(code, reader.value().clone())),
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = csm.object.handle.clone().unwrap_or_default();
+                        let owner = csm.object.owner_handle.clone();
+                        let xdict = csm.object.extension_dictionary_handle.clone();
+                        let reactors = csm.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::CellStyleMap(csm),
+                        });
+                        continue;
+                    }
+                    "TABLECONTENT" => {
+                        let mut tc = DxfTableContent::default();
+                        let mut enabled_code5 = false;
+                        let mut cur_sub = String::new();
+                        let mut seen_linked_data = false;
+                        let mut seen_name = false;
+                        let mut seen_desc = false;
+                        let mut seen_style = false;
+                        let mut pending_tc_marker = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    tc.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if tc.object.handle.is_none() => {
+                                    tc.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if cur_sub.is_empty() && tc.object.owner_handle.is_none() => {
+                                    tc.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if cur_sub.is_empty() => {
+                                    if Self::read_application_group(reader, &mut tc.object, None)? {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    let sub = reader.value().as_str().to_string();
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    cur_sub = sub.clone();
+                                    if sub.eq_ignore_ascii_case("AcDbLinkedData")
+                                        && !seen_linked_data
+                                    {
+                                        seen_linked_data = true;
+                                    } else if sub.eq_ignore_ascii_case("AcDbTableContent") {
+                                        pending_tc_marker = true;
+                                    } else {
+                                        if pending_tc_marker {
+                                            tc.extra_tags.push(IoDxfTag::string(
+                                                100,
+                                                "AcDbTableContent",
+                                            ));
+                                            pending_tc_marker = false;
+                                        }
+                                        tc.extra_tags
+                                            .push(IoDxfTag::new(code, reader.value().clone()));
+                                    }
+                                }
+                                1 if cur_sub.eq_ignore_ascii_case("AcDbLinkedData")
+                                    && !seen_name =>
+                                {
+                                    tc.name = reader.value().as_str().to_string();
+                                    seen_name = true;
+                                }
+                                300 if cur_sub.eq_ignore_ascii_case("AcDbLinkedData")
+                                    && !seen_desc =>
+                                {
+                                    tc.description = reader.value().as_str().to_string();
+                                    seen_desc = true;
+                                }
+                                340 if cur_sub.eq_ignore_ascii_case("AcDbTableContent")
+                                    && !seen_style =>
+                                {
+                                    let h = reader.value().as_str().trim().to_string();
+                                    if !h.is_empty() {
+                                        tc.table_style_handle = Some(h);
+                                    }
+                                    seen_style = true;
+                                }
+                                _ => {
+                                    if pending_tc_marker {
+                                        tc.extra_tags
+                                            .push(IoDxfTag::string(100, "AcDbTableContent"));
+                                        pending_tc_marker = false;
+                                    }
+                                    tc.extra_tags
+                                        .push(IoDxfTag::new(code, reader.value().clone()));
+                                }
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = tc.object.handle.clone().unwrap_or_default();
+                        let owner = tc.object.owner_handle.clone();
+                        let xdict = tc.object.extension_dictionary_handle.clone();
+                        let reactors = tc.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::TableContent(tc),
+                        });
+                        continue;
+                    }
+                    "TABLEGEOMETRY" => {
+                        let mut tg = DxfTableGeometry::default();
+                        let mut enabled_code5 = false;
+                        let mut in_sub = false;
+                        let mut saw_rows = false;
+                        let mut saw_cols = false;
+                        let mut saw_cells = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    tg.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if tg.object.handle.is_none() => {
+                                    tg.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if !in_sub && tg.object.owner_handle.is_none() => {
+                                    tg.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if !in_sub => {
+                                    if Self::read_application_group(reader, &mut tg.object, None)? {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    let sub = reader.value().as_str().to_string();
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    if sub.eq_ignore_ascii_case("AcDbTableGeometry") && !in_sub {
+                                        in_sub = true;
+                                    } else {
+                                        in_sub = true;
+                                        tg.extra_tags
+                                            .push(IoDxfTag::new(code, reader.value().clone()));
+                                    }
+                                }
+                                90 if !saw_rows => {
+                                    tg.num_rows = reader.value().as_i32();
+                                    saw_rows = true;
+                                }
+                                91 if !saw_cols => {
+                                    tg.num_columns = reader.value().as_i32();
+                                    saw_cols = true;
+                                }
+                                92 if !saw_cells => {
+                                    tg.num_cells = reader.value().as_i32();
+                                    saw_cells = true;
+                                }
+                                _ => tg
+                                    .extra_tags
+                                    .push(IoDxfTag::new(code, reader.value().clone())),
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = tg.object.handle.clone().unwrap_or_default();
+                        let owner = tg.object.owner_handle.clone();
+                        let xdict = tg.object.extension_dictionary_handle.clone();
+                        let reactors = tg.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::TableGeometry(tg),
+                        });
+                        continue;
+                    }
+                    "FIELDLIST" => {
+                        let mut fl = DxfFieldList::new();
+                        let mut enabled_code5 = false;
+                        let mut in_sub = false;
+                        let mut saw_flags = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    fl.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if fl.object.handle.is_none() => {
+                                    fl.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if !in_sub && fl.object.owner_handle.is_none() => {
+                                    fl.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if !in_sub => {
+                                    if Self::read_application_group(reader, &mut fl.object, None)? {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    let sub = reader.value().as_str().to_string();
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    if sub.eq_ignore_ascii_case("AcDbIdSet")
+                                        || sub.eq_ignore_ascii_case("AcDbFieldList")
+                                    {
+                                        in_sub = true;
+                                    } else {
+                                        in_sub = true;
+                                        fl.extra_tags
+                                            .push(IoDxfTag::new(code, reader.value().clone()));
+                                    }
+                                }
+                                90 if in_sub && !saw_flags => {
+                                    fl.flags = reader.value().as_i32();
+                                    saw_flags = true;
+                                }
+                                330 if in_sub => {
+                                    let h = reader.value().as_str().trim().to_string();
+                                    if !h.is_empty() {
+                                        fl.field_handles.push(h);
+                                    }
+                                }
+                                _ => fl
+                                    .extra_tags
+                                    .push(IoDxfTag::new(code, reader.value().clone())),
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = fl.object.handle.clone().unwrap_or_default();
+                        let owner = fl.object.owner_handle.clone();
+                        let xdict = fl.object.extension_dictionary_handle.clone();
+                        let reactors = fl.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::FieldList(fl),
+                        });
+                        continue;
+                    }
+                    "SCALE" => {
+                        let mut sc = DxfScale::default();
+                        let mut enabled_code5 = false;
+                        let mut in_sub = false;
+                        let mut saw_flags = false;
+                        let mut saw_name = false;
+                        let mut saw_paper = false;
+                        let mut saw_drawing = false;
+                        let mut saw_unit = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    sc.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if sc.object.handle.is_none() => {
+                                    sc.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if !in_sub && sc.object.owner_handle.is_none() => {
+                                    sc.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if !in_sub => {
+                                    if Self::read_application_group(reader, &mut sc.object, None)? {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    let sub = reader.value().as_str().to_string();
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    if sub.eq_ignore_ascii_case("AcDbScale") && !in_sub {
+                                        in_sub = true;
+                                    } else {
+                                        in_sub = true;
+                                        sc.extra_tags
+                                            .push(IoDxfTag::new(code, reader.value().clone()));
+                                    }
+                                }
+                                70 if !saw_flags => {
+                                    sc.flags = reader.value().as_i16();
+                                    saw_flags = true;
+                                }
+                                300 if !saw_name => {
+                                    sc.name = reader.value().as_str().to_string();
+                                    saw_name = true;
+                                }
+                                140 if !saw_paper => {
+                                    sc.paper_units = reader.value().as_f64();
+                                    saw_paper = true;
+                                }
+                                141 if !saw_drawing => {
+                                    sc.drawing_units = reader.value().as_f64();
+                                    saw_drawing = true;
+                                }
+                                290 if !saw_unit => {
+                                    sc.is_unit_scale = reader.value().as_bool();
+                                    saw_unit = true;
+                                }
+                                _ => sc
+                                    .extra_tags
+                                    .push(IoDxfTag::new(code, reader.value().clone())),
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = sc.object.handle.clone().unwrap_or_default();
+                        let owner = sc.object.owner_handle.clone();
+                        let xdict = sc.object.extension_dictionary_handle.clone();
+                        let reactors = sc.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::Scale(sc),
+                        });
+                        continue;
+                    }
+                    "MATERIAL" => {
+                        let mut mat = DxfMaterial::default();
+                        let mut enabled_code5 = false;
+                        let mut in_sub = false;
+                        let mut saw_name = false;
+                        let mut saw_desc = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    mat.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if mat.object.handle.is_none() => {
+                                    mat.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if !in_sub && mat.object.owner_handle.is_none() => {
+                                    mat.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if !in_sub => {
+                                    if Self::read_application_group(reader, &mut mat.object, None)?
+                                    {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    let sub = reader.value().as_str().to_string();
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    if sub.eq_ignore_ascii_case("AcDbMaterial") && !in_sub {
+                                        in_sub = true;
+                                    } else {
+                                        in_sub = true;
+                                        mat.extra_tags
+                                            .push(IoDxfTag::new(code, reader.value().clone()));
+                                    }
+                                }
+                                1 if !saw_name => {
+                                    mat.name = reader.value().as_str().to_string();
+                                    saw_name = true;
+                                }
+                                2 if !saw_desc => {
+                                    mat.description = reader.value().as_str().to_string();
+                                    saw_desc = true;
+                                }
+                                70 if mat.ambient_color_method.is_none() => {
+                                    mat.ambient_color_method = Some(reader.value().as_i16());
+                                }
+                                40 if mat.ambient_color_factor.is_none() => {
+                                    mat.ambient_color_factor = Some(reader.value().as_f64());
+                                }
+                                90 if mat.ambient_color_value.is_none() => {
+                                    mat.ambient_color_value = Some(reader.value().as_i32());
+                                }
+                                71 if mat.diffuse_color_method.is_none() => {
+                                    mat.diffuse_color_method = Some(reader.value().as_i16());
+                                }
+                                41 if mat.diffuse_color_factor.is_none() => {
+                                    mat.diffuse_color_factor = Some(reader.value().as_f64());
+                                }
+                                91 if mat.diffuse_color_value.is_none() => {
+                                    mat.diffuse_color_value = Some(reader.value().as_i32());
+                                }
+                                140 if mat.opacity_percent.is_none() => {
+                                    mat.opacity_percent = Some(reader.value().as_f64());
+                                }
+                                _ => mat
+                                    .extra_tags
+                                    .push(IoDxfTag::new(code, reader.value().clone())),
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = mat.object.handle.clone().unwrap_or_default();
+                        let owner = mat.object.owner_handle.clone();
+                        let xdict = mat.object.extension_dictionary_handle.clone();
+                        let reactors = mat.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::Material(mat),
+                        });
+                        continue;
+                    }
+                    "VISUALSTYLE" => {
+                        let mut vs = DxfVisualStyle::default();
+                        let mut enabled_code5 = false;
+                        let mut in_sub = false;
+                        let mut saw_desc = false;
+                        let mut saw_type = false;
+                        let mut saw_internal = false;
+                        let mut advance = true;
+                        while !advance || reader.next()? {
+                            advance = true;
+                            if reader.code() == 0 {
+                                break;
+                            }
+                            let code = reader.code();
+                            if code == 1001 {
+                                while !reader.is_eof() && reader.code() == 1001 {
+                                    let xd = Self::read_xdata(reader)?;
+                                    vs.object.add_xdata(xd);
+                                }
+                                if reader.is_eof() || reader.code() == 0 {
+                                    break;
+                                }
+                                advance = false;
+                                continue;
+                            }
+                            match code {
+                                5 if vs.object.handle.is_none() => {
+                                    vs.object.handle = Some(reader.value().as_str().to_string());
+                                    reader.set_code5_is_string(true);
+                                    enabled_code5 = true;
+                                }
+                                330 if !in_sub && vs.object.owner_handle.is_none() => {
+                                    vs.object.owner_handle =
+                                        Some(reader.value().as_str().to_string());
+                                }
+                                102 if !in_sub => {
+                                    if Self::read_application_group(reader, &mut vs.object, None)? {
+                                        break;
+                                    }
+                                }
+                                100 => {
+                                    let sub = reader.value().as_str().to_string();
+                                    if !enabled_code5 {
+                                        reader.set_code5_is_string(true);
+                                        enabled_code5 = true;
+                                    }
+                                    if sub.eq_ignore_ascii_case("AcDbVisualStyle") && !in_sub {
+                                        in_sub = true;
+                                    } else {
+                                        in_sub = true;
+                                        vs.extra_tags
+                                            .push(IoDxfTag::new(code, reader.value().clone()));
+                                    }
+                                }
+                                2 if !saw_desc => {
+                                    vs.description = reader.value().as_str().to_string();
+                                    saw_desc = true;
+                                }
+                                70 if !saw_type => {
+                                    vs.style_type = reader.value().as_i16();
+                                    saw_type = true;
+                                }
+                                71 if vs.face_lighting_model.is_none() => {
+                                    vs.face_lighting_model = Some(reader.value().as_i16());
+                                }
+                                72 if vs.face_lighting_quality.is_none() => {
+                                    vs.face_lighting_quality = Some(reader.value().as_i16());
+                                }
+                                73 if vs.face_color_mode.is_none() => {
+                                    vs.face_color_mode = Some(reader.value().as_i16());
+                                }
+                                40 if vs.face_opacity.is_none() => {
+                                    vs.face_opacity = Some(reader.value().as_f64());
+                                }
+                                291 if !saw_internal => {
+                                    vs.is_internal_only = reader.value().as_bool();
+                                    saw_internal = true;
+                                }
+                                _ => vs
+                                    .extra_tags
+                                    .push(IoDxfTag::new(code, reader.value().clone())),
+                            }
+                        }
+                        if enabled_code5 {
+                            reader.set_code5_is_string(false);
+                        }
+                        let handle = vs.object.handle.clone().unwrap_or_default();
+                        let owner = vs.object.owner_handle.clone();
+                        let xdict = vs.object.extension_dictionary_handle.clone();
+                        let reactors = vs.object.persistent_reactors.clone();
+                        doc.object_database.upsert_loaded(DxfDatabaseRecord {
+                            handle,
+                            owner_handle: owner,
+                            extension_dictionary: xdict,
+                            persistent_reactors: reactors,
+                            payload: DxfDatabaseObjectPayload::VisualStyle(vs),
+                        });
+                        continue;
+                    }
                     _ => {
                         // Preserve unrecognized / application-specific OBJECTS records
                         // (including IMAGEDEF_REACTOR, ACAMGFILTERDAT, MATERIAL, VISUALSTYLE, etc.)
@@ -5248,6 +6129,49 @@ impl DxfReader {
             rename_from_dict!(doc.mleader_styles, Some(DxfMLeaderStyle::DEFAULT_NAME));
             rename_from_dict!(doc.table_styles, Some(DxfTableStyle::DEFAULT_NAME));
         }
+        // Finalize any IMAGEDEF/UNDERLAYDEF still keyed under a temporary pending handle name
+        // (i.e., when no owning DICTIONARY entry referenced their handle).
+        macro_rules! finalize_pending_defs {
+            ($table:expr, $fallback_prefix:expr) => {{
+                let pending: Vec<(String, String, Option<String>)> = $table
+                    .iter()
+                    .filter(|item| item.name().starts_with("__PENDING_DEF_"))
+                    .map(|item| {
+                        (
+                            item.name().to_string(),
+                            item.file.clone(),
+                            item.handle().map(str::to_string),
+                        )
+                    })
+                    .collect();
+                for (old_name, file_path, handle_opt) in pending {
+                    let stem = std::path::Path::new(&file_path)
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let new_name = match stem {
+                        Some(s) if !$table.contains(s) => s.to_string(),
+                        _ => handle_opt
+                            .filter(|h| !h.is_empty() && !$table.contains(h))
+                            .unwrap_or_else(|| {
+                                old_name
+                                    .strip_prefix("__PENDING_DEF_")
+                                    .unwrap_or($fallback_prefix)
+                                    .to_string()
+                            }),
+                    };
+                    if let Ok(mut item) = $table.remove(&old_name) {
+                        item.table_data_mut().name = new_name;
+                        $table.insert(item);
+                    }
+                }
+            }};
+        }
+        finalize_pending_defs!(doc.image_definitions, "ImageDef");
+        finalize_pending_defs!(doc.underlay_pdf_definitions, "UnderlayDef");
+        finalize_pending_defs!(doc.underlay_dwf_definitions, "UnderlayDef");
+        finalize_pending_defs!(doc.underlay_dgn_definitions, "UnderlayDef");
         Ok(())
     }
 
@@ -5475,7 +6399,15 @@ impl DxfReader {
         Ok(xdata)
     }
 
-    fn read_entity(reader: &mut dyn ICodeValueReader) -> Result<Option<EntityObject>> {
+    #[inline]
+    fn is_known_subclass(sub: &str, allowed: &[&str]) -> bool {
+        allowed.iter().any(|&a| sub.eq_ignore_ascii_case(a))
+    }
+
+    fn read_entity(
+        reader: &mut dyn ICodeValueReader,
+        default_text_style: &str,
+    ) -> Result<Option<EntityObject>> {
         let entity_code = reader.value().as_str().to_ascii_uppercase();
         let entity = match entity_code.as_str() {
             DxfObjectCode::POINT => Self::read_point(reader)?.into(),
@@ -5488,13 +6420,13 @@ impl DxfReader {
             DxfObjectCode::SOLID => Self::read_solid(reader)?.into(),
             DxfObjectCode::TRACE => Self::read_trace(reader)?.into(),
             DxfObjectCode::FACE_3D => Self::read_face3d(reader)?.into(),
-            DxfObjectCode::TEXT => Self::read_text(reader)?.into(),
+            DxfObjectCode::TEXT => Self::read_text(reader, default_text_style)?.into(),
             DxfObjectCode::MTEXT => Self::read_mtext(reader)?.into(),
             DxfObjectCode::LW_POLYLINE => Self::read_lwpolyline(reader)?.into(),
             DxfObjectCode::POLYLINE => return Self::read_polyline(reader),
             DxfObjectCode::SPLINE => Self::read_spline(reader)?.into(),
             DxfObjectCode::HATCH => Self::read_hatch(reader)?.into(),
-            DxfObjectCode::INSERT => Self::read_insert(reader)?.into(),
+            DxfObjectCode::INSERT => Self::read_insert(reader, default_text_style)?.into(),
             DxfObjectCode::DIMENSION => Self::read_dimension(reader, false)?.into(),
             DxfObjectCode::ARC_DIMENSION => Self::read_dimension(reader, true)?.into(),
             DxfObjectCode::LEADER => Self::read_leader(reader)?.into(),
@@ -5552,10 +6484,29 @@ impl DxfReader {
 
     fn read_line(reader: &mut dyn ICodeValueReader) -> Result<Line> {
         let mut l = Line::new(Vector3::ZERO, Vector3::ZERO);
+        let mut in_unknown_subclass = false;
         let mut advance = true;
         while !advance || reader.next()? {
             advance = true;
             if reader.code() == 0 { break; }
+            if reader.code() == 100 {
+                in_unknown_subclass = !Self::is_known_subclass(
+                    reader.value().as_str(),
+                    &["AcDbEntity", "AcDbLine"],
+                );
+                continue;
+            }
+            if in_unknown_subclass {
+                if reader.code() == 1001 {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_xdata(reader)?;
+                        l.common.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 { break; }
+                    advance = false;
+                }
+                continue;
+            }
             if Self::apply_common_code(reader, &mut l.common)? { if reader.is_eof() || reader.code() == 0 { break; } advance = false; continue; }
             match reader.code() {
                 10 => l.start_point.x = reader.value().as_f64(),
@@ -5614,10 +6565,29 @@ impl DxfReader {
     fn read_circle(reader: &mut dyn ICodeValueReader) -> Result<Circle> {
         let mut c = Circle::new(Vector3::ZERO, 1.0);
         let mut ocs_center = Vector3::ZERO;
+        let mut in_unknown_subclass = false;
         let mut advance = true;
         while !advance || reader.next()? {
             advance = true;
             if reader.code() == 0 { break; }
+            if reader.code() == 100 {
+                in_unknown_subclass = !Self::is_known_subclass(
+                    reader.value().as_str(),
+                    &["AcDbEntity", "AcDbCircle"],
+                );
+                continue;
+            }
+            if in_unknown_subclass {
+                if reader.code() == 1001 {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_xdata(reader)?;
+                        c.common.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 { break; }
+                    advance = false;
+                }
+                continue;
+            }
             if Self::apply_common_code(reader, &mut c.common)? { if reader.is_eof() || reader.code() == 0 { break; } advance = false; continue; }
             match reader.code() {
                 10 => ocs_center.x = reader.value().as_f64(),
@@ -5640,10 +6610,29 @@ impl DxfReader {
     fn read_arc(reader: &mut dyn ICodeValueReader) -> Result<Arc> {
         let mut a = Arc::new(Vector3::ZERO, 1.0, 0.0, 180.0);
         let mut ocs_center = Vector3::ZERO;
+        let mut in_unknown_subclass = false;
         let mut advance = true;
         while !advance || reader.next()? {
             advance = true;
             if reader.code() == 0 { break; }
+            if reader.code() == 100 {
+                in_unknown_subclass = !Self::is_known_subclass(
+                    reader.value().as_str(),
+                    &["AcDbEntity", "AcDbCircle", "AcDbArc"],
+                );
+                continue;
+            }
+            if in_unknown_subclass {
+                if reader.code() == 1001 {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_xdata(reader)?;
+                        a.common.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 { break; }
+                    advance = false;
+                }
+                continue;
+            }
             if Self::apply_common_code(reader, &mut a.common)? { if reader.is_eof() || reader.code() == 0 { break; } advance = false; continue; }
             match reader.code() {
                 10 => ocs_center.x = reader.value().as_f64(),
@@ -5671,10 +6660,29 @@ impl DxfReader {
         let mut ratio = 0.5;
         let mut start_param = 0.0;
         let mut end_param = MathHelper::TWO_PI;
+        let mut in_unknown_subclass = false;
         let mut advance = true;
         while !advance || reader.next()? {
             advance = true;
             if reader.code() == 0 { break; }
+            if reader.code() == 100 {
+                in_unknown_subclass = !Self::is_known_subclass(
+                    reader.value().as_str(),
+                    &["AcDbEntity", "AcDbEllipse"],
+                );
+                continue;
+            }
+            if in_unknown_subclass {
+                if reader.code() == 1001 {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_xdata(reader)?;
+                        e.common.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 { break; }
+                    advance = false;
+                }
+                continue;
+            }
             if Self::apply_common_code(reader, &mut e.common)? { if reader.is_eof() || reader.code() == 0 { break; } advance = false; continue; }
             match reader.code() {
                 10 => e.center.x = reader.value().as_f64(),
@@ -5970,21 +6978,47 @@ impl DxfReader {
         Ok(f)
     }
 
-    fn read_text(reader: &mut dyn ICodeValueReader) -> Result<Text> {
+    fn read_text(reader: &mut dyn ICodeValueReader, default_text_style: &str) -> Result<Text> {
         let mut t = Text::new("", Vector3::ZERO, 1.0);
+        t.style = default_text_style.to_string();
         let mut first_pt = Vector3::ZERO;
         let mut second_pt = Vector3::ZERO;
         let mut has_second = false;
+        let mut has_rotation = false;
         let mut h_align = 0i16;
         let mut v_align = 0i16;
+        let mut in_unknown_subclass = false;
         let mut advance = true;
         while !advance || reader.next()? {
             advance = true;
             if reader.code() == 0 { break; }
+            if reader.code() == 100 {
+                in_unknown_subclass = !Self::is_known_subclass(
+                    reader.value().as_str(),
+                    &["AcDbEntity", "AcDbText"],
+                );
+                continue;
+            }
+            if in_unknown_subclass {
+                if reader.code() == 1001 {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_xdata(reader)?;
+                        t.common.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 { break; }
+                    advance = false;
+                }
+                continue;
+            }
             if Self::apply_common_code(reader, &mut t.common)? { if reader.is_eof() || reader.code() == 0 { break; } advance = false; continue; }
             match reader.code() {
                 1 => t.value = reader.value().as_str().to_string(),
-                7 => t.style = reader.value().as_str().to_string(),
+                7 => {
+                    let s = reader.value().as_str();
+                    if !s.trim().is_empty() {
+                        t.style = s.to_string();
+                    }
+                }
                 10 => first_pt.x = reader.value().as_f64(),
                 20 => first_pt.y = reader.value().as_f64(),
                 30 => first_pt.z = reader.value().as_f64(),
@@ -5997,7 +7031,10 @@ impl DxfReader {
                     let wf = reader.value().as_f64();
                     t.width_factor = if (0.01..=100.0).contains(&wf) { wf } else { 1.0 };
                 }
-                50 => t.rotation = reader.value().as_f64(),
+                50 => {
+                    t.rotation = reader.value().as_f64();
+                    has_rotation = true;
+                }
                 51 => t.oblique_angle = reader.value().as_f64(),
                 71 => {
                     let g = reader.value().as_i16();
@@ -6022,6 +7059,14 @@ impl DxfReader {
         };
         if has_second && matches!(t.alignment, TextAlignment::Aligned | TextAlignment::Fit) {
             t.second_alignment_point = Some(Vector2::new(second_pt.x, second_pt.y));
+            if !has_rotation {
+                let delta = Vector2::new(second_pt.x - first_pt.x, second_pt.y - first_pt.y);
+                if delta.modulus() > f64::EPSILON {
+                    t.rotation = MathHelper::normalize_angle(
+                        Vector2::angle(delta) * MathHelper::RAD_TO_DEG,
+                    );
+                }
+            }
         }
         t.position = MathHelper::transform_3d(
             ocs_pos,
@@ -6327,9 +7372,17 @@ impl DxfReader {
         }
 
         let mut verts3d = Vec::new();
+        let mut control_verts3d = Vec::new();
+        let mut fitted_verts3d = Vec::new();
         let mut verts2d = Vec::new();
+        let mut control_verts2d = Vec::new();
+        let mut verts2d_tangents: Vec<Option<f64>> = Vec::new();
+        let mut verts2d_flags: Vec<i16> = Vec::new();
         let mut faces = Vec::new();
         let is_spline_fit = flags.contains(PolylineTypeFlags::SPLINE_FIT);
+        let is_polyface = flags.contains(PolylineTypeFlags::POLYFACE_MESH);
+        let is_polygon_mesh = flags.contains(PolylineTypeFlags::POLYGON_MESH_3D);
+        let is_3d = flags.contains(PolylineTypeFlags::POLYLINE_3D);
 
         while !reader.is_eof()
             && reader.code() == 0
@@ -6342,13 +7395,20 @@ impl DxfReader {
             let mut bulge = 0.0;
             let mut sw = default_sw;
             let mut ew = default_ew;
+            let mut tangent: Option<f64> = None;
+            let mut v_identifier = 0i32;
             let mut vflags = 0i16;
             let mut fidx = [0i16; 4];
             let mut face_layer: Option<String> = None;
+            let mut face_linetype: Option<String> = None;
             let mut face_color: Option<AciColor> = None;
+            let mut face_color_name: Option<String> = None;
+            let mut face_lineweight: Option<Lineweight> = None;
+            let mut face_transparency: Option<Transparency> = None;
             while reader.next()? {
                 if reader.code() == 0 { break; }
                 match reader.code() {
+                    6 => face_linetype = Some(reader.value().as_str().to_string()),
                     8 => face_layer = Some(reader.value().as_str().to_string()),
                     10 => pos.x = reader.value().as_f64(),
                     20 => pos.y = reader.value().as_f64(),
@@ -6356,42 +7416,78 @@ impl DxfReader {
                     40 => sw = reader.value().as_f64(),
                     41 => ew = reader.value().as_f64(),
                     42 => bulge = reader.value().as_f64(),
+                    50 => tangent = Some(reader.value().as_f64()),
                     62 => {
                         if !face_color.is_some_and(|c| c.use_true_color) {
                             face_color = Some(AciColor::from_cad_index(reader.value().as_i16()));
                         }
                     }
+                    370 => {
+                        if let Some(lw) = Lineweight::from_i16(reader.value().as_i16()) {
+                            face_lineweight = Some(lw);
+                        }
+                    }
                     420 => face_color = Some(AciColor::from_true_color(reader.value().as_i32())),
+                    430 => {
+                        let cn = reader.value().as_str().to_string();
+                        if !cn.is_empty() {
+                            face_color_name = Some(cn);
+                        }
+                    }
+                    440 => {
+                        face_transparency =
+                            Some(Transparency::from_dxf_alpha_value(reader.value().as_i32()));
+                    }
                     70 => vflags = reader.value().as_i16(),
                     71 => fidx[0] = reader.value().as_i16(),
                     72 => fidx[1] = reader.value().as_i16(),
                     73 => fidx[2] = reader.value().as_i16(),
                     74 => fidx[3] = reader.value().as_i16(),
+                    91 => v_identifier = reader.value().as_i32(),
                     _ => {}
                 }
             }
-            if flags.contains(PolylineTypeFlags::POLYFACE_MESH) && (vflags & 128) != 0 && (vflags & 64) == 0 {
+            if is_polyface && (vflags & 128) != 0 && (vflags & 64) == 0 {
                 let idx_vec: Vec<i16> = fidx.into_iter().filter(|&x| x != 0).collect();
                 if !idx_vec.is_empty() {
                     let mut f = PolyfaceMeshFace::new(idx_vec);
                     f.face_layer = face_layer;
+                    f.face_linetype = face_linetype;
                     f.face_color = face_color;
+                    f.face_color_name = face_color_name;
+                    f.face_lineweight = face_lineweight;
+                    f.face_transparency = face_transparency;
                     faces.push(f);
                 }
-            } else {
-                // Skip spline control-frame vertices (bit 16) when spline-fitted vertices are present
-                // so control frame and fitted vertices don't interleave into zigzags.
-                if is_spline_fit && (vflags & 16) != 0 {
-                    continue;
-                }
+            } else if is_polyface {
                 verts3d.push(pos);
-                verts2d.push(Polyline2DVertex {
+            } else if is_polygon_mesh || is_3d {
+                if is_spline_fit {
+                    if (vflags & VertexTypeFlags::SPLINE_CONTROL_FRAME.bits()) != 0 {
+                        control_verts3d.push(pos);
+                    } else if (vflags & VertexTypeFlags::SPLINE_VERTEX_CREATED.bits()) != 0 {
+                        fitted_verts3d.push(pos);
+                    } else {
+                        verts3d.push(pos);
+                    }
+                } else {
+                    verts3d.push(pos);
+                }
+            } else {
+                let v2d = Polyline2DVertex {
                     position: pos.to_vector2(),
                     start_width: sw,
                     end_width: ew,
                     bulge,
-                    identifier: 0,
-                });
+                    identifier: v_identifier,
+                };
+                if is_spline_fit && (vflags & VertexTypeFlags::SPLINE_CONTROL_FRAME.bits()) != 0 {
+                    control_verts2d.push(v2d);
+                } else {
+                    verts2d.push(v2d);
+                    verts2d_tangents.push(tangent);
+                    verts2d_flags.push(vflags);
+                }
             }
         }
 
@@ -6414,16 +7510,29 @@ impl DxfReader {
             }
         }
 
-        if flags.contains(PolylineTypeFlags::POLYFACE_MESH) {
+        if is_polyface {
             common.entity_type = EntityType::PolyfaceMesh;
             let mut pf = PolyfaceMesh::new(verts3d, faces);
             pf.common = common;
             pf.end_sequence_handle = seqend_handle;
             Ok(Some(pf.into()))
-        } else if flags.contains(PolylineTypeFlags::POLYGON_MESH_3D) {
+        } else if is_polygon_mesh {
             common.entity_type = EntityType::PolygonMesh;
-            let mut pm = PolygonMesh::new(m, n, verts3d);
+            let (primary_verts, fitted_verts) = if is_spline_fit {
+                if !control_verts3d.is_empty() {
+                    (control_verts3d, fitted_verts3d)
+                } else if !verts3d.is_empty() {
+                    (verts3d, fitted_verts3d)
+                } else {
+                    (fitted_verts3d, Vec::new())
+                }
+            } else {
+                (verts3d, Vec::new())
+            };
+            let mut pm = PolygonMesh::new(m, n, primary_verts);
             pm.common = common;
+            pm.spline_fit_vertexes = fitted_verts;
+            pm.is_spline_fit = is_spline_fit;
             pm.is_closed_in_m = flags.contains(PolylineTypeFlags::CLOSED_POLYLINE_OR_CLOSED_POLYGON_MESH_IN_M);
             pm.is_closed_in_n = flags.contains(PolylineTypeFlags::CLOSED_POLYGON_MESH_IN_N);
             pm.smooth_type = smooth;
@@ -6431,21 +7540,46 @@ impl DxfReader {
             pm.density_n = density_n;
             pm.end_sequence_handle = seqend_handle;
             Ok(Some(pm.into()))
-        } else if flags.contains(PolylineTypeFlags::POLYLINE_3D) {
+        } else if is_3d {
+            let (primary_verts, fitted_verts) = if is_spline_fit {
+                if !control_verts3d.is_empty() {
+                    (control_verts3d, fitted_verts3d)
+                } else if !verts3d.is_empty() {
+                    (verts3d, fitted_verts3d)
+                } else {
+                    (fitted_verts3d, Vec::new())
+                }
+            } else {
+                (verts3d, Vec::new())
+            };
             let mut pl3 = Polyline3D::new(
-                verts3d,
+                primary_verts,
                 flags.contains(PolylineTypeFlags::CLOSED_POLYLINE_OR_CLOSED_POLYGON_MESH_IN_M),
             );
             pl3.common = common;
+            pl3.spline_fit_vertexes = fitted_verts;
+            pl3.is_spline_fit = is_spline_fit;
             pl3.smooth_type = smooth;
             pl3.linetype_generation = flags.contains(PolylineTypeFlags::CONTINUOUS_LINETYPE_PATTERN);
             pl3.end_sequence_handle = seqend_handle;
             Ok(Some(pl3.into()))
         } else {
             common.entity_type = EntityType::Polyline2D;
-            common.object.code_name = DxfObjectCode::LW_POLYLINE.to_string();
+            common.object.code_name = DxfObjectCode::POLYLINE.to_string();
+            let (primary_2d, ctrl_2d, tangents_2d, vflags_2d) =
+                if verts2d.is_empty() && !control_verts2d.is_empty() {
+                    let count = control_verts2d.len();
+                    (
+                        control_verts2d,
+                        Vec::new(),
+                        Vec::new(),
+                        vec![VertexTypeFlags::SPLINE_CONTROL_FRAME.bits(); count],
+                    )
+                } else {
+                    (verts2d, control_verts2d, verts2d_tangents, verts2d_flags)
+                };
             let mut pl2 = Polyline2D::new(
-                verts2d,
+                primary_2d,
                 flags.contains(PolylineTypeFlags::CLOSED_POLYLINE_OR_CLOSED_POLYGON_MESH_IN_M),
             );
             pl2.common = common;
@@ -6455,6 +7589,17 @@ impl DxfReader {
             pl2.legacy_default_start_width = default_sw;
             pl2.legacy_default_end_width = default_ew;
             pl2.end_sequence_handle = seqend_handle;
+            pl2.smooth_type = smooth;
+            pl2.is_heavyweight = true;
+            pl2.is_curve_fit = flags.contains(PolylineTypeFlags::CURVE_FIT);
+            pl2.is_spline_fit = is_spline_fit;
+            if tangents_2d.iter().any(Option::is_some) {
+                pl2.vertex_tangents = tangents_2d;
+            }
+            if vflags_2d.iter().any(|&f| f != 0) {
+                pl2.vertex_flags = vflags_2d;
+            }
+            pl2.spline_control_vertexes = ctrl_2d;
             Ok(Some(pl2.into()))
         }
     }
@@ -6470,12 +7615,33 @@ impl DxfReader {
         let mut end_t = Vector3::ZERO;
         let mut has_et = false;
         let mut saw_normal = false;
+        let mut in_unknown_subclass = false;
 
         let mut advance = true;
         while !advance || reader.next()? {
             advance = true;
             if reader.is_eof() || reader.code() == 0 {
                 break;
+            }
+            if reader.code() == 100 {
+                in_unknown_subclass = !Self::is_known_subclass(
+                    reader.value().as_str(),
+                    &["AcDbEntity", "AcDbSpline"],
+                );
+                continue;
+            }
+            if in_unknown_subclass {
+                if reader.code() == 1001 {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_xdata(reader)?;
+                        s.common.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 {
+                        break;
+                    }
+                    advance = false;
+                }
+                continue;
             }
             if matches!(reader.code(), 210 | 220 | 230) {
                 saw_normal = true;
@@ -7140,7 +8306,7 @@ impl DxfReader {
         }))
     }
 
-    fn read_insert(reader: &mut dyn ICodeValueReader) -> Result<Insert> {
+    fn read_insert(reader: &mut dyn ICodeValueReader, default_text_style: &str) -> Result<Insert> {
         let mut ins = Insert::new("");
         let mut has_attribs = false;
         let mut ocs_pos = Vector3::ZERO;
@@ -7181,9 +8347,11 @@ impl DxfReader {
                     .eq_ignore_ascii_case(DxfObjectCode::ATTRIBUTE)
             {
                 let mut att = Attribute::new("", "");
+                att.style = default_text_style.to_string();
                 let mut first_pt = Vector3::ZERO;
                 let mut second_pt = Vector3::ZERO;
                 let mut has_second = false;
+                let mut has_rotation = false;
                 let mut h_align = 0i16;
                 let mut v_align = 0i16;
                 let mut in_attr_subclass = false;
@@ -7246,7 +8414,12 @@ impl DxfReader {
                         1 => att.value = reader.value().as_str().to_string(),
                         2 => att.tag = reader.value().as_str().to_string(),
                         6 => att.linetype = reader.value().as_str().to_string(),
-                        7 => att.style = reader.value().as_str().to_string(),
+                        7 => {
+                            let s = reader.value().as_str();
+                            if !s.trim().is_empty() {
+                                att.style = s.to_string();
+                            }
+                        }
                         8 => att.layer = reader.value().as_str().to_string(),
                         10 => first_pt.x = reader.value().as_f64(),
                         20 => first_pt.y = reader.value().as_f64(),
@@ -7263,7 +8436,10 @@ impl DxfReader {
                                 att.linetype_scale_value = s;
                             }
                         }
-                        50 => att.rotation = reader.value().as_f64(),
+                        50 => {
+                            att.rotation = reader.value().as_f64();
+                            has_rotation = true;
+                        }
                         51 => att.oblique_angle = reader.value().as_f64(),
                         60 => {
                             let hidden = reader.value().as_i16() != 0;
@@ -7367,6 +8543,14 @@ impl DxfReader {
                 if has_second && matches!(att.alignment, TextAlignment::Aligned | TextAlignment::Fit)
                 {
                     att.second_alignment_point = Some(Vector2::new(second_pt.x, second_pt.y));
+                    if !has_rotation {
+                        let delta = Vector2::new(second_pt.x - first_pt.x, second_pt.y - first_pt.y);
+                        if delta.modulus() > f64::EPSILON {
+                            att.rotation = MathHelper::normalize_angle(
+                                Vector2::angle(delta) * MathHelper::RAD_TO_DEG,
+                            );
+                        }
+                    }
                 }
                 att.position = MathHelper::transform_3d(
                     att_ocs,
@@ -7396,11 +8580,16 @@ impl DxfReader {
         Ok(ins)
     }
 
-    fn read_attdef(reader: &mut dyn ICodeValueReader) -> Result<AttributeDefinition> {
+    fn read_attdef(
+        reader: &mut dyn ICodeValueReader,
+        default_text_style: &str,
+    ) -> Result<AttributeDefinition> {
         let mut ad = AttributeDefinition::new("");
+        ad.style = default_text_style.to_string();
         let mut first_pt = Vector3::ZERO;
         let mut second_pt = Vector3::ZERO;
         let mut has_second = false;
+        let mut has_rotation = false;
         let mut h_align = 0i16;
         let mut v_align = 0i16;
         let mut in_attdef_subclass = false;
@@ -7464,7 +8653,12 @@ impl DxfReader {
                 2 => ad.tag = reader.value().as_str().to_string(),
                 3 => ad.prompt = reader.value().as_str().to_string(),
                 6 => ad.linetype = reader.value().as_str().to_string(),
-                7 => ad.style = reader.value().as_str().to_string(),
+                7 => {
+                    let s = reader.value().as_str();
+                    if !s.trim().is_empty() {
+                        ad.style = s.to_string();
+                    }
+                }
                 8 => ad.layer = reader.value().as_str().to_string(),
                 10 => first_pt.x = reader.value().as_f64(),
                 20 => first_pt.y = reader.value().as_f64(),
@@ -7481,7 +8675,10 @@ impl DxfReader {
                         ad.linetype_scale_value = s;
                     }
                 }
-                50 => ad.rotation = reader.value().as_f64(),
+                50 => {
+                    ad.rotation = reader.value().as_f64();
+                    has_rotation = true;
+                }
                 51 => ad.oblique_angle = reader.value().as_f64(),
                 60 => {
                     let hidden = reader.value().as_i16() != 0;
@@ -7584,6 +8781,14 @@ impl DxfReader {
         };
         if has_second && matches!(ad.alignment, TextAlignment::Aligned | TextAlignment::Fit) {
             ad.second_alignment_point = Some(Vector2::new(second_pt.x, second_pt.y));
+            if !has_rotation {
+                let delta = Vector2::new(second_pt.x - first_pt.x, second_pt.y - first_pt.y);
+                if delta.modulus() > f64::EPSILON {
+                    ad.rotation = MathHelper::normalize_angle(
+                        Vector2::angle(delta) * MathHelper::RAD_TO_DEG,
+                    );
+                }
+            }
         }
         ad.position = MathHelper::transform_3d(
             ad_ocs,
@@ -7606,16 +8811,44 @@ impl DxfReader {
         let mut has_pt17 = false;
         let mut pt17 = Vector3::ZERO;
         let mut in_arc_dim_subclass = false;
+        let mut in_unknown_subclass = false;
         let mut advance = true;
         while !advance || reader.next()? {
             advance = true;
             if reader.code() == 0 { break; }
+            if reader.code() == 100 {
+                let sub = reader.value().as_str();
+                in_unknown_subclass = !Self::is_known_subclass(
+                    sub,
+                    &[
+                        "AcDbEntity",
+                        "AcDbDimension",
+                        "AcDbAlignedDimension",
+                        "AcDbRotatedDimension",
+                        "AcDbRadialDimension",
+                        "AcDbDiametricDimension",
+                        "AcDb3PointAngularDimension",
+                        "AcDb2LineAngularDimension",
+                        "AcDbOrdinateDimension",
+                        "AcDbArcDimension",
+                    ],
+                );
+                in_arc_dim_subclass = sub.eq_ignore_ascii_case("AcDbArcDimension");
+                continue;
+            }
+            if in_unknown_subclass {
+                if reader.code() == 1001 {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_xdata(reader)?;
+                        d.common.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 { break; }
+                    advance = false;
+                }
+                continue;
+            }
             if Self::apply_common_code(reader, &mut d.common)? { if reader.is_eof() || reader.code() == 0 { break; } advance = false; continue; }
             match reader.code() {
-                100 => {
-                    let sub = reader.value().as_str();
-                    in_arc_dim_subclass = sub.eq_ignore_ascii_case("AcDbArcDimension");
-                }
                 1 => {
                     let s = reader.value().as_str();
                     if !s.is_empty() { d.user_text = Some(s.to_string()); }
@@ -7818,10 +9051,29 @@ impl DxfReader {
         let mut cur: Option<RawMLineVertex> = None;
         let mut start_pt = Vector3::ZERO;
         let mut has_start = false;
+        let mut in_unknown_subclass = false;
         let mut advance = true;
         while !advance || reader.next()? {
             advance = true;
             if reader.code() == 0 { break; }
+            if reader.code() == 100 {
+                in_unknown_subclass = !Self::is_known_subclass(
+                    reader.value().as_str(),
+                    &["AcDbEntity", "AcDbMline"],
+                );
+                continue;
+            }
+            if in_unknown_subclass {
+                if reader.code() == 1001 {
+                    while !reader.is_eof() && reader.code() == 1001 {
+                        let xd = Self::read_xdata(reader)?;
+                        ml.common.object.add_xdata(xd);
+                    }
+                    if reader.is_eof() || reader.code() == 0 { break; }
+                    advance = false;
+                }
+                continue;
+            }
             if Self::apply_common_code(reader, &mut ml.common)? { if reader.is_eof() || reader.code() == 0 { break; } advance = false; continue; }
             match reader.code() {
                 2 => {
@@ -8229,43 +9481,15 @@ impl DxfReader {
                     MathHelper::normalize_angle(Vector2::angle(dir_ocs) * MathHelper::RAD_TO_DEG);
             }
         }
-        // Check ACAD DSTYLE XData for DIMTXT (140) text height override, stripping parsed DSTYLE
-        let acad_key = t
-            .common
-            .object
-            .x_data
-            .keys()
-            .find(|k| k.eq_ignore_ascii_case("ACAD"))
-            .cloned();
-        if let Some(key) = acad_key {
-            if let Some(acad) = t.common.object.x_data.get_mut(&key) {
-                let mut in_dstyle = false;
-                let mut i = 0;
-                while i < acad.x_data_record.len() {
-                    let rec = &acad.x_data_record[i];
-                    if rec.code == XDataCode::String {
-                        if let XDataValue::String(ref s) = rec.value {
-                            if s.eq_ignore_ascii_case("DSTYLE") {
-                                in_dstyle = true;
-                            }
-                        }
-                    } else if in_dstyle && rec.code == XDataCode::Int16 {
-                        if let XDataValue::Int16(140) = rec.value {
-                            if let Some(next) = acad.x_data_record.get(i + 1) {
-                                if let XDataValue::Real(v) = next.value {
-                                    t.text_height = v;
-                                }
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-                if in_dstyle {
-                    acad.x_data_record = Self::strip_dstyle_records(&acad.x_data_record);
-                }
-                let is_empty = acad.x_data_record.is_empty();
-                if is_empty {
-                    t.common.object.x_data.shift_remove(&key);
+        // Preserve all ACAD DSTYLE overrides (including 140 DIMTXT, 178 DIMCLRT, 340 DIMTXSTY)
+        Self::parse_dimension_style_overrides_from_xdata(
+            &mut t.common.object,
+            &mut t.style_overrides,
+        );
+        for ov in &t.style_overrides {
+            if ov.override_type == DimensionStyleOverrideType::TextHeight {
+                if let DimensionStyleOverrideValue::Float64(v) = ov.value {
+                    t.text_height = v;
                 }
             }
         }
@@ -9881,7 +11105,9 @@ impl DxfReader {
             }
             278 => {
                 if let Some(v) = as_i16() {
-                    if v > 0 {
+                    if v == 0 {
+                        push(T::DecimalSeparator, V::Char('.'));
+                    } else if v > 0 {
                         if let Some(ch) = char::from_u32(v as u32) {
                             push(T::DecimalSeparator, V::Char(ch));
                         }
@@ -10387,6 +11613,9 @@ impl DxfReader {
                 }
                 EntityObject::Leader(l) => {
                     resolve_dstyle_overrides(&mut l.style_overrides_list);
+                }
+                EntityObject::Tolerance(tol) => {
+                    resolve_dstyle_overrides(&mut tol.style_overrides);
                 }
                 EntityObject::Viewport(vp) => {
                     for fl in &mut vp.frozen_layers {

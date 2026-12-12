@@ -34,7 +34,8 @@ use ferroui_base::media::text_formatting::{GlyphInfo, TextShaper, TextShaperOpti
 use ferroui_base::media::{
     Color, DrawingContext, EdgeMode, FillRule, FontFamily, FontManager, FontStretch, FontStyle,
     FontWeight, Geometry, GlyphInfoList, GlyphRun, GlyphTypeface, GradientSpreadMethod, IBrush,
-    IImmutableBrush, IPen, PenLineCap, PenLineJoin, RenderOptions, StreamGeometry, Typeface,
+    IImmutableBrush, IPen, PenLineCap, PenLineJoin, PushedState, RenderOptions, StreamGeometry,
+    Typeface,
 };
 use ferroui_base::platform::{AlphaFormat, IGeometryContext, PixelFormat};
 use ferroui_base::utilities::ReadOnlyMemory;
@@ -222,6 +223,15 @@ struct StaticFillTile {
     regions: Vec<StaticFillRegionRef>,
 }
 
+/// Per-`(argb, fill_rule)` fill bucket pairing an optional merged overview `whole` geometry
+/// (built only when the bucket's spatial tiles are dense) with its tight spatial `tiles`.
+struct StaticFillColorBucket {
+    argb: u32,
+    world_bounds: Bounds2,
+    whole: Option<StaticFillTile>,
+    tiles: Vec<StaticFillTile>,
+}
+
 struct StaticAnalyticRect {
     local_rect: Rect,
     world_bounds: Bounds2,
@@ -372,6 +382,10 @@ enum CachedClip {
     Polygon {
         geometry: Ref<StreamGeometry>,
     },
+    InvertedPolygon {
+        hole_local: Vec<(f64, f64)>,
+        hole_world_bounds: Bounds2,
+    },
 }
 
 struct StaticClipGroup {
@@ -381,9 +395,11 @@ struct StaticClipGroup {
     analytic_rects: Vec<StaticAnalyticRect>,
     oriented_rects: Vec<StaticOrientedRect>,
     gradient_fills: Vec<StaticGradientFill>,
-    fill_tiles: Vec<StaticFillTile>,
+    fill_buckets: Vec<StaticFillColorBucket>,
     stroke_batches: Vec<StaticStrokeBatch>,
+    whole_stroke_batches: Vec<StaticStrokeBatch>,
     dashed_batches: Vec<StaticDashedBatch>,
+    whole_dashed_batches: Vec<StaticDashedBatch>,
     mask_rects: Vec<StaticAnalyticRect>,
     mask_oriented_rects: Vec<StaticOrientedRect>,
     mask_tiles: Vec<StaticFillTile>,
@@ -407,8 +423,7 @@ struct StaticSceneCache {
     analytic_rects: Vec<StaticAnalyticRect>,
     oriented_rects: Vec<StaticOrientedRect>,
     gradient_fills: Vec<StaticGradientFill>,
-    fill_tiles: Vec<StaticFillTile>,
-    whole_fill_batches: Vec<StaticFillTile>,
+    fill_buckets: Vec<StaticFillColorBucket>,
     stroke_batches: Vec<StaticStrokeBatch>,
     whole_stroke_batches: Vec<StaticStrokeBatch>,
     dashed_batches: Vec<StaticDashedBatch>,
@@ -434,8 +449,7 @@ struct FinalizedLayerBuckets {
     analytic_rects: Vec<StaticAnalyticRect>,
     oriented_rects: Vec<StaticOrientedRect>,
     gradient_fills: Vec<StaticGradientFill>,
-    fill_tiles: Vec<StaticFillTile>,
-    whole_fill_batches: Vec<StaticFillTile>,
+    fill_buckets: Vec<StaticFillColorBucket>,
     stroke_batches: Vec<StaticStrokeBatch>,
     whole_stroke_batches: Vec<StaticStrokeBatch>,
     dashed_batches: Vec<StaticDashedBatch>,
@@ -503,62 +517,73 @@ impl LayerBucketAccumulator {
         }
         let cull_subpixel_segments = total_stroke_segments > 2_000;
 
-        // Track tile area sums per (argb, rule_tag) so sparse fills spread across a large drawing
-        // stay in tight spatial `fill_tiles` instead of creating a huge mostly-empty union AABB
-        // that thrashes ProGPU's 4096×4096 path-atlas cache!
-        type WholeFillAcc = (Vec<(Vec<Point>, bool)>, Bounds2, Vec<StaticFillRegionRef>, f64, usize);
-        let mut whole_fill_builders: HashMap<(u32, u8), WholeFillAcc> = HashMap::new();
-        let mut fill_tiles = Vec::with_capacity(self.fill_tile_builders.len());
-        for ((_, _, argb, rule_tag), (figures, world_bounds, regions)) in self.fill_tile_builders {
+        // Group spatial fill tiles by `(argb, rule_tag)` and evaluate density per bucket BEFORE
+        // building any merged overview geometry (zero cloning of tile figures!).
+        let mut grouped_fills: HashMap<(u32, u8), Vec<FillTileBuildEntry>> = HashMap::new();
+        for ((_, _, argb, rule_tag), entry) in self.fill_tile_builders {
+            grouped_fills.entry((argb, rule_tag)).or_default().push(entry);
+        }
+        let mut fill_buckets = Vec::with_capacity(grouped_fills.len());
+        for ((argb, rule_tag), tile_entries) in grouped_fills {
             let fill_rule = if rule_tag == 1 {
                 FillRule::NonZero
             } else {
                 FillRule::EvenOdd
             };
-            if build_whole_lod {
-                let wf = whole_fill_builders
-                    .entry((argb, rule_tag))
-                    .or_insert_with(|| (Vec::new(), Bounds2::EMPTY, Vec::new(), 0.0, 0));
-                wf.0.extend(figures.iter().cloned());
-                wf.1 = if wf.1.is_empty() {
-                    world_bounds
+            let mut union_bounds = Bounds2::EMPTY;
+            let mut tile_area_sum = 0.0_f64;
+            for (_, wb, _) in &tile_entries {
+                union_bounds = if union_bounds.is_empty() {
+                    *wb
                 } else {
-                    wf.1.union(world_bounds)
+                    union_bounds.union(*wb)
                 };
-                wf.2.extend(regions.iter().copied());
-                wf.3 += world_bounds.width().max(0.0) * world_bounds.height().max(0.0);
-                wf.4 += 1;
+                tile_area_sum += wb.width().max(0.0) * wb.height().max(0.0);
             }
-            if let Some(geometry) = build_fill_geometry(&figures, fill_rule) {
-                fill_tiles.push(StaticFillTile {
-                    argb,
-                    world_bounds,
-                    geometry,
-                    regions,
-                });
-            }
-        }
-        fill_tiles.sort_by_key(|t| t.argb);
-
-        let all_whole_fills_dense = !whole_fill_builders.is_empty()
-            && whole_fill_builders.values().all(|(_, wb, _, tile_area_sum, count)| {
-                if *count <= 1 {
-                    return true;
-                }
-                let union_area = wb.width().max(0.0) * wb.height().max(0.0);
+            let bucket_is_dense = build_whole_lod && tile_entries.len() > 1 && {
+                let union_area = union_bounds.width().max(0.0) * union_bounds.height().max(0.0);
                 union_area <= tile_area_sum.max(1e-9) * MAX_WHOLE_FILL_SPARSITY_RATIO
-            });
-        let mut whole_fill_batches = Vec::new();
-        if all_whole_fills_dense {
-            whole_fill_batches.reserve(whole_fill_builders.len());
-            for ((argb, rule_tag), (figures, world_bounds, regions, _, _)) in whole_fill_builders {
-                let fill_rule = if rule_tag == 1 {
-                    FillRule::NonZero
+            };
+            let whole = if bucket_is_dense {
+                let geom = StreamGeometry::new();
+                let mut has_any = false;
+                {
+                    let mut gctx = geom.open();
+                    gctx.set_fill_rule(fill_rule);
+                    for (figures, _, _) in &tile_entries {
+                        for (pts, _) in figures {
+                            if pts.len() < 3 {
+                                continue;
+                            }
+                            gctx.begin_figure(pts[0], true);
+                            gctx.lines_to(&pts[1..], true);
+                            gctx.end_figure(true);
+                            has_any = true;
+                        }
+                    }
+                }
+                if has_any {
+                    let total_regions: usize = tile_entries.iter().map(|(_, _, r)| r.len()).sum();
+                    let mut whole_regions = Vec::with_capacity(total_regions);
+                    for (_, _, r) in &tile_entries {
+                        whole_regions.extend_from_slice(r);
+                    }
+                    Some(StaticFillTile {
+                        argb,
+                        world_bounds: union_bounds,
+                        geometry: geom,
+                        regions: whole_regions,
+                    })
                 } else {
-                    FillRule::EvenOdd
-                };
+                    None
+                }
+            } else {
+                None
+            };
+            let mut tiles = Vec::with_capacity(tile_entries.len());
+            for (figures, world_bounds, regions) in tile_entries {
                 if let Some(geometry) = build_fill_geometry(&figures, fill_rule) {
-                    whole_fill_batches.push(StaticFillTile {
+                    tiles.push(StaticFillTile {
                         argb,
                         world_bounds,
                         geometry,
@@ -566,8 +591,16 @@ impl LayerBucketAccumulator {
                     });
                 }
             }
-            whole_fill_batches.sort_by_key(|t| t.argb);
+            if !tiles.is_empty() {
+                fill_buckets.push(StaticFillColorBucket {
+                    argb,
+                    world_bounds: union_bounds,
+                    whole,
+                    tiles,
+                });
+            }
         }
+        fill_buckets.sort_by_key(|b| b.argb);
 
         let mut mask_tiles = Vec::with_capacity(self.mask_tile_builders.len());
         for ((_, _, argb, rule_tag), (figures, world_bounds, regions)) in self.mask_tile_builders {
@@ -585,6 +618,7 @@ impl LayerBucketAccumulator {
                 });
             }
         }
+        mask_tiles.sort_by_key(|t| t.argb);
 
         let mut whole_stroke_builders: HashMap<(u32, u32), (Vec<StrokeFigure>, Bounds2, usize)> =
             HashMap::new();
@@ -726,6 +760,8 @@ impl LayerBucketAccumulator {
                 });
             }
         }
+        dashed_batches.sort_by_key(|b| (b.argb, (b.screen_width * 10.0) as u32));
+        whole_dashed_batches.sort_by_key(|b| (b.argb, (b.screen_width * 10.0) as u32));
 
         // Batch static text rules into retained world-space `StreamGeometry` per `(argb, thickness_bucket)`
         type RuleBatchAcc = (Vec<StrokeFigure>, f64, Bounds2);
@@ -820,8 +856,7 @@ impl LayerBucketAccumulator {
             analytic_rects: self.analytic_rects,
             oriented_rects: self.oriented_rects,
             gradient_fills: self.gradient_fills,
-            fill_tiles,
-            whole_fill_batches,
+            fill_buckets,
             stroke_batches,
             whole_stroke_batches,
             dashed_batches,
@@ -853,6 +888,7 @@ struct SkiaPanCache {
     cache_h: f64,
     center: Vec3,
     zoom: f64,
+    rotation: f64,
     document_id: String,
     revision: i64,
     layout: String,
@@ -867,6 +903,8 @@ impl Drop for SkiaPanCache {
         self.bitmap.dispose();
     }
 }
+
+type HighlightGroupEntry = (StrokeBucketMap, Vec<(f64, f64, f64, u32)>);
 
 /// Persistent per-viewport renderer state holding cached GPU-ready geometries, brushes, pens,
 /// pre-shaped `GlyphRun`s, decoded raster bitmaps, reusable overlay scratch buffers, and telemetry.
@@ -888,11 +926,21 @@ pub struct ViewportRendererState {
     image_cache: HashMap<ImageCacheKey, Option<(Rc<Bitmap>, bool)>>,
     static_cache: Option<StaticSceneCache>,
     skia_pan_cache: Option<SkiaPanCache>,
-    // Reusable scratch StreamGeometries & grid coordinate buffers for zero per-frame allocations
+    last_frame_zoom: Option<f64>,
+    last_frame_rotation: Option<f64>,
+    last_frame_center: Option<Vec3>,
+    stable_zoom_frames: u8,
+    // Reusable scratch StreamGeometries & buffers for zero per-frame allocations
     scratch_overlay_geom: Ref<StreamGeometry>,
     scratch_overlay_geom2: Ref<StreamGeometry>,
     scratch_clip_buf_a: Vec<(f64, f64)>,
     scratch_clip_buf_b: Vec<(f64, f64)>,
+    scratch_local_poly: Vec<(f64, f64)>,
+    scratch_dashed_dots: Vec<StaticDot>,
+    scratch_group_dashed_dots: Vec<StaticDot>,
+    scratch_pushed_clips: Vec<PushedState>,
+    scratch_hi_visited: HashSet<usize>,
+    scratch_hi_grouped: BTreeMap<Option<usize>, HighlightGroupEntry>,
     scratch_grid_minor_x: Vec<f64>,
     scratch_grid_minor_y: Vec<f64>,
     scratch_grid_major_x: Vec<f64>,
@@ -933,10 +981,20 @@ impl ViewportRendererState {
             image_cache: HashMap::new(),
             static_cache: None,
             skia_pan_cache: None,
+            last_frame_zoom: None,
+            last_frame_rotation: None,
+            last_frame_center: None,
+            stable_zoom_frames: 0,
             scratch_overlay_geom: StreamGeometry::new(),
             scratch_overlay_geom2: StreamGeometry::new(),
             scratch_clip_buf_a: Vec::new(),
             scratch_clip_buf_b: Vec::new(),
+            scratch_local_poly: Vec::new(),
+            scratch_dashed_dots: Vec::new(),
+            scratch_group_dashed_dots: Vec::new(),
+            scratch_pushed_clips: Vec::new(),
+            scratch_hi_visited: HashSet::new(),
+            scratch_hi_grouped: BTreeMap::new(),
             scratch_grid_minor_x: Vec::new(),
             scratch_grid_minor_y: Vec::new(),
             scratch_grid_major_x: Vec::new(),
@@ -1064,6 +1122,10 @@ impl ViewportRendererState {
     pub fn clear_caches(&mut self) {
         self.static_cache = None;
         self.skia_pan_cache = None;
+        self.last_frame_zoom = None;
+        self.last_frame_rotation = None;
+        self.last_frame_center = None;
+        self.stable_zoom_frames = 0;
         self.glyph_cache.clear();
         self.glyph_cache_entries = 0;
         self.font_glyph_typefaces.clear();
@@ -1573,6 +1635,24 @@ impl ViewportRendererState {
             || !frame.diff_changed.is_empty()
             || !frame.diff_removed.is_empty();
 
+        let zoom_same = self
+            .last_frame_zoom
+            .is_some_and(|z| (z - vp.zoom).abs() <= vp.zoom.abs() * 1e-9);
+        let rot_same = self
+            .last_frame_rotation
+            .is_some_and(|r| (r - vp.rotation).abs() <= 1e-6);
+        let center_moved = self.last_frame_center.is_some_and(|c| {
+            (c.x - vp.center.x).abs() > 1e-9 || (c.y - vp.center.y).abs() > 1e-9
+        });
+        if zoom_same && rot_same {
+            self.stable_zoom_frames = self.stable_zoom_frames.saturating_add(1);
+        } else {
+            self.stable_zoom_frames = 1;
+        }
+        self.last_frame_zoom = Some(vp.zoom);
+        self.last_frame_rotation = Some(vp.rotation);
+        self.last_frame_center = Some(vp.center);
+
         let mut counters = PassCounters::default();
         let scale = if dpi_scale.is_finite() && dpi_scale >= 1.0 {
             dpi_scale
@@ -1589,14 +1669,15 @@ impl ViewportRendererState {
             && w <= max_logical_w
             && h <= max_logical_h;
 
-        if can_use_skia_pan_cache {
-            let pan_hit = self.skia_pan_cache.as_ref().is_some_and(|pc| {
+        let pan_hit = can_use_skia_pan_cache
+            && self.skia_pan_cache.as_ref().is_some_and(|pc| {
                 if !pc.valid
                     || pc.revision != scene.revision
                     || pc.show_lwt != show_lwt
                     || pc.background_argb != eff_bg
                     || pc.item_count != scene.items.len()
                     || (pc.zoom - vp.zoom).abs() > vp.zoom.abs() * 1e-9
+                    || (pc.rotation - vp.rotation).abs() > 1e-6
                     || (pc.dpi_scale - scale).abs() > 1e-4
                     || pc.document_id != scene.document_id
                     || pc.layout != scene.layout
@@ -1607,7 +1688,13 @@ impl ViewportRendererState {
                 let sy = (pc.center.y - vp.center.y) * vp.zoom + (pc.cache_h - h) * 0.5;
                 sx >= 0.0 && sy >= 0.0 && sx + w <= pc.cache_w + 1e-6 && sy + h <= pc.cache_h + 1e-6
             });
+        // Only populate/rebuild the overscanned SkiaPanCache during active pan or once zoom &
+        // rotation have stabilized across >= 2 consecutive frames so continuous wheel zoom draws
+        // directly at 1× screen resolution instead of rasterizing 2× overscanned bitmaps per tick!
+        let should_populate_pan_cache =
+            (zoom_same && rot_same && center_moved) || self.stable_zoom_frames >= 2;
 
+        if can_use_skia_pan_cache && (pan_hit || should_populate_pan_cache) {
             if !pan_hit {
                 let margin_x = (w * 0.20)
                     .clamp(48.0, 320.0)
@@ -1640,6 +1727,7 @@ impl ViewportRendererState {
                         cache_h,
                         center: vp.center,
                         zoom: vp.zoom,
+                        rotation: vp.rotation,
                         document_id: String::new(),
                         revision: 0,
                         layout: String::new(),
@@ -1677,6 +1765,7 @@ impl ViewportRendererState {
                 pan_cache.cache_h = cache_h;
                 pan_cache.center = vp.center;
                 pan_cache.zoom = vp.zoom;
+                pan_cache.rotation = vp.rotation;
                 pan_cache.document_id = scene.document_id.clone();
                 pan_cache.revision = scene.revision;
                 pan_cache.layout = scene.layout.clone();
@@ -1787,6 +1876,164 @@ struct PassCounters {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn draw_fill_buckets(
+    state: &mut ViewportRendererState,
+    context: &mut DrawingContext,
+    scene: &RenderScene,
+    fill_buckets: &[StaticFillColorBucket],
+    use_whole_lod: bool,
+    vp: Viewport,
+    visible_world: Bounds2,
+    origin: Vec3,
+    local_clip_rect: (f64, f64, f64, f64),
+    count_visible_items: bool,
+    counters: &mut PassCounters,
+) {
+    let mut last_fill_argb: Option<u32> = None;
+    let mut last_fill_brush: Option<Rc<dyn IBrush>> = None;
+    for bucket in fill_buckets {
+        if !bounds_intersects(bucket.world_bounds, visible_world) {
+            continue;
+        }
+        if use_whole_lod
+            && let Some(ref whole) = bucket.whole
+        {
+            let sw = whole.world_bounds.width() * vp.zoom;
+            let sh = whole.world_bounds.height() * vp.zoom;
+            if sw <= PROGPU_MAX_PATH_RASTER_EXTENT
+                && sh <= PROGPU_MAX_PATH_RASTER_EXTENT
+                && (sw * sh) <= MAX_WHOLE_FILL_SCREEN_AREA
+            {
+                if last_fill_argb != Some(whole.argb) {
+                    last_fill_brush = Some(state.brush(whole.argb));
+                    last_fill_argb = Some(whole.argb);
+                }
+                if let Some(ref brush) = last_fill_brush {
+                    let base: &Ref<Geometry> = whole.geometry.upcast_ref();
+                    context.draw_geometry(Some(brush), None, base);
+                    counters.fill_batches += 1;
+                    if count_visible_items {
+                        counters.visible_items_est += whole.regions.len();
+                    }
+                }
+                continue;
+            }
+        }
+        for tile in &bucket.tiles {
+            if !bounds_intersects(tile.world_bounds, visible_world) {
+                continue;
+            }
+            let sw = tile.world_bounds.width() * vp.zoom;
+            let sh = tile.world_bounds.height() * vp.zoom;
+            if sw <= PROGPU_MAX_PATH_RASTER_EXTENT && sh <= PROGPU_MAX_PATH_RASTER_EXTENT {
+                if last_fill_argb != Some(tile.argb) {
+                    last_fill_brush = Some(state.brush(tile.argb));
+                    last_fill_argb = Some(tile.argb);
+                }
+                if let Some(ref brush) = last_fill_brush {
+                    let base: &Ref<Geometry> = tile.geometry.upcast_ref();
+                    context.draw_geometry(Some(brush), None, base);
+                    counters.fill_batches += 1;
+                    if count_visible_items {
+                        counters.visible_items_est += tile.regions.len();
+                    }
+                }
+            } else {
+                draw_oversized_tile_regions_local(
+                    state,
+                    context,
+                    scene,
+                    &tile.regions,
+                    visible_world,
+                    origin,
+                    local_clip_rect,
+                    counters,
+                );
+            }
+        }
+    }
+}
+
+fn push_cached_clip_chain(
+    state: &mut ViewportRendererState,
+    context: &mut DrawingContext,
+    clips: &[CachedClip],
+    visible_world: Bounds2,
+    local_inv_clip_bounds: (f64, f64, f64, f64),
+) -> usize {
+    let mark = state.scratch_pushed_clips.len();
+    let (vx0, vy0, vx1, vy1) = local_inv_clip_bounds;
+    for clip in clips {
+        match clip {
+            CachedClip::Rect { local_rect } => {
+                state.scratch_pushed_clips.push(context.push_clip(*local_rect));
+            }
+            CachedClip::Polygon { geometry } => {
+                let base: &Ref<Geometry> = geometry.upcast_ref();
+                state.scratch_pushed_clips.push(context.push_geometry_clip(base));
+            }
+            CachedClip::InvertedPolygon {
+                hole_local,
+                hole_world_bounds,
+            } => {
+                if !bounds_intersects(*hole_world_bounds, visible_world) {
+                    continue;
+                }
+                if !clip_polygon_to_rect_into(
+                    hole_local,
+                    vx0,
+                    vy0,
+                    vx1,
+                    vy1,
+                    &mut state.scratch_clip_buf_a,
+                    &mut state.scratch_clip_buf_b,
+                ) {
+                    continue;
+                }
+                let hole = &state.scratch_clip_buf_a;
+                if hole.len() < 3 {
+                    continue;
+                }
+                // Build EvenOdd inverted mask bounded tightly to the visible viewport rect
+                // (<= viewport_size + 4px) so it never exceeds ProGPU's 4092px path-atlas limit.
+                let geom = StreamGeometry::new();
+                {
+                    let mut gctx = geom.open();
+                    gctx.set_fill_rule(FillRule::EvenOdd);
+                    gctx.begin_figure(Point::new(vx0, vy0), true);
+                    gctx.lines_to(
+                        &[
+                            Point::new(vx1, vy0),
+                            Point::new(vx1, vy1),
+                            Point::new(vx0, vy1),
+                        ],
+                        true,
+                    );
+                    gctx.end_figure(true);
+                    gctx.begin_figure(Point::new(hole[0].0, hole[0].1), true);
+                    for &(hx, hy) in &hole[1..] {
+                        gctx.line_to(Point::new(hx, hy), true);
+                    }
+                    gctx.end_figure(true);
+                }
+                let base: &Ref<Geometry> = geom.upcast_ref();
+                state.scratch_pushed_clips.push(context.push_geometry_clip(base));
+            }
+        }
+    }
+    mark
+}
+
+#[inline]
+fn pop_cached_clips(state: &mut ViewportRendererState, context: &mut DrawingContext, mark: usize) {
+    while state.scratch_pushed_clips.len() > mark {
+        if let Some(tok) = state.scratch_pushed_clips.pop() {
+            context.pop(tok);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_static_scene_passes(
     state: &mut ViewportRendererState,
     context: &mut DrawingContext,
@@ -1802,10 +2049,14 @@ fn draw_static_scene_passes(
     let scene: &RenderScene = &frame.scene;
     let visible_world = visible_world_bounds(vp, w, h);
     let local_clip_rect = local_viewport_clip_rect(vp, cache.origin, w, h);
+    let local_inv_clip = local_inverted_clip_bounds(vp, cache.origin, w, h);
     let use_whole_lod = !cache.grid_enabled
         || scene_visibility_ratio(cache.scene_bounds, visible_world)
             >= WHOLE_SCENE_VISIBILITY_THRESHOLD;
-    let mut active_dashed_dots: Vec<StaticDot> = Vec::new();
+    let mut active_dashed_dots = std::mem::take(&mut state.scratch_dashed_dots);
+    active_dashed_dots.clear();
+    let mut group_active_dots = std::mem::take(&mut state.scratch_group_dashed_dots);
+    group_active_dots.clear();
 
     // 1. Retained World-Space Pass (single Matrix transform — ZERO vertex projection!)
     if vp.zoom.is_finite() && vp.zoom > 1e-9 {
@@ -1820,6 +2071,7 @@ fn draw_static_scene_passes(
             &cache.images,
             vp,
             visible_world,
+            local_inv_clip,
             bg_argb,
             &mut counters.visible_items_est,
         );
@@ -1891,65 +2143,45 @@ fn draw_static_scene_passes(
             counters.visible_items_est += 1;
         }
 
-        // 1c. Dual-LOD filled regions
-        let active_fill_tiles = if use_whole_lod && !cache.whole_fill_batches.is_empty() {
-            let all_fit = cache.whole_fill_batches.iter().all(|t| {
-                let sw = t.world_bounds.width() * vp.zoom;
-                let sh = t.world_bounds.height() * vp.zoom;
-                sw <= PROGPU_MAX_PATH_RASTER_EXTENT
-                    && sh <= PROGPU_MAX_PATH_RASTER_EXTENT
-                    && (sw * sh) <= MAX_WHOLE_FILL_SCREEN_AREA
-            });
-            if all_fit {
-                &cache.whole_fill_batches
-            } else {
-                &cache.fill_tiles
-            }
-        } else {
-            &cache.fill_tiles
-        };
-        for tile in active_fill_tiles {
-            if !bounds_intersects(tile.world_bounds, visible_world) {
-                continue;
-            }
-            let sw = tile.world_bounds.width() * vp.zoom;
-            let sh = tile.world_bounds.height() * vp.zoom;
-            if sw <= PROGPU_MAX_PATH_RASTER_EXTENT && sh <= PROGPU_MAX_PATH_RASTER_EXTENT {
-                let brush = state.brush(tile.argb);
-                let base: &Ref<Geometry> = tile.geometry.upcast_ref();
-                context.draw_geometry(Some(&brush), None, base);
-                counters.fill_batches += 1;
-                counters.visible_items_est += tile.regions.len();
-            } else {
-                draw_oversized_tile_regions_local(
-                    state,
-                    context,
-                    scene,
-                    &tile.regions,
-                    visible_world,
-                    cache.origin,
-                    local_clip_rect,
-                    counters,
-                );
-            }
-        }
+        // 1c. Per-bucket Dual-LOD filled regions
+        draw_fill_buckets(
+            state,
+            context,
+            scene,
+            &cache.fill_buckets,
+            use_whole_lod,
+            vp,
+            visible_world,
+            cache.origin,
+            local_clip_rect,
+            true,
+            counters,
+        );
 
-        // 1d. Dual-LOD static stroke batches
+        // 1d. Dual-LOD static stroke batches (hoisted pen lookup on sorted batches)
         let active_strokes = if use_whole_lod && !cache.whole_stroke_batches.is_empty() {
             &cache.whole_stroke_batches
         } else {
             &cache.stroke_batches
         };
+        let mut last_stroke_key: Option<(u32, u64)> = None;
+        let mut last_stroke_pen: Option<Rc<dyn IPen>> = None;
         for batch in active_strokes {
             if !batch.bounds.is_empty() && !bounds_intersects(batch.bounds, visible_world) {
                 continue;
             }
-            let world_thickness = batch.screen_width / vp.zoom;
-            let pen = state.cad_world_pen(batch.argb, batch.screen_width, world_thickness);
-            let base: &Ref<Geometry> = batch.geometry.upcast_ref();
-            context.draw_geometry(None, Some(&pen), base);
-            counters.stroke_batches += 1;
-            counters.visible_items_est += batch.item_count;
+            let pkey = (batch.argb, batch.screen_width.to_bits());
+            if last_stroke_key != Some(pkey) {
+                let world_thickness = batch.screen_width / vp.zoom;
+                last_stroke_pen = Some(state.cad_world_pen(batch.argb, batch.screen_width, world_thickness));
+                last_stroke_key = Some(pkey);
+            }
+            if let Some(ref pen) = last_stroke_pen {
+                let base: &Ref<Geometry> = batch.geometry.upcast_ref();
+                context.draw_geometry(None, Some(pen), base);
+                counters.stroke_batches += 1;
+                counters.visible_items_est += batch.item_count;
+            }
         }
 
         // 1e. Dual-LOD pre-compiled world-space dashed stroke batches (with separate dashed/solid dots)
@@ -1962,8 +2194,12 @@ fn draw_static_scene_passes(
             if !batch.bounds.is_empty() && !bounds_intersects(batch.bounds, visible_world) {
                 continue;
             }
-            let world_thickness = batch.screen_width / vp.zoom;
-            let pen = state.cad_world_pen(batch.argb, batch.screen_width, world_thickness);
+            let pkey = (batch.argb, batch.screen_width.to_bits());
+            if last_stroke_key != Some(pkey) {
+                let world_thickness = batch.screen_width / vp.zoom;
+                last_stroke_pen = Some(state.cad_world_pen(batch.argb, batch.screen_width, world_thickness));
+                last_stroke_key = Some(pkey);
+            }
             let use_dashed = batch.min_period_world * vp.zoom >= 2.5;
             let geom = if use_dashed {
                 if !batch.dashed_dots.is_empty() {
@@ -1976,104 +2212,31 @@ fn draw_static_scene_passes(
                 }
                 &batch.solid_geometry
             };
-            let base: &Ref<Geometry> = geom.upcast_ref();
-            context.draw_geometry(None, Some(&pen), base);
-            counters.stroke_batches += 1;
-            counters.visible_items_est += batch.item_count;
-        }
-
-        // 1e2. Background masks (Wipeout / MText masks) drawn AFTER strokes so they properly
-        // occlude underlying geometry while staying behind CAD text & text rules!
-        let mut last_mask_argb: Option<u32> = None;
-        let mut last_mask_brush: Option<Rc<dyn IBrush>> = None;
-        for mr in &cache.mask_rects {
-            if !bounds_intersects(mr.world_bounds, visible_world) {
-                continue;
+            if let Some(ref pen) = last_stroke_pen {
+                let base: &Ref<Geometry> = geom.upcast_ref();
+                context.draw_geometry(None, Some(pen), base);
+                counters.stroke_batches += 1;
+                counters.visible_items_est += batch.item_count;
             }
-            if last_mask_argb != Some(mr.argb) {
-                last_mask_brush = Some(state.brush(mr.argb));
-                last_mask_argb = Some(mr.argb);
-            }
-            if let Some(ref brush) = last_mask_brush {
-                context.fill_rectangle(brush, mr.local_rect, 0.0);
-                counters.fill_batches += 1;
-            }
-        }
-        for mor in &cache.mask_oriented_rects {
-            if !bounds_intersects(mor.world_bounds, visible_world) {
-                continue;
-            }
-            if last_mask_argb != Some(mor.argb) {
-                last_mask_brush = Some(state.brush(mor.argb));
-                last_mask_argb = Some(mor.argb);
-            }
-            if let Some(ref brush) = last_mask_brush {
-                let pushed = context.push_transform(mor.local_transform);
-                context.fill_rectangle(brush, mor.local_rect, 0.0);
-                context.pop(pushed);
-                counters.fill_batches += 1;
-            }
-        }
-        for tile in &cache.mask_tiles {
-            if !bounds_intersects(tile.world_bounds, visible_world) {
-                continue;
-            }
-            let sw = tile.world_bounds.width() * vp.zoom;
-            let sh = tile.world_bounds.height() * vp.zoom;
-            if sw <= PROGPU_MAX_PATH_RASTER_EXTENT && sh <= PROGPU_MAX_PATH_RASTER_EXTENT {
-                let brush = state.brush(tile.argb);
-                let base: &Ref<Geometry> = tile.geometry.upcast_ref();
-                context.draw_geometry(Some(&brush), None, base);
-                counters.fill_batches += 1;
-            } else {
-                draw_oversized_tile_regions_local(
-                    state,
-                    context,
-                    scene,
-                    &tile.regions,
-                    visible_world,
-                    cache.origin,
-                    local_clip_rect,
-                    counters,
-                );
-            }
-        }
-
-        // 1e3. Unclipped CAD text rules (batched StreamGeometry per color/thickness)
-        if !cache.text_rules.is_empty() {
-            draw_static_text_rules(
-                state,
-                context,
-                &cache.text_rules,
-                &cache.text_rule_batches,
-                frame,
-                vp,
-                visible_world,
-                check_highlights,
-            );
         }
 
         // 1f. Retained Paper-Space / XCLIP / Text-Clip Groups:
         //     ALL fills, oversized fills, strokes, masks, text rules, dots, and text render inside
-        //     ONE single `push_clip` / `push_geometry_clip` scope per group (zero duplicate mask
-        //     rasterizations on ProGPU!).
-        let mut group_active_dots: Vec<StaticDot> = Vec::new();
+        //     ONE single clip scope per group with per-group overview LOD.
         for group in &cache.clip_groups {
             if !bounds_intersects(group.world_bounds, visible_world) {
                 continue;
             }
-            let mut pushed_clips = Vec::with_capacity(group.clips.len());
-            for clip in &group.clips {
-                match clip {
-                    CachedClip::Rect { local_rect } => {
-                        pushed_clips.push(context.push_clip(*local_rect));
-                    }
-                    CachedClip::Polygon { geometry } => {
-                        let base: &Ref<Geometry> = geometry.upcast_ref();
-                        pushed_clips.push(context.push_geometry_clip(base));
-                    }
-                }
-            }
+            let clip_mark = push_cached_clip_chain(
+                state,
+                context,
+                &group.clips,
+                visible_world,
+                local_inv_clip,
+            );
+            let group_use_whole_lod = !cache.grid_enabled
+                || scene_visibility_ratio(group.world_bounds, visible_world)
+                    >= WHOLE_SCENE_VISIBILITY_THRESHOLD;
 
             draw_static_images(
                 state,
@@ -2081,27 +2244,40 @@ fn draw_static_scene_passes(
                 &group.images,
                 vp,
                 visible_world,
+                local_inv_clip,
                 bg_argb,
                 &mut counters.visible_items_est,
             );
 
+            let mut grp_rect_argb: Option<u32> = None;
+            let mut grp_rect_brush: Option<Rc<dyn IBrush>> = None;
             for ar in &group.analytic_rects {
                 if !bounds_intersects(ar.world_bounds, visible_world) {
                     continue;
                 }
-                let brush = state.brush(ar.argb);
-                context.fill_rectangle(&brush, ar.local_rect, 0.0);
-                counters.fill_batches += 1;
+                if grp_rect_argb != Some(ar.argb) {
+                    grp_rect_brush = Some(state.brush(ar.argb));
+                    grp_rect_argb = Some(ar.argb);
+                }
+                if let Some(ref brush) = grp_rect_brush {
+                    context.fill_rectangle(brush, ar.local_rect, 0.0);
+                    counters.fill_batches += 1;
+                }
             }
             for or in &group.oriented_rects {
                 if !bounds_intersects(or.world_bounds, visible_world) {
                     continue;
                 }
-                let brush = state.brush(or.argb);
-                let pushed = context.push_transform(or.local_transform);
-                context.fill_rectangle(&brush, or.local_rect, 0.0);
-                context.pop(pushed);
-                counters.fill_batches += 1;
+                if grp_rect_argb != Some(or.argb) {
+                    grp_rect_brush = Some(state.brush(or.argb));
+                    grp_rect_argb = Some(or.argb);
+                }
+                if let Some(ref brush) = grp_rect_brush {
+                    let pushed = context.push_transform(or.local_transform);
+                    context.fill_rectangle(brush, or.local_rect, 0.0);
+                    context.pop(pushed);
+                    counters.fill_batches += 1;
+                }
             }
             for gf in &group.gradient_fills {
                 if !bounds_intersects(gf.world_bounds, visible_world) {
@@ -2132,53 +2308,64 @@ fn draw_static_scene_passes(
                 context.draw_geometry(Some(&gf.brush), None, base);
                 counters.fill_batches += 1;
             }
-            for tile in &group.fill_tiles {
-                if !bounds_intersects(tile.world_bounds, visible_world) {
-                    continue;
-                }
-                let sw = tile.world_bounds.width() * vp.zoom;
-                let sh = tile.world_bounds.height() * vp.zoom;
-                if sw <= PROGPU_MAX_PATH_RASTER_EXTENT && sh <= PROGPU_MAX_PATH_RASTER_EXTENT {
-                    let brush = state.brush(tile.argb);
-                    let base: &Ref<Geometry> = tile.geometry.upcast_ref();
-                    context.draw_geometry(Some(&brush), None, base);
-                    counters.fill_batches += 1;
-                } else {
-                    draw_oversized_tile_regions_local(
-                        state,
-                        context,
-                        scene,
-                        &tile.regions,
-                        visible_world,
-                        cache.origin,
-                        local_clip_rect,
-                        counters,
-                    );
-                }
-            }
-            for batch in &group.stroke_batches {
+            draw_fill_buckets(
+                state,
+                context,
+                scene,
+                &group.fill_buckets,
+                group_use_whole_lod,
+                vp,
+                visible_world,
+                cache.origin,
+                local_clip_rect,
+                false,
+                counters,
+            );
+            let group_strokes = if group_use_whole_lod && !group.whole_stroke_batches.is_empty() {
+                &group.whole_stroke_batches
+            } else {
+                &group.stroke_batches
+            };
+            let mut grp_stroke_key: Option<(u32, u64)> = None;
+            let mut grp_stroke_pen: Option<Rc<dyn IPen>> = None;
+            for batch in group_strokes {
                 if !batch.bounds.is_empty() && !bounds_intersects(batch.bounds, visible_world) {
                     continue;
                 }
-                let pen = state.cad_world_pen(
-                    batch.argb,
-                    batch.screen_width,
-                    batch.screen_width / vp.zoom,
-                );
-                let base: &Ref<Geometry> = batch.geometry.upcast_ref();
-                context.draw_geometry(None, Some(&pen), base);
-                counters.stroke_batches += 1;
+                let pkey = (batch.argb, batch.screen_width.to_bits());
+                if grp_stroke_key != Some(pkey) {
+                    grp_stroke_pen = Some(state.cad_world_pen(
+                        batch.argb,
+                        batch.screen_width,
+                        batch.screen_width / vp.zoom,
+                    ));
+                    grp_stroke_key = Some(pkey);
+                }
+                if let Some(ref pen) = grp_stroke_pen {
+                    let base: &Ref<Geometry> = batch.geometry.upcast_ref();
+                    context.draw_geometry(None, Some(pen), base);
+                    counters.stroke_batches += 1;
+                }
             }
             group_active_dots.clear();
-            for batch in &group.dashed_batches {
+            let group_dashed = if group_use_whole_lod && !group.whole_dashed_batches.is_empty() {
+                &group.whole_dashed_batches
+            } else {
+                &group.dashed_batches
+            };
+            for batch in group_dashed {
                 if !batch.bounds.is_empty() && !bounds_intersects(batch.bounds, visible_world) {
                     continue;
                 }
-                let pen = state.cad_world_pen(
-                    batch.argb,
-                    batch.screen_width,
-                    batch.screen_width / vp.zoom,
-                );
+                let pkey = (batch.argb, batch.screen_width.to_bits());
+                if grp_stroke_key != Some(pkey) {
+                    grp_stroke_pen = Some(state.cad_world_pen(
+                        batch.argb,
+                        batch.screen_width,
+                        batch.screen_width / vp.zoom,
+                    ));
+                    grp_stroke_key = Some(pkey);
+                }
                 let use_dashed = batch.min_period_world * vp.zoom >= 2.5;
                 let geom = if use_dashed {
                     if !batch.dashed_dots.is_empty() {
@@ -2191,27 +2378,41 @@ fn draw_static_scene_passes(
                     }
                     &batch.solid_geometry
                 };
-                let base: &Ref<Geometry> = geom.upcast_ref();
-                context.draw_geometry(None, Some(&pen), base);
-                counters.stroke_batches += 1;
+                if let Some(ref pen) = grp_stroke_pen {
+                    let base: &Ref<Geometry> = geom.upcast_ref();
+                    context.draw_geometry(None, Some(pen), base);
+                    counters.stroke_batches += 1;
+                }
             }
+            let mut grp_mask_argb: Option<u32> = None;
+            let mut grp_mask_brush: Option<Rc<dyn IBrush>> = None;
             for mr in &group.mask_rects {
                 if !bounds_intersects(mr.world_bounds, visible_world) {
                     continue;
                 }
-                let brush = state.brush(mr.argb);
-                context.fill_rectangle(&brush, mr.local_rect, 0.0);
-                counters.fill_batches += 1;
+                if grp_mask_argb != Some(mr.argb) {
+                    grp_mask_brush = Some(state.brush(mr.argb));
+                    grp_mask_argb = Some(mr.argb);
+                }
+                if let Some(ref brush) = grp_mask_brush {
+                    context.fill_rectangle(brush, mr.local_rect, 0.0);
+                    counters.fill_batches += 1;
+                }
             }
             for mor in &group.mask_oriented_rects {
                 if !bounds_intersects(mor.world_bounds, visible_world) {
                     continue;
                 }
-                let brush = state.brush(mor.argb);
-                let pushed = context.push_transform(mor.local_transform);
-                context.fill_rectangle(&brush, mor.local_rect, 0.0);
-                context.pop(pushed);
-                counters.fill_batches += 1;
+                if grp_mask_argb != Some(mor.argb) {
+                    grp_mask_brush = Some(state.brush(mor.argb));
+                    grp_mask_argb = Some(mor.argb);
+                }
+                if let Some(ref brush) = grp_mask_brush {
+                    let pushed = context.push_transform(mor.local_transform);
+                    context.fill_rectangle(brush, mor.local_rect, 0.0);
+                    context.pop(pushed);
+                    counters.fill_batches += 1;
+                }
             }
             for tile in &group.mask_tiles {
                 if !bounds_intersects(tile.world_bounds, visible_world) {
@@ -2220,10 +2421,15 @@ fn draw_static_scene_passes(
                 let sw = tile.world_bounds.width() * vp.zoom;
                 let sh = tile.world_bounds.height() * vp.zoom;
                 if sw <= PROGPU_MAX_PATH_RASTER_EXTENT && sh <= PROGPU_MAX_PATH_RASTER_EXTENT {
-                    let brush = state.brush(tile.argb);
-                    let base: &Ref<Geometry> = tile.geometry.upcast_ref();
-                    context.draw_geometry(Some(&brush), None, base);
-                    counters.fill_batches += 1;
+                    if grp_mask_argb != Some(tile.argb) {
+                        grp_mask_brush = Some(state.brush(tile.argb));
+                        grp_mask_argb = Some(tile.argb);
+                    }
+                    if let Some(ref brush) = grp_mask_brush {
+                        let base: &Ref<Geometry> = tile.geometry.upcast_ref();
+                        context.draw_geometry(Some(brush), None, base);
+                        counters.fill_batches += 1;
+                    }
                 } else {
                     draw_oversized_tile_regions_local(
                         state,
@@ -2285,10 +2491,84 @@ fn draw_static_scene_passes(
             }
 
             counters.visible_items_est += group.item_count;
+            pop_cached_clips(state, context, clip_mark);
+        }
 
-            for tok in pushed_clips.into_iter().rev() {
-                context.pop(tok);
+        // 1g. Unclipped background masks (Wipeout / MText masks) render AFTER `clip_groups` so
+        //     paper-space Wipeouts/MText masks cleanly occlude paper-space viewports while their
+        //     text & rules draw on top!
+        let mut last_mask_argb: Option<u32> = None;
+        let mut last_mask_brush: Option<Rc<dyn IBrush>> = None;
+        for mr in &cache.mask_rects {
+            if !bounds_intersects(mr.world_bounds, visible_world) {
+                continue;
             }
+            if last_mask_argb != Some(mr.argb) {
+                last_mask_brush = Some(state.brush(mr.argb));
+                last_mask_argb = Some(mr.argb);
+            }
+            if let Some(ref brush) = last_mask_brush {
+                context.fill_rectangle(brush, mr.local_rect, 0.0);
+                counters.fill_batches += 1;
+            }
+        }
+        for mor in &cache.mask_oriented_rects {
+            if !bounds_intersects(mor.world_bounds, visible_world) {
+                continue;
+            }
+            if last_mask_argb != Some(mor.argb) {
+                last_mask_brush = Some(state.brush(mor.argb));
+                last_mask_argb = Some(mor.argb);
+            }
+            if let Some(ref brush) = last_mask_brush {
+                let pushed = context.push_transform(mor.local_transform);
+                context.fill_rectangle(brush, mor.local_rect, 0.0);
+                context.pop(pushed);
+                counters.fill_batches += 1;
+            }
+        }
+        for tile in &cache.mask_tiles {
+            if !bounds_intersects(tile.world_bounds, visible_world) {
+                continue;
+            }
+            let sw = tile.world_bounds.width() * vp.zoom;
+            let sh = tile.world_bounds.height() * vp.zoom;
+            if sw <= PROGPU_MAX_PATH_RASTER_EXTENT && sh <= PROGPU_MAX_PATH_RASTER_EXTENT {
+                if last_mask_argb != Some(tile.argb) {
+                    last_mask_brush = Some(state.brush(tile.argb));
+                    last_mask_argb = Some(tile.argb);
+                }
+                if let Some(ref brush) = last_mask_brush {
+                    let base: &Ref<Geometry> = tile.geometry.upcast_ref();
+                    context.draw_geometry(Some(brush), None, base);
+                    counters.fill_batches += 1;
+                }
+            } else {
+                draw_oversized_tile_regions_local(
+                    state,
+                    context,
+                    scene,
+                    &tile.regions,
+                    visible_world,
+                    cache.origin,
+                    local_clip_rect,
+                    counters,
+                );
+            }
+        }
+
+        // 1h. Unclipped CAD text rules (after unclipped background masks)
+        if !cache.text_rules.is_empty() {
+            draw_static_text_rules(
+                state,
+                context,
+                &cache.text_rules,
+                &cache.text_rule_batches,
+                frame,
+                vp,
+                visible_world,
+                check_highlights,
+            );
         }
 
         context.pop(pushed_world);
@@ -2323,6 +2603,11 @@ fn draw_static_scene_passes(
     );
     counters.text_runs += unclipped_runs;
     counters.visible_items_est += unclipped_runs;
+
+    active_dashed_dots.clear();
+    state.scratch_dashed_dots = active_dashed_dots;
+    group_active_dots.clear();
+    state.scratch_group_dashed_dots = group_active_dots;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2340,7 +2625,9 @@ fn draw_highlight_overlays(
 ) {
     let scene: &RenderScene = &frame.scene;
     let visible_world = visible_world_bounds(vp, w, h);
-    let mut visited: HashSet<usize> = HashSet::new();
+    let local_inv_clip = local_inverted_clip_bounds(vp, cache.origin, w, h);
+    let mut visited = std::mem::take(&mut state.scratch_hi_visited);
+    visited.clear();
     for id in frame
         .selection
         .iter()
@@ -2358,9 +2645,9 @@ fn draw_highlight_overlays(
 
     // Group highlighted strokes & dots by each item's enclosing clip group so selection/hover
     // overlays never spill outside paper-space viewports or XCLIP boundaries!
-    type HiGroupEntry = (StrokeBucketMap, Vec<(f64, f64, f64, u32)>);
-    let mut grouped_hi: BTreeMap<Option<usize>, HiGroupEntry> = BTreeMap::new();
-    for idx in visited {
+    let mut grouped_hi = std::mem::take(&mut state.scratch_hi_grouped);
+    grouped_hi.clear();
+    for &idx in &visited {
         let Some(item) = scene.items.get(idx) else {
             continue;
         };
@@ -2386,46 +2673,58 @@ fn draw_highlight_overlays(
     let world_matrix = world_local_to_screen_matrix(vp, cache.origin);
     let world_matrix_inv = world_local_to_screen_matrix_inv(world_matrix);
 
-    for (clip_grp, (hi_buckets, hi_dots)) in grouped_hi {
-        let mut clip_tokens = Vec::new();
-        if let Some(g_idx) = clip_grp
+    for (clip_grp, (hi_buckets, hi_dots)) in &grouped_hi {
+        let pushed_clip_scope = if let Some(g_idx) = *clip_grp
             && let Some(group) = cache.clip_groups.get(g_idx)
         {
-            clip_tokens.push(context.push_transform(world_matrix));
-            for clip in &group.clips {
-                match clip {
-                    CachedClip::Rect { local_rect } => {
-                        clip_tokens.push(context.push_clip(*local_rect));
-                    }
-                    CachedClip::Polygon { geometry } => {
-                        let base: &Ref<Geometry> = geometry.upcast_ref();
-                        clip_tokens.push(context.push_geometry_clip(base));
-                    }
-                }
-            }
-            clip_tokens.push(context.push_transform(world_matrix_inv));
-        }
-        for ((argb, w_key), figures) in hi_buckets {
-            if write_figures_into_geom(&state.scratch_overlay_geom, &figures) {
+            let tok_world = context.push_transform(world_matrix);
+            let clip_mark = push_cached_clip_chain(
+                state,
+                context,
+                &group.clips,
+                visible_world,
+                local_inv_clip,
+            );
+            let tok_inv = context.push_transform(world_matrix_inv);
+            Some((tok_world, clip_mark, tok_inv))
+        } else {
+            None
+        };
+        for (&(argb, w_key), figures) in hi_buckets {
+            if write_figures_into_geom(&state.scratch_overlay_geom, figures) {
                 let pen = state.pen(argb, f64::from(w_key) * 0.1);
                 let base: &Ref<Geometry> = state.scratch_overlay_geom.upcast_ref();
                 context.draw_geometry(None, Some(&pen), base);
                 counters.stroke_batches += 1;
             }
         }
-        for (dx, dy, dr, d_argb) in hi_dots {
-            let brush = state.brush(d_argb);
-            context.draw_ellipse(
-                Some(&brush),
-                None,
-                Rect::new(dx - dr, dy - dr, dr * 2.0, dr * 2.0),
-            );
-            counters.dot_instances += 1;
+        let mut last_dot_argb: Option<u32> = None;
+        let mut last_dot_brush: Option<Rc<dyn IBrush>> = None;
+        for &(dx, dy, dr, d_argb) in hi_dots {
+            if last_dot_argb != Some(d_argb) {
+                last_dot_brush = Some(state.brush(d_argb));
+                last_dot_argb = Some(d_argb);
+            }
+            if let Some(ref brush) = last_dot_brush {
+                context.draw_ellipse(
+                    Some(brush),
+                    None,
+                    Rect::new(dx - dr, dy - dr, dr * 2.0, dr * 2.0),
+                );
+                counters.dot_instances += 1;
+            }
         }
-        for tok in clip_tokens.into_iter().rev() {
-            context.pop(tok);
+        if let Some((tok_world, clip_mark, tok_inv)) = pushed_clip_scope {
+            context.pop(tok_inv);
+            pop_cached_clips(state, context, clip_mark);
+            context.pop(tok_world);
         }
     }
+
+    visited.clear();
+    state.scratch_hi_visited = visited;
+    grouped_hi.clear();
+    state.scratch_hi_grouped = grouped_hi;
 
     // When the static CAD scene was blitted from the Skia pan cache (`include_highlighted_text`),
     // draw only highlighted text rules and text runs live on top so hover/selection stays instant!
@@ -2469,19 +2768,14 @@ fn draw_highlight_overlays(
             if !has_hi_rules && !has_hi_text {
                 continue;
             }
-            let mut tokens = Vec::with_capacity(group.clips.len() + 2);
-            tokens.push(context.push_transform(world_matrix));
-            for clip in &group.clips {
-                match clip {
-                    CachedClip::Rect { local_rect } => {
-                        tokens.push(context.push_clip(*local_rect));
-                    }
-                    CachedClip::Polygon { geometry } => {
-                        let base: &Ref<Geometry> = geometry.upcast_ref();
-                        tokens.push(context.push_geometry_clip(base));
-                    }
-                }
-            }
+            let tok_world = context.push_transform(world_matrix);
+            let clip_mark = push_cached_clip_chain(
+                state,
+                context,
+                &group.clips,
+                visible_world,
+                local_inv_clip,
+            );
             if has_hi_rules {
                 draw_highlighted_text_rules_only(
                     state,
@@ -2507,9 +2801,8 @@ fn draw_highlight_overlays(
                 );
                 context.pop(pushed_inv);
             }
-            for tok in tokens.into_iter().rev() {
-                context.pop(tok);
-            }
+            pop_cached_clips(state, context, clip_mark);
+            context.pop(tok_world);
         }
     }
 }
@@ -2662,12 +2955,7 @@ fn resolve_cad_glyph_typeface(
         .map(|gt| (Rc::clone(gt), String::new(), style_u8))
 }
 
-fn build_cached_clip(
-    c: &RenderClip,
-    origin: Vec3,
-    scene_bounds: Bounds2,
-    outer_pad: f64,
-) -> CachedClip {
+fn build_cached_clip(c: &RenderClip, origin: Vec3) -> CachedClip {
     if !c.inverted && is_rectangular_clip(c) {
         return CachedClip::Rect {
             local_rect: Rect::new(
@@ -2678,26 +2966,28 @@ fn build_cached_clip(
             ),
         };
     }
+    if c.inverted {
+        let hole_local: Vec<(f64, f64)> = if c.polygon.len() >= 3 {
+            c.polygon
+                .iter()
+                .map(|&pt| (pt.x - origin.x, pt.y - origin.y))
+                .collect()
+        } else {
+            let x0 = c.bounds.min_x - origin.x;
+            let y0 = c.bounds.min_y - origin.y;
+            let x1 = c.bounds.max_x - origin.x;
+            let y1 = c.bounds.max_y - origin.y;
+            vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        };
+        return CachedClip::InvertedPolygon {
+            hole_local,
+            hole_world_bounds: c.bounds,
+        };
+    }
     let geom = StreamGeometry::new();
     {
         let mut gctx = geom.open();
         gctx.set_fill_rule(FillRule::EvenOdd);
-        if c.inverted {
-            let ox0 = (scene_bounds.min_x.min(c.bounds.min_x) - origin.x) - outer_pad;
-            let oy0 = (scene_bounds.min_y.min(c.bounds.min_y) - origin.y) - outer_pad;
-            let ox1 = (scene_bounds.max_x.max(c.bounds.max_x) - origin.x) + outer_pad;
-            let oy1 = (scene_bounds.max_y.max(c.bounds.max_y) - origin.y) + outer_pad;
-            gctx.begin_figure(Point::new(ox0, oy0), true);
-            gctx.lines_to(
-                &[
-                    Point::new(ox1, oy0),
-                    Point::new(ox1, oy1),
-                    Point::new(ox0, oy1),
-                ],
-                true,
-            );
-            gctx.end_figure(true);
-        }
         if c.polygon.len() >= 3 {
             let pts: Vec<Point> = c
                 .polygon
@@ -2748,7 +3038,6 @@ fn build_static_scene_cache(
     } else {
         0.0
     };
-    let outer_pad = scene_diag.max(1000.0) * 8.0;
 
     let mut unclipped = LayerBucketAccumulator::default();
     let mut clip_group_map: HashMap<u64, (Vec<RenderClip>, LayerBucketAccumulator)> = HashMap::new();
@@ -2771,8 +3060,6 @@ fn build_static_scene_cache(
                 idx,
                 item,
                 origin,
-                scene.bounds,
-                outer_pad,
                 background_argb,
                 &grid,
                 show_lwt,
@@ -2784,8 +3071,6 @@ fn build_static_scene_cache(
                 idx,
                 item,
                 origin,
-                scene.bounds,
-                outer_pad,
                 background_argb,
                 &grid,
                 show_lwt,
@@ -2869,13 +3154,14 @@ fn build_static_scene_cache(
                     }
                 });
             }
-            cached_clips.push(build_cached_clip(c, origin, scene.bounds, outer_pad));
+            cached_clips.push(build_cached_clip(c, origin));
         }
         if empty_intersection || cached_clips.is_empty() {
             continue;
         }
         let group_bounds = non_inv_bounds.unwrap_or(scene.bounds);
-        let g = acc.finalize(false, 0.0);
+        // Enable whole-group overview LOD for Paper-Space viewports & clip groups too!
+        let g = acc.finalize(grid.enabled, overview_decimate_eps);
         let g_idx = clip_groups.len();
         hash_to_group_idx.insert(h, g_idx);
         clip_groups.push(StaticClipGroup {
@@ -2885,9 +3171,11 @@ fn build_static_scene_cache(
             analytic_rects: g.analytic_rects,
             oriented_rects: g.oriented_rects,
             gradient_fills: g.gradient_fills,
-            fill_tiles: g.fill_tiles,
+            fill_buckets: g.fill_buckets,
             stroke_batches: g.stroke_batches,
+            whole_stroke_batches: g.whole_stroke_batches,
             dashed_batches: g.dashed_batches,
+            whole_dashed_batches: g.whole_dashed_batches,
             mask_rects: g.mask_rects,
             mask_oriented_rects: g.mask_oriented_rects,
             mask_tiles: g.mask_tiles,
@@ -2917,8 +3205,7 @@ fn build_static_scene_cache(
         analytic_rects: fin.analytic_rects,
         oriented_rects: fin.oriented_rects,
         gradient_fills: fin.gradient_fills,
-        fill_tiles: fin.fill_tiles,
-        whole_fill_batches: fin.whole_fill_batches,
+        fill_buckets: fin.fill_buckets,
         stroke_batches: fin.stroke_batches,
         whole_stroke_batches: fin.whole_stroke_batches,
         dashed_batches: fin.dashed_batches,
@@ -2944,8 +3231,6 @@ fn ingest_item_geometry_into_accumulator(
     idx: usize,
     item: &RenderItem,
     origin: Vec3,
-    scene_bounds: Bounds2,
-    outer_pad: f64,
     background_argb: u32,
     grid: &SpatialGrid,
     show_lwt: bool,
@@ -2981,40 +3266,39 @@ fn ingest_item_geometry_into_accumulator(
             if let Some(ref ic) = item.image_clip
                 && !ic.bounds.is_empty()
             {
-                img_clips.push(build_cached_clip(ic, origin, scene_bounds, outer_pad));
+                img_clips.push(build_cached_clip(ic, origin));
             }
             if ci.clip_polygon.len() >= 3 {
-                let geom = StreamGeometry::new();
-                {
-                    let mut gctx = geom.open();
-                    gctx.set_fill_rule(FillRule::EvenOdd);
-                    if ci.clip_outside {
-                        let pad = img_bounds.width().hypot(img_bounds.height()).max(10.0) * 4.0;
-                        let ox0 = img_bounds.min_x - origin.x - pad;
-                        let oy0 = img_bounds.min_y - origin.y - pad;
-                        let ox1 = img_bounds.max_x - origin.x + pad;
-                        let oy1 = img_bounds.max_y - origin.y + pad;
-                        gctx.begin_figure(Point::new(ox0, oy0), true);
-                        gctx.lines_to(
-                            &[
-                                Point::new(ox1, oy0),
-                                Point::new(ox1, oy1),
-                                Point::new(ox0, oy1),
-                            ],
-                            true,
-                        );
-                        gctx.end_figure(true);
-                    }
-                    let pts: Vec<Point> = ci
+                if ci.clip_outside {
+                    let mut hole_bounds = Bounds2::EMPTY;
+                    let hole_local: Vec<(f64, f64)> = ci
                         .clip_polygon
                         .iter()
-                        .map(|&p| Point::new(p.x - origin.x, p.y - origin.y))
+                        .map(|&p| {
+                            hole_bounds = hole_bounds.include(p);
+                            (p.x - origin.x, p.y - origin.y)
+                        })
                         .collect();
-                    gctx.begin_figure(pts[0], true);
-                    gctx.lines_to(&pts[1..], true);
-                    gctx.end_figure(true);
+                    img_clips.push(CachedClip::InvertedPolygon {
+                        hole_local,
+                        hole_world_bounds: hole_bounds,
+                    });
+                } else {
+                    let geom = StreamGeometry::new();
+                    {
+                        let mut gctx = geom.open();
+                        gctx.set_fill_rule(FillRule::EvenOdd);
+                        let pts: Vec<Point> = ci
+                            .clip_polygon
+                            .iter()
+                            .map(|&p| Point::new(p.x - origin.x, p.y - origin.y))
+                            .collect();
+                        gctx.begin_figure(pts[0], true);
+                        gctx.lines_to(&pts[1..], true);
+                        gctx.end_figure(true);
+                    }
+                    img_clips.push(CachedClip::Polygon { geometry: geom });
                 }
-                img_clips.push(CachedClip::Polygon { geometry: geom });
             }
             let outline_src = if !ci.clip_outside && ci.clip_polygon.len() >= 3 {
                 ci.clip_polygon.as_slice()
@@ -3050,7 +3334,7 @@ fn ingest_item_geometry_into_accumulator(
             if let Some(ref ic) = item.image_clip
                 && !ic.bounds.is_empty()
             {
-                img_clips.push(build_cached_clip(ic, origin, scene_bounds, outer_pad));
+                img_clips.push(build_cached_clip(ic, origin));
             }
             let fallback_outline = vec![
                 Point::new(b.min_x - origin.x, b.min_y - origin.y),
@@ -3095,7 +3379,8 @@ fn ingest_item_geometry_into_accumulator(
         if !is_bg_mask
             && let Some(ref gradient) = region.gradient
         {
-            if let Some(gf) = build_gradient_fill(idx, r_idx, region, gradient, inherited_alpha, origin, r_bounds) {
+            let grad_alpha = ((resolve_argb(region.argb, base_argb) >> 24) & 0xFF) as u8;
+            if let Some(gf) = build_gradient_fill(idx, r_idx, region, gradient, grad_alpha, origin, r_bounds) {
                 acc.gradient_fills.push(gf);
             }
             continue;
@@ -3227,12 +3512,13 @@ fn ingest_item_geometry_into_accumulator(
         }
     }
 
-    // 3. Strokes (world-space solid OR pre-compiled world-space dashed batches with split dots)
-    let dashed_pat = item
-        .paint
-        .pattern
-        .as_ref()
-        .filter(|p| !p.dashes.is_empty());
+    // 3. Strokes (world-space solid OR pre-compiled world-space dashed batches with split dots;
+    //    never dash `item.filled` solid/trace/arrowhead contours!)
+    let dashed_pat = if item.filled {
+        None
+    } else {
+        item.paint.pattern.as_ref().filter(|p| !p.dashes.is_empty())
+    };
     if let Some(pat) = dashed_pat {
         let period_world: f64 = pat.dashes.iter().map(|d| d.abs()).sum();
         if period_world > 1e-9 && period_world.is_finite() {
@@ -4088,11 +4374,27 @@ fn is_rectangular_clip(clip: &RenderClip) -> bool {
         return false;
     };
     let b = clip.bounds;
-    let eps = b.width().max(b.height()) * 1e-4 + 1e-6;
-    unique.iter().all(|p| {
-        ((p.x - b.min_x).abs() <= eps || (p.x - b.max_x).abs() <= eps)
-            && ((p.y - b.min_y).abs() <= eps || (p.y - b.max_y).abs() <= eps)
-    })
+    let w = b.width();
+    let h = b.height();
+    if !(w.is_finite() && h.is_finite()) || w <= 1e-9 || h <= 1e-9 {
+        return false;
+    }
+    let eps = w.max(h) * 1e-4 + 1e-6;
+    for i in 0..4 {
+        let a = unique[i];
+        let next = unique[(i + 1) % 4];
+        let on_x = (a.x - b.min_x).abs() <= eps || (a.x - b.max_x).abs() <= eps;
+        let on_y = (a.y - b.min_y).abs() <= eps || (a.y - b.max_y).abs() <= eps;
+        if !(on_x && on_y) {
+            return false;
+        }
+        let horiz = (a.y - next.y).abs() <= eps && (a.x - next.x).abs() > eps;
+        let vert = (a.x - next.x).abs() <= eps && (a.y - next.y).abs() > eps;
+        if !(horiz || vert) {
+            return false;
+        }
+    }
+    true
 }
 
 fn build_stroke_geometry(figures: &[(Vec<Point>, bool)]) -> Option<Ref<StreamGeometry>> {
@@ -4286,26 +4588,6 @@ fn draw_clipped_local_region(
         return false;
     }
     let (cx0, cy0, cx1, cy1) = local_clip_bounds;
-    let mut local_polys: Vec<Vec<(f64, f64)>> = Vec::with_capacity(contours.len());
-    for c in contours {
-        if c.points.len() < 3 {
-            continue;
-        }
-        let mut pts = Vec::with_capacity(c.points.len());
-        for &pt in &c.points {
-            let lx = pt.x - origin.x;
-            let ly = pt.y - origin.y;
-            if lx.is_finite() && ly.is_finite() {
-                pts.push((lx, ly));
-            }
-        }
-        if pts.len() >= 3 {
-            local_polys.push(pts);
-        }
-    }
-    if local_polys.is_empty() {
-        return false;
-    }
 
     let mut has_fig = false;
     {
@@ -4314,9 +4596,23 @@ fn draw_clipped_local_region(
             CadFillRule::NonZero => FillRule::NonZero,
             CadFillRule::EvenOdd => FillRule::EvenOdd,
         });
-        for poly in &local_polys {
+        for c in contours {
+            if c.points.len() < 3 {
+                continue;
+            }
+            state.scratch_local_poly.clear();
+            for &pt in &c.points {
+                let lx = pt.x - origin.x;
+                let ly = pt.y - origin.y;
+                if lx.is_finite() && ly.is_finite() {
+                    state.scratch_local_poly.push((lx, ly));
+                }
+            }
+            if state.scratch_local_poly.len() < 3 {
+                continue;
+            }
             if !clip_polygon_to_rect_into(
-                poly,
+                &state.scratch_local_poly,
                 cx0,
                 cy0,
                 cx1,
@@ -4365,12 +4661,14 @@ fn entity_highlight_argb(entity: &ObjectId, frame: &ViewportFrameData) -> Option
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_static_images(
     state: &mut ViewportRendererState,
     context: &mut DrawingContext,
     images: &[StaticImageItem],
     vp: Viewport,
     visible_world: Bounds2,
+    local_inv_clip_bounds: (f64, f64, f64, f64),
     bg_argb: u32,
     visible_items_est: &mut usize,
 ) {
@@ -4381,18 +4679,13 @@ fn draw_static_images(
         if !bounds_intersects(img.world_bounds, visible_world) {
             continue;
         }
-        let mut pushed_clips = Vec::with_capacity(img.clips.len());
-        for clip in &img.clips {
-            match clip {
-                CachedClip::Rect { local_rect } => {
-                    pushed_clips.push(context.push_clip(*local_rect));
-                }
-                CachedClip::Polygon { geometry } => {
-                    let base: &Ref<Geometry> = geometry.upcast_ref();
-                    pushed_clips.push(context.push_geometry_clip(base));
-                }
-            }
-        }
+        let clip_mark = push_cached_clip_chain(
+            state,
+            context,
+            &img.clips,
+            visible_world,
+            local_inv_clip_bounds,
+        );
         if let Some((bmp, adjustments_baked)) = state.resolve_image_bitmap_adjusted(
             &img.file_name,
             img.brightness,
@@ -4445,9 +4738,7 @@ fn draw_static_images(
             context.draw_geometry(None, Some(&pen), base);
             *visible_items_est += 1;
         }
-        for tok in pushed_clips.into_iter().rev() {
-            context.pop(tok);
-        }
+        pop_cached_clips(state, context, clip_mark);
     }
 }
 
@@ -4674,6 +4965,8 @@ fn draw_preshaped_text_group(
                 .iter()
                 .any(|r| entity_highlight_argb(&r.entity, frame).is_some());
 
+        let mut last_aff_argb: Option<u32> = None;
+        let mut last_aff_brush: Option<Rc<dyn IBrush>> = None;
         if !any_affine_highlighted && !merged_affine_batches.is_empty() {
             for batch in merged_affine_batches {
                 let px_h = batch.world_height * z;
@@ -4697,14 +4990,24 @@ fn draw_preshaped_text_group(
                 let pushed = context.push_transform(mat);
                 if px_h < TEXT_GREEK_PX {
                     let greek_argb = (batch.argb & 0x00FF_FFFF) | 0x8800_0000;
-                    let brush = state.brush(greek_argb);
-                    for &rect in &batch.greek_rects {
-                        context.fill_rectangle(&brush, rect, 0.0);
+                    if last_aff_argb != Some(greek_argb) {
+                        last_aff_brush = Some(state.brush(greek_argb));
+                        last_aff_argb = Some(greek_argb);
+                    }
+                    if let Some(ref brush) = last_aff_brush {
+                        for &rect in &batch.greek_rects {
+                            context.fill_rectangle(brush, rect, 0.0);
+                        }
                     }
                     runs_drawn += batch.greek_rects.len().max(1);
                 } else {
-                    let brush = state.brush(batch.argb);
-                    context.draw_glyph_run(Some(&brush), &batch.glyph_run);
+                    if last_aff_argb != Some(batch.argb) {
+                        last_aff_brush = Some(state.brush(batch.argb));
+                        last_aff_argb = Some(batch.argb);
+                    }
+                    if let Some(ref brush) = last_aff_brush {
+                        context.draw_glyph_run(Some(brush), &batch.glyph_run);
+                    }
                     runs_drawn += 1;
                 }
                 context.pop(pushed);
@@ -4737,11 +5040,21 @@ fn draw_preshaped_text_group(
                 let pushed = context.push_transform(mat);
                 if px_h < TEXT_GREEK_PX {
                     let greek_argb = (argb & 0x00FF_FFFF) | 0x8800_0000;
-                    let brush = state.brush(greek_argb);
-                    context.fill_rectangle(&brush, run.local_greek_rect, 0.0);
+                    if last_aff_argb != Some(greek_argb) {
+                        last_aff_brush = Some(state.brush(greek_argb));
+                        last_aff_argb = Some(greek_argb);
+                    }
+                    if let Some(ref brush) = last_aff_brush {
+                        context.fill_rectangle(brush, run.local_greek_rect, 0.0);
+                    }
                 } else {
-                    let brush = state.brush(argb);
-                    context.draw_glyph_run(Some(&brush), &run.glyph_run);
+                    if last_aff_argb != Some(argb) {
+                        last_aff_brush = Some(state.brush(argb));
+                        last_aff_argb = Some(argb);
+                    }
+                    if let Some(ref brush) = last_aff_brush {
+                        context.draw_glyph_run(Some(brush), &run.glyph_run);
+                    }
                 }
                 context.pop(pushed);
                 runs_drawn += 1;
@@ -4771,6 +5084,8 @@ fn draw_highlighted_text_only(
     let has_hi_upright = upright_runs
         .iter()
         .any(|r| entity_highlight_argb(&r.entity, frame).is_some());
+    let mut last_argb: Option<u32> = None;
+    let mut last_brush: Option<Rc<dyn IBrush>> = None;
     if has_hi_upright && text_unit_scale > 1e-12 {
         let s = vp.zoom / text_unit_scale;
         let tx = (((origin.x - vp.center.x) * vp.zoom + vp.width * 0.5) * 2.0).round() * 0.5;
@@ -4786,11 +5101,22 @@ fn draw_highlighted_text_only(
                 continue;
             }
             if px_h < TEXT_GREEK_PX {
-                let brush = state.brush((argb & 0x00FF_FFFF) | 0x8800_0000);
-                context.fill_rectangle(&brush, run.text_local_rect, 0.0);
+                let greek_argb = (argb & 0x00FF_FFFF) | 0x8800_0000;
+                if last_argb != Some(greek_argb) {
+                    last_brush = Some(state.brush(greek_argb));
+                    last_argb = Some(greek_argb);
+                }
+                if let Some(ref brush) = last_brush {
+                    context.fill_rectangle(brush, run.text_local_rect, 0.0);
+                }
             } else {
-                let brush = state.brush(argb);
-                context.draw_glyph_run(Some(&brush), &run.glyph_run);
+                if last_argb != Some(argb) {
+                    last_brush = Some(state.brush(argb));
+                    last_argb = Some(argb);
+                }
+                if let Some(ref brush) = last_brush {
+                    context.draw_glyph_run(Some(brush), &run.glyph_run);
+                }
             }
             runs_drawn += 1;
         }
@@ -4811,11 +5137,22 @@ fn draw_highlighted_text_only(
         let mat = Matrix::new(run.m11 * z, run.m12 * z, run.m21 * z, run.m22 * z, sx, sy);
         let pushed = context.push_transform(mat);
         if px_h < TEXT_GREEK_PX {
-            let brush = state.brush((argb & 0x00FF_FFFF) | 0x8800_0000);
-            context.fill_rectangle(&brush, run.local_greek_rect, 0.0);
+            let greek_argb = (argb & 0x00FF_FFFF) | 0x8800_0000;
+            if last_argb != Some(greek_argb) {
+                last_brush = Some(state.brush(greek_argb));
+                last_argb = Some(greek_argb);
+            }
+            if let Some(ref brush) = last_brush {
+                context.fill_rectangle(brush, run.local_greek_rect, 0.0);
+            }
         } else {
-            let brush = state.brush(argb);
-            context.draw_glyph_run(Some(&brush), &run.glyph_run);
+            if last_argb != Some(argb) {
+                last_brush = Some(state.brush(argb));
+                last_argb = Some(argb);
+            }
+            if let Some(ref brush) = last_brush {
+                context.draw_glyph_run(Some(brush), &run.glyph_run);
+            }
         }
         context.pop(pushed);
         runs_drawn += 1;
@@ -4913,6 +5250,18 @@ fn visible_world_bounds(vp: Viewport, w: f64, h: f64) -> Bounds2 {
 fn local_viewport_clip_rect(vp: Viewport, origin: Vec3, w: f64, h: f64) -> (f64, f64, f64, f64) {
     let tl = vp.screen_to_world(Vec3::xy(-4.0, -4.0));
     let br = vp.screen_to_world(Vec3::xy(w + 4.0, h + 4.0));
+    (
+        tl.x.min(br.x) - origin.x,
+        tl.y.min(br.y) - origin.y,
+        tl.x.max(br.x) - origin.x,
+        tl.y.max(br.y) - origin.y,
+    )
+}
+
+#[inline]
+fn local_inverted_clip_bounds(vp: Viewport, origin: Vec3, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let tl = vp.screen_to_world(Vec3::xy(-2.0, -2.0));
+    let br = vp.screen_to_world(Vec3::xy(w + 2.0, h + 2.0));
     (
         tl.x.min(br.x) - origin.x,
         tl.y.min(br.y) - origin.y,

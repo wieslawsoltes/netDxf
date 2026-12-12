@@ -152,8 +152,13 @@ impl PaperItemProjection {
                 }
             }
         }
-        // Chain transformed source clips (e.g. XCLIP boundaries) with the viewport boundary clip
-        let mut chained_clips = Vec::with_capacity(source.clips.len() + 1);
+        // Chain transformed source clips (e.g. XCLIP boundaries) with the viewport boundary clip(s)
+        let vp_clip_count = if view.clip_contours.is_empty() {
+            1
+        } else {
+            view.clip_contours.len()
+        };
+        let mut chained_clips = Vec::with_capacity(source.clips.len() + vp_clip_count);
         for clip in &source.clips {
             if clip.polygon.len() >= 3 {
                 let mut cb = Bounds2::EMPTY;
@@ -173,7 +178,11 @@ impl PaperItemProjection {
                 });
             }
         }
-        chained_clips.push(view.clip.clone());
+        if view.clip_contours.is_empty() {
+            chained_clips.push(view.clip.clone());
+        } else {
+            chained_clips.extend(view.clip_contours.iter().cloned());
+        }
         out.clip = Some(view.clip.clone());
         out.clips = chained_clips;
         out.bounds = bounds;

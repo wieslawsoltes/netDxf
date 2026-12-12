@@ -29,6 +29,7 @@ impl DxfLayerIndex {
 pub struct DxfLayerFilter {
     pub object: DxfObject,
     pub layer_names: Vec<String>,
+    pub extra_tags: Vec<crate::io::dxf_tag::DxfTag>,
 }
 
 impl Default for DxfLayerFilter {
@@ -36,6 +37,7 @@ impl Default for DxfLayerFilter {
         Self {
             object: DxfObject::new("LAYER_FILTER"),
             layer_names: Vec::new(),
+            extra_tags: Vec::new(),
         }
     }
 }

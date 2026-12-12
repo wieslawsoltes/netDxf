@@ -99,7 +99,7 @@ impl Spline {
         Self {
             common: EntityCommon::new(EntityType::Spline, DxfObjectCode::SPLINE),
             degree: degree.clamp(1, 10),
-            flags: SplineTypeFlags::NONE,
+            flags: SplineTypeFlags::FIT_POINT_CREATION_METHOD | SplineTypeFlags::FIT_CHORD,
             knot_tolerance: 1e-7,
             control_point_tolerance: 1e-7,
             fit_tolerance: 1e-10,

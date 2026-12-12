@@ -22,12 +22,18 @@ pub struct RenderCompilerStatistics {
     pub item_hits: usize,
 }
 
+struct CachedItemGroup {
+    fingerprint: u64,
+    bounds: Bounds2,
+    items: Arc<[Arc<RenderItem>]>,
+}
+
 /// Compiles a [`CadScene`] into a flat backend-agnostic [`RenderScene`] with entity-level
-/// compiled item caching across calls.
+/// `Arc<RenderItem>` caching across calls.
 #[derive(Default)]
 pub struct RenderCompiler {
     pub statistics: RenderCompilerStatistics,
-    item_cache: HashMap<String, (u64, Vec<RenderItem>)>,
+    item_cache: HashMap<String, CachedItemGroup>,
     decoration_provider: Option<Arc<dyn ILinetypeDecorationProvider>>,
 }
 
@@ -78,12 +84,14 @@ impl RenderCompiler {
         self.compile_with_text_engine(scene, options, &ApproximateTextLayoutEngine)
     }
 
-    pub fn compile_with_text_engine(
+    /// Compiles a [`CadScene`] into shared [`Arc<RenderItem>`] entries without cloning cached
+    /// item geometry on cache hits.
+    pub fn compile_shared_items(
         &mut self,
         scene: &CadScene,
         options: &RenderCompileOptions,
         text_engine: &dyn ITextLayoutEngine,
-    ) -> RenderScene {
+    ) -> (Vec<Arc<RenderItem>>, Bounds2) {
         let sample_opts = SamplingOptions {
             tolerance: options.curve_tolerance,
             ..Default::default()
@@ -92,13 +100,15 @@ impl RenderCompiler {
         let provider_rev = provider_ref.map_or(0, |p| p.revision());
         let lt_plan_opts = LinetypePlanOptions::default();
 
-        let mut items = Vec::with_capacity(scene.occurrences.len().min(options.maximum_items));
+        let mut items: Vec<Arc<RenderItem>> =
+            Vec::with_capacity(scene.occurrences.len().min(options.maximum_items));
         let mut scene_bounds = Bounds2::EMPTY;
-        let mut live_keys = if self.item_cache.len() > scene.occurrences.len().saturating_mul(2).max(4096) {
-            Some(HashSet::with_capacity(scene.occurrences.len()))
-        } else {
-            None
-        };
+        let mut live_keys =
+            if self.item_cache.len() > scene.occurrences.len().saturating_mul(2).max(4096) {
+                Some(HashSet::with_capacity(scene.occurrences.len()))
+            } else {
+                None
+            };
 
         for occ in scene.occurrences.iter().take(options.maximum_items) {
             if items.len() >= options.maximum_items {
@@ -113,14 +123,19 @@ impl RenderCompiler {
                 options.background_argb,
                 provider_rev,
             );
-            if let Some((cached_fp, cached_items)) = self.item_cache.get(&occ.key) {
-                if *cached_fp == fp {
+            if let Some(cached) = self.item_cache.get(&occ.key) {
+                if cached.fingerprint == fp {
                     self.statistics.item_hits += 1;
                     let remaining = options.maximum_items.saturating_sub(items.len());
-                    let take_count = cached_items.len().min(remaining);
-                    for ci in cached_items.iter().take(take_count) {
-                        scene_bounds = scene_bounds.union(ci.bounds);
-                        items.push(ci.clone());
+                    let take_count = cached.items.len().min(remaining);
+                    if take_count == cached.items.len() {
+                        scene_bounds = scene_bounds.union(cached.bounds);
+                        items.extend(cached.items.iter().map(Arc::clone));
+                    } else {
+                        for ci in cached.items.iter().take(take_count) {
+                            scene_bounds = scene_bounds.union(ci.bounds);
+                            items.push(Arc::clone(ci));
+                        }
                     }
                     self.statistics.items_reused += take_count;
                     continue;
@@ -142,6 +157,13 @@ impl RenderCompiler {
                 .texts
                 .iter()
                 .position(|t| !t.content.is_empty());
+            let has_extra_texts = first_text_idx.is_some_and(|fi| {
+                occ.geometry
+                    .texts
+                    .iter()
+                    .enumerate()
+                    .any(|(i, t)| i != fi && !t.content.is_empty())
+            });
             let cad_text = first_text_idx.map(|i| occ.geometry.texts[i].clone());
             let first_layout = first_text_idx
                 .and_then(|i| compiled.text_layouts.get_mut(i).and_then(Option::take))
@@ -190,7 +212,7 @@ impl RenderCompiler {
                 gradient: None,
             };
 
-            let mut produced: Vec<RenderItem> = Vec::with_capacity(1);
+            let mut produced: Vec<Arc<RenderItem>> = Vec::with_capacity(1);
 
             // Expand complex linetype text/shape decorations along contours before moving `compiled.contours`
             let remaining_after_primary = options.maximum_items.saturating_sub(items.len() + 1);
@@ -212,13 +234,13 @@ impl RenderCompiler {
                 Vec::new()
             };
 
-            produced.push(RenderItem {
+            produced.push(Arc::new(RenderItem {
                 key: occ.key.clone(),
                 entity: occ.entity.clone(),
                 layer: occ.style.layer.clone(),
                 insert_path: occ.insert_path.clone(),
                 source_to_world: occ.transform,
-                paint: base_paint.clone(),
+                paint: base_paint,
                 contours: compiled.contours,
                 regions: compiled.regions,
                 stroke_groups: compiled.strokes,
@@ -229,13 +251,18 @@ impl RenderCompiler {
                 image,
                 cad_image,
                 bounds: item_bounds,
-                clip: first_clip.clone(),
-                clips: clips.clone(),
+                clip: first_clip,
+                clips,
                 ..Default::default()
-            });
+            }));
 
             // Emit sibling RenderItems for multi-text geometries (Tolerance cells, StoredTable cells, etc.)
-            if let Some(first_idx) = first_text_idx {
+            if has_extra_texts {
+                let first_idx = first_text_idx.unwrap();
+                let sibling_clip = produced[0].clip.clone();
+                let sibling_clips = produced[0].clips.clone();
+                let sibling_argb = produced[0].paint.argb;
+                let sibling_lw = produced[0].paint.lineweight;
                 for (t_idx, extra_text) in occ.geometry.texts.iter().enumerate() {
                     if t_idx == first_idx || extra_text.content.is_empty() {
                         continue;
@@ -265,15 +292,15 @@ impl RenderCompiler {
                     if tb.is_empty() {
                         tb = Bounds2::EMPTY.include(extra_text.origin);
                     }
-                    produced.push(RenderItem {
+                    produced.push(Arc::new(RenderItem {
                         key: format!("{}/text/{t_idx}", occ.key),
                         entity: occ.entity.clone(),
                         layer: occ.style.layer.clone(),
                         insert_path: occ.insert_path.clone(),
                         source_to_world: occ.transform,
                         paint: RenderPaint {
-                            argb: base_paint.argb,
-                            lineweight: base_paint.lineweight,
+                            argb: sibling_argb,
+                            lineweight: sibling_lw,
                             pattern: None,
                             gradient: None,
                         },
@@ -281,10 +308,10 @@ impl RenderCompiler {
                         cad_text: Some(extra_text.clone()),
                         text_layout: extra_layout,
                         bounds: tb,
-                        clip: first_clip.clone(),
-                        clips: clips.clone(),
+                        clip: sibling_clip.clone(),
+                        clips: sibling_clips.clone(),
                         ..Default::default()
-                    });
+                    }));
                 }
             }
 
@@ -293,15 +320,25 @@ impl RenderCompiler {
                 if items.len() + produced.len() >= options.maximum_items {
                     break;
                 }
-                produced.push(dec_item);
+                produced.push(Arc::new(dec_item));
             }
 
+            let mut group_bounds = Bounds2::EMPTY;
             for item in &produced {
-                scene_bounds = scene_bounds.union(item.bounds);
+                group_bounds = group_bounds.union(item.bounds);
             }
+            scene_bounds = scene_bounds.union(group_bounds);
             self.statistics.items_compiled += produced.len();
             if self.item_cache.len() < 250_000 {
-                self.item_cache.insert(occ.key.clone(), (fp, produced.clone()));
+                let shared: Arc<[Arc<RenderItem>]> = Arc::from(produced.as_slice());
+                self.item_cache.insert(
+                    occ.key.clone(),
+                    CachedItemGroup {
+                        fingerprint: fp,
+                        bounds: group_bounds,
+                        items: shared,
+                    },
+                );
             }
             items.extend(produced);
         }
@@ -310,17 +347,32 @@ impl RenderCompiler {
             self.item_cache.retain(|k, _| lk.contains(k));
         }
 
+        let bounds = if !scene_bounds.is_empty() {
+            scene_bounds
+        } else {
+            scene.bounds
+        };
+        (items, bounds)
+    }
+
+    pub fn compile_with_text_engine(
+        &mut self,
+        scene: &CadScene,
+        options: &RenderCompileOptions,
+        text_engine: &dyn ITextLayoutEngine,
+    ) -> RenderScene {
+        let (shared_items, bounds) = self.compile_shared_items(scene, options, text_engine);
+        let items: Vec<RenderItem> = shared_items
+            .into_iter()
+            .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()))
+            .collect();
         RenderScene {
             document_id: scene.document_id.clone(),
             revision: scene.revision,
             layout: scene.layout.clone(),
             items,
             diagnostics: Vec::new(),
-            bounds: if !scene_bounds.is_empty() {
-                scene_bounds
-            } else {
-                scene.bounds
-            },
+            bounds,
         }
     }
 }

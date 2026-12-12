@@ -390,6 +390,7 @@ fn text_shape_tolerance_helix_mline_mesh_hatch_viewport_and_poly_roundtrip() {
                 vertex_indexes: vec![1, 2, 3],
                 face_color: Some(AciColor::from_cad_index(3)),
                 face_layer: Some("FrozenLyr".to_string()),
+                ..PolyfaceMeshFace::new(Vec::new())
             }],
         );
         let mut xd = XData::new("NETDXF_APP");
@@ -3731,4 +3732,640 @@ fn round5_p2_dicts_opaque_mleader_table_field_dimstyle_classes_binary_codes() {
     assert_eq!(br.value().as_str(), "REACTOR");
     assert!(br.next().expect("read EOF"));
     assert_eq!(br.code(), 0);
+}
+
+#[test]
+fn round6_polyline_spline_fit_heavyweight_and_polyface_metadata() {
+    // 1. SPLINE_FIT PolygonMesh & Polyline3D bit-16 control-frame vs bit-8 fitted vertices
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        let ctrl_grid = vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 1.0),
+            Vector3::new(0.0, 10.0, 2.0),
+            Vector3::new(10.0, 10.0, 3.0),
+        ];
+        let fit_grid = vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(5.0, 0.0, 0.5),
+            Vector3::new(10.0, 0.0, 1.0),
+            Vector3::new(0.0, 5.0, 1.0),
+            Vector3::new(5.0, 5.0, 1.5),
+            Vector3::new(10.0, 5.0, 2.0),
+        ];
+        let mut pm = PolygonMesh::new(2, 2, ctrl_grid.clone());
+        pm.smooth_type = PolylineSmoothType::Quadratic;
+        pm.is_spline_fit = true;
+        pm.density_m = 2;
+        pm.density_n = 3;
+        pm.spline_fit_vertexes = fit_grid.clone();
+        doc.add_entity(pm);
+
+        // Control-frame-only SPLINE_FIT PolygonMesh (fitted vertices absent -> control vertices must never be wiped!)
+        let mut pm_ctrl_only = PolygonMesh::new(2, 2, ctrl_grid.clone());
+        pm_ctrl_only.smooth_type = PolylineSmoothType::Cubic;
+        pm_ctrl_only.is_spline_fit = true;
+        doc.add_entity(pm_ctrl_only);
+
+        // SPLINE_FIT Polyline3D with both control and fitted vertices
+        let mut pl3 = Polyline3D::new(
+            vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(5.0, 5.0, 2.0),
+                Vector3::new(10.0, 0.0, 4.0),
+            ],
+            false,
+        );
+        pl3.smooth_type = PolylineSmoothType::Cubic;
+        pl3.is_spline_fit = true;
+        pl3.spline_fit_vertexes = vec![
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(2.5, 2.5, 1.0),
+            Vector3::new(5.0, 4.0, 2.0),
+            Vector3::new(10.0, 0.0, 4.0),
+        ];
+        doc.add_entity(pl3);
+
+        // 2. Heavyweight 2D POLYLINE smooth/curve_fit/tangent/vertex_flags/SEQEND
+        let mut pl2 = Polyline2D::new(
+            vec![
+                Polyline2DVertex::with_bulge(0.0, 0.0, 0.25),
+                Polyline2DVertex::new(10.0, 5.0),
+                Polyline2DVertex::new(20.0, 0.0),
+            ],
+            false,
+        );
+        pl2.is_heavyweight = true;
+        pl2.is_curve_fit = true;
+        pl2.smooth_type = PolylineSmoothType::Cubic;
+        pl2.elevation = 3.5;
+        pl2.thickness = 1.25;
+        pl2.set_vertex_tangent(0, Some(30.0));
+        pl2.set_vertex_flags(1, VertexTypeFlags::CURVE_FIT_VERTEX.bits());
+        pl2.end_sequence_handle = Some("55A1".to_string());
+        doc.add_entity(pl2);
+
+        // 3. PolyfaceMeshFace per-face 6/370/430/440 & conditional group 8
+        let mut face_styled = PolyfaceMeshFace::new(vec![1, 2, 3]);
+        face_styled.face_layer = Some("FaceLayer".to_string());
+        face_styled.face_linetype = Some("DASHED".to_string());
+        face_styled.face_color = Some(AciColor::from_rgb(10, 120, 220));
+        face_styled.face_color_name = Some("CUSTOM$BLUE".to_string());
+        face_styled.face_lineweight = Some(Lineweight::W35);
+        face_styled.face_transparency = Some(Transparency::new(40).expect("transparency"));
+        let face_plain = PolyfaceMeshFace::new(vec![1, 3, 4]);
+        let pf = PolyfaceMesh::new(
+            vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(4.0, 0.0, 0.0),
+                Vector3::new(4.0, 4.0, 0.0),
+                Vector3::new(0.0, 4.0, 0.0),
+            ],
+            vec![face_styled, face_plain],
+        );
+        doc.add_entity(pf);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save round6 polyline/mesh");
+        if !is_binary {
+            let ascii = String::from_utf8_lossy(&bytes);
+            assert!(ascii.contains("AcDb2dPolyline"), "heavyweight 2D polyline must emit AcDb2dPolyline");
+            assert!(ascii.contains("AcDb2dVertex"), "heavyweight 2D polyline must emit AcDb2dVertex");
+        }
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload round6 polyline/mesh");
+
+        let meshes: Vec<&PolygonMesh> = reloaded.entities.polygon_meshes().collect();
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(meshes[0].m, 2);
+        assert_eq!(meshes[0].n, 2);
+        assert_eq!(meshes[0].vertexes.len(), 4, "m*n control grid must stay exact");
+        assert_eq!(meshes[0].spline_fit_vertexes.len(), 6);
+        assert!(meshes[0].is_spline_fit);
+        assert_eq!(meshes[0].smooth_type, PolylineSmoothType::Quadratic);
+        assert_eq!(meshes[1].vertexes.len(), 4, "control-only SPLINE_FIT mesh must never be wiped");
+        assert!(meshes[1].spline_fit_vertexes.is_empty());
+        assert!(meshes[1].is_spline_fit);
+
+        let r_pl3 = reloaded.entities.polylines3d().next().expect("pl3");
+        assert!(r_pl3.is_spline_fit);
+        assert_eq!(r_pl3.smooth_type, PolylineSmoothType::Cubic);
+        assert_eq!(r_pl3.vertexes.len(), 3);
+        assert_eq!(r_pl3.spline_fit_vertexes.len(), 4);
+
+        let r_pl2 = reloaded.entities.polylines2d().next().expect("pl2");
+        assert!(r_pl2.is_heavyweight);
+        assert!(r_pl2.is_curve_fit);
+        assert!(r_pl2.is_spline_fit);
+        assert_eq!(r_pl2.smooth_type, PolylineSmoothType::Cubic);
+        assert!((r_pl2.elevation - 3.5).abs() < 1e-6);
+        assert!((r_pl2.thickness - 1.25).abs() < 1e-6);
+        assert!((r_pl2.vertex_tangent(0).expect("tangent") - 30.0).abs() < 1e-6);
+        assert_ne!(
+            r_pl2.vertex_flags_at(0) & VertexTypeFlags::CURVE_FIT_TANGENT_DEFINED.bits(),
+            0
+        );
+        assert_ne!(
+            r_pl2.vertex_flags_at(1) & VertexTypeFlags::CURVE_FIT_VERTEX.bits(),
+            0
+        );
+        assert_eq!(r_pl2.end_sequence_handle.as_deref(), Some("55A1"));
+
+        let r_pf = reloaded.entities.polyface_meshes().next().expect("pf");
+        assert_eq!(r_pf.faces.len(), 2);
+        let rf0 = &r_pf.faces[0];
+        assert_eq!(rf0.face_layer.as_deref(), Some("FaceLayer"));
+        assert_eq!(rf0.face_linetype.as_deref(), Some("DASHED"));
+        assert_eq!(rf0.face_color_name.as_deref(), Some("CUSTOM$BLUE"));
+        assert_eq!(rf0.face_lineweight, Some(Lineweight::W35));
+        assert_eq!(rf0.face_transparency.map(|t| t.value()), Some(40));
+        assert_eq!(r_pf.faces[1].face_layer, None, "None face_layer must stay None");
+    }
+}
+
+#[test]
+fn round6_xrecord_tolerance_encoding_insert_and_spline() {
+    use netdxf::io::{decode_with_code_page, encode_with_code_page, resolve_dxf_encoding};
+    use netdxf::objects::DxfXRecord;
+
+    // 4. XRECORD unparseable numeric tags (ASCII preserves verbatim; Binary emits finite 0/0.0)
+    {
+        let mut xr_doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+        let root_h = xr_doc.object_database.root_handle().to_string();
+        let mut xr = DxfXRecord::new();
+        xr.entries.push(DxfTag::new(10, "NOT_A_DOUBLE"));
+        xr.entries.push(DxfTag::new(40, "NaN"));
+        xr.entries.push(DxfTag::new(70, "BAD_I16"));
+        xr.entries.push(DxfTag::new(90, "BAD_I32"));
+        xr.entries.push(DxfTag::new(160, "BAD_I64"));
+        xr.entries.push(DxfTag::new(1, "KEEP_ME"));
+        xr_doc
+            .object_database
+            .register(DxfDatabaseObjectPayload::XRecord(xr), Some(&root_h), Some("9A01"))
+            .expect("register xrecord");
+
+        let ascii_bytes = xr_doc.save_to_bytes(false).expect("save xrecord ascii");
+        let ascii = String::from_utf8_lossy(&ascii_bytes);
+        assert!(ascii.contains("NOT_A_DOUBLE"), "ASCII XRECORD must not drop unparseable double");
+        assert!(ascii.contains("NaN"), "ASCII XRECORD must not drop non-finite double");
+        assert!(ascii.contains("BAD_I16"), "ASCII XRECORD must not drop unparseable i16");
+        assert!(ascii.contains("BAD_I32"), "ASCII XRECORD must not drop unparseable i32");
+        assert!(ascii.contains("BAD_I64"), "ASCII XRECORD must not drop unparseable i64");
+        assert!(ascii.contains("KEEP_ME"));
+
+        let bin_bytes = xr_doc.save_to_bytes(true).expect("save xrecord binary");
+        let bin_reloaded = DxfDocument::load_from_bytes(&bin_bytes).expect("reload xrecord binary");
+        let r_xr = match &bin_reloaded.object_database.get("9A01").expect("xrecord").payload {
+            DxfDatabaseObjectPayload::XRecord(x) => x,
+            other => panic!("expected XRecord, got {other:?}"),
+        };
+        assert_eq!(r_xr.entries.len(), 6, "no Binary XRECORD tag may be silently dropped");
+        assert_eq!(r_xr.entries.last().unwrap().value, "KEEP_ME");
+    }
+
+    // 5 & 8. Tolerance DSTYLE 178/340/140 + Fit-point-only Spline save flags (ASCII & Binary)
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+
+        // 5. Tolerance DSTYLE 178 (TextColor) & 340 (TextStyle) + 140 (TextHeight)
+        let ts = TextStyle::new("TolFont", "romans.shx").expect("ts");
+        doc.text_styles.add(ts);
+        let mut tol = Tolerance::new("{\\Fgdt;j}%%v0.05%%vA", Vector3::new(1.0, 2.0, 0.0));
+        tol.text_height = 3.25;
+        tol.style_overrides.push(DimensionStyleOverride {
+            override_type: DimensionStyleOverrideType::TextColor,
+            value: DimensionStyleOverrideValue::Color(AciColor::from_cad_index(5)),
+        });
+        tol.style_overrides.push(DimensionStyleOverride {
+            override_type: DimensionStyleOverrideType::TextStyle,
+            value: DimensionStyleOverrideValue::String("TolFont".to_string()),
+        });
+        doc.add_entity(tol);
+
+        // 8. Fit-point-only Spline save flags (FIT_POINT_CREATION_METHOD + knot_parameterization)
+        let mut sp = Spline::from_fit_points(
+            vec![
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(5.0, 8.0, 0.0),
+                Vector3::new(10.0, 2.0, 0.0),
+            ],
+            3,
+        );
+        sp.knot_parameterization = SplineKnotParameterization::FitSqrtChord;
+        assert!(sp.flags.contains(SplineTypeFlags::FIT_POINT_CREATION_METHOD));
+        doc.add_entity(sp);
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save round6 part2");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload round6 part2");
+
+        let r_tol = reloaded.entities.tolerances().next().expect("tolerance");
+        assert!((r_tol.text_height - 3.25).abs() < 1e-6);
+        assert!(r_tol.style_overrides.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::TextColor
+                && o.value == DimensionStyleOverrideValue::Color(AciColor::from_cad_index(5))
+        }));
+        assert!(r_tol.style_overrides.iter().any(|o| {
+            o.override_type == DimensionStyleOverrideType::TextStyle
+                && o.value == DimensionStyleOverrideValue::String("TolFont".to_string())
+        }));
+
+        let r_sp = reloaded.entities.splines().next().expect("spline");
+        assert_eq!(r_sp.creation_method, SplineCreationMethod::FitPoints);
+        assert_eq!(r_sp.knot_parameterization, SplineKnotParameterization::FitSqrtChord);
+        assert!(r_sp.flags.contains(SplineTypeFlags::FIT_POINT_CREATION_METHOD));
+        assert!(r_sp.flags.contains(SplineTypeFlags::FIT_SQRT_CHORD));
+    }
+
+    // 6. dxf_encoding DOS_ aliases, WIN125x aliases, and all 12 exact DOS OEM tables
+    assert_eq!(resolve_dxf_encoding("WIN1250").name(), "windows-1250");
+    assert_eq!(resolve_dxf_encoding("WIN1252").name(), "windows-1252");
+    assert_eq!(resolve_dxf_encoding("WIN1258").name(), "windows-1258");
+    assert_eq!(resolve_dxf_encoding("DOS_866").name(), "IBM866");
+    assert_eq!(resolve_dxf_encoding("DOS_932").name(), "Shift_JIS");
+    assert_eq!(resolve_dxf_encoding("DOS_936").name(), "GBK");
+    assert_eq!(resolve_dxf_encoding("DOS_949").name(), "EUC-KR");
+    assert_eq!(resolve_dxf_encoding("DOS_950").name(), "Big5");
+    assert_eq!(decode_with_code_page(&[0x80], "DOS_437"), "\u{00C7}");
+    assert_eq!(decode_with_code_page(&[0xD5], "DOS_858"), "\u{20AC}");
+    assert_eq!(decode_with_code_page(&[0xA4], "DOS_852"), "\u{0104}");
+    let oem_samples: &[(&str, u8, char)] = &[
+        ("DOS720", 0x9F, '\u{0627}'),
+        ("DOS737", 0x80, '\u{0391}'),
+        ("DOS775", 0x80, '\u{0106}'),
+        ("DOS855", 0xA1, '\u{0410}'),
+        ("DOS857", 0x9E, '\u{015E}'),
+        ("DOS860", 0x84, '\u{00E3}'),
+        ("DOS861", 0x8B, '\u{00D0}'),
+        ("DOS862", 0x80, '\u{05D0}'),
+        ("DOS863", 0x84, '\u{00C2}'),
+        ("DOS864", 0xB0, '\u{0660}'),
+        ("DOS865", 0x9B, '\u{00F8}'),
+        ("DOS869", 0xA4, '\u{0391}'),
+    ];
+    for &(cp, byte, expected) in oem_samples {
+        let decoded = decode_with_code_page(&[byte], cp);
+        assert_eq!(decoded, expected.to_string(), "decode failed for {cp}");
+        let encoded = encode_with_code_page(&decoded, cp, false);
+        assert_eq!(encoded, vec![byte], "encode round-trip failed for {cp}");
+    }
+
+    // 7. Insert::explode attributes (Text + MText), thickness, metadata, and ByBlock inheritance
+    let mut blk = Block::new("ExplodeBlk").expect("blk");
+    let mut blk_line = Line::new(Vector3::ZERO, Vector3::new(5.0, 0.0, 0.0));
+    blk_line.common.color = AciColor::BY_BLOCK;
+    blk_line.common.linetype = Linetype::BY_BLOCK_NAME.to_string();
+    blk_line.common.lineweight = Lineweight::ByBlock;
+    blk_line.common.transparency = Transparency::BY_BLOCK;
+    blk_line.common.layer = Layer::DEFAULT_NAME.to_string();
+    blk.add_entity(blk_line);
+
+    let mut ins = Insert::with_position("ExplodeBlk", Vector3::new(10.0, 20.0, 0.0));
+    ins.common.layer = "InsLayer".to_string();
+    ins.common.color = AciColor::from_cad_index(2);
+    ins.common.linetype = "DASHED".to_string();
+    ins.common.lineweight = Lineweight::W50;
+    ins.common.transparency = Transparency::new(30).expect("transparency");
+
+    let mut attr_txt = Attribute::new("TAG1", "Hello");
+    attr_txt.position = Vector3::new(11.0, 22.0, 0.0);
+    attr_txt.thickness = 2.25;
+    attr_txt.layer = "AttrLayer".to_string();
+    attr_txt.color = AciColor::BY_BLOCK;
+    attr_txt.linetype = Linetype::BY_BLOCK_NAME.to_string();
+    attr_txt.lineweight = Lineweight::ByBlock;
+    attr_txt.transparency = Transparency::BY_BLOCK;
+    let mut xd = XData::new("APP_ATTR");
+    xd.x_data_record
+        .push(XDataRecord::new(XDataCode::String, XDataValue::String("keep".to_string())));
+    attr_txt.object.add_xdata(xd);
+    ins.attributes.push(attr_txt);
+
+    let mut attr_mt = Attribute::new("TAG2", "Line1\\PLine2");
+    attr_mt.color = AciColor::BY_BLOCK;
+    attr_mt.mtext = Some(AttributeMText::from_stored_fields(
+        "Line1\\PLine2",
+        Vector3::new(12.0, 24.0, 0.0),
+        2.5,
+    ));
+    ins.attributes.push(attr_mt);
+
+    let exploded = ins.explode(&blk);
+    assert_eq!(exploded.len(), 3, "expected 1 block line + 1 Text + 1 MText");
+    match &exploded[0] {
+        EntityObject::Line(l) => {
+            assert_eq!(l.common.layer, "InsLayer");
+            assert_eq!(l.common.color, AciColor::from_cad_index(2));
+            assert_eq!(l.common.linetype, "DASHED");
+            assert_eq!(l.common.lineweight, Lineweight::W50);
+            assert_eq!(l.common.transparency.value(), 30);
+        }
+        other => panic!("expected Line, got {other:?}"),
+    }
+    match &exploded[1] {
+        EntityObject::Text(t) => {
+            assert_eq!(t.value, "Hello");
+            assert!((t.thickness - 2.25).abs() < 1e-9);
+            assert_eq!(t.common.layer, "AttrLayer");
+            assert_eq!(t.common.color, AciColor::from_cad_index(2));
+            assert_eq!(t.common.linetype, "DASHED");
+            assert_eq!(t.common.lineweight, Lineweight::W50);
+            assert_eq!(t.common.transparency.value(), 30);
+            assert!(t.common.object.x_data.contains_key("APP_ATTR"));
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
+    match &exploded[2] {
+        EntityObject::MText(mt) => {
+            assert_eq!(mt.value, "Line1\\PLine2");
+            assert_eq!(mt.common.color, AciColor::from_cad_index(2));
+        }
+        other => panic!("expected MText, got {other:?}"),
+    }
+}
+
+#[test]
+fn round6_text_dim_dict_typed_objects_and_track_d_leftovers() {
+    use netdxf::io::CodeValue;
+    use netdxf::objects::{
+        DxfCellStyleMap, DxfFieldList, DxfLayerFilter, DxfMaterial, DxfObjectPtr, DxfScale,
+        DxfTableContent, DxfTableGeometry, DxfVisualStyle,
+    };
+    use netdxf::Matrix3;
+
+    // 9 & 10 & 11 & 13b & 13c: raw DXF covering empty style, Aligned rotation, DIMDSEP=0,
+    // deferred IMAGEDEF/PDFDEFINITION stem collision, private 100 subclass isolation, and out-of-order MLineStyle
+    let raw_dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1027\n9\n$TEXTSTYLE\n7\nHeaderStyle\n0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nSTYLE\n70\n1\n",
+        "0\nSTYLE\n5\n20\n100\nAcDbSymbolTableRecord\n100\nAcDbTextStyleTableRecord\n2\nHeaderStyle\n70\n0\n40\n0\n41\n1\n50\n0\n71\n0\n42\n2.5\n3\ntxt\n4\n\n",
+        "0\nENDTAB\n",
+        "0\nTABLE\n2\nDIMSTYLE\n70\n1\n",
+        "0\nDIMSTYLE\n105\n21\n100\nAcDbSymbolTableRecord\n100\nAcDbDimStyleTableRecord\n2\nZeroSep\n278\n0\n",
+        "0\nENDTAB\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nBLOCKS\n",
+        "0\nBLOCK\n5\n30\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockBegin\n2\nB_TXT\n70\n2\n10\n0\n20\n0\n30\n0\n",
+        "0\nATTDEF\n5\n31\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n0.0\n20\n0.0\n30\n0.0\n40\n2.5\n1\nDEF\n7\n\n72\n3\n11\n0.0\n21\n10.0\n31\n0.0\n100\nAcDbAttributeDefinition\n3\nP\n2\nT_ALIGN\n70\n0\n",
+        "0\nENDBLK\n5\n32\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockEnd\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        "0\nTEXT\n5\n40\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n0.0\n20\n0.0\n30\n0.0\n40\n2.5\n1\nAlignMe\n7\n\n72\n3\n11\n10.0\n21\n10.0\n31\n0.0\n100\nAcDbText\n73\n0\n100\nMyPrivateTextSub\n10\n999.0\n1\nCORRUPT\n1001\nKEEP_APP\n1000\nTRAILING_OK\n",
+        "0\nINSERT\n5\n41\n100\nAcDbEntity\n8\n0\n100\nAcDbBlockReference\n66\n1\n2\nB_TXT\n10\n0\n20\n0\n30\n0\n",
+        "0\nATTRIB\n5\n42\n100\nAcDbEntity\n8\n0\n100\nAcDbText\n10\n0.0\n20\n0.0\n30\n0.0\n40\n2.5\n1\nVAL\n7\n\n72\n5\n11\n0.0\n21\n5.0\n31\n0.0\n100\nAcDbAttribute\n2\nT_ALIGN\n70\n0\n",
+        "0\nSEQEND\n5\n43\n100\nAcDbEntity\n8\n0\n",
+        "0\nLINE\n5\n44\n100\nAcDbEntity\n8\n0\n100\nAcDbLine\n10\n1.0\n20\n2.0\n30\n0.0\n11\n3.0\n21\n4.0\n31\n0.0\n100\nMyPrivateLineExt\n10\n999.0\n62\n1\n1001\nKEEP_LINE\n1000\nOK\n",
+        "0\nARC\n5\n45\n100\nAcDbEntity\n8\n0\n100\nAcDbCircle\n10\n5.0\n20\n6.0\n30\n0.0\n40\n3.0\n100\nAcDbArc\n50\n10.0\n51\n90.0\n100\nMyPrivateArcExt\n40\n999.0\n50\n270.0\n1001\nKEEP_ARC\n1000\nOK\n",
+        "0\nDIMENSION\n5\n46\n100\nAcDbEntity\n8\n0\n100\nAcDbDimension\n2\n*D1\n10\n10.0\n20\n5.0\n30\n0.0\n70\n32\n3\nZeroSep\n100\nAcDbAlignedDimension\n13\n0.0\n23\n0.0\n33\n0.0\n14\n10.0\n24\n0.0\n34\n0.0\n100\nMyPrivateDimExt\n14\n999.0\n1001\nACAD\n1000\nDSTYLE\n1002\n{\n1070\n278\n1070\n0\n1002\n}\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nOBJECTS\n",
+        "0\nIMAGEDEF\n5\nA1\n100\nAcDbRasterImageDef\n1\ndir1/shared.png\n10\n100.0\n20\n100.0\n11\n1.0\n21\n1.0\n280\n1\n281\n0\n",
+        "0\nIMAGEDEF\n5\nA2\n100\nAcDbRasterImageDef\n1\ndir2/shared.png\n10\n200.0\n20\n200.0\n11\n1.0\n21\n1.0\n280\n1\n281\n0\n",
+        "0\nPDFDEFINITION\n5\nA3\n100\nAcDbUnderlayDefinition\n1\nfolder1/sheet.pdf\n2\nPage1\n",
+        "0\nPDFDEFINITION\n5\nA4\n100\nAcDbUnderlayDefinition\n1\nfolder2/sheet.pdf\n2\nPage2\n",
+        "0\nDICTIONARY\n5\nC\n100\nAcDbDictionary\n3\nACAD_IMAGE_DICT\n350\nD1\n3\nACAD_PDFDEFINITIONS\n350\nD2\n",
+        "0\nDICTIONARY\n5\nD1\n330\nC\n100\nAcDbDictionary\n3\nIMG_ONE\n350\nA1\n3\nIMG_TWO\n350\nA2\n",
+        "0\nDICTIONARY\n5\nD2\n330\nC\n100\nAcDbDictionary\n3\nPDF_ONE\n350\nA3\n3\nPDF_TWO\n350\nA4\n",
+        "0\nMLINESTYLE\n5\nD3\n100\nAcDbMlineStyle\n2\nOutOfOrderML\n70\n0\n3\n\n62\n256\n51\n90.0\n52\n90.0\n71\n2\n62\n1\n420\n16711680\n6\nDASHED\n49\n0.5\n62\n3\n6\nCENTER\n49\n-0.5\n",
+        "0\nENDSEC\n0\nEOF\n",
+    );
+
+    let loaded = DxfDocument::load_from_bytes(raw_dxf.as_bytes()).expect("load raw_dxf");
+    assert_eq!(loaded.dimension_styles.get("ZeroSep").unwrap().decimal_separator, '.');
+
+    let txt = loaded.entities.texts().next().expect("text");
+    assert_eq!(txt.style, "HeaderStyle");
+    assert_eq!(txt.value, "AlignMe", "private subclass must not overwrite text value");
+    assert!((txt.rotation - 45.0).abs() < 1e-6, "Aligned text rotation must be derived from 11/21");
+    assert!(txt.common.object.x_data.contains_key("KEEP_APP"));
+
+    let attdef = loaded.blocks.get("B_TXT").unwrap().attribute_definitions.get("T_ALIGN").unwrap();
+    assert_eq!(attdef.style, "HeaderStyle");
+    assert!((attdef.rotation - 90.0).abs() < 1e-6);
+
+    let ins = loaded.entities.inserts().next().expect("insert");
+    assert_eq!(ins.attributes[0].style, "HeaderStyle");
+    assert!((ins.attributes[0].rotation - 90.0).abs() < 1e-6);
+
+    let line = loaded.entities.lines().next().expect("line");
+    assert!((line.start_point.x - 1.0).abs() < 1e-9);
+    assert!(line.common.object.x_data.contains_key("KEEP_LINE"));
+
+    let arc = loaded.entities.arcs().next().expect("arc");
+    assert!((arc.radius - 3.0).abs() < 1e-9);
+    assert!((arc.start_angle - 10.0).abs() < 1e-9);
+    assert!(arc.common.object.x_data.contains_key("KEEP_ARC"));
+
+    let dim = loaded.entities.dimensions().next().expect("dim");
+    assert!((dim.second_reference_point.x - 10.0).abs() < 1e-9);
+    assert!(dim.style_overrides_list.iter().any(|o| {
+        o.override_type == DimensionStyleOverrideType::DecimalSeparator
+            && o.value == DimensionStyleOverrideValue::Char('.')
+    }));
+
+    // Deferred stem-collision check
+    assert_eq!(loaded.image_definitions.get("IMG_ONE").unwrap().file, "dir1/shared.png");
+    assert_eq!(loaded.image_definitions.get("IMG_TWO").unwrap().file, "dir2/shared.png");
+    assert_eq!(loaded.underlay_pdf_definitions.get("PDF_ONE").unwrap().file, "folder1/sheet.pdf");
+    assert_eq!(loaded.underlay_pdf_definitions.get("PDF_TWO").unwrap().file, "folder2/sheet.pdf");
+
+    // Out-of-order MLineStyle elements
+    let ms = loaded.mline_styles.get("OutOfOrderML").expect("OutOfOrderML");
+    assert_eq!(ms.elements.len(), 2);
+    assert!((ms.elements[0].offset - 0.5).abs() < 1e-9);
+    assert!(ms.elements[0].color.use_true_color);
+    assert_eq!(ms.elements[0].color.r, 255);
+    assert_eq!(ms.elements[0].linetype, "DASHED");
+    assert!((ms.elements[1].offset - (-0.5)).abs() < 1e-9);
+    assert_eq!(ms.elements[1].color.index, 3);
+    assert_eq!(ms.elements[1].linetype, "CENTER");
+
+    // 10b. DIMADEC = -1 falls back to style.length_precision
+    let mut ang_style = DimensionStyle::default_style();
+    ang_style.angular_precision = -1;
+    ang_style.length_precision = 3;
+    let mut ang_dim = Dimension::linear(Vector2::ZERO, Vector2::new(10.0, 0.0), 5.0, 0.0);
+    ang_dim.dimension_type = DimensionType::Angular3Point;
+    ang_dim.measurement = 45.125;
+    let ang_blk = DimensionBlock::build(&ang_dim, &ang_style, "*D_ANG");
+    let ang_text = ang_blk
+        .entities
+        .iter()
+        .find_map(|e| match e {
+            EntityObject::MText(m) => Some(m.value.as_str()),
+            EntityObject::Text(t) => Some(t.value.as_str()),
+            _ => None,
+        })
+        .expect("angular dim text");
+    assert_eq!(ang_text, "45.125°", "DIMADEC=-1 must fall back to length_precision=3");
+
+    // 13a. Leader::transform_by OCS + block_offset/annotation_offset + zero-hdir fallback
+    let mut ldr = Leader::new(vec![Vector2::new(0.0, 0.0), Vector2::new(10.0, 0.0)]);
+    ldr.elevation = 2.0;
+    ldr.block_offset = Vector3::new(1.0, 0.0, 0.0);
+    ldr.annotation_offset = Vector3::new(0.0, 2.0, 0.0);
+    let rot_z90 = Matrix3::rotation_z(std::f64::consts::FRAC_PI_2);
+    ldr.transform_by(rot_z90, Vector3::new(5.0, 0.0, 3.0));
+    assert!((ldr.vertexes[1].x - 5.0).abs() < 1e-6);
+    assert!((ldr.vertexes[1].y - 10.0).abs() < 1e-6);
+    assert!((ldr.elevation - 5.0).abs() < 1e-6);
+    assert!((ldr.block_offset.y - 1.0).abs() < 1e-6);
+    assert!((ldr.annotation_offset.x - (-2.0)).abs() < 1e-6);
+
+    // 12. Typed database objects (all 9 variants) + zero-hdir Leader round-trip in ASCII & Binary
+    for is_binary in [false, true] {
+        let mut doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+        let root_h = doc.object_database.root_handle().to_string();
+
+        let mut zero_ldr = Leader::new(vec![Vector2::ZERO, Vector2::new(5.0, 5.0)]);
+        zero_ldr.horizontal_direction = Vector3::ZERO;
+        zero_ldr.direction = Vector2::ZERO;
+        doc.add_entity(zero_ldr);
+
+        let lf = DxfLayerFilter {
+            layer_names: vec!["LayerA".to_string(), "LayerB".to_string()],
+            extra_tags: vec![IoDxfTag::new(90, CodeValue::Int32(7))],
+            ..Default::default()
+        };
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::LayerFilter(lf), Some(&root_h), Some("9101"))
+            .expect("reg lf");
+
+        let mut op = DxfObjectPtr::new();
+        op.extra_tags.push(IoDxfTag::string(100, "CAseDLPNTableRecord"));
+        op.extra_tags.push(IoDxfTag::new(1, CodeValue::String("PTR_DATA".to_string())));
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::ObjectPtr(op), Some(&root_h), Some("9102"))
+            .expect("reg op");
+
+        let mut csm = DxfCellStyleMap::new();
+        csm.cell_style_count = 3;
+        csm.extra_tags.push(IoDxfTag::string(300, "TitleStyle"));
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::CellStyleMap(csm), Some(&root_h), Some("9103"))
+            .expect("reg csm");
+
+        let mut tc = DxfTableContent::new("BOM", "Bill of Materials");
+        tc.table_style_handle = Some("1A".to_string());
+        tc.extra_tags.push(IoDxfTag::string(100, "AcDbLinkedTableData"));
+        tc.extra_tags.push(IoDxfTag::new(90, CodeValue::Int32(4)));
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::TableContent(tc), Some(&root_h), Some("9104"))
+            .expect("reg tc");
+
+        let mut tg = DxfTableGeometry::new(2, 3, 6);
+        tg.extra_tags.push(IoDxfTag::new(40, CodeValue::Double(12.5)));
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::TableGeometry(tg), Some(&root_h), Some("9105"))
+            .expect("reg tg");
+
+        let mut fl = DxfFieldList::new();
+        fl.flags = 1;
+        fl.field_handles = vec!["F1".to_string(), "F2".to_string()];
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::FieldList(fl), Some(&root_h), Some("9106"))
+            .expect("reg fl");
+
+        let mut sc = DxfScale::new("1:50", 1.0, 50.0);
+        sc.is_unit_scale = true;
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::Scale(sc), Some(&root_h), Some("9107"))
+            .expect("reg sc");
+
+        let mut mat = DxfMaterial::new("BrushedSteel");
+        mat.description = "Metallic finish".to_string();
+        mat.diffuse_color_factor = Some(0.85);
+        mat.opacity_percent = Some(1.0);
+        mat.extra_tags.push(IoDxfTag::new(43, CodeValue::Double(0.4)));
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::Material(mat), Some(&root_h), Some("9108"))
+            .expect("reg mat");
+
+        let mut vs = DxfVisualStyle::new("ConceptualCustom");
+        vs.style_type = 4;
+        vs.face_lighting_model = Some(2);
+        vs.face_opacity = Some(0.75);
+        vs.is_internal_only = true;
+        doc.object_database
+            .register(DxfDatabaseObjectPayload::VisualStyle(vs), Some(&root_h), Some("9109"))
+            .expect("reg vs");
+
+        let bytes = doc.save_to_bytes(is_binary).expect("save round6 typed objects");
+        let reloaded = DxfDocument::load_from_bytes(&bytes).expect("reload round6 typed objects");
+
+        let r_ldr = reloaded.entities.leaders().next().expect("leader");
+        assert!(r_ldr.horizontal_direction.modulus() > 0.5, "zero-hdir must fall back to unit vector");
+
+        match &reloaded.object_database.get("9101").expect("9101").payload {
+            DxfDatabaseObjectPayload::LayerFilter(v) => {
+                assert_eq!(v.layer_names, vec!["LayerA", "LayerB"]);
+                assert_eq!(v.extra_tags.len(), 1);
+            }
+            other => panic!("expected LayerFilter, got {other:?}"),
+        }
+        match &reloaded.object_database.get("9102").expect("9102").payload {
+            DxfDatabaseObjectPayload::ObjectPtr(v) => {
+                assert!(v.extra_tags.iter().any(|t| t.value.as_str() == "PTR_DATA"));
+            }
+            other => panic!("expected ObjectPtr, got {other:?}"),
+        }
+        match &reloaded.object_database.get("9103").expect("9103").payload {
+            DxfDatabaseObjectPayload::CellStyleMap(v) => {
+                assert_eq!(v.cell_style_count, 3);
+                assert!(v.extra_tags.iter().any(|t| t.value.as_str() == "TitleStyle"));
+            }
+            other => panic!("expected CellStyleMap, got {other:?}"),
+        }
+        match &reloaded.object_database.get("9104").expect("9104").payload {
+            DxfDatabaseObjectPayload::TableContent(v) => {
+                assert_eq!(v.name, "BOM");
+                assert_eq!(v.description, "Bill of Materials");
+                assert_eq!(v.table_style_handle.as_deref(), Some("1A"));
+                assert!(v.extra_tags.iter().any(|t| t.code == 90 && t.value.as_i32() == 4));
+            }
+            other => panic!("expected TableContent, got {other:?}"),
+        }
+        match &reloaded.object_database.get("9105").expect("9105").payload {
+            DxfDatabaseObjectPayload::TableGeometry(v) => {
+                assert_eq!((v.num_rows, v.num_columns, v.num_cells), (2, 3, 6));
+                assert!(v.extra_tags.iter().any(|t| t.code == 40 && (t.value.as_f64() - 12.5).abs() < 1e-6));
+            }
+            other => panic!("expected TableGeometry, got {other:?}"),
+        }
+        match &reloaded.object_database.get("9106").expect("9106").payload {
+            DxfDatabaseObjectPayload::FieldList(v) => {
+                assert_eq!(v.flags, 1);
+                assert_eq!(v.field_handles, vec!["F1", "F2"]);
+            }
+            other => panic!("expected FieldList, got {other:?}"),
+        }
+        match &reloaded.object_database.get("9107").expect("9107").payload {
+            DxfDatabaseObjectPayload::Scale(v) => {
+                assert_eq!(v.name, "1:50");
+                assert!((v.paper_units - 1.0).abs() < 1e-9);
+                assert!((v.drawing_units - 50.0).abs() < 1e-9);
+                assert!(v.is_unit_scale);
+            }
+            other => panic!("expected Scale, got {other:?}"),
+        }
+        match &reloaded.object_database.get("9108").expect("9108").payload {
+            DxfDatabaseObjectPayload::Material(v) => {
+                assert_eq!(v.name, "BrushedSteel");
+                assert_eq!(v.description, "Metallic finish");
+                assert!((v.diffuse_color_factor.unwrap() - 0.85).abs() < 1e-9);
+                assert!((v.opacity_percent.unwrap() - 1.0).abs() < 1e-9);
+                assert!(v.extra_tags.iter().any(|t| t.code == 43 && (t.value.as_f64() - 0.4).abs() < 1e-6));
+            }
+            other => panic!("expected Material, got {other:?}"),
+        }
+        match &reloaded.object_database.get("9109").expect("9109").payload {
+            DxfDatabaseObjectPayload::VisualStyle(v) => {
+                assert_eq!(v.description, "ConceptualCustom");
+                assert_eq!(v.style_type, 4);
+                assert_eq!(v.face_lighting_model, Some(2));
+                assert!((v.face_opacity.unwrap() - 0.75).abs() < 1e-9);
+                assert!(v.is_internal_only);
+            }
+            other => panic!("expected VisualStyle, got {other:?}"),
+        }
+    }
 }

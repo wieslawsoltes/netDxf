@@ -138,6 +138,10 @@ public sealed partial class StandardEntityProjector : IEntityProjector
                 geometry = ProjectLight(entity); return true;
             case "Section":
                 geometry = ProjectSection(entity); return !geometry.Contours.IsDefaultOrEmpty;
+            case "Shape":
+                geometry = ProjectShapeFallback(entity, basis);
+                diagnostic = "SHX shape definition is unavailable; projecting fallback marker.";
+                return true;
             case "Face3D":
             {
                 var face3d = new[] { entity["FirstVertex"].Vector(), entity["SecondVertex"].Vector(), entity["ThirdVertex"].Vector(), entity["FourthVertex"].Vector() };

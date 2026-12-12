@@ -1458,6 +1458,7 @@ namespace netDxf.IO
             // internal blocks do not need more information
             if (blockRecord.IsForInternalUseOnly)
             {
+                this.WriteBlockRecordPreviewIcon(blockRecord.PreviewIcon);
                 this.WriteXData(blockRecord.XData);
                 return;
             }
@@ -1467,7 +1468,26 @@ namespace netDxf.IO
             this.chunk.Write(280, blockRecord.AllowExploding ? (short) 1 : (short) 0);
             this.chunk.Write(281, blockRecord.ScaleUniformly ? (short) 1 : (short) 0);
 
+            this.WriteBlockRecordPreviewIcon(blockRecord.PreviewIcon);
+
             this.WriteBlockRecordXData(blockRecord);
+        }
+
+        private void WriteBlockRecordPreviewIcon(byte[] previewIcon)
+        {
+            if (previewIcon == null || previewIcon.Length == 0)
+            {
+                return;
+            }
+
+            for (int offset = 0; offset < previewIcon.Length;)
+            {
+                int count = Math.Min(127, previewIcon.Length - offset);
+                byte[] part = new byte[count];
+                Buffer.BlockCopy(previewIcon, offset, part, 0, count);
+                this.chunk.Write(310, part);
+                offset += count;
+            }
         }
 
         /// <summary>
@@ -1512,6 +1532,10 @@ namespace netDxf.IO
                         {
                             this.chunk.Write(74, (short)3);
                         }
+                        else if (textSegment.RotationType == LinetypeSegmentRotationType.Upright)
+                        {
+                            this.chunk.Write(74, (short)10);
+                        }
                         else
                         {
                             this.chunk.Write(74, (short)2);
@@ -1531,6 +1555,10 @@ namespace netDxf.IO
                         if (shapeSegment.RotationType == LinetypeSegmentRotationType.Absolute)
                         {
                             this.chunk.Write(74, (short)5);
+                        }
+                        else if (shapeSegment.RotationType == LinetypeSegmentRotationType.Upright)
+                        {
+                            this.chunk.Write(74, (short)12);
                         }
                         else
                         {
@@ -4258,7 +4286,8 @@ namespace netDxf.IO
             this.chunk.Write(70, (short) mLine.Justification);
             this.chunk.Write(71, (short) mLine.Flags);
             this.chunk.Write(72, (short) mLine.Vertexes.Count);
-            this.chunk.Write(73, (short) mLine.Style.Elements.Count);
+            int styleElementCount = mLine.Style.Elements.Count;
+            this.chunk.Write(73, (short) styleElementCount);
 
             // the MLine information is in OCS we need to save it in WCS
             // this behavior is similar to the LWPolyline, the info is in OCS because these entities are strictly 2d.
@@ -4307,13 +4336,22 @@ namespace netDxf.IO
                 this.chunk.Write(33, wcsMiter.Z);
 
                 MLineVertex mlineVertex = mLine.Vertexes[i];
-                for (int j = 0; j < mlineVertex.Distances.Length; j++)
+                for (int j = 0; j < styleElementCount; j++)
                 {
-                    List<double> distances = mlineVertex.Distances[j];
-                    this.chunk.Write(74, (short) distances.Count);
-                    foreach (double distance in distances)
+                    List<double> distances = mlineVertex.Distances != null && j < mlineVertex.Distances.Length
+                        ? mlineVertex.Distances[j]
+                        : null;
+                    if (distances != null && distances.Count > 0)
                     {
-                        this.chunk.Write(41, distance);
+                        this.chunk.Write(74, (short) distances.Count);
+                        foreach (double distance in distances)
+                        {
+                            this.chunk.Write(41, distance);
+                        }
+                    }
+                    else
+                    {
+                        this.chunk.Write(74, (short) 0);
                     }
                     List<double> fillParams = mlineVertex.AreaFillParameters != null && j < mlineVertex.AreaFillParameters.Length
                         ? mlineVertex.AreaFillParameters[j]

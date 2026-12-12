@@ -254,9 +254,10 @@ impl HatchPatternGenerator {
         let row_start = (v_min / spacing).floor() as i64;
         let row_end = (v_max / spacing).ceil() as i64;
         let total_rows = (row_end - row_start + 1).max(0) as usize;
-        // Guard against pathological micro-scale hatches (e.g., scale=0.0001 on a 1000-unit sheet)
-        let row_step: i64 = if total_rows > options.maximum_rows.min(2000) {
-            ((total_rows as f64) / 2000.0).ceil().max(1.0) as i64
+        // Respect caller's `options.maximum_rows` without silent decimation below the budget.
+        let max_rows = options.maximum_rows.max(1);
+        let row_step: i64 = if total_rows > max_rows {
+            ((total_rows as f64) / (max_rows as f64)).ceil().max(1.0) as i64
         } else {
             1
         };

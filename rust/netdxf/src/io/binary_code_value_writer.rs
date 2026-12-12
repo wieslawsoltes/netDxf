@@ -170,4 +170,9 @@ impl<W: Write> ICodeValueWriter for BinaryCodeValueWriter<W> {
         self.writer.flush()?;
         Ok(())
     }
+
+    #[inline]
+    fn is_binary(&self) -> bool {
+        true
+    }
 }

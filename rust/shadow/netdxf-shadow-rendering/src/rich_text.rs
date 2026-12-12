@@ -202,6 +202,21 @@ impl RichText {
         let mut i = 0usize;
         while i < chars.len() {
             match chars[i] {
+                '\r' => {
+                    i += 1;
+                }
+                '^' if multiline
+                    && i + 1 < chars.len()
+                    && matches!(chars[i + 1], 'I' | 'J' | 'M') =>
+                {
+                    match chars[i + 1] {
+                        'I' => buf.push('\t'),
+                        'J' => buf.push('\n'),
+                        'M' => {}
+                        _ => {}
+                    }
+                    i += 2;
+                }
                 '{' if multiline => {
                     flush(&mut buf, &cur_style, &mut inlines);
                     if style_stack.len() < options.maximum_depth {
@@ -216,7 +231,52 @@ impl RichText {
                     }
                     i += 1;
                 }
-                '\\' if i + 1 < chars.len() && (multiline || matches!(chars[i + 1], 'U' | 'u')) => {
+                '%' if i + 1 < chars.len() && chars[i + 1] == '<' => {
+                    flush(&mut buf, &cur_style, &mut inlines);
+                    let start = i;
+                    let mut depth = 1usize;
+                    let mut end = i + 2;
+                    while end + 1 < chars.len() {
+                        if chars[end] == '%' && chars[end + 1] == '<' {
+                            depth += 1;
+                            if depth > options.maximum_depth {
+                                diagnostics.push(TextFormatDiagnostic {
+                                    offset: end,
+                                    message: "Text field nesting budget exceeded.".into(),
+                                });
+                                break;
+                            }
+                            end += 2;
+                            continue;
+                        }
+                        if chars[end] == '>' && chars[end + 1] == '%' {
+                            depth -= 1;
+                            end += 2;
+                            if depth == 0 {
+                                break;
+                            }
+                            continue;
+                        }
+                        end += 1;
+                    }
+                    let token_end = if depth == 0 { end } else { chars.len() };
+                    let literal: String = chars[start..token_end].iter().collect();
+                    inlines.push(RichTextInline {
+                        text: literal,
+                        source_start: start,
+                        source_length: token_end.saturating_sub(start),
+                        style: cur_style.clone(),
+                        ..Default::default()
+                    });
+                    diagnostics.push(TextFormatDiagnostic {
+                        offset: start,
+                        message: "Field expression is displayed literally; no application field evaluator is configured.".into(),
+                    });
+                    i = token_end;
+                }
+                '\\' if i + 1 < chars.len()
+                    && (multiline || matches!(chars[i + 1], '\\' | '{' | '}' | 'U' | 'u')) =>
+                {
                     let cmd = chars[i + 1];
                     match cmd {
                         'P' | 'N' => {
@@ -587,6 +647,45 @@ mod tests {
         let b_run = doc.inlines.iter().find(|i| i.text == "B").expect("B run");
         assert_eq!(b_run.style.paragraph.as_ref().unwrap().alignment, ParagraphAlignment::Left);
         assert!((b_run.style.paragraph.as_ref().unwrap().left_indent - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn handles_single_line_escapes_caret_controls_and_nested_fields() {
+        // Single-line unescapes \\, \{, \} while keeping \P literal
+        let single = RichText::parse_with_mode(
+            r"A\\B\{C\}D\PE",
+            RichTextStyle::default(),
+            &RichTextParseOptions::default(),
+            false,
+        );
+        let single_plain: String = single.inlines.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(single_plain, r"A\B{C}D\PE");
+
+        // Multiline caret controls: ^I -> tab, ^J -> newline, ^M -> ignored
+        let carets = RichText::parse_with_mode(
+            "COL1^ICOL2^JLINE2^MEND",
+            RichTextStyle::default(),
+            &RichTextParseOptions::default(),
+            true,
+        );
+        let caret_plain: String = carets.inlines.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(caret_plain, "COL1\tCOL2\nLINE2END");
+
+        // Nested %<...>% field tokens emitted literally with diagnostic in both modes
+        let fields = RichText::parse_with_mode(
+            r"Area=%<\AcExpr (%<\AcObjProp Object(%<\_ObjId 1>%).Area>%)>% m2",
+            RichTextStyle::default(),
+            &RichTextParseOptions::default(),
+            false,
+        );
+        assert_eq!(fields.inlines.len(), 3);
+        assert_eq!(fields.inlines[0].text, "Area=");
+        assert_eq!(
+            fields.inlines[1].text,
+            r"%<\AcExpr (%<\AcObjProp Object(%<\_ObjId 1>%).Area>%)>%"
+        );
+        assert_eq!(fields.inlines[2].text, " m2");
+        assert_eq!(fields.diagnostics.len(), 1);
     }
 }
 

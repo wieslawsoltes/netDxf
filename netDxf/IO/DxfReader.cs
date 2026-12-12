@@ -659,7 +659,7 @@ namespace netDxf.IO
                         break;
                     case HeaderVariableCode.TdinDwg:
                         double elapsed = this.chunk.ReadDouble();
-                        if (elapsed < 0 || elapsed > TimeSpan.MaxValue.TotalDays)
+                        if (double.IsNaN(elapsed) || double.IsInfinity(elapsed) || elapsed < 0 || elapsed >= TimeSpan.MaxValue.TotalDays)
                         {
                             this.doc.DrawingVariables.TdinDwg = TimeSpan.Zero;
                         }
@@ -958,7 +958,7 @@ namespace netDxf.IO
                 {
                     case DxfObjectCode.BeginBlock:
                         Block block = this.ReadBlock();
-                        if (!blocks.ContainsKey(block.Name))
+                        if (block != null && !blocks.ContainsKey(block.Name))
                         {
                             blocks.Add(block.Name, block);
                         }
@@ -1561,6 +1561,7 @@ namespace netDxf.IO
             bool scaleUniformly = false;
             List<XData> xData = new List<XData>();
             string pointerToLayout = string.Empty;
+            MemoryStream previewIconStream = null;
 
             this.chunk.Next();
 
@@ -1577,12 +1578,34 @@ namespace netDxf.IO
                         hasNativeUnits = true;
                         this.chunk.Next();
                         break;
+                    case 102:
+                        if (this.chunk.ReadString().StartsWith("{", StringComparison.Ordinal))
+                        {
+                            this.SkipControlGroup();
+                        }
+                        else
+                        {
+                            this.chunk.Next();
+                        }
+                        break;
                     case 280:
                         allowExploding = this.chunk.ReadShort() != 0;
                         this.chunk.Next();
                         break;
                     case 281:
                         scaleUniformly = this.chunk.ReadShort() != 0;
+                        this.chunk.Next();
+                        break;
+                    case 310:
+                        byte[] iconChunk = this.chunk.ReadBytes();
+                        if (iconChunk != null && iconChunk.Length > 0)
+                        {
+                            if (previewIconStream == null)
+                            {
+                                previewIconStream = new MemoryStream();
+                            }
+                            previewIconStream.Write(iconChunk, 0, iconChunk.Length);
+                        }
                         this.chunk.Next();
                         break;
                     case 340:
@@ -1612,7 +1635,8 @@ namespace netDxf.IO
             {
                 Units = units,
                 AllowExploding = allowExploding,
-                ScaleUniformly = scaleUniformly
+                ScaleUniformly = scaleUniformly,
+                PreviewIcon = previewIconStream != null && previewIconStream.Length > 0 ? previewIconStream.ToArray() : null
             };
 
             if (xData.Count > 0) this.tableEntryXData.Add(record, xData);
@@ -2758,7 +2782,11 @@ namespace netDxf.IO
             }
 
             LinetypeSegment segment;
-            LinetypeSegmentRotationType rt = (type & 1) == 1 ? LinetypeSegmentRotationType.Absolute : LinetypeSegmentRotationType.Relative;
+            LinetypeSegmentRotationType rt = (type & 8) != 0
+                ? LinetypeSegmentRotationType.Upright
+                : (type & 1) == 1
+                    ? LinetypeSegmentRotationType.Absolute
+                    : LinetypeSegmentRotationType.Relative;
             if ((type & 2) == 2)
             {
                 segment = new LinetypeTextSegment(text, TextStyle.Default, length, offset, rt, rotation, scale);
@@ -3042,9 +3070,34 @@ namespace netDxf.IO
             List<AttributeDefinition> attDefs = new List<AttributeDefinition>();
             List<XData> xData = new List<XData>();
 
+            bool publicSubclass = true;
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 102)
+                {
+                    if (this.chunk.ReadString().StartsWith("{", StringComparison.Ordinal))
+                    {
+                        this.SkipControlGroup();
+                    }
+                    else
+                    {
+                        this.chunk.Next();
+                    }
+                    continue;
+                }
+                if (this.chunk.Code == 100)
+                {
+                    string marker = this.chunk.ReadString();
+                    publicSubclass = marker == SubclassMarker.Entity || marker == SubclassMarker.BlockBegin;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 1:
@@ -3106,7 +3159,9 @@ namespace netDxf.IO
             }
 
             // read block entities
-            while (this.chunk.ReadString() != DxfObjectCode.EndBlock)
+            while (this.chunk.ReadString() != DxfObjectCode.EndBlock &&
+                   this.chunk.ReadString() != DxfObjectCode.EndSection &&
+                   this.chunk.ReadString() != DxfObjectCode.EndOfFile)
             {
                 DxfObject dxfObject = this.ReadEntity(true);
                 if (dxfObject != null)
@@ -3125,31 +3180,64 @@ namespace netDxf.IO
 
             // read the end block object until a new element is found
             SourceRecordIdentity endSource = this.CurrentSourceRecord;
-            this.chunk.Next();
             string endBlockHandle = string.Empty;
             var endBlockXData = new List<XData>();
-            while (this.chunk.Code != 0)
+            if (this.chunk.Code == 0 && this.chunk.ReadString() == DxfObjectCode.EndBlock)
             {
-                switch (this.chunk.Code)
+                this.chunk.Next();
+                bool endPublicSubclass = true;
+                while (this.chunk.Code != 0)
                 {
-                    case 5:
-                        endBlockHandle = this.chunk.ReadHex();
+                    if (this.chunk.Code == 102)
+                    {
+                        if (this.chunk.ReadString().StartsWith("{", StringComparison.Ordinal))
+                        {
+                            this.SkipControlGroup();
+                        }
+                        else
+                        {
+                            this.chunk.Next();
+                        }
+                        continue;
+                    }
+                    if (this.chunk.Code == 100)
+                    {
+                        string marker = this.chunk.ReadString();
+                        endPublicSubclass = marker == SubclassMarker.Entity || marker == SubclassMarker.BlockEnd;
                         this.chunk.Next();
-                        break;
-                    case 8:
-                        // the EndBlock layer and the Block layer are the same
+                        continue;
+                    }
+                    if (!endPublicSubclass && this.chunk.Code != 1001)
+                    {
                         this.chunk.Next();
-                        break;
-                    case 1001:
-                        string endAppId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
-                        endBlockXData.Add(this.ReadXDataRecord(CreateApplicationRegistry(endAppId)));
-                        break;
-                    default:
-                        if (this.chunk.Code >= 1000 && this.chunk.Code <= 1071)
-                            throw new InvalidDataException("The extended data of ENDBLK must start with the application registry code.");
-                        this.chunk.Next();
-                        break;
+                        continue;
+                    }
+                    switch (this.chunk.Code)
+                    {
+                        case 5:
+                            endBlockHandle = this.chunk.ReadHex();
+                            this.chunk.Next();
+                            break;
+                        case 8:
+                            // the EndBlock layer and the Block layer are the same
+                            this.chunk.Next();
+                            break;
+                        case 1001:
+                            string endAppId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
+                            endBlockXData.Add(this.ReadXDataRecord(CreateApplicationRegistry(endAppId)));
+                            break;
+                        default:
+                            if (this.chunk.Code >= 1000 && this.chunk.Code <= 1071)
+                                throw new InvalidDataException("The extended data of ENDBLK must start with the application registry code.");
+                            this.chunk.Next();
+                            break;
+                    }
                 }
+            }
+
+            if (string.IsNullOrEmpty(name))
+            {
+                return null;
             }
 
             // Workaround for Blocks without its associated BLOCK_RECORD, this may end up in a loose of information
@@ -3270,10 +3358,34 @@ namespace netDxf.IO
             Vector3 normal = Vector3.UnitZ;
             List<XData> xData = new List<XData>();
             var attributeText = new AttributeTextReadState(true);
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    string marker = this.chunk.ReadString();
+                    if (marker == SubclassMarker.Text)
+                    {
+                        publicSubclass = true;
+                        this.chunk.Next();
+                        continue;
+                    }
+                    if (marker == SubclassMarker.AttributeDefinition || marker == "AcDbXrecord")
+                    {
+                        publicSubclass = true;
+                        if (this.TryReadAttributeText(attributeText)) continue;
+                    }
+                    publicSubclass = false;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 if (this.TryReadAttributeText(attributeText)) continue;
                 switch (this.chunk.Code)
                 {
@@ -3431,6 +3543,9 @@ namespace netDxf.IO
             if (resolvedWidthFactor < 0.01) resolvedWidthFactor = 0.01;
             else if (resolvedWidthFactor > 100.0) resolvedWidthFactor = 100.0;
 
+            if (string.IsNullOrEmpty(tag))
+                throw new FormatException("The attribute definition tag cannot be null or empty.");
+
             AttributeDefinition attDef = new AttributeDefinition(tag)
             {
                 Position = MathHelper.Transform(ocsBasePoint, normal, CoordinateSystem.Object, CoordinateSystem.World),
@@ -3499,6 +3614,16 @@ namespace netDxf.IO
                     case 5:
                         handle = this.chunk.ReadHex();
                         this.chunk.Next();
+                        break;
+                    case 102:
+                        if (this.chunk.ReadString().StartsWith("{", StringComparison.Ordinal))
+                        {
+                            this.SkipControlGroup();
+                        }
+                        else
+                        {
+                            this.chunk.Next();
+                        }
                         break;
                     default:
                         this.chunk.Next();
@@ -3581,10 +3706,34 @@ namespace netDxf.IO
             AttributeDefinition attDef = null;
             string attTag = string.Empty;
             string value = string.Empty;
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    string marker = this.chunk.ReadString();
+                    if (marker == SubclassMarker.Text)
+                    {
+                        publicSubclass = true;
+                        this.chunk.Next();
+                        continue;
+                    }
+                    if (marker == SubclassMarker.Attribute || marker == "AcDbXrecord")
+                    {
+                        publicSubclass = true;
+                        if (this.TryReadAttributeText(attributeText)) continue;
+                    }
+                    publicSubclass = false;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 if (this.TryReadAttributeText(attributeText)) continue;
                 switch (this.chunk.Code)
                 {
@@ -4413,10 +4562,22 @@ namespace netDxf.IO
             Vector3 xAxis = Vector3.UnitX;
 
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Tolerance;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 3:
@@ -5774,15 +5935,44 @@ namespace netDxf.IO
             double textRotation = 0.0;
             string userText = null;
             bool userTextPosition = false;
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (!dimInfo)
             {
+                if (this.chunk.Code == 0)
+                {
+                    // Unrecognized or missing dimension subclass; stop at the next entity boundary.
+                    return null;
+                }
+                if (this.chunk.Code == 100)
+                {
+                    subclassMarker = this.chunk.ReadString();
+                    if (subclassMarker == SubclassMarker.AlignedDimension ||
+                        subclassMarker == SubclassMarker.LinearDimension ||
+                        subclassMarker == SubclassMarker.RadialDimension ||
+                        subclassMarker == SubclassMarker.DiametricDimension ||
+                        subclassMarker == SubclassMarker.Angular3PointDimension ||
+                        subclassMarker == SubclassMarker.Angular2LineDimension ||
+                        subclassMarker == SubclassMarker.OrdinateDimension ||
+                        subclassMarker == SubclassMarker.ArcDimension)
+                    {
+                        // we have finished reading the basic dimension info
+                        dimInfo = true;
+                        this.chunk.Next();
+                        break;
+                    }
+                    publicSubclass = subclassMarker == SubclassMarker.Dimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
-                    case 0:
-                        // Unrecognized or missing dimension subclass; stop at the next entity boundary.
-                        return null;
                     case 1:
                         userText = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         // Group 1 is literal text: exactly one blank suppresses the label.
@@ -5873,22 +6063,6 @@ namespace netDxf.IO
                         break;
                     case 230:
                         normal.Z = this.chunk.ReadDouble();
-                        this.chunk.Next();
-                        break;
-                    case 100:
-                        subclassMarker = this.chunk.ReadString();
-                        if (subclassMarker == SubclassMarker.AlignedDimension ||
-                            subclassMarker == SubclassMarker.LinearDimension ||
-                            subclassMarker == SubclassMarker.RadialDimension ||
-                            subclassMarker == SubclassMarker.DiametricDimension ||
-                            subclassMarker == SubclassMarker.Angular3PointDimension ||
-                            subclassMarker == SubclassMarker.Angular2LineDimension ||
-                            subclassMarker == SubclassMarker.OrdinateDimension ||
-                            subclassMarker == SubclassMarker.ArcDimension)
-                        {
-                            // we have finished reading the basic dimension info
-                            dimInfo = true; 
-                        }
                         this.chunk.Next();
                         break;
                     default:
@@ -6797,9 +6971,21 @@ namespace netDxf.IO
             Vector3 secondRef = Vector3.Zero;
             double obliqueAngle = 0.0;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.AlignedDimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 13:
@@ -6883,9 +7069,22 @@ namespace netDxf.IO
             double rot = 0.0;
             double obliqueAngle = 0.0;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    string marker = this.chunk.ReadString();
+                    publicSubclass = marker == SubclassMarker.AlignedDimension || marker == SubclassMarker.LinearDimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 13:
@@ -6972,9 +7171,21 @@ namespace netDxf.IO
             Vector3 circunferenceRef = Vector3.Zero;
             double leaderLength = 0.0;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.RadialDimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 15:
@@ -7043,9 +7254,21 @@ namespace netDxf.IO
             Vector3 circunferenceRef = Vector3.Zero;
             double leaderLength = 0.0;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.DiametricDimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 15:
@@ -7117,9 +7340,21 @@ namespace netDxf.IO
             Vector3 secondRef = Vector3.Zero;
 
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Angular3PointDimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 13:
@@ -7211,9 +7446,21 @@ namespace netDxf.IO
             Vector3 arcDefinitionPoint = Vector3.Zero;
 
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Angular2LineDimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 13:
@@ -7325,9 +7572,21 @@ namespace netDxf.IO
             Vector3 secondPoint = Vector3.Zero;
 
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.OrdinateDimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 13:
@@ -7415,9 +7674,21 @@ namespace netDxf.IO
             bool hasLeader = false;
 
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.ArcDimension;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 13:
@@ -7675,10 +7946,22 @@ namespace netDxf.IO
             double thickness = 0.0;
             double rotation = 0.0;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Point;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 10:
@@ -7746,10 +8029,22 @@ namespace netDxf.IO
             bool hasV3 = false;
             Face3DEdgeFlags flags = Face3DEdgeFlags.None;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Face3D;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 10:
@@ -7849,10 +8144,22 @@ namespace netDxf.IO
             double rotateNegativeSize = 0.0;
             Vector3 normal = Vector3.UnitZ;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Shape;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 39:
@@ -7970,10 +8277,22 @@ namespace netDxf.IO
             double thickness = 0.0;
             Vector3 normal = Vector3.UnitZ;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Solid;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 10:
@@ -8085,10 +8404,22 @@ namespace netDxf.IO
             double thickness = 0.0;
             Vector3 normal = Vector3.UnitZ;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Trace;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 10:
@@ -8852,10 +9183,22 @@ namespace netDxf.IO
             Vector3 origin = Vector3.Zero;
             Vector3 direction = Vector3.UnitX;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.Ray;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 10:
@@ -8914,10 +9257,22 @@ namespace netDxf.IO
             Vector3 origin = Vector3.Zero;
             Vector3 direction = Vector3.UnitX;
             List<XData> xData = new List<XData>();
+            bool publicSubclass = true;
 
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    publicSubclass = this.chunk.ReadString() == SubclassMarker.XLine;
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
                     case 10:
@@ -9649,7 +10004,10 @@ namespace netDxf.IO
                         this.chunk.Next();
                         break;
                     case 62: //ACI color code
-                        color = SafeAciColorFromCadIndex(this.chunk.ReadShort(), AciColor.ByLayer);
+                        if (color == null || !color.UseTrueColor)
+                        {
+                            color = SafeAciColorFromCadIndex(this.chunk.ReadShort(), AciColor.ByLayer);
+                        }
                         this.chunk.Next();
                         break;
                     case 420: //the entity uses true color
@@ -11587,17 +11945,31 @@ namespace netDxf.IO
                 }
             }
 
+            bool publicSubclass = true;
             while (this.chunk.Code != 0)
             {
+                if (this.chunk.Code == 100)
+                {
+                    string marker = this.chunk.ReadString();
+                    if (marker == SubclassMarker.PlotSettings)
+                    {
+                        plot = this.ReadPlotSettings();
+                        publicSubclass = true;
+                    }
+                    else
+                    {
+                        publicSubclass = marker == SubclassMarker.Layout;
+                    }
+                    this.chunk.Next();
+                    continue;
+                }
+                if (!publicSubclass && this.chunk.Code != 1001)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 switch (this.chunk.Code)
                 {
-                    case 100:
-                        if (this.chunk.ReadString() == SubclassMarker.PlotSettings)
-                        {
-                            plot = this.ReadPlotSettings();
-                        }
-                        this.chunk.Next();
-                        break;
                     case 1:
                         name = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
                         this.chunk.Next();
@@ -11784,9 +12156,17 @@ namespace netDxf.IO
                 LastActiveViewportHandle = lastActiveViewportHandle,
                 NamedUcsHandle = namedUcsHandle,
                 BaseUcsHandle = baseUcsHandle,
-                TabOrder = tabOrder > 0 ? tabOrder : (short) (this.doc.Layouts.Count + 1),
                 AssociatedBlock = ownerRecord == null ? null : this.GetBlock(ownerRecord.Name)
             };
+
+            if (tabOrder > 0)
+            {
+                layout.TabOrder = tabOrder;
+            }
+            else if (layout.IsPaperSpace)
+            {
+                layout.TabOrder = (short) (this.doc.Layouts.Count + 1);
+            }
 
             layout.XData.AddRange(xData);
             return layout;
@@ -12429,7 +12809,10 @@ namespace netDxf.IO
                         flags = (LayerPropertiesFlags) (int) recordEntry.Value;
                         break;
                     case 62:
-                        color = SafeAciColorFromCadIndex((short) recordEntry.Value, AciColor.Default);
+                        if (!color.UseTrueColor)
+                        {
+                            color = SafeAciColorFromCadIndex((short) recordEntry.Value, AciColor.Default);
+                        }
                         break;
                     case 370:
                         lineweight = (Lineweight) (short) recordEntry.Value;

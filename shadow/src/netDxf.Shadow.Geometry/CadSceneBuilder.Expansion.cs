@@ -78,6 +78,7 @@ public sealed partial class CadSceneBuilder
         var mirrTextField = docVarsReader["MirrText"];
         var mirrText = mirrTextField.Boolean(false) || mirrTextField.Number(0) != 0;
         var attMode = ParseAttMode(docVarsReader["AttMode"]);
+        var xclipFrameOn = ReadXClipFrameEnabled(snapshot.Document, docVarsReader);
 
         var output = ImmutableArray.CreateBuilder<CadOccurrence>();
         var diagnostics = snapshot.Diagnostics.ToBuilder();
@@ -157,7 +158,7 @@ public sealed partial class CadSceneBuilder
                 var block = entity["Block"];
                 if (block.Id is not { } blockId) { diagnostics.Add(new("insert.block", "Insert has no block.", id)); return; }
                 if (!activeBlocks.Add(blockId)) { diagnostics.Add(new("insert.cycle", "Cyclic block reference was not expanded.", id)); return; }
-                var (insertClipLocal, insertClipInverted) = ReadInsertSpatialFilterClip(entity, auxIndex, id);
+                var (insertClipLocal, insertClipInverted, insertClipDisplay) = ReadInsertSpatialFilterClip(entity, auxIndex, id);
                 try
                 {
                     foreach (var cell in InsertCells(entity, block, matrix, key, options.MaximumOccurrences))
@@ -168,6 +169,18 @@ public sealed partial class CadSceneBuilder
                         if (!insertClipLocal.IsDefaultOrEmpty)
                         {
                             var worldClip = insertClipLocal.Select(cell.Transform.Point).ToImmutableArray();
+                            if ((insertClipDisplay || xclipFrameOn) && worldClip.Length >= 3)
+                            {
+                                if (++visits > options.MaximumOccurrences) throw new InvalidOperationException("Scene occurrence budget exceeded.");
+                                var curves = ImmutableArray.CreateBuilder<Curve3>(worldClip.Length);
+                                for (var ci = 0; ci < worldClip.Length; ci++)
+                                    curves.Add(new LineCurve(worldClip[ci], worldClip[(ci + 1) % worldClip.Length]));
+                                var boundaryGeom = new CadGeometry([new CadContour(curves.MoveToImmutable(), true)]);
+                                var boundaryOcc = cache.Occurrence(snapshot.DocumentId, cell.Key + "xclip-boundary", id, insertPath.Add(id), style, boundaryGeom, Affine3.Identity);
+                                if (!clipPolygons.IsDefaultOrEmpty)
+                                    boundaryOcc = boundaryOcc with { ClipPolygons = clipPolygons, ClipInversions = clipInversions };
+                                output.Add(boundaryOcc);
+                            }
                             childClips = childClips.Add(worldClip);
                             childClipInvs = childClipInvs.Add(insertClipInverted);
                         }
@@ -197,6 +210,7 @@ public sealed partial class CadSceneBuilder
                     }
                     finally { activeBlocks.Remove(tableBlockId); }
                 }
+                ExpandTableBlockCells(entity, id, matrix, insertPath, key, style, layer, clipPolygons, clipInversions, depth);
             }
             if (entity.Type is "MultiLeader" or "MLeader")
             {
@@ -305,6 +319,149 @@ public sealed partial class CadSceneBuilder
                 return;
             }
             diagnostics.Add(new("geometry.unsupported", $"No semantic projector for {entity.Type}; all public source data remains in the snapshot.", id));
+
+            void ExpandTableBlockCells(ShadowReader table, ObjectId tableId, Affine3 tableMatrix,
+                ImmutableArray<ObjectId> path, string tableKey, CadStyle tableStyle, ShadowReader tableLayer,
+                ImmutableArray<ImmutableArray<Vec3>> clips, ImmutableArray<bool> clipInvs, int currentDepth)
+            {
+                var grid = table["Grid"];
+                var rowHeightsSrc = grid.Exists && grid["RowHeights"].Exists ? grid["RowHeights"] : table["RowHeights"];
+                var colWidthsSrc = grid.Exists && grid["ColumnWidths"].Exists ? grid["ColumnWidths"] : table["ColumnWidths"];
+                var rowHeights = rowHeightsSrc.Items.Select(r => Math.Max(0.5, r.Number(5.0))).ToArray();
+                var colWidths = colWidthsSrc.Items.Select(c => Math.Max(1.0, c.Number(20.0))).ToArray();
+                if (rowHeights.Length == 0 || colWidths.Length == 0) return;
+
+                var nRows = rowHeights.Length;
+                var nCols = colWidths.Length;
+                var rawNormal = table["Normal"].Vector(Vec3.UnitZ);
+                var basis = Affine3.ObjectCoordinates(rawNormal.Length > 1e-12 ? rawNormal : Vec3.UnitZ);
+                var pos = table["Position"].Vector();
+                var hDirRaw = table["HorizontalDirection"].Vector();
+                var xDir = hDirRaw.Length > 1e-9 ? hDirRaw / hDirRaw.Length : basis.X;
+                var yRaw = Vec3.Cross(basis.Z, xDir);
+                var yDir = yRaw.Length > 1e-9 ? yRaw / yRaw.Length : basis.Y;
+                var cellBasis = new Affine3(xDir, yDir, basis.Z, Vec3.Zero);
+
+                var rowOffsets = new double[nRows + 1];
+                for (var r = 0; r < nRows; r++) rowOffsets[r + 1] = rowOffsets[r] + rowHeights[r];
+                var colOffsets = new double[nCols + 1];
+                for (var c = 0; c < nCols; c++) colOffsets[c + 1] = colOffsets[c] + colWidths[c];
+
+                var cellsArr = (grid.Exists && grid["Cells"].Exists ? grid["Cells"] : table["Cells"]).Items.ToImmutableArray();
+                var cellMap = new Dictionary<(int Row, int Col), ShadowReader>(cellsArr.Length);
+                for (var i = 0; i < cellsArr.Length; i++)
+                {
+                    var cell = cellsArr[i];
+                    var hasExplicit = cell["Row"].Exists && cell["Column"].Exists;
+                    var r = hasExplicit ? (int)Math.Round(cell["Row"].Number(0)) : i / nCols;
+                    var c = hasExplicit ? (int)Math.Round(cell["Column"].Number(0)) : i % nCols;
+                    if (r >= 0 && r < nRows && c >= 0 && c < nCols)
+                        cellMap[(r, c)] = cell;
+                }
+
+                var covered = new bool[nRows, nCols];
+                var docBlocks = snapshot.Document["Blocks"].Items.ToArray();
+
+                for (var r = 0; r < nRows; r++)
+                {
+                    for (var c = 0; c < nCols; c++)
+                    {
+                        if (covered[r, c] || !cellMap.TryGetValue((r, c), out var cell)) continue;
+                        var rs = Math.Clamp((int)Math.Round(cell["RowSpan"].Number(1)), 1, nRows - r);
+                        var cs = Math.Clamp((int)Math.Round(cell["ColumnSpan"].Number(1)), 1, nCols - c);
+                        for (var dr = 0; dr < rs; dr++)
+                            for (var dc = 0; dc < cs; dc++)
+                                if (dr > 0 || dc > 0) covered[r + dr, c + dc] = true;
+
+                        var cellType = (int)Math.Round(cell["CellType"].Exists ? cell["CellType"].Number(1) : cell["StoredType"].Number(1));
+                        var blockName = cell["BlockName"].Text;
+                        var blockRef = cell["Block"];
+                        if (cellType != 2 && string.IsNullOrWhiteSpace(blockName) && blockRef.Id is null) continue;
+
+                        ShadowReader targetBlock = blockRef.Id is not null ? blockRef : default;
+                        if (targetBlock.Id is null && !string.IsNullOrWhiteSpace(blockName))
+                        {
+                            foreach (var blk in docBlocks)
+                            {
+                                var candidate = blk["Value"].Exists ? blk["Value"] : blk;
+                                if (string.Equals(candidate["Name"].Text, blockName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    targetBlock = candidate;
+                                    break;
+                                }
+                            }
+                        }
+                        if (targetBlock.Id is not { } cellBlkId || !activeBlocks.Add(cellBlkId)) continue;
+                        try
+                        {
+                            var blkChildren = targetBlock["Entities"].Items.ToImmutableArray();
+                            if (blkChildren.Length == 0) continue;
+
+                            var blkBounds = Bounds2.Empty;
+                            foreach (var child in blkChildren)
+                            {
+                                foreach (var projector in projectors)
+                                {
+                                    try
+                                    {
+                                        if (projector.TryProject(child, out var g, out _))
+                                        {
+                                            blkBounds = blkBounds.Union(ComputeGeometryBounds(g));
+                                            break;
+                                        }
+                                    }
+                                    catch (Exception ex) when (ex is not OperationCanceledException)
+                                    {
+                                    }
+                                }
+                            }
+
+                            var x0 = colOffsets[c];
+                            var x1 = colOffsets[c + cs];
+                            var y0 = rowOffsets[r];
+                            var y1 = rowOffsets[r + rs];
+                            var cw = Math.Max(1e-6, x1 - x0);
+                            var rh = Math.Max(1e-6, y1 - y0);
+                            var pad = Math.Min(cw, rh) * 0.08;
+                            var availW = Math.Max(1e-6, cw - 2.0 * pad);
+                            var availH = Math.Max(1e-6, rh - 2.0 * pad);
+                            var explicitScale = cell["BlockScale"].Number(0);
+                            var autoFit = cell["AutoFit"].Boolean(explicitScale <= 1e-9);
+                            double fitScale;
+                            if (!autoFit && explicitScale > 1e-9 && double.IsFinite(explicitScale))
+                            {
+                                fitScale = explicitScale;
+                            }
+                            else if (!blkBounds.IsEmpty && (blkBounds.Width > 1e-9 || blkBounds.Height > 1e-9))
+                            {
+                                var sx = blkBounds.Width > 1e-9 ? availW / blkBounds.Width : double.PositiveInfinity;
+                                var sy = blkBounds.Height > 1e-9 ? availH / blkBounds.Height : double.PositiveInfinity;
+                                var s = Math.Min(sx, sy);
+                                fitScale = double.IsFinite(s) && s > 1e-9 ? s : 1.0;
+                            }
+                            else
+                            {
+                                fitScale = 1.0;
+                            }
+                            var blkCenter = !blkBounds.IsEmpty
+                                ? new Vec3(0.5 * (blkBounds.MinX + blkBounds.MaxX), 0.5 * (blkBounds.MinY + blkBounds.MaxY))
+                                : targetBlock["Origin"].Vector();
+                            var cellCenter = pos + xDir * (0.5 * (x0 + x1)) - yDir * (0.5 * (y0 + y1));
+                            var blkRot = cell["BlockRotation"].Number(0);
+                            var cellTransform = tableMatrix
+                                * Affine3.Move(cellCenter)
+                                * cellBasis
+                                * Affine3.RotateZ(blkRot)
+                                * Affine3.Scale(new(fitScale, fitScale, fitScale))
+                                * Affine3.Move(-blkCenter);
+                            var cellPrefix = $"{tableKey}/cell[{r},{c}]/";
+                            foreach (var child in blkChildren)
+                                Visit(child, cellTransform, path.Add(tableId), cellPrefix, tableStyle, tableLayer, clips, clipInvs, currentDepth + 1);
+                        }
+                        finally { activeBlocks.Remove(cellBlkId); }
+                    }
+                }
+            }
 
             void Emit(CadGeometry geometry, string componentKey, CadStyle componentStyle, int componentDepth, List<CadOccurrence> components)
             {
@@ -419,15 +576,79 @@ public sealed partial class CadSceneBuilder
             new Vec3(m[3], m[7], m[11]));
     }
 
-    private static (ImmutableArray<Vec3> Polygon, bool Inverted) ReadInsertSpatialFilterClip(ShadowReader insert, SnapshotAuxIndex auxIndex, ObjectId insertId)
+    private static Bounds2 ComputeGeometryBounds(CadGeometry geometry)
     {
-        if (!auxIndex.SpatialFiltersByInsert.TryGetValue(insertId, out var candidates)) return ([], false);
+        var bounds = Bounds2.Empty;
+        var sampleOpts = new SamplingOptions(0.1);
+        void IncludeContours(ImmutableArray<CadContour> contours)
+        {
+            if (contours.IsDefaultOrEmpty) return;
+            foreach (var c in contours)
+            {
+                if (c.Curves.IsDefaultOrEmpty) continue;
+                foreach (var cv in c.Curves)
+                {
+                    if (cv is LineCurve line)
+                    {
+                        bounds = bounds.Include(line.A).Include(line.B);
+                    }
+                    else
+                    {
+                        foreach (var pt in CurveSampler.Sample(cv, sampleOpts))
+                            bounds = bounds.Include(pt);
+                    }
+                }
+            }
+        }
+        IncludeContours(geometry.Contours);
+        if (!geometry.Regions.IsDefaultOrEmpty)
+            foreach (var r in geometry.Regions)
+                IncludeContours(r.Contours);
+        if (!geometry.Strokes.IsDefaultOrEmpty)
+            foreach (var sg in geometry.Strokes)
+                IncludeContours(sg.Contours);
+        if (geometry.Image is { Visible: true } img && !img.Corners.IsDefaultOrEmpty)
+            foreach (var pt in img.Corners)
+                bounds = bounds.Include(pt);
+        if (geometry.Text is { } txt)
+            bounds = bounds.Include(txt.Origin);
+        if (!geometry.Components.IsDefaultOrEmpty)
+            foreach (var comp in geometry.Components)
+                bounds = bounds.Union(ComputeGeometryBounds(comp.Geometry));
+        return bounds;
+    }
+
+    private static bool ReadXClipFrameEnabled(ShadowReader doc, ShadowReader docVars)
+    {
+        if (doc.Exists && doc["XClipFrame"].Exists)
+            return (int)Math.Round(doc["XClipFrame"].Number(0)) != 0;
+        var custom = docVars.Exists ? docVars["CustomVariables"] : default;
+        if (!custom.Exists) return false;
+        foreach (var item in custom.Items)
+        {
+            if (string.Equals(item["Name"].Text, "$XCLIPFRAME", StringComparison.OrdinalIgnoreCase))
+            {
+                var val = item["Value"];
+                var n = val.Number(double.NaN);
+                if (double.IsFinite(n)) return (int)Math.Round(n) != 0;
+                if (int.TryParse(val.Text.Trim(), System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+                    return parsed != 0;
+            }
+        }
+        return false;
+    }
+
+    private static (ImmutableArray<Vec3> Polygon, bool Inverted, bool DisplayBoundary) ReadInsertSpatialFilterClip(ShadowReader insert, SnapshotAuxIndex auxIndex, ObjectId insertId)
+    {
+        if (!auxIndex.SpatialFiltersByInsert.TryGetValue(insertId, out var candidates)) return ([], false, false);
         foreach (var (filterId, ownerDictId) in candidates)
         {
             if (ownerDictId is { } dictId) _ = insert.Resolve(dictId).Object;
             var sf = insert.Resolve(filterId);
             if (!sf["IsClippingEnabled"].Boolean(sf["Enabled"].Boolean(true))) continue;
             var inverted = sf["IsInverted"].Boolean(sf["Inverted"].Boolean(false));
+            var displayBoundary = sf["DisplayBoundary"].Boolean(false);
             var sfOrigin = sf["Origin"].Vector();
             var sfRawNormal = sf["Normal"].Vector(Vec3.UnitZ);
             var sfBasis = Affine3.ObjectCoordinates(sfRawNormal.Length > 1e-12 ? sfRawNormal : Vec3.UnitZ);
@@ -444,9 +665,9 @@ public sealed partial class CadSceneBuilder
             }
             else if (rawPts.Length >= 3) expanded = rawPts;
             else continue;
-            return (expanded.Select(p => clipToBlock.Point(new Vec3(p.X, p.Y, 0))).ToImmutableArray(), inverted);
+            return (expanded.Select(p => clipToBlock.Point(new Vec3(p.X, p.Y, 0))).ToImmutableArray(), inverted, displayBoundary);
         }
-        return ([], false);
+        return ([], false, false);
     }
 
 }

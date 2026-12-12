@@ -34,6 +34,9 @@ use netdxf_shadow_studio_ui::{
 use std::cell::RefCell;
 use std::rc::Rc;
 
+type RolloverSummary = (String, String, u32, String);
+type RolloverCacheKey = (String, i64, netdxf_shadow::ObjectId);
+
 /// Custom hardware-accelerated FerroUI CAD Viewport control (ProGPU + Skia parity).
 ///
 /// Renders the live `RenderScene` either directly via the batched retained-geometry
@@ -50,6 +53,7 @@ pub struct CadViewportControl {
     raster_bitmap: RefCell<Option<(u32, u32, WriteableBitmap)>>,
     renderer: RefCell<ViewportRendererState>,
     active_cursor: std::cell::Cell<Option<StandardCursorType>>,
+    rollover_cache: RefCell<Option<(RolloverCacheKey, Option<Rc<RolloverSummary>>)>>,
 }
 
 ferro_class!(CadViewportControl: Control);
@@ -71,6 +75,7 @@ impl CadViewportControl {
             raster_bitmap: RefCell::new(None),
             renderer: RefCell::new(ViewportRendererState::new()),
             active_cursor: std::cell::Cell::new(None),
+            rollover_cache: RefCell::new(None),
         }
     }
 
@@ -286,10 +291,10 @@ impl InputElementImpl for CadViewportControl {
             panning = ctrl.is_panning();
         }
         this.sync_os_cursor();
-        // Skip status-bar HUD updates while actively panning so FerroUI chrome doesn't repaint
-        // on every pan pointer-move event.
+        // Skip status-bar HUD updates while actively panning and throttle to ~30Hz on idle move
+        // so 120Hz mouse moves don't re-layout FerroUI chrome every frame.
         if !panning {
-            state.update_cursor_hud();
+            state.update_cursor_hud_throttled();
         }
         this.invalidate_visual();
     }
@@ -321,8 +326,8 @@ impl InputElementImpl for CadViewportControl {
         }
         e.set_handled(true);
         this.sync_os_cursor();
+        state.update_cursor_hud();
         if pure_pan {
-            state.update_cursor_hud();
             this.invalidate_visual();
         } else {
             state.refresh();
@@ -351,8 +356,7 @@ impl InputElementImpl for CadViewportControl {
             ctrl.pointer_wheel(pos.x, pos.y, dy);
         }
         e.set_handled(true);
-        state.update_cursor_hud();
-        state.sync_zoom_control();
+        state.sync_wheel_chrome_throttled();
         this.invalidate_visual();
     }
 
@@ -413,6 +417,7 @@ impl VisualImpl for CadViewportControl {
         if let Some((_, _, old)) = this.raster_bitmap.borrow_mut().take() {
             old.dispose();
         }
+        *this.rollover_cache.borrow_mut() = None;
         this.renderer.borrow_mut().clear_caches();
     }
 
@@ -458,10 +463,27 @@ impl VisualImpl for CadViewportControl {
             let pan = ctrl.is_panning();
             let pick = ctrl.is_awaiting_pick_object();
             let f = ctrl.viewport_frame_data(w, h);
-            let roll = f
-                .hover_highlight_id
-                .as_ref()
-                .and_then(|eid| ctrl.rollover_entity_summary(eid));
+            let roll = if let Some(ref eid) = f.hover_highlight_id {
+                let doc_id = &f.scene.document_id;
+                let rev = f.scene.revision;
+                let mut cache_slot = this.rollover_cache.borrow_mut();
+                let hit = cache_slot.as_ref().and_then(|((cdoc, crev, ceid), val)| {
+                    if *crev == rev && cdoc == doc_id && ceid == eid {
+                        Some(val.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cached) = hit {
+                    cached
+                } else {
+                    let computed = ctrl.rollover_entity_summary(eid).map(Rc::new);
+                    *cache_slot = Some(((doc_id.clone(), rev, eid.clone()), computed.clone()));
+                    computed
+                }
+            } else {
+                None
+            };
             let rgba = if matches!(
                 mode,
                 RenderBackendMode::ProGpuRaster | RenderBackendMode::SkiaRaster
@@ -917,7 +939,8 @@ impl VisualImpl for CadViewportControl {
                 context.fill_rectangle(&hud_bg, rect, 3.0);
                 context.draw_rectangle_outline(&hud_border, rect, 3.0);
                 renderer.draw_cached_mono_label(context, hud, hx + 6.0, hy + 4.0, 11.0, hud_fg);
-            } else if let Some((ref ty, ref layer, argb, ref detail)) = rollover {
+            } else if let Some(ref roll_rc) = rollover {
+                let (ref ty, ref layer, argb, ref detail) = **roll_rc;
                 let line1 = format!("{ty}  ·  Layer: {layer}");
                 let max_chars = line1.chars().count().max(detail.chars().count());
                 let box_w = (max_chars as f64 * 6.4 + 26.0).clamp(150.0, 320.0);

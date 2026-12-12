@@ -7,6 +7,7 @@ using netDxf.Header;
 using netDxf.IO;
 using netDxf.Objects;
 using netDxf.Tables;
+using netDxf.Units;
 
 namespace NetDxf.Conformance;
 
@@ -57,6 +58,11 @@ internal static partial class Program
         Run("audit-fixes/round5-p0-ascii-framing-non-entity-strings", AuditRound5AsciiFramingNonEntityStrings);
         Run("audit-fixes/round5-p1-p2-subclasses-units-layer-dimadec-vp281", AuditRound5SubclassesUnitsLayerDimadecVp281);
         Run("audit-fixes/round5-p1-p2-leader-mline-dwf-dim-model-edge-cases", AuditRound5LeaderMLineDwfDimModelEdgeCases);
+        Run("audit-fixes/round6-linetype-upright-and-block-record-preview-icon", AuditRound6LinetypeUprightAndBlockRecordPreviewIcon);
+        Run("audit-fixes/round6-layout-model-taborder-and-subclass-isolation", AuditRound6LayoutModelTabOrderAndSubclassIsolation);
+        Run("audit-fixes/round6-mline-wire-consistency-and-transform-guards", AuditRound6MLineWireConsistencyAndTransformGuards);
+        Run("audit-fixes/round6-dimension-elevation-and-unattached-block-nre-guards", AuditRound6DimensionElevationAndUnattachedBlockNreGuards);
+        Run("audit-fixes/round6-reader-subclass-isolation-truecolor-and-resilience", AuditRound6ReaderSubclassIsolationTrueColorAndResilience);
     }
 
     private static void AuditBinaryR12HeaderProbe()
@@ -2558,6 +2564,739 @@ internal static partial class Program
             bool ok = (bool)method.Invoke(null, args)!;
             Check(ok, $"DxfCodePageHelper failed to resolve '{name}'");
             Equal(expectedCp, (int)args[1]!, $"DxfCodePageHelper resolved '{name}' to wrong code page");
+        }
+    }
+
+    private static string? FindTestSupportFolder()
+    {
+        string? dir = Directory.GetCurrentDirectory();
+        for (int i = 0; i < 8 && !string.IsNullOrEmpty(dir); i++)
+        {
+            string candidate = Path.Combine(dir, "TestDxfDocument", "Support");
+            if (File.Exists(Path.Combine(candidate, "ltypeshp.shx")))
+            {
+                return candidate;
+            }
+            dir = Directory.GetParent(dir)?.FullName;
+        }
+        return null;
+    }
+
+    private static void AuditRound6LinetypeUprightAndBlockRecordPreviewIcon()
+    {
+        // 1. LinetypeSegmentRotationType.Upright (flag bit 8 in LTYPE group 74): 10 for text, 12 for shape (ASCII & Binary)
+        var shapeStyle = new ShapeStyle("LTYPESHP_R6", ShapeStyle.DefaultShapeFile);
+        var lt = new Linetype("UPRIGHT_LT", "Upright text and shape segments");
+        lt.Segments.Add(new LinetypeSimpleSegment(1.0));
+        lt.Segments.Add(new LinetypeTextSegment("UP", TextStyle.Default, -0.5, Vector2.Zero, LinetypeSegmentRotationType.Upright, 15.0, 0.25));
+        lt.Segments.Add(new LinetypeTextSegment("REL", TextStyle.Default, -0.5, Vector2.Zero, LinetypeSegmentRotationType.Relative, 0.0, 0.25));
+        lt.Segments.Add(new LinetypeTextSegment("ABS", TextStyle.Default, -0.5, Vector2.Zero, LinetypeSegmentRotationType.Absolute, 30.0, 0.25));
+        lt.Segments.Add(new LinetypeShapeSegment("TRACK1", shapeStyle, -0.5, Vector2.Zero, LinetypeSegmentRotationType.Upright, 10.0, 0.5) { ShapeNumber = 130 });
+        lt.Segments.Add(new LinetypeShapeSegment("TRACK1", shapeStyle, -0.5, Vector2.Zero, LinetypeSegmentRotationType.Relative, 0.0, 0.5) { ShapeNumber = 130 });
+        lt.Segments.Add(new LinetypeShapeSegment("TRACK1", shapeStyle, -0.5, Vector2.Zero, LinetypeSegmentRotationType.Absolute, 20.0, 0.5) { ShapeNumber = 130 });
+
+        foreach (bool binary in new[] { false, true })
+        {
+            var doc = new DxfDocument(DxfVersion.AutoCad2018);
+            doc.Linetypes.Add((Linetype)lt.Clone());
+            using var ms = new MemoryStream();
+            Check(doc.Save(ms, binary), $"Upright linetype save failed (binary={binary})");
+            byte[] saved = ms.ToArray();
+
+            using (var rawMs = new MemoryStream(saved, false))
+            {
+                var raw = DxfRawDocument.Load(rawMs);
+                var ltRec = raw.Sections.Single(s => s.Name == "TABLES").Records
+                    .Single(r => r.Name == "LTYPE" && r.Tags.Any(t => t.Code == 2 && Equals(t.Value, "UPRIGHT_LT")));
+                var codes74 = ltRec.Tags.Where(t => t.Code == 74).Select(t => Convert.ToInt16(t.Value)).ToList();
+                Equal(7, codes74.Count, $"Expected 7 group-74 codes (binary={binary})");
+                Equal((short)0, codes74[0], $"Simple segment 74=0 (binary={binary})");
+                Equal((short)10, codes74[1], $"Upright text segment 74=10 (binary={binary})");
+                Equal((short)2, codes74[2], $"Relative text segment 74=2 (binary={binary})");
+                Equal((short)3, codes74[3], $"Absolute text segment 74=3 (binary={binary})");
+                Equal((short)12, codes74[4], $"Upright shape segment 74=12 (binary={binary})");
+                Equal((short)4, codes74[5], $"Relative shape segment 74=4 (binary={binary})");
+                Equal((short)5, codes74[6], $"Absolute shape segment 74=5 (binary={binary})");
+            }
+
+            using var loadMs = new MemoryStream(saved, false);
+            var loaded = DxfDocument.Load(loadMs) ?? throw new InvalidOperationException("Upright linetype reload failed");
+            var reloadedLt = loaded.Linetypes["UPRIGHT_LT"];
+            Equal(7, reloadedLt.Segments.Count, $"Reloaded segment count (binary={binary})");
+            Equal(LinetypeSegmentRotationType.Upright, ((LinetypeTextSegment)reloadedLt.Segments[1]).RotationType, $"Reloaded Upright text (binary={binary})");
+            Equal(LinetypeSegmentRotationType.Relative, ((LinetypeTextSegment)reloadedLt.Segments[2]).RotationType, $"Reloaded Relative text (binary={binary})");
+            Equal(LinetypeSegmentRotationType.Absolute, ((LinetypeTextSegment)reloadedLt.Segments[3]).RotationType, $"Reloaded Absolute text (binary={binary})");
+            Equal(LinetypeSegmentRotationType.Upright, ((LinetypeShapeSegment)reloadedLt.Segments[4]).RotationType, $"Reloaded Upright shape (binary={binary})");
+            Equal(LinetypeSegmentRotationType.Relative, ((LinetypeShapeSegment)reloadedLt.Segments[5]).RotationType, $"Reloaded Relative shape (binary={binary})");
+            Equal(LinetypeSegmentRotationType.Absolute, ((LinetypeShapeSegment)reloadedLt.Segments[6]).RotationType, $"Reloaded Absolute shape (binary={binary})");
+        }
+
+        // 2. BLOCK_RECORD group 310 preview icon round-trip (>127 bytes multi-chunk, ASCII & Binary) + null omission + Clone + 102 skipping
+        byte[] iconBytes = new byte[300];
+        for (int i = 0; i < iconBytes.Length; i++) iconBytes[i] = (byte)((i * 37 + 11) & 0xFF);
+
+        var iconBlock = new Block("ICON_BLK");
+        iconBlock.Record.PreviewIcon = (byte[])iconBytes.Clone();
+        iconBlock.Entities.Add(new Line(Vector2.Zero, new Vector2(10, 0)));
+
+        var clonedIconBlock = (Block)iconBlock.Clone("ICON_BLK_CLONE");
+        Check(clonedIconBlock.Record.PreviewIcon != null && clonedIconBlock.Record.PreviewIcon.SequenceEqual(iconBytes), "Block.Clone copied PreviewIcon");
+        iconBlock.Record.PreviewIcon[0] ^= 0xFF;
+        Check(clonedIconBlock.Record.PreviewIcon![0] == iconBytes[0], "Block.Clone deep-copied PreviewIcon array");
+        iconBlock.Record.PreviewIcon[0] ^= 0xFF;
+
+        var plainBlock = new Block("PLAIN_BLK");
+        plainBlock.Entities.Add(new Point(Vector3.Zero));
+
+        foreach (bool binary in new[] { false, true })
+        {
+            var doc = new DxfDocument(DxfVersion.AutoCad2018);
+            doc.Blocks.Add((Block)iconBlock.Clone());
+            doc.Blocks.Add((Block)plainBlock.Clone());
+            using var ms = new MemoryStream();
+            Check(doc.Save(ms, binary), $"PreviewIcon block save failed (binary={binary})");
+            byte[] saved = ms.ToArray();
+
+            using (var rawMs = new MemoryStream(saved, false))
+            {
+                var raw = DxfRawDocument.Load(rawMs);
+                var tables = raw.Sections.Single(s => s.Name == "TABLES").Records;
+                var iconRec = tables.Single(r => r.Name == "BLOCK_RECORD" && r.Tags.Any(t => t.Code == 2 && Equals(t.Value, "ICON_BLK")));
+                var chunkSizes = iconRec.Tags.Where(t => t.Code == 310).Select(t => ((byte[])t.Value).Length).ToList();
+                Equal(3, chunkSizes.Count, $"300-byte PreviewIcon split into 3 chunks (binary={binary})");
+                Equal(127, chunkSizes[0], $"Chunk 0 length == 127 (binary={binary})");
+                Equal(127, chunkSizes[1], $"Chunk 1 length == 127 (binary={binary})");
+                Equal(46, chunkSizes[2], $"Chunk 2 length == 46 (binary={binary})");
+
+                var plainRec = tables.Single(r => r.Name == "BLOCK_RECORD" && r.Tags.Any(t => t.Code == 2 && Equals(t.Value, "PLAIN_BLK")));
+                Check(!plainRec.Tags.Any(t => t.Code == 310), $"Empty PreviewIcon emits no 310 tags (binary={binary})");
+            }
+
+            using var loadMs = new MemoryStream(saved, false);
+            var loaded = DxfDocument.Load(loadMs) ?? throw new InvalidOperationException("PreviewIcon block reload failed");
+            Check(loaded.Blocks["ICON_BLK"].Record.PreviewIcon != null &&
+                  loaded.Blocks["ICON_BLK"].Record.PreviewIcon.SequenceEqual(iconBytes),
+                  $"PreviewIcon bytes round-tripped identically (binary={binary})");
+            Check(loaded.Blocks["PLAIN_BLK"].Record.PreviewIcon == null, $"Null PreviewIcon stays null (binary={binary})");
+        }
+
+        // BLOCK_RECORD with 102 control group containing decoy 2/70/280/281/310/340 tags
+        var brTags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "BLOCK_RECORD"), new(5, "A1"), new(100, "AcDbSymbolTable"), new(70, (short)1),
+            new(0, "BLOCK_RECORD"), new(5, "A2"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"),
+            new(2, "CTRL_BLK"),
+            new(70, (short)DrawingUnits.Millimeters),
+            new(280, (short)0),
+            new(281, (short)1),
+            new(310, new byte[] { 0xAA, 0xBB }),
+            new(102, "{CUSTOM_BR_CTRL"),
+            new(2, "DECOY_NAME"),
+            new(70, (short)DrawingUnits.Inches),
+            new(280, (short)1),
+            new(281, (short)0),
+            new(310, new byte[] { 0x99 }),
+            new(340, "DEAD"),
+            new(102, "}"),
+            new(310, new byte[] { 0xCC, 0xDD }),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            new(0, "BLOCK"), new(5, "B1"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbBlockBegin"), new(2, "CTRL_BLK"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "B2"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        foreach (bool binary in new[] { false, true })
+        {
+            using var ms = new MemoryStream(RawFixtureBytes(brTags, binary), false);
+            var loaded = DxfDocument.Load(ms) ?? throw new InvalidOperationException("BLOCK_RECORD 102 fixture failed");
+            var rec = loaded.Blocks["CTRL_BLK"].Record;
+            Equal(DrawingUnits.Millimeters, rec.Units, $"BLOCK_RECORD 102 did not clobber Units (binary={binary})");
+            Equal(false, rec.AllowExploding, $"BLOCK_RECORD 102 did not clobber AllowExploding (binary={binary})");
+            Equal(true, rec.ScaleUniformly, $"BLOCK_RECORD 102 did not clobber ScaleUniformly (binary={binary})");
+            Check(rec.PreviewIcon != null && rec.PreviewIcon.SequenceEqual(new byte[] { 0xAA, 0xBB, 0xCC, 0xDD }),
+                $"BLOCK_RECORD 102 skipped decoy 310 and concatenated real 310 chunks (binary={binary})");
+        }
+    }
+
+    private static void AuditRound6LayoutModelTabOrderAndSubclassIsolation()
+    {
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "BLOCK_RECORD"), new(5, "10"), new(100, "AcDbSymbolTable"), new(70, (short)3),
+            new(0, "BLOCK_RECORD"), new(5, "11"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"), new(2, "*Model_Space"), new(340, "20"),
+            new(0, "BLOCK_RECORD"), new(5, "12"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"), new(2, "*Paper_Space"), new(340, "21"),
+            new(0, "BLOCK_RECORD"), new(5, "13"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"), new(2, "*Paper_Space0"), new(340, "22"),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            new(0, "BLOCK"), new(5, "30"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"), new(2, "*Model_Space"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "31"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "BLOCK"), new(5, "32"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"), new(2, "*Paper_Space"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "33"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "BLOCK"), new(5, "34"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"), new(2, "*Paper_Space0"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "35"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            new(0, "DICTIONARY"), new(5, "1"), new(330, "0"), new(100, "AcDbDictionary"),
+            new(3, "ACAD_LAYOUT"), new(350, "2"),
+            new(0, "DICTIONARY"), new(5, "2"), new(330, "1"), new(100, "AcDbDictionary"),
+            new(3, "Model"), new(350, "20"),
+            new(3, "Layout1"), new(350, "21"),
+            new(3, "Layout2"), new(350, "22"),
+            // Model layout with TabOrder=0 + trailing private derived subclass 100 + XData
+            new(0, "LAYOUT"), new(5, "20"), new(330, "2"),
+            new(100, "AcDbPlotSettings"), new(1, ""), new(2, "none_device"), new(4, "ISO_A4"),
+            new(100, "AcDbLayout"), new(1, "Model"), new(70, (short)1), new(71, (short)0), new(330, "11"),
+            new(100, "AcDbCustomLayoutExt"), new(1, "CLOBBERED_MODEL"), new(70, (short)99), new(71, (short)88), new(330, "FFFF"),
+            new(1001, "ROUND6_LAYOUT_APP"), new(1000, "model_xd"),
+            // Paper space Layout1 with TabOrder=0 (must get positive default) + trailing private 100
+            new(0, "LAYOUT"), new(5, "21"), new(330, "2"),
+            new(100, "AcDbPlotSettings"), new(1, ""), new(2, "none_device"), new(4, "ISO_A4"),
+            new(100, "AcDbLayout"), new(1, "Layout1"), new(70, (short)2), new(71, (short)0), new(330, "12"),
+            new(100, "AcDbCustomLayoutExt"), new(1, "CLOBBERED_L1"), new(70, (short)77), new(71, (short)55), new(330, "EEEE"),
+            // Paper space Layout2 with explicit TabOrder=5
+            new(0, "LAYOUT"), new(5, "22"), new(330, "2"),
+            new(100, "AcDbPlotSettings"), new(1, ""), new(2, "none_device"), new(4, "ISO_A4"),
+            new(100, "AcDbLayout"), new(1, "Layout2"), new(70, (short)0), new(71, (short)5), new(330, "13"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+
+        foreach (bool binary in new[] { false, true })
+        {
+            using var ms = new MemoryStream(RawFixtureBytes(tags, binary), false);
+            var doc = DxfDocument.Load(ms) ?? throw new InvalidOperationException($"Layout fixture failed (binary={binary})");
+            Check(doc.Layouts.Contains("Model"), $"Model layout preserved (binary={binary})");
+            Check(!doc.Layouts.Contains("CLOBBERED_MODEL"), $"Private 100 did not clobber Model name (binary={binary})");
+            var model = doc.Layouts["Model"];
+            Equal((short)0, model.TabOrder, $"Model TabOrder == 0 preserved (binary={binary})");
+            Equal((short?)1, model.ControlFlags, $"Model ControlFlags not clobbered by private 100 (binary={binary})");
+            Equal("model_xd", model.XData["ROUND6_LAYOUT_APP"].XDataRecord.Single().Value, $"Model XData preserved after private 100 (binary={binary})");
+
+            var l1 = doc.Layouts["Layout1"];
+            Check(l1.TabOrder > 0 && l1.TabOrder != 55, $"Paper-space Layout1 got positive default TabOrder, not private 55 (binary={binary})");
+            Equal((short?)2, l1.ControlFlags, $"Layout1 ControlFlags not clobbered (binary={binary})");
+            Equal((short)5, doc.Layouts["Layout2"].TabOrder, $"Layout2 explicit TabOrder == 5 preserved (binary={binary})");
+
+            // Round-trip save/reload preserves Model TabOrder == 0
+            using var rtMs = new MemoryStream();
+            Check(doc.Save(rtMs, binary), $"Layout round-trip save failed (binary={binary})");
+            rtMs.Position = 0;
+            var reloaded = DxfDocument.Load(rtMs) ?? throw new InvalidOperationException("Layout round-trip reload failed");
+            Equal((short)0, reloaded.Layouts["Model"].TabOrder, $"Round-tripped Model TabOrder == 0 (binary={binary})");
+        }
+    }
+
+    private static void AuditRound6MLineWireConsistencyAndTransformGuards()
+    {
+        // Case A: Style gains a 3rd element after MLine construction (Style.Elements.Count == 3, Vertexes[i].Distances.Length == 2)
+        var styleGrow = new MLineStyle("GROW_MLS");
+        var mlineGrow = new MLine(new[] { new Vector2(0, 0), new Vector2(10, 0) }, styleGrow, 1.0);
+        styleGrow.Elements.Add(new MLineStyleElement(0.25));
+        Equal(3, styleGrow.Elements.Count, "Style now has 3 elements");
+        Equal(2, mlineGrow.Vertexes[0].Distances.Length, "Vertex still has 2 distance slots before Update");
+
+        // TransformBy must not throw IndexOutOfRangeException
+        mlineGrow.TransformBy(Matrix3.RotationZ(MathHelper.HalfPI), new Vector3(1, 2, 3));
+        Equal(3, mlineGrow.Vertexes[0].Distances.Length, "TransformBy resized newDistances cleanly");
+
+        // Re-create mismatched MLine (3 style elements vs 2 vertex distance slots) and save/reload in ASCII & Binary
+        var styleGrow2 = new MLineStyle("GROW_MLS_2");
+        var mlineGrow2 = new MLine(new[] { new Vector2(0, 0), new Vector2(10, 0) }, styleGrow2, 1.0);
+        styleGrow2.Elements.Add(new MLineStyleElement(0.25));
+        foreach (bool binary in new[] { false, true })
+        {
+            var doc = new DxfDocument(DxfVersion.AutoCad2018);
+            doc.Entities.Add(mlineGrow2);
+            using var ms = new MemoryStream();
+            Check(doc.Save(ms, binary), $"Mismatched MLine (grow) save failed (binary={binary})");
+            byte[] saved = ms.ToArray();
+            doc.Entities.Remove(mlineGrow2);
+
+            using (var rawMs = new MemoryStream(saved, false))
+            {
+                var raw = DxfRawDocument.Load(rawMs);
+                var mlineRec = raw.Sections.Single(s => s.Name == "ENTITIES").Records.Single(r => r.Name == "MLINE");
+                short g73 = Convert.ToInt16(mlineRec.Tags.Single(t => t.Code == 73).Value);
+                int count74 = mlineRec.Tags.Count(t => t.Code == 74);
+                int count75 = mlineRec.Tags.Count(t => t.Code == 75);
+                Equal((short)3, g73, $"MLINE group 73 == 3 (binary={binary})");
+                Equal(6, count74, $"MLINE emitted 2*3 == 6 group-74 blocks matching 73 (binary={binary})");
+                Equal(6, count75, $"MLINE emitted 2*3 == 6 group-75 blocks matching 73 (binary={binary})");
+            }
+
+            using var loadMs = new MemoryStream(saved, false);
+            var reloaded = DxfDocument.Load(loadMs) ?? throw new InvalidOperationException("Mismatched MLine (grow) reload failed");
+            var rm = reloaded.Entities.MLines.Single();
+            Equal(2, rm.Vertexes.Count, $"Reloaded grow MLine has 2 vertices (binary={binary})");
+            Equal(3, rm.Vertexes[0].Distances.Length, $"Reloaded grow MLine vertex has 3 element slots (binary={binary})");
+        }
+
+        // Case B: Style shrinks (3 vertex distance slots vs 2 style elements)
+        var styleShrink = new MLineStyle("SHRINK_MLS");
+        styleShrink.Elements.Add(new MLineStyleElement(0.25));
+        var mlineShrink = new MLine(new[] { new Vector2(0, 0), new Vector2(10, 0) }, styleShrink, 1.0);
+        styleShrink.Elements.RemoveAt(2);
+        Equal(2, styleShrink.Elements.Count, "Style shrunk to 2 elements");
+        Equal(3, mlineShrink.Vertexes[0].Distances.Length, "Vertex still has 3 distance slots");
+        foreach (bool binary in new[] { false, true })
+        {
+            var doc = new DxfDocument(DxfVersion.AutoCad2018);
+            doc.Entities.Add(mlineShrink);
+            using var ms = new MemoryStream();
+            Check(doc.Save(ms, binary), $"Mismatched MLine (shrink) save failed (binary={binary})");
+            byte[] saved = ms.ToArray();
+            doc.Entities.Remove(mlineShrink);
+
+            using var loadMs = new MemoryStream(saved, false);
+            var reloaded = DxfDocument.Load(loadMs) ?? throw new InvalidOperationException("Mismatched MLine (shrink) reload failed");
+            var rm = reloaded.Entities.MLines.Single();
+            Equal(2, rm.Vertexes.Count, $"Reloaded shrink MLine has 2 vertices (binary={binary})");
+            Equal(2, rm.Vertexes[0].Distances.Length, $"Reloaded shrink MLine vertex clamped to 2 slots (binary={binary})");
+        }
+
+        // Case C: Empty MLine (0 vertices) TransformBy must not throw ArgumentOutOfRangeException
+        var emptyMline = new MLine();
+        Equal(0, emptyMline.Vertexes.Count, "Empty MLine starts with 0 vertices");
+        emptyMline.TransformBy(Matrix3.RotationZ(0.5), new Vector3(1, 2, 3));
+        Equal(0, emptyMline.Vertexes.Count, "Empty MLine survived TransformBy cleanly");
+    }
+
+    private static void AuditRound6DimensionElevationAndUnattachedBlockNreGuards()
+    {
+        // 1. ArcLengthDimension.TransformBy preserves oldElevation for textRefPoint and defPoint
+        var arcDim = new ArcLengthDimension(new Vector2(2.0, 3.0), 10.0, 0.0, 90.0, 15.0)
+        {
+            Elevation = 25.0,
+            TextPositionManuallySet = true,
+            TextReferencePoint = new Vector2(12.0, 13.0)
+        };
+        Vector2 origDef = arcDim.ArcDefinitionPoint;
+        Vector2 origText = arcDim.TextReferencePoint;
+        double origElev = arcDim.Elevation;
+        Matrix3 rotX = Matrix3.RotationX(MathHelper.HalfPI);
+        Vector3 shift = new Vector3(10.0, 20.0, 30.0);
+
+        Matrix3 oldOW = MathHelper.ArbitraryAxis(arcDim.Normal);
+        Vector3 expectedNewNormal = rotX * arcDim.Normal;
+        Matrix3 newWO = MathHelper.ArbitraryAxis(expectedNewNormal).Transpose();
+        Vector3 expectedDefOcs = newWO * (rotX * (oldOW * new Vector3(origDef.X, origDef.Y, origElev)) + shift);
+        Vector3 expectedTextOcs = newWO * (rotX * (oldOW * new Vector3(origText.X, origText.Y, origElev)) + shift);
+
+        arcDim.TransformBy(rotX, shift);
+        Near(expectedTextOcs.X, arcDim.TextReferencePoint.X, "ArcLengthDimension transformed manual TextReferencePoint.X used oldElevation");
+        Near(expectedTextOcs.Y, arcDim.TextReferencePoint.Y, "ArcLengthDimension transformed manual TextReferencePoint.Y used oldElevation");
+        double expectedOffset = Vector2.Distance(arcDim.CenterPoint, new Vector2(expectedDefOcs.X, expectedDefOcs.Y));
+        Near(expectedOffset, Math.Abs(arcDim.Offset), "ArcLengthDimension transformed defPoint/Offset used oldElevation");
+
+        // 2. LinearDimension.TransformBy uses 0.0 Z for direction vector refAxis (not Elevation)
+        var linDim = new LinearDimension(new Vector2(0.0, 0.0), new Vector2(10.0, 0.0), 5.0, 0.0)
+        {
+            Elevation = 50.0
+        };
+        linDim.TransformBy(Matrix3.RotationX(MathHelper.HalfPI), Vector3.Zero);
+        Near(0.0, linDim.Rotation, "LinearDimension Rotation unaffected by Elevation=50 under out-of-plane rotation");
+
+        var linDimTilted = new LinearDimension(new Vector2(0.0, 0.0), new Vector2(10.0, 0.0), 5.0, 30.0)
+        {
+            Elevation = 80.0
+        };
+        linDimTilted.TransformBy(Matrix3.RotationY(MathHelper.HalfPI), new Vector3(5, 6, 7));
+        // Under RotationY(+90deg): old normal (0,0,1) -> new normal (1,0,0).
+        // ArbitraryAxis(1,0,0) has X_ocs = (0,1,0), Y_ocs = (0,0,1).
+        // Old refAxis (cos30, sin30, 0) rotated by RotY(90) -> (0, sin30, -cos30) -> in new OCS: (sin30, -cos30) -> angle = atan2(-cos30, sin30) = -60 -> 300 deg.
+        Near(300.0, linDimTilted.Rotation, "LinearDimension Rotation with Elevation=80 matches pure direction transform");
+
+        // 3. Guard unattached-Block .Record.Owner.Owner NREs across MText, Text, Attribute, Polyline2D, Insert
+        var detachedBlock = new Block("DETACHED_BLK");
+        var detachedMText = new MText("Hello", Vector3.Zero, 2.5);
+        var detachedText = new Text("World", Vector3.Zero, 2.5);
+        var detachedPoly = new Polyline2D(new[] { new Vector2(0, 0), new Vector2(5, 5), new Vector2(10, 0) })
+        {
+            SmoothType = PolylineSmoothType.Quadratic
+        };
+        var innerBlock = new Block("INNER_BLK");
+        innerBlock.AttributeDefinitions.Add(new AttributeDefinition("TAG1") { Value = "V1" });
+        var detachedInsert = new Insert(innerBlock);
+
+        detachedBlock.Entities.Add(detachedMText);
+        detachedBlock.Entities.Add(detachedText);
+        detachedBlock.Entities.Add(detachedPoly);
+        detachedBlock.Entities.Add(detachedInsert);
+
+        detachedMText.TransformBy(Matrix3.Scale(-1.0, 1.0, 1.0), Vector3.Zero);
+        detachedText.TransformBy(Matrix3.Scale(-1.0, 1.0, 1.0), Vector3.Zero);
+        detachedInsert.Attributes.AttributeWithTag("TAG1").TransformBy(Matrix3.Scale(-1.0, 1.0, 1.0), Vector3.Zero);
+        var explodedPoly = detachedPoly.Explode();
+        Check(explodedPoly.Count > 0, "Detached Polyline2D.Explode succeeded without NRE");
+        Matrix3 insMat = detachedInsert.GetTransformation();
+        Check(!double.IsNaN(insMat.M11), "Detached Insert.GetTransformation succeeded without NRE");
+
+        // Also Insert inside an unattached Block that has a Layout attached (Record.Layout != null, Record.Owner == null)
+        var detachedLayoutBlock = new Block("DETACHED_LAYOUT_BLK");
+        var detachedLayout = new Layout("DetachedSheet");
+        typeof(BlockRecord).GetProperty("Layout")!.SetValue(detachedLayoutBlock.Record, detachedLayout);
+        var insertInLayoutBlock = new Insert(innerBlock);
+        detachedLayoutBlock.Entities.Add(insertInLayoutBlock);
+        Matrix3 layoutInsMat = insertInLayoutBlock.GetTransformation();
+        Check(!double.IsNaN(layoutInsMat.M11), "Detached Layout-Block Insert.GetTransformation succeeded without NRE");
+    }
+
+    private static void AuditRound6ReaderSubclassIsolationTrueColorAndResilience()
+    {
+        // 1. Derived-subclass 100 isolation across Tolerance, Point, Face3D, Shape, Solid, Trace, Ray, XLine,
+        //    AttributeDefinition, Attribute (plus pre-AcDbEntity 102), Dimension subtypes (incl. AcDbRotatedDimension),
+        //    Block (plus 102 and ENDBLK 102/100), plus Vertex 420-before-62, LayerState 92-before-62,
+        //    $TDINDWG == TimeSpan.MaxValue.TotalDays, and empty/missing block name 2.
+        string? supportFolder = FindTestSupportFolder();
+        var tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"),
+            new(9, "$ACADVER"), new(1, "AC1032"),
+            new(9, "$TDINDWG"), new(40, TimeSpan.MaxValue.TotalDays),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "STYLE"), new(5, "A10"), new(100, "AcDbSymbolTable"), new(70, (short)2),
+            new(0, "STYLE"), new(5, "A11"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbTextStyleTableRecord"),
+            new(2, "Standard"), new(70, (short)0), new(40, 0.0), new(41, 1.0), new(50, 0.0), new(71, (short)0), new(42, 2.5), new(3, "txt.shx"),
+            new(0, "STYLE"), new(5, "A12"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbTextStyleTableRecord"),
+            new(2, ""), new(70, (short)1), new(40, 0.0), new(41, 1.0), new(50, 0.0), new(71, (short)0), new(42, 0.0), new(3, "ltypeshp.shx"),
+            new(0, "ENDTAB"),
+            new(0, "TABLE"), new(2, "LAYER"), new(5, "A20"), new(102, "{ACAD_XDICTIONARY"), new(360, "F100"), new(102, "}"),
+            new(100, "AcDbSymbolTable"), new(70, (short)1),
+            new(0, "LAYER"), new(5, "A21"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbLayerTableRecord"),
+            new(2, "0"), new(70, (short)0), new(62, (short)7), new(6, "Continuous"),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            // Malformed BLOCK with missing group 2 (must be skipped cleanly, not crash!)
+            new(0, "BLOCK"), new(5, "B0"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbBlockBegin"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "LINE"), new(5, "B01"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbLine"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(0, "ENDBLK"), new(5, "B02"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            // Valid BLOCK with 102 control group + trailing derived 100 subclass + ATTDEF with derived 100 subclass
+            new(0, "BLOCK"), new(5, "B1"),
+            new(102, "{CUSTOM_BLK_CTRL"), new(2, "CTRL_CLOBBER"), new(10, 999.0), new(70, (short)4), new(102, "}"),
+            new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbBlockBegin"), new(2, "ISOLATED_BLK"), new(70, (short)0), new(10, 1.0), new(20, 2.0), new(30, 3.0), new(4, "REAL_DESC"),
+            new(100, "AcDbCustomBlockExt"), new(2, "SUB_CLOBBER"), new(4, "BAD_DESC"), new(10, 888.0), new(70, (short)4),
+            new(1001, "R6_APP"), new(1000, "blk_xd"),
+            new(0, "ATTDEF"), new(5, "B1A"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbText"), new(10, 1.0), new(20, 2.0), new(30, 0.0), new(40, 2.5), new(1, "DEF_VAL"),
+            new(100, "AcDbAttributeDefinition"), new(3, "DEF_PROMPT"), new(2, "DEF_TAG"), new(70, (short)0),
+            new(100, "AcDbCustomAttDefExt"), new(1, "BAD_VAL"), new(2, "BAD_TAG"), new(3, "BAD_PROMPT"), new(70, (short)1), new(71, (short)9), new(280, (short)9),
+            new(1001, "R6_APP"), new(1000, "attdef_xd"),
+            new(0, "ENDBLK"), new(5, "B2"),
+            new(102, "{CUSTOM_ENDBLK_CTRL"), new(5, "BAD1"), new(102, "}"),
+            new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(100, "AcDbCustomEndBlk"), new(5, "BAD2"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            // TOLERANCE with derived 100
+            new(0, "TOLERANCE"), new(5, "E1"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbFcf"), new(3, "Standard"), new(10, 5.0), new(20, 6.0), new(30, 0.0),
+            new(1, @"{\Fgdt;j}%%v{\Fgdt;n}0.05%%vA%%v%%v"), new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(100, "AcDbCustomFcf"), new(1, "INVALID_FCF"), new(10, 999.0), new(11, 0.0), new(21, 1.0),
+            new(1001, "R6_APP"), new(1000, "tol_xd"),
+            // POINT with derived 100
+            new(0, "POINT"), new(5, "E2"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbPoint"), new(10, 11.0), new(20, 22.0), new(30, 33.0), new(39, 1.5),
+            new(100, "AcDbCustomPoint"), new(10, 999.0), new(39, 99.0), new(50, 45.0),
+            new(1001, "R6_APP"), new(1000, "pt_xd"),
+            // 3DFACE with derived 100
+            new(0, "3DFACE"), new(5, "E3"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbFace"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(12, 1.0), new(22, 1.0), new(32, 0.0),
+            new(13, 0.0), new(23, 1.0), new(33, 0.0),
+            new(70, (short)1),
+            new(100, "AcDbCustomFace"), new(10, 500.0), new(70, (short)15),
+            // SOLID with derived 100
+            new(0, "SOLID"), new(5, "E4"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbTrace"),
+            new(10, 2.0), new(20, 0.0), new(30, 0.0),
+            new(11, 3.0), new(21, 0.0), new(31, 0.0),
+            new(12, 2.0), new(22, 1.0), new(32, 0.0),
+            new(13, 3.0), new(23, 1.0), new(33, 0.0),
+            new(39, 2.0),
+            new(100, "AcDbCustomSolid"), new(10, 500.0), new(39, 99.0),
+            // TRACE with derived 100
+            new(0, "TRACE"), new(5, "E5"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbTrace"),
+            new(10, 4.0), new(20, 0.0), new(30, 0.0),
+            new(11, 5.0), new(21, 0.0), new(31, 0.0),
+            new(12, 4.0), new(22, 1.0), new(32, 0.0),
+            new(13, 5.0), new(23, 1.0), new(33, 0.0),
+            new(39, 3.0),
+            new(100, "AcDbCustomTrace"), new(10, 500.0), new(39, 99.0),
+            // RAY with derived 100
+            new(0, "RAY"), new(5, "E6"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbRay"), new(10, 1.0), new(20, 2.0), new(30, 3.0), new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(100, "AcDbCustomRay"), new(10, 999.0), new(11, 0.0), new(21, 1.0),
+            // XLINE with derived 100
+            new(0, "XLINE"), new(5, "E7"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbXline"), new(10, 4.0), new(20, 5.0), new(30, 6.0), new(11, 0.0), new(21, 1.0), new(31, 0.0),
+            new(100, "AcDbCustomXline"), new(10, 999.0), new(11, 1.0), new(21, 0.0),
+            // INSERT + ATTRIB with pre-AcDbEntity 102 control group (decoy 5 + decoy 100) + trailing derived 100
+            new(0, "INSERT"), new(5, "E8"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbBlockReference"), new(2, "ISOLATED_BLK"), new(66, (short)1), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ATTRIB"), new(5, "E8A"),
+            new(102, "{ACAD_REACTORS"), new(330, "E8"), new(5, "BAD3"), new(100, "DecoyInside102"), new(102, "}"),
+            new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbText"), new(10, 1.0), new(20, 2.0), new(30, 0.0), new(40, 2.5), new(1, "REAL_ATT_VAL"),
+            new(100, "AcDbAttribute"), new(2, "DEF_TAG"), new(70, (short)0),
+            new(100, "AcDbCustomAttrib"), new(1, "BAD_ATT_VAL"), new(2, "BAD_ATT_TAG"), new(70, (short)1), new(71, (short)9), new(280, (short)9),
+            new(1001, "R6_APP"), new(1000, "attrib_xd"),
+            new(0, "SEQEND"), new(5, "E8B"), new(100, "AcDbEntity"), new(8, "0"),
+            // LinearDimension: AcDbAlignedDimension + AcDbRotatedDimension (both public!) + trailing private 100
+            new(0, "DIMENSION"), new(5, "D1"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)32),
+            new(10, 10.0), new(20, 5.0), new(30, 0.0),
+            new(11, 5.0), new(21, 5.0), new(31, 0.0),
+            new(100, "AcDbAlignedDimension"),
+            new(13, 0.0), new(23, 0.0), new(33, 0.0),
+            new(14, 10.0), new(24, 0.0), new(34, 0.0),
+            new(100, "AcDbRotatedDimension"), new(50, 35.0),
+            new(100, "AcDbCustomDim"), new(50, 175.0), new(13, 999.0), new(14, 999.0),
+            // AlignedDimension with trailing private 100
+            new(0, "DIMENSION"), new(5, "D2"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)33),
+            new(10, 10.0), new(20, 5.0), new(30, 0.0),
+            new(11, 5.0), new(21, 5.0), new(31, 0.0),
+            new(100, "AcDbAlignedDimension"),
+            new(13, 0.0), new(23, 0.0), new(33, 0.0),
+            new(14, 10.0), new(24, 0.0), new(34, 0.0),
+            new(100, "AcDbCustomDim"), new(13, 999.0), new(14, 999.0),
+            // RadialDimension with trailing private 100
+            new(0, "DIMENSION"), new(5, "D3"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)36),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(11, 5.0), new(21, 0.0), new(31, 0.0),
+            new(100, "AcDbRadialDimension"), new(15, 10.0), new(25, 0.0), new(35, 0.0), new(40, 2.0),
+            new(100, "AcDbCustomDim"), new(15, 999.0), new(40, 88.0),
+            // DiametricDimension with trailing private 100
+            new(0, "DIMENSION"), new(5, "D4"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)35),
+            new(10, -10.0), new(20, 0.0), new(30, 0.0),
+            new(11, 0.0), new(21, 0.0), new(31, 0.0),
+            new(100, "AcDbDiametricDimension"), new(15, 10.0), new(25, 0.0), new(35, 0.0), new(40, 3.0),
+            new(100, "AcDbCustomDim"), new(15, 999.0), new(40, 88.0),
+            // Angular3PointDimension with trailing private 100
+            new(0, "DIMENSION"), new(5, "D5"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)37),
+            new(10, 5.0), new(20, 5.0), new(30, 0.0),
+            new(11, 5.0), new(21, 5.0), new(31, 0.0),
+            new(100, "AcDb3PointAngularDimension"),
+            new(13, 10.0), new(23, 0.0), new(33, 0.0),
+            new(14, 0.0), new(24, 10.0), new(34, 0.0),
+            new(15, 0.0), new(25, 0.0), new(35, 0.0),
+            new(100, "AcDbCustomDim"), new(15, 999.0),
+            // Angular2LineDimension with trailing private 100
+            new(0, "DIMENSION"), new(5, "D6"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)34),
+            new(10, 0.0), new(20, 10.0), new(30, 0.0),
+            new(11, 5.0), new(21, 5.0), new(31, 0.0),
+            new(100, "AcDb2LineAngularDimension"),
+            new(13, 0.0), new(23, 0.0), new(33, 0.0),
+            new(14, 10.0), new(24, 0.0), new(34, 0.0),
+            new(15, 0.0), new(25, 0.0), new(35, 0.0),
+            new(16, 5.0), new(26, 5.0), new(36, 0.0),
+            new(100, "AcDbCustomDim"), new(14, 999.0), new(24, 999.0),
+            // OrdinateDimension with trailing private 100
+            new(0, "DIMENSION"), new(5, "D7"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)102),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(11, 5.0), new(21, 5.0), new(31, 0.0),
+            new(100, "AcDbOrdinateDimension"),
+            new(13, 4.0), new(23, 3.0), new(33, 0.0),
+            new(14, 4.0), new(24, 8.0), new(34, 0.0),
+            new(100, "AcDbCustomDim"), new(13, 999.0), new(14, 999.0),
+            // ArcLengthDimension with trailing private 100
+            new(0, "ARC_DIMENSION"), new(5, "D8"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)37),
+            new(10, 8.0), new(20, 8.0), new(30, 0.0),
+            new(11, 8.0), new(21, 8.0), new(31, 0.0),
+            new(100, "AcDbArcDimension"),
+            new(13, 10.0), new(23, 0.0), new(33, 0.0),
+            new(14, 0.0), new(24, 10.0), new(34, 0.0),
+            new(15, 0.0), new(25, 0.0), new(35, 0.0),
+            new(70, (short)0), new(71, (short)0),
+            new(100, "AcDbCustomDim"), new(15, 999.0), new(70, (short)1), new(71, (short)1),
+            // Legacy-subclass PolyfaceMesh hitting ReadVertex() directly with TrueColor 420 BEFORE ACI 62 (TrueColor must win!)
+            new(0, "POLYLINE"), new(5, "C1"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbPolyline"), new(66, (short)1), new(70, (short)64), new(71, (short)3), new(72, (short)1),
+            new(0, "VERTEX"), new(5, "C2"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbVertex"), new(100, "AcDbPolyFaceMeshVertex"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(70, (short)192),
+            new(0, "VERTEX"), new(5, "C3"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbVertex"), new(100, "AcDbPolyFaceMeshVertex"),
+            new(10, 1.0), new(20, 0.0), new(30, 0.0), new(70, (short)192),
+            new(0, "VERTEX"), new(5, "C4"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbVertex"), new(100, "AcDbPolyFaceMeshVertex"),
+            new(10, 0.0), new(20, 1.0), new(30, 0.0), new(70, (short)192),
+            new(0, "VERTEX"), new(5, "C5"), new(100, "AcDbEntity"), new(8, "0"),
+            new(420, 0x123456), new(62, (short)1),
+            new(100, "AcDbFaceRecord"), new(70, (short)128), new(71, (short)1), new(72, (short)2), new(73, (short)3),
+            new(0, "SEQEND"), new(5, "C6"), new(100, "AcDbEntity"), new(8, "0"),
+        };
+        if (supportFolder != null)
+        {
+            tags.AddRange(new DxfTag[]
+            {
+                // SHAPE with derived 100
+                new(0, "SHAPE"), new(5, "E9"), new(100, "AcDbEntity"), new(8, "0"),
+                new(100, "AcDbShape"), new(10, 7.0), new(20, 8.0), new(30, 0.0), new(40, 2.0), new(2, "TRACK1"), new(50, 15.0),
+                new(100, "AcDbCustomShape"), new(2, "BAD_SHAPE"), new(10, 999.0), new(40, 99.0), new(50, 90.0),
+            });
+        }
+        tags.AddRange(new DxfTag[]
+        {
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            new(0, "DICTIONARY"), new(5, "F000"), new(330, "0"), new(100, "AcDbDictionary"),
+            new(0, "DICTIONARY"), new(5, "F100"), new(330, "A20"), new(100, "AcDbDictionary"),
+            new(3, "ACAD_LAYERSTATES"), new(360, "F101"),
+            new(0, "DICTIONARY"), new(5, "F101"), new(330, "F100"), new(100, "AcDbDictionary"),
+            new(3, "R6_STATE"), new(350, "F102"),
+            // LayerState XRECORD with TrueColor 92 BEFORE ACI 62 (TrueColor must win!)
+            new(0, "XRECORD"), new(5, "F102"), new(330, "F101"), new(100, "AcDbXrecord"),
+            new(280, (short)1), new(91, 255),
+            new(8, "0"), new(90, 0), new(92, 0x445566), new(62, (short)3), new(370, (short)-3), new(6, "Continuous"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        });
+
+        foreach (bool binary in new[] { false, true })
+        {
+            using var ms = new MemoryStream(RawFixtureBytes(tags, binary), false);
+            var support = supportFolder != null ? new[] { supportFolder } : Array.Empty<string>();
+            var doc = DxfDocument.Load(ms, support) ?? throw new InvalidOperationException($"Round-6 resilience fixture failed (binary={binary})");
+
+            Equal(TimeSpan.Zero, doc.DrawingVariables.TdinDwg, $"$TDINDWG == TimeSpan.MaxValue.TotalDays clamped to Zero (binary={binary})");
+
+            Check(doc.Blocks.Contains("ISOLATED_BLK"), $"Valid block loaded after empty-name block (binary={binary})");
+            var blk = doc.Blocks["ISOLATED_BLK"];
+            Equal(new Vector3(1, 2, 3), blk.Origin, $"Block Origin not clobbered by 102 or derived 100 (binary={binary})");
+            Equal("REAL_DESC", blk.Description, $"Block Description not clobbered (binary={binary})");
+            Equal("blk_xd", blk.XData["R6_APP"].XDataRecord.Single().Value, $"Block XData preserved (binary={binary})");
+            var attDef = blk.AttributeDefinitions["DEF_TAG"];
+            Equal("DEF_VAL", attDef.Value, $"ATTDEF Value not clobbered by derived 100 (binary={binary})");
+            Equal("DEF_PROMPT", attDef.Prompt, $"ATTDEF Prompt not clobbered (binary={binary})");
+            Equal("attdef_xd", attDef.XData["R6_APP"].XDataRecord.Single().Value, $"ATTDEF XData preserved (binary={binary})");
+
+            var tol = doc.Entities.Tolerances.Single();
+            Equal(new Vector3(5, 6, 0), tol.Position, $"Tolerance Position not clobbered (binary={binary})");
+            Equal("tol_xd", tol.XData["R6_APP"].XDataRecord.Single().Value, $"Tolerance XData preserved (binary={binary})");
+
+            var pt = doc.Entities.Points.Single();
+            Equal(new Vector3(11, 22, 33), pt.Position, $"Point Position not clobbered (binary={binary})");
+            Near(1.5, pt.Thickness, $"Point Thickness not clobbered (binary={binary})");
+            Equal("pt_xd", pt.XData["R6_APP"].XDataRecord.Single().Value, $"Point XData preserved (binary={binary})");
+
+            var face = doc.Entities.Faces3D.Single();
+            Equal(Vector3.Zero, face.FirstVertex, $"Face3D FirstVertex not clobbered (binary={binary})");
+            Equal(Face3DEdgeFlags.First, face.EdgeFlags, $"Face3D EdgeFlags not clobbered (binary={binary})");
+
+            var solid = doc.Entities.Solids.Single();
+            Equal(new Vector2(2, 0), solid.FirstVertex, $"Solid FirstVertex not clobbered (binary={binary})");
+            Near(2.0, solid.Thickness, $"Solid Thickness not clobbered (binary={binary})");
+
+            var trace = doc.Entities.Traces.Single();
+            Equal(new Vector2(4, 0), trace.FirstVertex, $"Trace FirstVertex not clobbered (binary={binary})");
+            Near(3.0, trace.Thickness, $"Trace Thickness not clobbered (binary={binary})");
+
+            var ray = doc.Entities.Rays.Single();
+            Equal(new Vector3(1, 2, 3), ray.Origin, $"Ray Origin not clobbered (binary={binary})");
+            Equal(Vector3.UnitX, ray.Direction, $"Ray Direction not clobbered (binary={binary})");
+
+            var xline = doc.Entities.XLines.Single();
+            Equal(new Vector3(4, 5, 6), xline.Origin, $"XLine Origin not clobbered (binary={binary})");
+            Equal(Vector3.UnitY, xline.Direction, $"XLine Direction not clobbered (binary={binary})");
+
+            var attrib = doc.Entities.Inserts.Single().Attributes.Single();
+            Equal("DEF_TAG", attrib.Tag, $"ATTRIB Tag not clobbered (binary={binary})");
+            Equal("REAL_ATT_VAL", attrib.Value, $"ATTRIB Value not clobbered (binary={binary})");
+            Equal("attrib_xd", attrib.XData["R6_APP"].XDataRecord.Single().Value, $"ATTRIB XData preserved (binary={binary})");
+
+            var linDim = doc.Entities.Dimensions.OfType<LinearDimension>().Single();
+            Near(35.0, linDim.Rotation, $"LinearDimension kept AcDbRotatedDimension 50=35 and ignored private 50=175 (binary={binary})");
+            Equal(Vector2.Zero, linDim.FirstReferencePoint, $"LinearDimension FirstReferencePoint not clobbered (binary={binary})");
+
+            var alignedDim = doc.Entities.Dimensions.OfType<AlignedDimension>().Single();
+            Equal(Vector2.Zero, alignedDim.FirstReferencePoint, $"AlignedDimension FirstReferencePoint not clobbered (binary={binary})");
+
+            var radialDim = doc.Entities.Dimensions.OfType<RadialDimension>().Single();
+            Near(2.0, radialDim.LeaderLength, $"RadialDimension LeaderLength not clobbered (binary={binary})");
+
+            var diamDim = doc.Entities.Dimensions.OfType<DiametricDimension>().Single();
+            Near(3.0, diamDim.LeaderLength, $"DiametricDimension LeaderLength not clobbered (binary={binary})");
+
+            var ang3Dim = doc.Entities.Dimensions.OfType<Angular3PointDimension>().Single();
+            Equal(Vector2.Zero, ang3Dim.CenterPoint, $"Angular3PointDimension CenterPoint not clobbered (binary={binary})");
+
+            var ang2Dim = doc.Entities.Dimensions.OfType<Angular2LineDimension>().Single();
+            Equal(new Vector2(10, 0), ang2Dim.EndFirstLine, $"Angular2LineDimension EndFirstLine not clobbered (binary={binary})");
+
+            var ordDim = doc.Entities.Dimensions.OfType<OrdinateDimension>().Single();
+            Equal(new Vector2(4, 3), ordDim.FeaturePoint, $"OrdinateDimension FeaturePoint not clobbered (binary={binary})");
+
+            var arcLenDim = doc.Entities.Dimensions.OfType<ArcLengthDimension>().Single();
+            Equal(Vector2.Zero, arcLenDim.CenterPoint, $"ArcLengthDimension CenterPoint not clobbered (binary={binary})");
+            Equal(false, arcLenDim.IsPartial, $"ArcLengthDimension IsPartial not clobbered (binary={binary})");
+            Equal(false, arcLenDim.HasLeader, $"ArcLengthDimension HasLeader not clobbered (binary={binary})");
+
+            var pfmFace = doc.Entities.PolyfaceMeshes.Single().Faces.Single();
+            Check(pfmFace.Color != null && pfmFace.Color.UseTrueColor && (AciColor.ToTrueColor(pfmFace.Color) & 0xFFFFFF) == 0x123456,
+                $"Vertex TrueColor 420 not overwritten by later ACI 62 (binary={binary})");
+
+            var lsProps = doc.Layers.StateManager["R6_STATE"].Properties["0"];
+            Check(lsProps.Color.UseTrueColor && (AciColor.ToTrueColor(lsProps.Color) & 0xFFFFFF) == 0x445566,
+                $"LayerState TrueColor 92 not overwritten by later ACI 62 (binary={binary})");
+
+            if (supportFolder != null)
+            {
+                var shape = doc.Entities.Shapes.Single();
+                Equal("TRACK1", shape.Name, $"Shape Name not clobbered by derived 100 (binary={binary})");
+                Equal(new Vector3(7, 8, 0), shape.Position, $"Shape Position not clobbered (binary={binary})");
+                Near(2.0, shape.Size, $"Shape Size not clobbered (binary={binary})");
+                Near(15.0, shape.Rotation, $"Shape Rotation not clobbered (binary={binary})");
+            }
+        }
+
+        // 2. Missing tag 2 in ATTDEF throws FormatException (not ArgumentNullException)
+        var badAttDefTags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            new(0, "BLOCK"), new(5, "B1"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbBlockBegin"), new(2, "BAD_ATTDEF_BLK"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ATTDEF"), new(5, "B2"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbText"), new(10, 0.0), new(20, 0.0), new(30, 0.0), new(40, 2.5), new(1, "VAL"),
+            new(100, "AcDbAttributeDefinition"), new(3, "PROMPT_ONLY"), new(70, (short)0),
+            new(0, "ENDBLK"), new(5, "B3"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        var readerType = typeof(DxfDocument).Assembly.GetType("netDxf.IO.DxfReader", true)!;
+        var supportFoldersType = typeof(DxfDocument).Assembly.GetType("netDxf.Collections.SupportFolders", true)!;
+        var readMethod = readerType.GetMethod("Read", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)!;
+        foreach (bool binary in new[] { false, true })
+        {
+            bool caughtFormat = false;
+            try
+            {
+                using var ms = new MemoryStream(RawFixtureBytes(badAttDefTags, binary), false);
+                object reader = Activator.CreateInstance(readerType)!;
+                object folders = Activator.CreateInstance(supportFoldersType)!;
+                readMethod.Invoke(reader, new object[] { ms, folders });
+            }
+            catch (System.Reflection.TargetInvocationException tie) when (tie.InnerException is FormatException)
+            {
+                caughtFormat = true;
+            }
+            Check(caughtFormat, $"Missing tag 2 in ATTDEF threw FormatException (binary={binary})");
         }
     }
 }

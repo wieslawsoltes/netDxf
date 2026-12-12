@@ -628,7 +628,12 @@ impl DimensionBlock {
     }
 
     fn format_angular_measurement(dim: &Dimension, style: &DimensionStyle) -> String {
-        let prec = style.angular_precision.clamp(0, 8) as usize;
+        let raw_prec = if style.angular_precision < 0 {
+            style.length_precision
+        } else {
+            style.angular_precision
+        };
+        let prec = raw_prec.clamp(0, 8) as usize;
         let mut formatted = format!("{:.prec$}", dim.measurement);
         if style.suppress_angular_leading_zeros && formatted.starts_with("0.") {
             formatted.remove(0);

@@ -16,8 +16,10 @@ use crate::io::code_value_writer::ICodeValueWriter;
 use crate::io::dxf_encoding::resolve_dxf_encoding;
 use crate::io::text_code_value_reader::TextCodeValueReader;
 use crate::io::text_code_value_writer::TextCodeValueWriter;
+use crate::lineweight::Lineweight;
 use crate::math_helper::MathHelper;
 use crate::tables::*;
+use crate::transparency::Transparency;
 use crate::units::{AngleDirection, AngleUnitType, LinearUnitType};
 use crate::vector2::Vector2;
 use crate::vector3::Vector3;
@@ -1024,14 +1026,29 @@ impl DxfR12Codec {
                 if pl.thickness != 0.0 {
                     w.write_f64(39, pl.thickness)?;
                 }
+                if !MathHelper::is_zero(pl.legacy_default_start_width) {
+                    w.write_f64(40, pl.legacy_default_start_width)?;
+                }
+                if !MathHelper::is_zero(pl.legacy_default_end_width) {
+                    w.write_f64(41, pl.legacy_default_end_width)?;
+                }
                 let mut flags = if pl.is_closed { 1i16 } else { 0 };
+                if pl.is_curve_fit {
+                    flags |= 2;
+                }
+                if pl.is_spline_fit || pl.smooth_type != PolylineSmoothType::NoSmooth {
+                    flags |= 4;
+                }
                 if pl.linetype_generation {
                     flags |= 128;
                 }
                 w.write_i16(70, flags)?;
+                if pl.smooth_type != PolylineSmoothType::NoSmooth {
+                    w.write_i16(75, pl.smooth_type as i16)?;
+                }
                 Self::write_r12_normal(pl.common.normal, w)?;
                 Self::write_r12_xdata(&pl.common.object, w)?;
-                for v in &pl.vertexes {
+                for v in &pl.spline_control_vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     w.write_str(8, &pl.common.layer)?;
                     w.write_f64(10, v.position.x)?;
@@ -1046,6 +1063,34 @@ impl DxfR12Codec {
                     if v.bulge != 0.0 {
                         w.write_f64(42, v.bulge)?;
                     }
+                    w.write_i16(70, VertexTypeFlags::SPLINE_CONTROL_FRAME.bits())?;
+                }
+                for (idx, v) in pl.vertexes.iter().enumerate() {
+                    w.write_str(0, DxfObjectCode::VERTEX)?;
+                    w.write_str(8, &pl.common.layer)?;
+                    w.write_f64(10, v.position.x)?;
+                    w.write_f64(20, v.position.y)?;
+                    w.write_f64(30, pl.elevation)?;
+                    if v.start_width != 0.0 {
+                        w.write_f64(40, v.start_width)?;
+                    }
+                    if v.end_width != 0.0 {
+                        w.write_f64(41, v.end_width)?;
+                    }
+                    if v.bulge != 0.0 {
+                        w.write_f64(42, v.bulge)?;
+                    }
+                    let tangent = pl.vertex_tangents.get(idx).copied().flatten();
+                    let mut vf = pl.vertex_flags.get(idx).copied().unwrap_or(0);
+                    if tangent.is_some() {
+                        vf |= VertexTypeFlags::CURVE_FIT_TANGENT_DEFINED.bits();
+                    }
+                    if vf != 0 {
+                        w.write_i16(70, vf)?;
+                    }
+                    if let Some(tan) = tangent {
+                        w.write_f64(50, tan)?;
+                    }
                 }
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
                 w.write_str(8, &pl.common.layer)?;
@@ -1054,11 +1099,14 @@ impl DxfR12Codec {
                 w.write_str(0, DxfObjectCode::POLYLINE)?;
                 Self::write_r12_common(&pl.common, w)?;
                 w.write_i16(66, 1)?;
+                let has_spline = pl.is_spline_fit
+                    || pl.smooth_type != PolylineSmoothType::NoSmooth
+                    || !pl.spline_fit_vertexes.is_empty();
                 let mut flags = 8i16;
                 if pl.is_closed {
                     flags |= 1;
                 }
-                if pl.smooth_type != PolylineSmoothType::NoSmooth {
+                if has_spline {
                     flags |= 4;
                 }
                 if pl.linetype_generation {
@@ -1069,6 +1117,12 @@ impl DxfR12Codec {
                     w.write_i16(75, pl.smooth_type as i16)?;
                 }
                 Self::write_r12_xdata(&pl.common.object, w)?;
+                let primary_vflag = if has_spline {
+                    (VertexTypeFlags::POLYLINE_3D_VERTEX | VertexTypeFlags::SPLINE_CONTROL_FRAME)
+                        .bits()
+                } else {
+                    VertexTypeFlags::POLYLINE_3D_VERTEX.bits()
+                };
                 for v in &pl.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     if pl.common.is_paper_space {
@@ -1078,7 +1132,23 @@ impl DxfR12Codec {
                     w.write_f64(10, v.x)?;
                     w.write_f64(20, v.y)?;
                     w.write_f64(30, v.z)?;
-                    w.write_i16(70, 32)?;
+                    w.write_i16(70, primary_vflag)?;
+                }
+                for v in &pl.spline_fit_vertexes {
+                    w.write_str(0, DxfObjectCode::VERTEX)?;
+                    if pl.common.is_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
+                    w.write_str(8, &pl.common.layer)?;
+                    w.write_f64(10, v.x)?;
+                    w.write_f64(20, v.y)?;
+                    w.write_f64(30, v.z)?;
+                    w.write_i16(
+                        70,
+                        (VertexTypeFlags::POLYLINE_3D_VERTEX
+                            | VertexTypeFlags::SPLINE_VERTEX_CREATED)
+                            .bits(),
+                    )?;
                 }
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
                 if pl.common.is_paper_space {
@@ -1104,11 +1174,27 @@ impl DxfR12Codec {
                 }
                 for face in &pf.faces {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
-                    let layer = face.face_layer.as_deref().unwrap_or(&pf.common.layer);
-                    w.write_str(8, layer)?;
+                    if let Some(ref layer) = face.face_layer {
+                        w.write_str(8, layer)?;
+                    }
+                    if let Some(ref lt) = face.face_linetype {
+                        if !lt.is_empty() && !lt.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) {
+                            w.write_str(6, lt)?;
+                        }
+                    }
                     if let Some(col) = face.face_color {
                         if !col.is_by_layer() {
                             w.write_i16(62, col.index)?;
+                        }
+                    }
+                    if let Some(lw) = face.face_lineweight {
+                        if lw != Lineweight::ByLayer {
+                            w.write_i16(370, lw.as_i16())?;
+                        }
+                    }
+                    if let Some(tr) = face.face_transparency {
+                        if !tr.is_by_layer() {
+                            w.write_i32(440, tr.to_alpha_value())?;
                         }
                     }
                     w.write_f64(10, 0.0)?;
@@ -1126,9 +1212,15 @@ impl DxfR12Codec {
                 w.write_str(0, DxfObjectCode::POLYLINE)?;
                 Self::write_r12_common(&pm.common, w)?;
                 w.write_i16(66, 1)?;
+                let has_spline = pm.is_spline_fit
+                    || pm.smooth_type != PolylineSmoothType::NoSmooth
+                    || !pm.spline_fit_vertexes.is_empty();
                 let mut flags = 16i16;
                 if pm.is_closed_in_m {
                     flags |= 1;
+                }
+                if has_spline {
+                    flags |= 4;
                 }
                 if pm.is_closed_in_n {
                     flags |= 32;
@@ -1140,13 +1232,32 @@ impl DxfR12Codec {
                 w.write_i16(74, pm.density_n)?;
                 w.write_i16(75, pm.smooth_type as i16)?;
                 Self::write_r12_xdata(&pm.common.object, w)?;
+                let primary_vflag = if has_spline {
+                    (VertexTypeFlags::POLYGON_MESH_VERTEX | VertexTypeFlags::SPLINE_CONTROL_FRAME)
+                        .bits()
+                } else {
+                    VertexTypeFlags::POLYGON_MESH_VERTEX.bits()
+                };
                 for v in &pm.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
                     w.write_str(8, &pm.common.layer)?;
                     w.write_f64(10, v.x)?;
                     w.write_f64(20, v.y)?;
                     w.write_f64(30, v.z)?;
-                    w.write_i16(70, 64)?;
+                    w.write_i16(70, primary_vflag)?;
+                }
+                for v in &pm.spline_fit_vertexes {
+                    w.write_str(0, DxfObjectCode::VERTEX)?;
+                    w.write_str(8, &pm.common.layer)?;
+                    w.write_f64(10, v.x)?;
+                    w.write_f64(20, v.y)?;
+                    w.write_f64(30, v.z)?;
+                    w.write_i16(
+                        70,
+                        (VertexTypeFlags::POLYGON_MESH_VERTEX
+                            | VertexTypeFlags::SPLINE_VERTEX_CREATED)
+                            .bits(),
+                    )?;
                 }
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
                 w.write_str(8, &pm.common.layer)?;
@@ -2912,13 +3023,28 @@ impl DxfR12Codec {
                 let is_polygon_mesh = (flags & 16) != 0;
                 let is_3d = (flags & 8) != 0;
                 let is_closed = (flags & 1) != 0;
+                let is_spline_fit = (flags & 4) != 0;
+                let is_curve_fit = (flags & 2) != 0;
                 let mut verts_2d = Vec::new();
+                let mut control_verts_2d = Vec::new();
+                let mut verts_2d_tangents: Vec<Option<f64>> = Vec::new();
+                let mut verts_2d_flags: Vec<i16> = Vec::new();
                 let mut verts_3d = Vec::new();
+                let mut control_verts_3d = Vec::new();
+                let mut fitted_verts_3d = Vec::new();
                 let mut faces = Vec::new();
+                let mut seqend_handle: Option<String> = None;
                 while !reader.is_eof() && reader.code() == 0 {
                     let sub = reader.value().as_str().to_ascii_uppercase();
                     if sub == DxfObjectCode::END_SEQUENCE {
-                        while reader.next()? && reader.code() != 0 {}
+                        while reader.next()? && reader.code() != 0 {
+                            if reader.code() == 5 {
+                                let h = reader.value().as_str().trim().to_string();
+                                if !h.is_empty() {
+                                    seqend_handle = Some(h);
+                                }
+                            }
+                        }
                         break;
                     } else if sub == DxfObjectCode::VERTEX {
                         let mut vx = 0.0;
@@ -2927,15 +3053,46 @@ impl DxfR12Codec {
                         let mut sw = def_start_w;
                         let mut ew = def_end_w;
                         let mut bulge = 0.0;
+                        let mut tangent: Option<f64> = None;
                         let mut vflags = 0i16;
                         let mut vlayer: Option<String> = None;
+                        let mut vlinetype: Option<String> = None;
                         let mut vcolor: Option<AciColor> = None;
+                        let mut vcolor_name: Option<String> = None;
+                        let mut vlineweight: Option<Lineweight> = None;
+                        let mut vtransparency: Option<Transparency> = None;
                         let mut fi = [0i16; 4];
                         while reader.next()? && reader.code() != 0 {
                             match reader.code() {
+                                6 => vlinetype = Some(reader.value().as_str().to_string()),
                                 8 => vlayer = Some(reader.value().as_str().to_string()),
                                 62 => {
-                                    vcolor = Some(AciColor::from_cad_index(reader.value().as_i16()))
+                                    if !vcolor.is_some_and(|c| c.use_true_color) {
+                                        vcolor = Some(AciColor::from_cad_index(
+                                            reader.value().as_i16(),
+                                        ));
+                                    }
+                                }
+                                370 => {
+                                    if let Some(lw) = Lineweight::from_i16(reader.value().as_i16())
+                                    {
+                                        vlineweight = Some(lw);
+                                    }
+                                }
+                                420 => {
+                                    vcolor =
+                                        Some(AciColor::from_true_color(reader.value().as_i32()));
+                                }
+                                430 => {
+                                    let cn = reader.value().as_str().to_string();
+                                    if !cn.is_empty() {
+                                        vcolor_name = Some(cn);
+                                    }
+                                }
+                                440 => {
+                                    vtransparency = Some(Transparency::from_dxf_alpha_value(
+                                        reader.value().as_i32(),
+                                    ));
                                 }
                                 10 => vx = reader.value().as_f64(),
                                 20 => vy = reader.value().as_f64(),
@@ -2943,6 +3100,7 @@ impl DxfR12Codec {
                                 40 => sw = reader.value().as_f64(),
                                 41 => ew = reader.value().as_f64(),
                                 42 => bulge = reader.value().as_f64(),
+                                50 => tangent = Some(reader.value().as_f64()),
                                 70 => vflags = reader.value().as_i16(),
                                 71 => fi[0] = reader.value().as_i16(),
                                 72 => fi[1] = reader.value().as_i16(),
@@ -2957,21 +3115,44 @@ impl DxfR12Codec {
                                 if !indices.is_empty() {
                                     let mut face = PolyfaceMeshFace::new(indices);
                                     face.face_layer = vlayer;
+                                    face.face_linetype = vlinetype;
                                     face.face_color = vcolor;
+                                    face.face_color_name = vcolor_name;
+                                    face.face_lineweight = vlineweight;
+                                    face.face_transparency = vtransparency;
                                     faces.push(face);
                                 }
                             } else {
                                 verts_3d.push(Vector3::new(vx, vy, vz));
                             }
-                        } else if (flags & 4) != 0 && (vflags & 16) != 0 {
-                            // Skip spline control-frame vertices on SPLINE_FIT polylines.
                         } else if is_polygon_mesh || is_3d {
-                            verts_3d.push(Vector3::new(vx, vy, vz));
+                            let pt = Vector3::new(vx, vy, vz);
+                            if is_spline_fit {
+                                if (vflags & VertexTypeFlags::SPLINE_CONTROL_FRAME.bits()) != 0 {
+                                    control_verts_3d.push(pt);
+                                } else if (vflags & VertexTypeFlags::SPLINE_VERTEX_CREATED.bits())
+                                    != 0
+                                {
+                                    fitted_verts_3d.push(pt);
+                                } else {
+                                    verts_3d.push(pt);
+                                }
+                            } else {
+                                verts_3d.push(pt);
+                            }
                         } else {
                             let mut v = Polyline2DVertex::with_bulge(vx, vy, bulge);
                             v.start_width = sw;
                             v.end_width = ew;
-                            verts_2d.push(v);
+                            if is_spline_fit
+                                && (vflags & VertexTypeFlags::SPLINE_CONTROL_FRAME.bits()) != 0
+                            {
+                                control_verts_2d.push(v);
+                            } else {
+                                verts_2d.push(v);
+                                verts_2d_tangents.push(tangent);
+                                verts_2d_flags.push(vflags);
+                            }
                         }
                     } else {
                         break;
@@ -2981,11 +3162,25 @@ impl DxfR12Codec {
                     let mut pf = PolyfaceMesh::new(verts_3d, faces);
                     common.entity_type = EntityType::PolyfaceMesh;
                     pf.common = common;
+                    pf.end_sequence_handle = seqend_handle;
                     Ok(Some(pf.into()))
                 } else if is_polygon_mesh {
-                    let mut pm = PolygonMesh::new(m_count, n_count, verts_3d);
+                    let (primary_verts, fitted_verts) = if is_spline_fit {
+                        if !control_verts_3d.is_empty() {
+                            (control_verts_3d, fitted_verts_3d)
+                        } else if !verts_3d.is_empty() {
+                            (verts_3d, fitted_verts_3d)
+                        } else {
+                            (fitted_verts_3d, Vec::new())
+                        }
+                    } else {
+                        (verts_3d, Vec::new())
+                    };
+                    let mut pm = PolygonMesh::new(m_count, n_count, primary_verts);
                     common.entity_type = EntityType::PolygonMesh;
                     pm.common = common;
+                    pm.spline_fit_vertexes = fitted_verts;
+                    pm.is_spline_fit = is_spline_fit;
                     pm.is_closed_in_m = (flags & 1) != 0;
                     pm.is_closed_in_n = (flags & 32) != 0;
                     pm.density_m = density_m;
@@ -2996,11 +3191,25 @@ impl DxfR12Codec {
                         8 => PolylineSmoothType::Bezier,
                         _ => PolylineSmoothType::NoSmooth,
                     };
+                    pm.end_sequence_handle = seqend_handle;
                     Ok(Some(pm.into()))
                 } else if is_3d {
-                    let mut pl = Polyline3D::new(verts_3d, is_closed);
+                    let (primary_verts, fitted_verts) = if is_spline_fit {
+                        if !control_verts_3d.is_empty() {
+                            (control_verts_3d, fitted_verts_3d)
+                        } else if !verts_3d.is_empty() {
+                            (verts_3d, fitted_verts_3d)
+                        } else {
+                            (fitted_verts_3d, Vec::new())
+                        }
+                    } else {
+                        (verts_3d, Vec::new())
+                    };
+                    let mut pl = Polyline3D::new(primary_verts, is_closed);
                     common.entity_type = EntityType::Polyline3D;
                     pl.common = common;
+                    pl.spline_fit_vertexes = fitted_verts;
+                    pl.is_spline_fit = is_spline_fit;
                     pl.linetype_generation = (flags & 128) != 0;
                     pl.smooth_type = match smooth_type {
                         5 => PolylineSmoothType::Quadratic,
@@ -3008,13 +3217,50 @@ impl DxfR12Codec {
                         8 => PolylineSmoothType::Bezier,
                         _ => PolylineSmoothType::NoSmooth,
                     };
+                    pl.end_sequence_handle = seqend_handle;
                     Ok(Some(pl.into()))
                 } else {
-                    let mut pl = Polyline2D::new(verts_2d, is_closed);
+                    let (primary_2d, ctrl_2d, tangents_2d, vflags_2d) =
+                        if verts_2d.is_empty() && !control_verts_2d.is_empty() {
+                            let count = control_verts_2d.len();
+                            (
+                                control_verts_2d,
+                                Vec::new(),
+                                Vec::new(),
+                                vec![VertexTypeFlags::SPLINE_CONTROL_FRAME.bits(); count],
+                            )
+                        } else {
+                            (verts_2d, control_verts_2d, verts_2d_tangents, verts_2d_flags)
+                        };
+                    let mut pl = Polyline2D::new(primary_2d, is_closed);
                     pl.common = common;
                     pl.elevation = elevation;
                     pl.thickness = thickness;
                     pl.linetype_generation = (flags & 128) != 0;
+                    pl.legacy_default_start_width = def_start_w;
+                    pl.legacy_default_end_width = def_end_w;
+                    pl.end_sequence_handle = seqend_handle;
+                    pl.smooth_type = match smooth_type {
+                        5 => PolylineSmoothType::Quadratic,
+                        6 => PolylineSmoothType::Cubic,
+                        8 => PolylineSmoothType::Bezier,
+                        _ => PolylineSmoothType::NoSmooth,
+                    };
+                    pl.is_curve_fit = is_curve_fit;
+                    pl.is_spline_fit = is_spline_fit;
+                    if tangents_2d.iter().any(Option::is_some) {
+                        pl.vertex_tangents = tangents_2d;
+                    }
+                    if vflags_2d.iter().any(|&f| f != 0) {
+                        pl.vertex_flags = vflags_2d;
+                    }
+                    pl.spline_control_vertexes = ctrl_2d;
+                    pl.is_heavyweight = pl.smooth_type != PolylineSmoothType::NoSmooth
+                        || pl.is_curve_fit
+                        || pl.is_spline_fit
+                        || !pl.vertex_tangents.is_empty()
+                        || !pl.vertex_flags.is_empty()
+                        || !pl.spline_control_vertexes.is_empty();
                     Ok(Some(pl.into()))
                 }
             }

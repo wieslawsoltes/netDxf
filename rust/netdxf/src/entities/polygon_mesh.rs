@@ -14,6 +14,8 @@ pub struct PolygonMesh {
     pub m: i16,
     pub n: i16,
     pub vertexes: Vec<Vector3>,
+    pub spline_fit_vertexes: Vec<Vector3>,
+    pub is_spline_fit: bool,
     pub is_closed_in_m: bool,
     pub is_closed_in_n: bool,
     pub smooth_type: PolylineSmoothType,
@@ -63,6 +65,8 @@ impl PolygonMesh {
             m,
             n,
             vertexes,
+            spline_fit_vertexes: Vec::new(),
+            is_spline_fit: false,
             is_closed_in_m: false,
             is_closed_in_n: false,
             smooth_type: PolylineSmoothType::NoSmooth,
@@ -144,6 +148,9 @@ impl PolygonMesh {
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
         for v in &mut self.vertexes {
+            *v = transformation * *v + translation;
+        }
+        for v in &mut self.spline_fit_vertexes {
             *v = transformation * *v + translation;
         }
     }

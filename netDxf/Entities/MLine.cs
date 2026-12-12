@@ -762,13 +762,17 @@ namespace netDxf.Entities
                 v = transWO * v;
                 Vector2 miter = new Vector2(v.X, v.Y);
 
+                List<double>[] oldDistances = this.Vertexes[i].Distances;
                 List<double>[] newDistances = new List<double>[this.style.Elements.Count];
                 for (int j = 0; j < this.style.Elements.Count; j++)
                 {
-                    newDistances[j] = new List<double>(); 
-                    for (int k = 0; k < this.Vertexes[i].Distances[j].Count; k++)
+                    newDistances[j] = new List<double>();
+                    if (oldDistances != null && j < oldDistances.Length && oldDistances[j] != null)
                     {
-                        newDistances[j].Add(this.Vertexes[i].Distances[j][k]*newScale);
+                        for (int k = 0; k < oldDistances[j].Count; k++)
+                        {
+                            newDistances[j].Add(oldDistances[j][k] * newScale);
+                        }
                     }
                 }
                 List<double>[] newFill = null;
@@ -790,7 +794,7 @@ namespace netDxf.Entities
                 this.vertexes[i] = new MLineVertex(position, direction, miter, newDistances, newFill);
             }
 
-            if (Vector2.CrossProduct(this.Vertexes[0].Miter, this.Vertexes[0].Direction) < 0) newScale = -newScale;
+            if (this.Vertexes.Count > 0 && Vector2.CrossProduct(this.Vertexes[0].Miter, this.Vertexes[0].Direction) < 0) newScale = -newScale;
 
             this.Elevation = newElevation;
             this.Normal = newNormal;

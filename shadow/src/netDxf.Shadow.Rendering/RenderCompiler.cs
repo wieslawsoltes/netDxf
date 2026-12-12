@@ -118,7 +118,6 @@ public sealed partial class RenderCompiler
             { Regions = data.Regions, Strokes = data.Strokes, TextLayout = data.TextLayout, SourceToWorld = occurrence.SourceToWorld,
                 IsPresentationOnly = occurrence.IsPresentationOnly, PatternToWorld = metricSpace == LinetypeMetricSpace.Definition ? occurrence.SourceToWorld : Affine3.Identity,
                 Clips = clips };
-        _ = StrokePattern.GetContours(item);
         return item;
     }
 

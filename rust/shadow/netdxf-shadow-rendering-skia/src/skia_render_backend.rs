@@ -228,7 +228,7 @@ impl SkiaRenderBackend {
 
         for (idx, item) in scene.items.iter().enumerate() {
             if is_retained_batchable_stroke(item) {
-                let color = item.paint.argb;
+                let color = resolve_argb_alpha(None, item.paint.argb);
                 let width = (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0) as f32;
                 let w_key = (width * 10.0).round().max(10.0) as u32;
                 let entry = pending.entry((color, w_key)).or_insert_with(|| {
@@ -292,10 +292,18 @@ impl SkiaRenderBackend {
 
         let is_selected = !sel_set.is_empty()
             && (sel_set.contains(item.key.as_str()) || sel_set.contains(item.entity.as_str()));
-        let base_argb = if is_selected && frame.selection_color != 0 {
-            frame.selection_color
+        let base_argb = resolve_argb_alpha(
+            None,
+            if is_selected && frame.selection_color != 0 {
+                frame.selection_color
+            } else {
+                item.paint.argb
+            },
+        );
+        let sw = if is_selected {
+            2.4_f32
         } else {
-            item.paint.argb
+            (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0) as f32
         };
 
         let clip_slice = if !item.clips.is_empty() {
@@ -314,7 +322,9 @@ impl SkiaRenderBackend {
             }
         }
 
-        // Raster image blit (affine quad via corners, item.image_clip + clip_polygon + clip_outside, brightness/contrast/fade)
+        // Raster image blit (affine quad via corners with top U-axis s2-s3, item.paint.argb
+        // alpha opacity, item.image_clip + clip_polygon + clip_outside, brightness/contrast/fade,
+        // and fallback boundary outline when unresolved)
         let img_name = item
             .cad_image
             .as_ref()
@@ -322,6 +332,11 @@ impl SkiaRenderBackend {
             .map(|ci| ci.file_name.as_str())
             .or(item.image.as_deref());
         if let Some(image_file) = img_name {
+            let img_clipped = item
+                .image_clip
+                .as_ref()
+                .is_some_and(|ic| apply_skia_clip(canvas, ic, frame));
+            let img_alpha = ((resolve_argb_alpha(None, item.paint.argb) >> 24) & 0xFF) as u8;
             let sk_img_opt = resolved_sk_images.entry(image_file).or_insert_with(|| {
                 let (iw, ih, rgba) = self.resolve_image(image_file)?;
                 let img_info = ImageInfo::new(
@@ -334,20 +349,27 @@ impl SkiaRenderBackend {
                 skia_safe::images::raster_from_data(&img_info, data, (iw as usize) * 4)
             });
             if let Some(ref sk_img) = *sk_img_opt {
-                let img_clipped = item
-                    .image_clip
-                    .as_ref()
-                    .is_some_and(|ic| apply_skia_clip(canvas, ic, frame));
+                img_paint.set_alpha(img_alpha);
                 if let Some(ref ci) = item.cad_image {
                     if ci.corners.len() >= 4 {
                         let s0 = frame.viewport.world_to_screen(ci.corners[0]);
                         let s1 = frame.viewport.world_to_screen(ci.corners[1]);
+                        let s2 = frame.viewport.world_to_screen(ci.corners[2]);
                         let s3 = frame.viewport.world_to_screen(ci.corners[3]);
+                        let (ux, uy) = {
+                            let top_x = s2.x - s3.x;
+                            let top_y = s2.y - s3.y;
+                            if top_x.hypot(top_y) > 1e-6 {
+                                (top_x, top_y)
+                            } else {
+                                (s1.x - s0.x, s1.y - s0.y)
+                            }
+                        };
                         let iw = (sk_img.width() as f32).max(1.0);
                         let ih = (sk_img.height() as f32).max(1.0);
                         let mat = SkMatrix::from_affine(&[
-                            ((s1.x - s0.x) as f32) / iw,
-                            ((s1.y - s0.y) as f32) / iw,
+                            (ux as f32) / iw,
+                            (uy as f32) / iw,
                             ((s0.x - s3.x) as f32) / ih,
                             ((s0.y - s3.y) as f32) / ih,
                             s3.x as f32,
@@ -413,9 +435,57 @@ impl SkiaRenderBackend {
                     );
                     canvas.draw_image_rect(sk_img, None, dst, img_paint);
                 }
-                if img_clipped {
-                    canvas.restore();
+                img_paint.set_alpha(255);
+            } else {
+                // Draw unresolved raster image fallback boundary outline matching ProGPU & Studio.
+                stroke_paint.set_style(PaintStyle::Stroke);
+                stroke_paint.set_color(Color::new(base_argb));
+                stroke_paint.set_stroke_width(sw);
+                let mut ob = PathBuilder::new();
+                let mut has_outline = false;
+                if let Some(ref ci) = item.cad_image {
+                    if ci.corners.len() >= 4 {
+                        let outline_pts = if !ci.clip_outside && ci.clip_polygon.len() >= 3 {
+                            ci.clip_polygon.as_slice()
+                        } else {
+                            &ci.corners[..4]
+                        };
+                        for (i, &p) in outline_pts.iter().enumerate() {
+                            let sp = frame.viewport.world_to_screen(p);
+                            if i == 0 {
+                                ob.move_to((sp.x as f32, sp.y as f32));
+                            } else {
+                                ob.line_to((sp.x as f32, sp.y as f32));
+                            }
+                        }
+                        ob.close();
+                        has_outline = true;
+                    }
+                } else if !item.bounds.is_empty() {
+                    let b = item.bounds;
+                    let corners = [
+                        Vec3::xy(b.min_x, b.min_y),
+                        Vec3::xy(b.max_x, b.min_y),
+                        Vec3::xy(b.max_x, b.max_y),
+                        Vec3::xy(b.min_x, b.max_y),
+                    ];
+                    for (i, &p) in corners.iter().enumerate() {
+                        let sp = frame.viewport.world_to_screen(p);
+                        if i == 0 {
+                            ob.move_to((sp.x as f32, sp.y as f32));
+                        } else {
+                            ob.line_to((sp.x as f32, sp.y as f32));
+                        }
+                    }
+                    ob.close();
+                    has_outline = true;
                 }
+                if has_outline {
+                    canvas.draw_path(&ob.detach(), stroke_paint);
+                }
+            }
+            if img_clipped {
+                canvas.restore();
             }
         }
 
@@ -430,12 +500,17 @@ impl SkiaRenderBackend {
                 continue;
             }
             if let Some(ref grad) = region.gradient {
-                let alpha = ((base_argb >> 24) & 0xFF) as u8;
+                let grad_argb = resolve_argb_alpha(region.argb, base_argb);
+                let alpha = ((grad_argb >> 24) & 0xFF) as u8;
                 let plan = GradientPlan::from_cad_gradient(
                     grad,
                     if alpha == 0 { 255 } else { alpha },
                 );
-                let colors: Vec<Color> = plan.colors.iter().map(|&c| Color::new(c)).collect();
+                let colors: Vec<Color> = plan
+                    .colors
+                    .iter()
+                    .map(|&c| Color::new(resolve_argb_alpha(None, c)))
+                    .collect();
                 let pos: Vec<f32> = plan.positions.iter().map(|&p| p as f32).collect();
                 let origin = frame.viewport.world_to_screen(grad.frame.translation);
                 let scale = frame.viewport.zoom;
@@ -495,11 +570,6 @@ impl SkiaRenderBackend {
         } else {
             PaintStyle::Stroke
         });
-        let sw = if is_selected {
-            2.4_f32
-        } else {
-            (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0) as f32
-        };
         stroke_paint.set_stroke_width(sw);
         dot_paint.set_color(Color::new(base_argb));
 
@@ -561,7 +631,7 @@ impl SkiaRenderBackend {
                 continue;
             }
             let g_argb = if is_selected && frame.selection_color != 0 {
-                frame.selection_color
+                resolve_argb_alpha(None, frame.selection_color)
             } else {
                 resolve_argb_alpha(group.argb, item.paint.argb)
             };
@@ -591,7 +661,7 @@ impl SkiaRenderBackend {
                 }
                 let mask_argb = match region.argb {
                     Some(c) if c != BACKGROUND_MASK_ARGB => resolve_argb_alpha(Some(c), base_argb),
-                    _ => frame.background_argb,
+                    _ => resolve_argb_alpha(None, frame.background_argb),
                 };
                 fill_paint.set_color(Color::new(mask_argb));
                 let mut builder = PathBuilder::new_with_fill_type(match region.fill_rule {
@@ -629,7 +699,7 @@ impl SkiaRenderBackend {
                             continue;
                         }
                         let r_argb = if is_selected && frame.selection_color != 0 {
-                            frame.selection_color
+                            resolve_argb_alpha(None, frame.selection_color)
                         } else {
                             resolve_argb_alpha(run.style.argb, item.paint.argb)
                         };
@@ -692,7 +762,7 @@ impl SkiaRenderBackend {
                         let sa = frame.viewport.world_to_screen(wa);
                         let sb = frame.viewport.world_to_screen(wb);
                         let r_argb = if is_selected && frame.selection_color != 0 {
-                            frame.selection_color
+                            resolve_argb_alpha(None, frame.selection_color)
                         } else {
                             resolve_argb_alpha(rule.color, item.paint.argb)
                         };
@@ -793,7 +863,7 @@ impl SkiaRenderBackend {
         {
             let mut surface = surfaces::wrap_pixels(&info, &mut pixels, row_bytes, None)?;
             let canvas = surface.canvas();
-            canvas.clear(Color::new(frame.background_argb));
+            canvas.clear(Color::new(resolve_argb_alpha(None, frame.background_argb)));
 
             let sel_set: HashSet<&str> = if frame.selection.is_empty() {
                 HashSet::new()
@@ -865,7 +935,7 @@ impl SkiaRenderBackend {
                                         world_pushed = true;
                                     }
                                     stroke_paint.set_style(PaintStyle::Stroke);
-                                    stroke_paint.set_color(Color::new(batch.argb));
+                                    stroke_paint.set_color(Color::new(resolve_argb_alpha(None, batch.argb)));
                                     stroke_paint
                                         .set_stroke_width((f64::from(batch.screen_width) / ppu) as f32);
                                     canvas.draw_path(&batch.path, &stroke_paint);
@@ -914,7 +984,7 @@ impl SkiaRenderBackend {
                                              paint: &mut Paint| {
                     if let Some((argb, wt)) = key_slot.take() {
                         paint.set_style(PaintStyle::Stroke);
-                        paint.set_color(Color::new(argb));
+                        paint.set_color(Color::new(resolve_argb_alpha(None, argb)));
                         paint.set_stroke_width((wt as f32) * 0.1);
                         let path = std::mem::replace(builder, PathBuilder::new()).detach();
                         if !path.is_empty() {
@@ -930,11 +1000,14 @@ impl SkiaRenderBackend {
                     let is_selected = !sel_set.is_empty()
                         && (sel_set.contains(item.key.as_str())
                             || sel_set.contains(item.entity.as_str()));
-                    let base_argb = if is_selected && frame.selection_color != 0 {
-                        frame.selection_color
-                    } else {
-                        item.paint.argb
-                    };
+                    let base_argb = resolve_argb_alpha(
+                        None,
+                        if is_selected && frame.selection_color != 0 {
+                            frame.selection_color
+                        } else {
+                            item.paint.argb
+                        },
+                    );
                     let clip_slice = if !item.clips.is_empty() {
                         item.clips.as_slice()
                     } else if let Some(ref c) = item.clip {
@@ -1083,13 +1156,25 @@ impl SkiaRenderBackend {
             let clip_polys = item_clip_screen_polygons(item, frame.viewport);
             let is_selected = !sel_set.is_empty()
                 && (sel_set.contains(item.key.as_str()) || sel_set.contains(item.entity.as_str()));
-            let base_argb = if is_selected && frame.selection_color != 0 {
-                frame.selection_color
+            let base_argb = resolve_argb_alpha(
+                None,
+                if is_selected && frame.selection_color != 0 {
+                    frame.selection_color
+                } else {
+                    item.paint.argb
+                },
+            );
+            let stroke_rgba = unpack_argb_to_rgba(base_argb);
+            let stroke_width = if is_selected {
+                2.4
             } else {
-                item.paint.argb
+                (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0)
             };
+            let radius = ((stroke_width - 1.0) * 0.5).round().clamp(0.0, 4.0) as i32;
 
-            // Blit resolved raster image (affine quad + clip_polygon + clip_outside + brightness/contrast/fade)
+            // Blit resolved raster image (affine quad with top U-axis s2-s3 + alpha opacity +
+            // clip_polygon + clip_outside + brightness/contrast/fade, or fallback boundary outline
+            // when unresolved)
             let img_name = item
                 .cad_image
                 .as_ref()
@@ -1097,32 +1182,39 @@ impl SkiaRenderBackend {
                 .map(|ci| ci.file_name.as_str())
                 .or(item.image.as_deref());
             if let Some(image_file) = img_name {
+                let mut img_clip_rect = clip_rect;
+                let mut img_clip_polys = clip_polys.clone();
+                if let Some(ref ic) = item.image_clip {
+                    img_clip_rect = combine_clip_screen_rect(img_clip_rect, ic, frame.viewport);
+                    append_clip_screen_polygon(&mut img_clip_polys, ic, frame.viewport);
+                }
+                let img_alpha = ((resolve_argb_alpha(None, item.paint.argb) >> 24) & 0xFF) as u8;
                 let entry = resolved_images
                     .entry(image_file)
                     .or_insert_with(|| self.resolve_image(image_file));
+                let mut blitted = false;
                 if let Some((iw, ih, ref rgba)) = *entry {
-                    let mut img_clip_rect = clip_rect;
-                    let mut img_clip_polys = clip_polys.clone();
-                    if let Some(ref ic) = item.image_clip {
-                        img_clip_rect = combine_clip_screen_rect(img_clip_rect, ic, frame.viewport);
-                        append_clip_screen_polygon(&mut img_clip_polys, ic, frame.viewport);
-                    }
-                    if let Some(ref ci) = item.cad_image {
-                        if ci.corners.len() >= 4 {
-                            blit_cad_image_affine_rgba(
-                                &mut pixels,
-                                w,
-                                h,
-                                iw as usize,
-                                ih as usize,
-                                rgba,
-                                ci,
-                                frame.viewport,
-                                bg,
-                                img_clip_rect,
-                                &img_clip_polys,
-                            );
-                        } else {
+                    if iw > 0 && ih > 0 {
+                        if let Some(ref ci) = item.cad_image {
+                            if ci.corners.len() >= 4 {
+                                blit_cad_image_affine_rgba(
+                                    &mut pixels,
+                                    w,
+                                    h,
+                                    iw as usize,
+                                    ih as usize,
+                                    rgba,
+                                    ci,
+                                    frame.viewport,
+                                    bg,
+                                    img_alpha,
+                                    img_clip_rect,
+                                    &img_clip_polys,
+                                );
+                                blitted = true;
+                            }
+                        }
+                        if !blitted {
                             blit_image_rgba(
                                 &mut pixels,
                                 w,
@@ -1132,20 +1224,50 @@ impl SkiaRenderBackend {
                                 rgba,
                                 item,
                                 frame,
+                                img_alpha,
+                                img_clip_rect,
+                                &img_clip_polys,
+                            );
+                            blitted = true;
+                        }
+                    }
+                }
+                if !blitted {
+                    if let Some(ref ci) = item.cad_image {
+                        if ci.corners.len() >= 4 {
+                            let outline_pts = if !ci.clip_outside && ci.clip_polygon.len() >= 3 {
+                                ci.clip_polygon.as_slice()
+                            } else {
+                                &ci.corners[..4]
+                            };
+                            draw_closed_world_outline_rgba(
+                                &mut pixels,
+                                w,
+                                h,
+                                outline_pts,
+                                frame.viewport,
+                                stroke_rgba,
+                                radius,
                                 img_clip_rect,
                                 &img_clip_polys,
                             );
                         }
-                    } else {
-                        blit_image_rgba(
+                    } else if !item.bounds.is_empty() {
+                        let b = item.bounds;
+                        let corners = [
+                            Vec3::xy(b.min_x, b.min_y),
+                            Vec3::xy(b.max_x, b.min_y),
+                            Vec3::xy(b.max_x, b.max_y),
+                            Vec3::xy(b.min_x, b.max_y),
+                        ];
+                        draw_closed_world_outline_rgba(
                             &mut pixels,
                             w,
                             h,
-                            iw,
-                            ih,
-                            rgba,
-                            item,
-                            frame,
+                            &corners,
+                            frame.viewport,
+                            stroke_rgba,
+                            radius,
                             img_clip_rect,
                             &img_clip_polys,
                         );
@@ -1164,6 +1286,8 @@ impl SkiaRenderBackend {
                     continue;
                 }
                 if let Some(ref grad) = region.gradient {
+                    let grad_alpha =
+                        ((resolve_argb_alpha(region.argb, base_argb) >> 24) & 0xFF) as u8;
                     fill_contours_gradient_rgba(
                         &mut pixels,
                         w,
@@ -1171,7 +1295,7 @@ impl SkiaRenderBackend {
                         &region.contours,
                         region.fill_rule,
                         grad,
-                        ((base_argb >> 24) & 0xFF) as u8,
+                        grad_alpha,
                         frame,
                         clip_rect,
                         &clip_polys,
@@ -1192,9 +1316,6 @@ impl SkiaRenderBackend {
                 }
             }
 
-            let stroke_rgba = unpack_argb_to_rgba(base_argb);
-            let radius = ((item.paint.lineweight * 0.5).floor() as i32).clamp(0, 4);
-
             if item.filled && !item.contours.is_empty() {
                 fill_contours_aet_rgba(
                     &mut pixels,
@@ -1209,10 +1330,12 @@ impl SkiaRenderBackend {
                 );
             }
 
-            let has_pattern = item.paint.pattern.as_ref().is_some_and(|p| {
-                !p.dashes.is_empty()
-                    && p.dashes.iter().map(|d| d.abs() * frame.viewport.zoom).sum::<f64>() >= 2.5
-            });
+            let has_pattern = !item.filled
+                && item.paint.pattern.as_ref().is_some_and(|p| {
+                    !p.dashes.is_empty()
+                        && p.dashes.iter().map(|d| d.abs() * frame.viewport.zoom).sum::<f64>()
+                            >= 2.5
+                });
             for c in item.contours.iter().chain(item.strokes.iter()) {
                 if has_pattern {
                     if let Some(ref pat) = item.paint.pattern {
@@ -1247,7 +1370,7 @@ impl SkiaRenderBackend {
 
             for group in &item.stroke_groups {
                 let g_argb = if is_selected && frame.selection_color != 0 {
-                    frame.selection_color
+                    resolve_argb_alpha(None, frame.selection_color)
                 } else {
                     resolve_argb_alpha(group.argb, item.paint.argb)
                 };
@@ -1293,6 +1416,176 @@ impl SkiaRenderBackend {
                         clip_rect,
                         &clip_polys,
                     );
+                }
+            }
+
+            // CAD text runs, legacy text, and text rules (honoring `item.text_clip`)
+            if item.cad_text.is_some() || item.text.is_some() {
+                let mut text_clip_rect = clip_rect;
+                let mut text_clip_polys = clip_polys.clone();
+                if let Some(ref tc) = item.text_clip {
+                    text_clip_rect = combine_clip_screen_rect(text_clip_rect, tc, frame.viewport);
+                    append_clip_screen_polygon(&mut text_clip_polys, tc, frame.viewport);
+                }
+                if let Some(ref ct) = item.cad_text {
+                    let y_scale = ct.y_axis.length().max(1e-6);
+                    let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
+                    let x_axis = (ct.x_axis.x / y_scale, -ct.x_axis.y / y_scale);
+                    let y_axis = (-ct.y_axis.x / y_scale, ct.y_axis.y / y_scale);
+                    if let Some(ref layout) = item.text_layout {
+                        for run in &layout.runs {
+                            if run.text.is_empty() {
+                                continue;
+                            }
+                            let font_px = run.style.height * y_scale * frame.viewport.zoom;
+                            if !font_px.is_finite() || font_px < 1.4 {
+                                continue;
+                            }
+                            let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
+                            let s = frame.viewport.world_to_screen(world_base);
+                            let r_argb = if is_selected && frame.selection_color != 0 {
+                                resolve_argb_alpha(None, frame.selection_color)
+                            } else {
+                                resolve_argb_alpha(run.style.argb, item.paint.argb)
+                            };
+                            let wf = if run.style.width_factor.is_finite()
+                                && run.style.width_factor > 0.05
+                            {
+                                run.style.width_factor
+                            } else {
+                                1.0
+                            };
+                            let ob_deg = if run.style.oblique_degrees.is_finite() {
+                                run.style.oblique_degrees.clamp(-85.0, 85.0)
+                            } else {
+                                0.0
+                            };
+                            draw_vector_text_rgba(
+                                &mut pixels,
+                                w,
+                                h,
+                                &run.text,
+                                s.x,
+                                s.y,
+                                font_px.clamp(1.5, 256.0),
+                                angle_rad,
+                                x_axis,
+                                y_axis,
+                                run.style.bold,
+                                run.style.italic,
+                                wf,
+                                ob_deg,
+                                unpack_argb_to_rgba(r_argb),
+                                text_clip_rect,
+                                &text_clip_polys,
+                            );
+                        }
+                        for rule in &layout.rules {
+                            let p0 = frame
+                                .viewport
+                                .world_to_screen(ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1);
+                            let p1 = frame
+                                .viewport
+                                .world_to_screen(ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2);
+                            if (p1.x - p0.x).hypot(p1.y - p0.y) < 1.5 {
+                                continue;
+                            }
+                            let r_argb = if is_selected && frame.selection_color != 0 {
+                                resolve_argb_alpha(None, frame.selection_color)
+                            } else {
+                                resolve_argb_alpha(rule.color, item.paint.argb)
+                            };
+                            let rw = rule.thickness * y_scale * frame.viewport.zoom;
+                            let rw_clamped = if rw.is_finite() {
+                                rw.clamp(0.75, 4.0)
+                            } else {
+                                1.0
+                            };
+                            let rule_radius = ((rw_clamped - 1.0) * 0.5).round().clamp(0.0, 2.0) as i32;
+                            draw_line_clipped_rgba(
+                                &mut pixels,
+                                w,
+                                h,
+                                p0.x,
+                                p0.y,
+                                p1.x,
+                                p1.y,
+                                unpack_argb_to_rgba(r_argb),
+                                rule_radius,
+                                text_clip_rect,
+                                &text_clip_polys,
+                            );
+                        }
+                    } else if !ct.content.is_empty() {
+                        let font_px = ct.height * y_scale * frame.viewport.zoom;
+                        if font_px.is_finite() && font_px >= 1.4 {
+                            let wf = if ct.width_factor.is_finite() && ct.width_factor > 0.05 {
+                                ct.width_factor
+                            } else {
+                                1.0
+                            };
+                            let ob_deg = if ct.oblique_angle.is_finite() {
+                                ct.oblique_angle.clamp(-85.0, 85.0)
+                            } else {
+                                0.0
+                            };
+                            let s = frame.viewport.world_to_screen(ct.origin);
+                            draw_vector_text_rgba(
+                                &mut pixels,
+                                w,
+                                h,
+                                &ct.content,
+                                s.x,
+                                s.y,
+                                font_px.clamp(1.5, 256.0),
+                                angle_rad,
+                                x_axis,
+                                y_axis,
+                                false,
+                                false,
+                                wf,
+                                ob_deg,
+                                stroke_rgba,
+                                text_clip_rect,
+                                &text_clip_polys,
+                            );
+                        }
+                    }
+                } else if let Some(ref text) = item.text {
+                    if !text.trim().is_empty() {
+                        let world_base = if !item.bounds.is_empty() {
+                            Vec3::xy(item.bounds.min_x, item.bounds.min_y)
+                        } else {
+                            item.source_to_world.point(Vec3::ZERO)
+                        };
+                        let font_px = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
+                            item.bounds.height() * frame.viewport.zoom
+                        } else {
+                            (2.5 * frame.viewport.zoom).max(10.0)
+                        };
+                        if font_px.is_finite() && font_px >= 1.4 {
+                            let s = frame.viewport.world_to_screen(world_base);
+                            draw_vector_text_rgba(
+                                &mut pixels,
+                                w,
+                                h,
+                                text,
+                                s.x,
+                                s.y,
+                                font_px.clamp(1.5, 256.0),
+                                0.0,
+                                (1.0, 0.0),
+                                (0.0, 1.0),
+                                false,
+                                false,
+                                1.0,
+                                0.0,
+                                stroke_rgba,
+                                text_clip_rect,
+                                &text_clip_polys,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1532,13 +1825,13 @@ fn passes_poly_clips(x: f64, y: f64, clip_polys: &[(Vec<(f64, f64)>, bool)]) -> 
 
 #[inline]
 fn resolve_argb_alpha(local: Option<u32>, inherited: u32) -> u32 {
+    let ia = (inherited >> 24) & 0xFF;
+    let ia_eff = if ia == 0 { 255 } else { ia };
     let Some(c) = local else {
-        return inherited;
+        return (inherited & 0x00FF_FFFF) | (ia_eff << 24);
     };
     let la = (c >> 24) & 0xFF;
-    let ia = (inherited >> 24) & 0xFF;
     let la_eff = if la == 0 { 255 } else { la };
-    let ia_eff = if ia == 0 { 255 } else { ia };
     let a = ((la_eff * ia_eff + 127) / 255).min(255);
     (c & 0x00FF_FFFF) | (a << 24)
 }
@@ -1667,6 +1960,17 @@ fn stroke_contour_rgba(
     clip_rect: Option<(f64, f64, f64, f64)>,
     clip_polygons: &[(Vec<(f64, f64)>, bool)],
 ) {
+    if c.points.is_empty() {
+        return;
+    }
+    if c.points.len() == 1
+        || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+    {
+        let s = frame.viewport.world_to_screen(c.points[0]);
+        let dot_r = ((f64::from(radius) * 2.0 + 1.0) * 0.75).max(1.2);
+        draw_disc_rgba(pixels, w, h, s.x, s.y, dot_r, rgba, clip_rect, clip_polygons);
+        return;
+    }
     for seg in c.points.windows(2) {
         let s0 = frame.viewport.world_to_screen(seg[0]);
         let s1 = frame.viewport.world_to_screen(seg[1]);
@@ -1695,6 +1999,113 @@ fn stroke_contour_rgba(
             s0.y,
             s1.x,
             s1.y,
+            rgba,
+            radius,
+            clip_rect,
+            clip_polygons,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_disc_rgba(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    cx: f64,
+    cy: f64,
+    radius: f64,
+    rgba: [u8; 4],
+    clip_rect: Option<(f64, f64, f64, f64)>,
+    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+) {
+    if !(cx.is_finite() && cy.is_finite() && radius.is_finite()) || rgba[3] == 0 {
+        return;
+    }
+    let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
+        return;
+    };
+    let has_poly = !clip_polygons.is_empty();
+    let rad = radius.ceil().max(1.0) as i32;
+    let r2 = radius * radius;
+    let icx = cx.round() as i32;
+    let icy = cy.round() as i32;
+    let y_lo = (icy - rad).max(cy0);
+    let y_hi = (icy + rad).min(cy1);
+    let x_lo = (icx - rad).max(cx0);
+    let x_hi = (icx + rad).min(cx1);
+    if x_lo > x_hi || y_lo > y_hi {
+        return;
+    }
+    if rgba[3] == 255 {
+        for py in y_lo..=y_hi {
+            let oy = py - icy;
+            let oy2 = f64::from(oy * oy);
+            let row = py as usize * w;
+            let fy = f64::from(py) + 0.5;
+            for px in x_lo..=x_hi {
+                let ox = px - icx;
+                if f64::from(ox * ox) + oy2 <= r2
+                    && (!has_poly || passes_poly_clips(f64::from(px) + 0.5, fy, clip_polygons))
+                {
+                    let idx = (row + px as usize) * 4;
+                    pixels[idx..idx + 4].copy_from_slice(&rgba);
+                }
+            }
+        }
+    } else {
+        let a = u32::from(rgba[3]);
+        let inv = 255 - a;
+        let ra = u32::from(rgba[0]) * a;
+        let ga = u32::from(rgba[1]) * a;
+        let ba = u32::from(rgba[2]) * a;
+        for py in y_lo..=y_hi {
+            let oy = py - icy;
+            let oy2 = f64::from(oy * oy);
+            let row = py as usize * w;
+            let fy = f64::from(py) + 0.5;
+            for px in x_lo..=x_hi {
+                let ox = px - icx;
+                if f64::from(ox * ox) + oy2 <= r2
+                    && (!has_poly || passes_poly_clips(f64::from(px) + 0.5, fy, clip_polygons))
+                {
+                    let idx = (row + px as usize) * 4;
+                    pixels[idx] = div255(ra + u32::from(pixels[idx]) * inv);
+                    pixels[idx + 1] = div255(ga + u32::from(pixels[idx + 1]) * inv);
+                    pixels[idx + 2] = div255(ba + u32::from(pixels[idx + 2]) * inv);
+                    pixels[idx + 3] = 255;
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_closed_world_outline_rgba(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    world_pts: &[Vec3],
+    vp: Viewport,
+    rgba: [u8; 4],
+    radius: i32,
+    clip_rect: Option<(f64, f64, f64, f64)>,
+    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+) {
+    if world_pts.len() < 3 {
+        return;
+    }
+    for i in 0..world_pts.len() {
+        let a = vp.world_to_screen(world_pts[i]);
+        let b = vp.world_to_screen(world_pts[(i + 1) % world_pts.len()]);
+        draw_line_clipped_rgba(
+            pixels,
+            w,
+            h,
+            a.x,
+            a.y,
+            b.x,
+            b.y,
             rgba,
             radius,
             clip_rect,
@@ -2086,9 +2497,13 @@ fn blit_cad_image_affine_rgba(
     ci: &netdxf_shadow_geometry::CadImage,
     vp: Viewport,
     bg_px: [u8; 4],
+    img_alpha: u8,
     clip_rect: Option<(f64, f64, f64, f64)>,
     clip_polygons: &[(Vec<(f64, f64)>, bool)],
 ) {
+    if img_alpha == 0 {
+        return;
+    }
     let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(dw, dh, clip_rect) else {
         return;
     };
@@ -2106,8 +2521,17 @@ fn blit_cad_image_affine_rgba(
     if min_x > max_x || min_y > max_y {
         return;
     }
-    let ux = s1.x - s0.x;
-    let uy = s1.y - s0.y;
+    // Affine basis from top-left s3: u along (s2 - s3) when non-degenerate, else (s1 - s0);
+    // v along (s0 - s3).
+    let (ux, uy) = {
+        let top_x = s2.x - s3.x;
+        let top_y = s2.y - s3.y;
+        if top_x.hypot(top_y) > 1e-6 {
+            (top_x, top_y)
+        } else {
+            (s1.x - s0.x, s1.y - s0.y)
+        }
+    };
     let vx = s0.x - s3.x;
     let vy = s0.y - s3.y;
     let det = ux * vy - uy * vx;
@@ -2158,7 +2582,12 @@ fn blit_cad_image_affine_rgba(
                     let sy = ((v * sh_f) as usize).min(sh - 1);
                     let s_idx = (sy * sw + sx) * 4;
                     if s_idx + 3 < src.len() {
-                        let sa = src[s_idx + 3];
+                        let raw_sa = src[s_idx + 3];
+                        let sa = if img_alpha == 255 {
+                            raw_sa
+                        } else {
+                            div255(u32::from(raw_sa) * u32::from(img_alpha))
+                        };
                         if sa > 0 {
                             let (mut sr, mut sg, mut sb) =
                                 (src[s_idx], src[s_idx + 1], src[s_idx + 2]);
@@ -2211,10 +2640,15 @@ fn blit_image_rgba(
     src: &[u8],
     item: &RenderItem,
     frame: &RenderFrame,
+    img_alpha: u8,
     clip_rect: Option<(f64, f64, f64, f64)>,
     clip_polygons: &[(Vec<(f64, f64)>, bool)],
 ) {
-    if iw == 0 || ih == 0 || src.len() < (iw as usize) * (ih as usize) * 4 || item.bounds.is_empty()
+    if img_alpha == 0
+        || iw == 0
+        || ih == 0
+        || src.len() < (iw as usize) * (ih as usize) * 4
+        || item.bounds.is_empty()
     {
         return;
     }
@@ -2255,7 +2689,12 @@ fn blit_image_rgba(
             let s_idx = (srow + sx) * 4;
             let d_idx = (drow + x as usize) * 4;
             if s_idx + 4 <= src.len() && d_idx + 4 <= pixels.len() {
-                let sa = src[s_idx + 3];
+                let raw_sa = src[s_idx + 3];
+                let sa = if img_alpha == 255 {
+                    raw_sa
+                } else {
+                    div255(u32::from(raw_sa) * u32::from(img_alpha))
+                };
                 if sa == 255 {
                     pixels[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
                 } else if sa > 0 {
@@ -2386,6 +2825,142 @@ fn draw_line_clipped_rgba(
                 iy0 += sy;
             }
         }
+    }
+}
+
+/// Software stroke-glyph rasterizer matching `ProGpuRenderBackend` for zero-dependency RGBA8 parity.
+#[allow(clippy::too_many_arguments)]
+fn draw_vector_text_rgba(
+    pixels: &mut [u8],
+    w: usize,
+    h: usize,
+    text: &str,
+    x: f64,
+    y: f64,
+    font_px: f64,
+    angle_rad: f64,
+    x_axis: (f64, f64),
+    y_axis: (f64, f64),
+    bold: bool,
+    italic: bool,
+    width_factor: f64,
+    oblique_degrees: f64,
+    rgba: [u8; 4],
+    clip_rect: Option<(f64, f64, f64, f64)>,
+    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+) {
+    if text.is_empty() || font_px < 1.5 || rgba[3] == 0 {
+        return;
+    }
+    let scale = font_px / 6.0;
+    let adv = font_px * 0.62;
+    let wf = if width_factor.is_finite() && width_factor > 0.05 {
+        width_factor
+    } else {
+        1.0
+    };
+    let ob_deg = if oblique_degrees.abs() > 1e-3 {
+        oblique_degrees
+    } else if italic {
+        12.0
+    } else {
+        0.0
+    };
+    let shear = -ob_deg.clamp(-85.0, 85.0).to_radians().tan();
+    let (ax, ay) = if x_axis.0.hypot(x_axis.1) > 1e-6 && y_axis.0.hypot(y_axis.1) > 1e-6 {
+        (x_axis, y_axis)
+    } else {
+        let (sin_a, cos_a) = angle_rad.sin_cos();
+        ((cos_a, sin_a), (-sin_a, cos_a))
+    };
+    let sw = (font_px * if bold { 0.14 } else { 0.1 }).clamp(1.0, 3.0);
+    let radius = ((sw - 1.0) * 0.5).round().clamp(0.0, 2.0) as i32;
+    let mut pen_x = 0.0_f64;
+    for ch in text.chars() {
+        if let Some(strokes) = simple_vector_glyph(ch) {
+            for &(x0, y0, x1, y1) in strokes {
+                let lx0 = pen_x + f64::from(x0) * scale;
+                let ly0 = -f64::from(y0) * scale;
+                let lx1 = pen_x + f64::from(x1) * scale;
+                let ly1 = -f64::from(y1) * scale;
+                let px0 = lx0 * wf + ly0 * shear;
+                let px1 = lx1 * wf + ly1 * shear;
+                let sx0 = x + px0 * ax.0 + ly0 * ay.0;
+                let sy0 = y + px0 * ax.1 + ly0 * ay.1;
+                let sx1 = x + px1 * ax.0 + ly1 * ay.0;
+                let sy1 = y + px1 * ax.1 + ly1 * ay.1;
+                draw_line_clipped_rgba(
+                    pixels,
+                    w,
+                    h,
+                    sx0,
+                    sy0,
+                    sx1,
+                    sy1,
+                    rgba,
+                    radius,
+                    clip_rect,
+                    clip_polygons,
+                );
+            }
+        }
+        pen_x += adv;
+    }
+}
+
+/// Minimal 4x6 vector stroke table (y=0 baseline, y=6 cap-height) matching `ProGpuRenderBackend`.
+fn simple_vector_glyph(ch: char) -> Option<&'static [(u8, u8, u8, u8)]> {
+    match ch.to_ascii_uppercase() {
+        ' ' => None,
+        '0' => Some(&[(0, 0, 3, 0), (3, 0, 3, 6), (3, 6, 0, 6), (0, 6, 0, 0), (0, 0, 3, 6)]),
+        '1' => Some(&[(1, 5, 2, 6), (2, 6, 2, 0), (0, 0, 3, 0)]),
+        '2' => Some(&[(0, 5, 1, 6), (1, 6, 2, 6), (2, 6, 3, 5), (3, 5, 3, 4), (3, 4, 0, 0), (0, 0, 3, 0)]),
+        '3' => Some(&[(0, 6, 3, 6), (3, 6, 3, 0), (3, 0, 0, 0), (1, 3, 3, 3)]),
+        '4' => Some(&[(0, 6, 0, 3), (0, 3, 3, 3), (3, 6, 3, 0)]),
+        '5' => Some(&[(3, 6, 0, 6), (0, 6, 0, 3), (0, 3, 3, 3), (3, 3, 3, 0), (3, 0, 0, 0)]),
+        '6' => Some(&[(3, 6, 0, 6), (0, 6, 0, 0), (0, 0, 3, 0), (3, 0, 3, 3), (3, 3, 0, 3)]),
+        '7' => Some(&[(0, 6, 3, 6), (3, 6, 1, 0)]),
+        '8' => Some(&[(0, 0, 3, 0), (3, 0, 3, 6), (3, 6, 0, 6), (0, 6, 0, 0), (0, 3, 3, 3)]),
+        '9' => Some(&[(0, 0, 3, 0), (3, 0, 3, 6), (3, 6, 0, 6), (0, 6, 0, 3), (0, 3, 3, 3)]),
+        'A' => Some(&[(0, 0, 1, 6), (1, 6, 2, 6), (2, 6, 3, 0), (0, 2, 3, 2)]),
+        'B' => Some(&[(0, 0, 0, 6), (0, 6, 2, 6), (2, 6, 3, 5), (3, 5, 2, 3), (0, 3, 2, 3), (2, 3, 3, 1), (3, 1, 2, 0), (2, 0, 0, 0)]),
+        'C' => Some(&[(3, 6, 0, 6), (0, 6, 0, 0), (0, 0, 3, 0)]),
+        'D' => Some(&[(0, 0, 0, 6), (0, 6, 2, 6), (2, 6, 3, 4), (3, 4, 3, 2), (3, 2, 2, 0), (2, 0, 0, 0)]),
+        'E' => Some(&[(3, 6, 0, 6), (0, 6, 0, 0), (0, 0, 3, 0), (0, 3, 2, 3)]),
+        'F' => Some(&[(3, 6, 0, 6), (0, 6, 0, 0), (0, 3, 2, 3)]),
+        'G' => Some(&[(3, 6, 0, 6), (0, 6, 0, 0), (0, 0, 3, 0), (3, 0, 3, 3), (3, 3, 1, 3)]),
+        'H' => Some(&[(0, 0, 0, 6), (3, 0, 3, 6), (0, 3, 3, 3)]),
+        'I' => Some(&[(0, 6, 3, 6), (1, 6, 1, 0), (0, 0, 3, 0)]),
+        'J' => Some(&[(0, 6, 3, 6), (2, 6, 2, 0), (2, 0, 0, 0), (0, 0, 0, 2)]),
+        'K' => Some(&[(0, 0, 0, 6), (3, 6, 0, 3), (0, 3, 3, 0)]),
+        'L' => Some(&[(0, 6, 0, 0), (0, 0, 3, 0)]),
+        'M' => Some(&[(0, 0, 0, 6), (0, 6, 1, 3), (1, 3, 3, 6), (3, 6, 3, 0)]),
+        'N' => Some(&[(0, 0, 0, 6), (0, 6, 3, 0), (3, 0, 3, 6)]),
+        'O' => Some(&[(0, 0, 3, 0), (3, 0, 3, 6), (3, 6, 0, 6), (0, 6, 0, 0)]),
+        'P' => Some(&[(0, 0, 0, 6), (0, 6, 3, 6), (3, 6, 3, 3), (3, 3, 0, 3)]),
+        'Q' => Some(&[(0, 0, 3, 0), (3, 0, 3, 6), (3, 6, 0, 6), (0, 6, 0, 0), (2, 2, 3, 0)]),
+        'R' => Some(&[(0, 0, 0, 6), (0, 6, 3, 6), (3, 6, 3, 3), (3, 3, 0, 3), (1, 3, 3, 0)]),
+        'S' => Some(&[(3, 6, 0, 6), (0, 6, 0, 3), (0, 3, 3, 3), (3, 3, 3, 0), (3, 0, 0, 0)]),
+        'T' => Some(&[(0, 6, 3, 6), (1, 6, 1, 0)]),
+        'U' => Some(&[(0, 6, 0, 0), (0, 0, 3, 0), (3, 0, 3, 6)]),
+        'V' => Some(&[(0, 6, 1, 0), (1, 0, 3, 6)]),
+        'W' => Some(&[(0, 6, 0, 0), (0, 0, 1, 3), (1, 3, 3, 0), (3, 0, 3, 6)]),
+        'X' => Some(&[(0, 0, 3, 6), (0, 6, 3, 0)]),
+        'Y' => Some(&[(0, 6, 1, 3), (3, 6, 1, 3), (1, 3, 1, 0)]),
+        'Z' => Some(&[(0, 6, 3, 6), (3, 6, 0, 0), (0, 0, 3, 0)]),
+        '-' => Some(&[(0, 3, 3, 3)]),
+        '+' => Some(&[(0, 3, 3, 3), (1, 1, 1, 5)]),
+        '.' => Some(&[(1, 0, 2, 0), (1, 1, 2, 1)]),
+        ',' => Some(&[(2, 1, 1, 0)]),
+        ':' => Some(&[(1, 1, 2, 1), (1, 4, 2, 4)]),
+        '/' => Some(&[(0, 0, 3, 6)]),
+        '(' => Some(&[(2, 6, 1, 4), (1, 4, 1, 2), (1, 2, 2, 0)]),
+        ')' => Some(&[(1, 6, 2, 4), (2, 4, 2, 2), (2, 2, 1, 0)]),
+        '=' => Some(&[(0, 2, 3, 2), (0, 4, 3, 4)]),
+        '°' => Some(&[(1, 4, 2, 4), (2, 4, 2, 6), (2, 6, 1, 6), (1, 6, 1, 4)]),
+        '±' => Some(&[(0, 4, 3, 4), (1, 2, 1, 6), (0, 1, 3, 1)]),
+        '⌀' | 'Ø' => Some(&[(0, 1, 3, 1), (3, 1, 3, 5), (3, 5, 0, 5), (0, 5, 0, 1), (0, 0, 3, 6)]),
+        _ => Some(&[(0, 0, 3, 0), (3, 0, 3, 6), (3, 6, 0, 6), (0, 6, 0, 0)]),
     }
 }
 
