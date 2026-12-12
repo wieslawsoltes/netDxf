@@ -23,7 +23,10 @@ public static class RenderHitTesting
     }
 
     public static bool ContainsClip(RenderClip clip, Vec3 point)
-        => clip.Bounds.Contains(point) && ContoursContain(clip.Contours, point with { Z = 0 }, 0, true, CadFillRule.EvenOdd);
+    {
+        var inside = clip.Bounds.Contains(point) && ContoursContain(clip.Contours, point with { Z = 0 }, 0, true, CadFillRule.EvenOdd);
+        return clip.Inverted ? !inside : inside;
+    }
 
     private static bool TextContains(RenderItem item, CadText text, Vec3 point, double tolerance)
     {

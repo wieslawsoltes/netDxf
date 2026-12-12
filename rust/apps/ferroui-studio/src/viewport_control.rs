@@ -5,6 +5,10 @@ use crate::state::{
     brush_text_bright, brush_text_muted, brush_text_primary, brush_warn_bg, StudioAppState,
     StudioModal,
 };
+use crate::viewport_renderer::{
+    argb_to_color, ensure_dark_bg_contrast, ViewportRendererState, DASH_APERTURE, DASH_GRIP_DRAG,
+    DASH_MARQUEE, DASH_OTRACK, DASH_POLAR, DASH_PREVIEW,
+};
 use ferroui_base::input::{
     Cursor, InputElement, InputElementImpl, Key, KeyEventArgs, KeyModifiers, MouseButton,
     PointerEventArgs, PointerPressedEventArgs, PointerReleasedEventArgs, PointerWheelEventArgs,
@@ -13,43 +17,43 @@ use ferroui_base::input::{
 use ferroui_base::interactivity::InteractiveImpl;
 use ferroui_base::layout::{HorizontalAlignment, LayoutableImpl, Orientation, VerticalAlignment};
 use ferroui_base::media::imaging::WriteableBitmap;
-use ferroui_base::media::immutable::{ImmutableDashStyle, ImmutablePen, ImmutableSolidColorBrush};
-use ferroui_base::media::{
-    Color, DrawingContext, FillRule, FlowDirection, FormattedText, Geometry, IBrush,
-    IImmutableBrush, IPen, PenLineCap, PenLineJoin, StreamGeometry,
-};
-use ferroui_base::platform::{AlphaFormat, IGeometryContext, PixelFormat};
-use ferroui_base::utilities::locale;
+use ferroui_base::media::immutable::ImmutableSolidColorBrush;
+use ferroui_base::media::{DrawingContext, IBrush};
+use ferroui_base::platform::{AlphaFormat, PixelFormat};
 use ferroui_base::{
     ferro_class, ferro_class_info, ferro_impl_classes, instantiate, BoxedValue, CornerRadius,
-    FerroObjectImpl, Matrix, PixelSize, Point, Rect, Ref, StyledElementImpl, Thickness, Vector,
+    FerroObjectImpl, PixelSize, Point, Rect, Ref, StyledElementImpl, Thickness, Vector,
     VisualImpl,
 };
 use ferroui_cad_controls::theme;
 use ferroui_controls::{Control, ControlImpl, MenuFlyout, MenuItem, PlacementMode};
 use ferroui_view::prelude::*;
-use netdxf_shadow::Vec3;
 use netdxf_shadow_studio_ui::{
-    ActiveTool, CadMouseButton, PaletteId, RenderBackendMode, ViewportFrameData,
-    ViewportProjectionMode,
+    ActiveTool, CadMouseButton, PaletteId, RenderBackendMode, ViewportProjectionMode,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// Custom hardware-accelerated FerroUI CAD Viewport control.
+type RolloverSummary = (String, String, u32, String);
+type RolloverCacheKey = (String, i64, netdxf_shadow::ObjectId);
+
+/// Custom hardware-accelerated FerroUI CAD Viewport control (ProGPU + Skia parity).
 ///
-/// Renders the live `RenderScene` either directly via FerroUI's Skia-backed `DrawingContext`
-/// (`FerroVector`) or through `SkiaRenderBackend` → `WriteableBitmap` (`SkiaRaster`), together
-/// with grid lines, world axes, filled hatch polygons, dashed linetypes, entity text, selection
-/// halos, entity grips, topology graph overlays, rubber-band drafting previews, drag marquee box,
-/// OSNAP markers, crosshair, UCS triad, compass, and dynamic HUD.
+/// Renders the live `RenderScene` either directly via the batched retained-geometry
+/// [`ViewportRendererState`] on FerroUI's ProGPU or Skia `DrawingContext` (`FerroVector`),
+/// or through `ProGpuRenderBackend` / `SkiaRenderBackend` → `WriteableBitmap` (`ProGpuRaster` /
+/// `SkiaRaster`), together with grid lines, world axes, filled hatch polygons, dashed linetypes,
+/// entity text, selection halos, entity grips, topology graph overlays, rubber-band drafting
+/// previews, drag marquee box, OSNAP markers, crosshair, UCS triad, compass, and dynamic HUD.
 #[repr(C)]
 pub struct CadViewportControl {
     base: Control,
     state: RefCell<Option<Rc<StudioAppState>>>,
     doc_id: RefCell<Option<String>>,
     raster_bitmap: RefCell<Option<(u32, u32, WriteableBitmap)>>,
+    renderer: RefCell<ViewportRendererState>,
     active_cursor: std::cell::Cell<Option<StandardCursorType>>,
+    rollover_cache: RefCell<Option<(RolloverCacheKey, Option<Rc<RolloverSummary>>)>>,
 }
 
 ferro_class!(CadViewportControl: Control);
@@ -69,7 +73,9 @@ impl CadViewportControl {
             state: RefCell::new(None),
             doc_id: RefCell::new(None),
             raster_bitmap: RefCell::new(None),
+            renderer: RefCell::new(ViewportRendererState::new()),
             active_cursor: std::cell::Cell::new(None),
+            rollover_cache: RefCell::new(None),
         }
     }
 
@@ -253,10 +259,21 @@ impl InputElementImpl for CadViewportControl {
         if focus_props {
             state.sync_dock_active_palette();
         }
+        let pure_pan = btn == CadMouseButton::Middle
+            || (btn == CadMouseButton::Left
+                && state
+                    .controller
+                    .try_borrow()
+                    .map(|c| c.active_tool == ActiveTool::Pan)
+                    .unwrap_or(false));
         e.set_handled(true);
         this.sync_os_cursor();
-        state.update_cursor_hud();
-        state.refresh();
+        if pure_pan && open_modal.is_none() && !focus_props && next_osnap_menu != Some(Some((pos.x, pos.y))) {
+            this.invalidate_visual();
+        } else {
+            state.update_cursor_hud();
+            state.refresh();
+        }
     }
 
     fn on_pointer_moved(this: &Self, e: &PointerEventArgs) {
@@ -268,11 +285,17 @@ impl InputElementImpl for CadViewportControl {
             return;
         }
         let pos = e.get_position(Some(this));
+        let mut panning = false;
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
             ctrl.pointer_move(pos.x, pos.y);
+            panning = ctrl.is_panning();
         }
         this.sync_os_cursor();
-        state.update_cursor_hud();
+        // Skip status-bar HUD updates while actively panning and throttle to ~30Hz on idle move
+        // so 120Hz mouse moves don't re-layout FerroUI chrome every frame.
+        if !panning {
+            state.update_cursor_hud_throttled();
+        }
         this.invalidate_visual();
     }
 
@@ -291,12 +314,24 @@ impl InputElementImpl for CadViewportControl {
             _ => CadMouseButton::Left,
         };
         let shift = e.key_modifiers().contains(KeyModifiers::SHIFT);
+        let pure_pan = btn == CadMouseButton::Middle
+            || (btn == CadMouseButton::Left
+                && state
+                    .controller
+                    .try_borrow()
+                    .map(|c| c.active_tool == ActiveTool::Pan)
+                    .unwrap_or(false));
         if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
             ctrl.pointer_up_with_mods(pos.x, pos.y, btn, shift);
         }
         e.set_handled(true);
         this.sync_os_cursor();
-        state.refresh();
+        state.update_cursor_hud();
+        if pure_pan {
+            this.invalidate_visual();
+        } else {
+            state.refresh();
+        }
     }
 
     fn on_pointer_capture_lost(
@@ -321,8 +356,7 @@ impl InputElementImpl for CadViewportControl {
             ctrl.pointer_wheel(pos.x, pos.y, dy);
         }
         e.set_handled(true);
-        state.update_cursor_hud();
-        state.sync_zoom_control();
+        state.sync_wheel_chrome_throttled();
         this.invalidate_visual();
     }
 
@@ -383,6 +417,8 @@ impl VisualImpl for CadViewportControl {
         if let Some((_, _, old)) = this.raster_bitmap.borrow_mut().take() {
             old.dispose();
         }
+        *this.rollover_cache.borrow_mut() = None;
+        this.renderer.borrow_mut().clear_caches();
     }
 
     fn render(this: &Self, context: &mut DrawingContext) {
@@ -402,41 +438,85 @@ impl VisualImpl for CadViewportControl {
         let bound_doc_id = this.doc_id.borrow().clone();
         let rw = (w as u32).clamp(1, 2048);
         let rh = (h as u32).clamp(1, 2048);
-        let Ok((backend_mode, active_tool, is_panning, awaiting_pick, frame, rollover, raster_rgba)) =
-            state.controller.try_borrow_mut().map(|mut ctrl| {
-                let prev_idx = ctrl.active_doc_index;
-                let mut swapped = false;
-                if let Some(ref did) = bound_doc_id
-                    && ctrl.active_doc().id != *did
-                    && let Some(idx) = ctrl.documents.iter().position(|d| d.id == *did)
-                {
-                    ctrl.active_doc_index = idx;
-                    swapped = true;
-                }
-                let mode = ctrl.render_backend;
-                let tool = ctrl.active_tool;
-                let pan = ctrl.is_panning();
-                let pick = ctrl.is_awaiting_pick_object();
-                let f = ctrl.viewport_frame_data(w, h);
-                let roll = f
-                    .hover_highlight_id
-                    .as_ref()
-                    .and_then(|eid| ctrl.rollover_entity_summary(eid));
-                let rgba = if mode == RenderBackendMode::SkiaRaster {
-                    Some(ctrl.render_active_rgba8(rw, rh))
+        let Ok((
+            backend_mode,
+            is_skia_backend,
+            active_tool,
+            is_panning,
+            awaiting_pick,
+            frame,
+            rollover,
+            raster_rgba,
+        )) = state.controller.try_borrow_mut().map(|mut ctrl| {
+            let prev_idx = ctrl.active_doc_index;
+            let mut swapped = false;
+            if let Some(ref did) = bound_doc_id
+                && ctrl.active_doc().id != *did
+                && let Some(idx) = ctrl.documents.iter().position(|d| d.id == *did)
+            {
+                ctrl.active_doc_index = idx;
+                swapped = true;
+            }
+            let mode = ctrl.render_backend;
+            let is_skia = ctrl.host_renderer_name.eq_ignore_ascii_case("skia");
+            let tool = ctrl.active_tool;
+            let pan = ctrl.is_panning();
+            let pick = ctrl.is_awaiting_pick_object();
+            let f = ctrl.viewport_frame_data(w, h);
+            let roll = if let Some(ref eid) = f.hover_highlight_id {
+                let doc_id = &f.scene.document_id;
+                let rev = f.scene.revision;
+                let mut cache_slot = this.rollover_cache.borrow_mut();
+                let hit = cache_slot.as_ref().and_then(|((cdoc, crev, ceid), val)| {
+                    if *crev == rev && cdoc == doc_id && ceid == eid {
+                        Some(val.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(cached) = hit {
+                    cached
                 } else {
-                    None
-                };
-                if swapped {
-                    ctrl.active_doc_index = prev_idx;
+                    let computed = ctrl.rollover_entity_summary(eid).map(Rc::new);
+                    *cache_slot = Some(((doc_id.clone(), rev, eid.clone()), computed.clone()));
+                    computed
                 }
-                (mode, tool, pan, pick, f, roll, rgba)
-            })
+            } else {
+                None
+            };
+            let rgba = if matches!(
+                mode,
+                RenderBackendMode::ProGpuRaster | RenderBackendMode::SkiaRaster
+            ) {
+                Some(ctrl.render_active_rgba8(rw, rh))
+            } else {
+                None
+            };
+            if swapped {
+                ctrl.active_doc_index = prev_idx;
+            }
+            (mode, is_skia, tool, pan, pick, f, roll, rgba)
+        })
         else {
             context.pop(clip);
             return;
         };
-        this.sync_os_cursor();
+
+        let dpi_scale = state
+            .top_level
+            .borrow()
+            .as_ref()
+            .map(|tl| tl.render_scaling().max(1.0))
+            .or_else(|| {
+                state
+                    .window
+                    .borrow()
+                    .as_ref()
+                    .map(|win| win.render_scaling().max(1.0))
+            })
+            .unwrap_or(1.0);
+
+        let mut renderer = this.renderer.borrow_mut();
 
         // 1. Exact Shadow Studio viewport background (`#20272F` / `#212830`)
         let bg_argb = if frame.background_argb == 0xFF16_1920 || frame.background_argb == 0 {
@@ -444,61 +524,58 @@ impl VisualImpl for CadViewportControl {
         } else {
             frame.background_argb
         };
-        let bg_brush = make_brush(bg_argb);
+        let bg_brush = renderer.brush(bg_argb);
         context.fill_rectangle(&bg_brush, clip_rect, 0.0);
 
-        // 2. Grid & World Origin Axes
+        // 2. Grid & World Origin Axes (cached StreamGeometry fast path with `reopen()`)
         if frame.aids.grid {
-            draw_grid(context, &frame, w, h);
+            renderer.draw_grid_batched(context, &frame, w, h);
         }
 
-        // 3. CAD Scene (either FerroUI Direct Vector or Skia Raster WriteableBitmap)
-        if backend_mode == RenderBackendMode::SkiaRaster
-            && let Some(ref rgba) = raster_rgba
+        // 3. CAD Scene (Retained-Geometry FerroUI Direct Vector on ProGPU/Skia, or Raster WriteableBitmap)
+        if matches!(
+            backend_mode,
+            RenderBackendMode::ProGpuRaster | RenderBackendMode::SkiaRaster
+        ) && let Some(ref rgba) = raster_rgba
         {
             draw_rgba_bitmap(this, context, rw, rh, rgba, clip_rect);
         } else {
-            draw_vector_scene(context, &frame, w, h);
+            renderer.draw_vector_scene_fast_with_options(
+                context,
+                &frame,
+                w,
+                h,
+                bg_argb,
+                dpi_scale,
+                is_skia_backend,
+            );
+            let stats = renderer.stats();
+            if let Ok(mut ctrl) = state.controller.try_borrow_mut() {
+                ctrl.viewport_render_stats = stats;
+            }
         }
 
-        // 4. Topology Graph Overlay (when enabled)
+        // 4. Topology Graph Overlay (batched edges + consecutive analytic node ellipses)
         if !frame.graph_edges.is_empty() {
-            let edge_pen = make_pen(0xBB38_BDF8, 1.25, None);
-            let node_brush = make_brush(0xFF0E_A5E9);
-            for &((x0, y0), (x1, y1)) in &frame.graph_edges {
-                context.draw_line(&edge_pen, Point::new(x0, y0), Point::new(x1, y1));
-                context.draw_ellipse(
-                    Some(&node_brush),
-                    None,
-                    Rect::new(x0 - 3.0, y0 - 3.0, 6.0, 6.0),
-                );
-                context.draw_ellipse(
-                    Some(&node_brush),
-                    None,
-                    Rect::new(x1 - 3.0, y1 - 3.0, 6.0, 6.0),
-                );
-            }
+            renderer.draw_graph_overlay_batched(context, &frame.graph_edges);
         }
 
         // 5. Rubber-band drafting preview, ghost insertion preview, OTRACK guides & markers,
-        //    POLAR tracking infinite ray, & grip drag preview
+        //    POLAR tracking infinite ray, & grip drag preview (all batched & pooled!)
         if !frame.otrack_guides.is_empty() {
-            let dash = Rc::new(ImmutableDashStyle::new(Some(&[3.0, 4.0]), 0.0));
-            let otrack_pen = make_pen(0xBBA8_EF68, 1.0, Some(dash));
-            for &((x0, y0), (x1, y1)) in &frame.otrack_guides {
-                context.draw_line(&otrack_pen, Point::new(x0, y0), Point::new(x1, y1));
-            }
+            renderer.draw_segments_batched(
+                context,
+                &frame.otrack_guides,
+                0xBBA8_EF68,
+                1.0,
+                DASH_OTRACK,
+            );
         }
         if !frame.otrack_markers.is_empty() {
-            let tick_pen = make_pen(0xFFA8_EF68, 1.4, None);
-            for &(mx, my) in &frame.otrack_markers {
-                context.draw_line(&tick_pen, Point::new(mx - 4.0, my), Point::new(mx + 4.0, my));
-                context.draw_line(&tick_pen, Point::new(mx, my - 4.0), Point::new(mx, my + 4.0));
-            }
+            renderer.draw_otrack_markers_batched(context, &frame.otrack_markers);
         }
         if let Some(ray) = frame.polar_guide {
-            let dash = Rc::new(ImmutableDashStyle::new(Some(&[5.0, 4.0]), 0.0));
-            let polar_pen = make_pen(0xCC5E_EAD4, 1.2, Some(dash));
+            let polar_pen = renderer.dashed_pen(0xCC5E_EAD4, 1.2, DASH_POLAR);
             context.draw_line(
                 &polar_pen,
                 Point::new(ray.origin.0, ray.origin.1),
@@ -511,22 +588,32 @@ impl VisualImpl for CadViewportControl {
             let px = (anchor_x + 16.0).clamp(6.0, (w - pw - 6.0).max(6.0));
             let py = (anchor_y - 26.0).clamp(6.0, (h - 24.0).max(6.0));
             let pill = Rect::new(px, py, pw, 19.0);
-            context.fill_rectangle(&make_brush(0xE81C_262E), pill, 3.0);
-            context.draw_rectangle_outline(&make_pen(0xFF5E_EAD4, 1.0, None), pill, 3.0);
-            draw_label(context, &lbl, px + 6.0, py + 3.0, 10.0, 0xFF99_F6E4);
+            let pill_bg = renderer.brush(0xE81C_262E);
+            let pill_pen = renderer.pen(0xFF5E_EAD4, 1.0);
+            context.fill_rectangle(&pill_bg, pill, 3.0);
+            context.draw_rectangle_outline(&pill_pen, pill, 3.0);
+            renderer.draw_cached_mono_label(context, &lbl, px + 6.0, py + 3.0, 10.0, 0xFF99_F6E4);
         }
         if !frame.preview_ghost_segments.is_empty() {
-            let ghost_pen = make_pen(0xAA68_BAFF, 1.5, None);
-            for &((x0, y0), (x1, y1)) in &frame.preview_ghost_segments {
-                context.draw_line(&ghost_pen, Point::new(x0, y0), Point::new(x1, y1));
-            }
+            renderer.draw_segments_batched(
+                context,
+                &frame.preview_ghost_segments,
+                0xAA68_BAFF,
+                1.5,
+                0,
+            );
         }
-        if !frame.preview_segments.is_empty() || !frame.preview_circles.is_empty() {
-            let dash = Rc::new(ImmutableDashStyle::new(Some(&[6.0, 3.0]), 0.0));
-            let preview_pen = make_pen(0xFFE4_ECF3, 1.4, Some(dash));
-            for &((x0, y0), (x1, y1)) in &frame.preview_segments {
-                context.draw_line(&preview_pen, Point::new(x0, y0), Point::new(x1, y1));
-            }
+        if !frame.preview_segments.is_empty() {
+            renderer.draw_segments_batched(
+                context,
+                &frame.preview_segments,
+                0xFFE4_ECF3,
+                1.4,
+                DASH_PREVIEW,
+            );
+        }
+        if !frame.preview_circles.is_empty() {
+            let preview_pen = renderer.dashed_pen(0xFFE4_ECF3, 1.4, DASH_PREVIEW);
             for &((cx, cy), r) in &frame.preview_circles {
                 context.draw_ellipse(
                     None,
@@ -536,8 +623,8 @@ impl VisualImpl for CadViewportControl {
             }
         }
         if !frame.preview_labels.is_empty() {
-            let lbl_bg = make_brush(0xEA1B_2430);
-            let lbl_pen = make_pen(0xCC60_CDFF, 1.0, None);
+            let lbl_bg = renderer.brush(0xEA1B_2430);
+            let lbl_pen = renderer.pen(0xCC60_CDFF, 1.0);
             for &((lx, ly), ref txt) in &frame.preview_labels {
                 let lw = (txt.len() as f64 * 6.4 + 12.0).clamp(48.0, 180.0);
                 let px = (lx - lw * 0.5).clamp(4.0, (w - lw - 4.0).max(4.0));
@@ -545,23 +632,26 @@ impl VisualImpl for CadViewportControl {
                 let r = Rect::new(px, py, lw, 18.0);
                 context.fill_rectangle(&lbl_bg, r, 3.0);
                 context.draw_rectangle_outline(&lbl_pen, r, 3.0);
-                draw_label(context, txt, px + 6.0, py + 2.5, 10.0, 0xFFF2_F7FC);
+                renderer.draw_cached_mono_label(context, txt, px + 6.0, py + 2.5, 10.0, 0xFFF2_F7FC);
             }
         }
         if let Some(((gx0, gy0), (gx1, gy1))) = frame.grip_drag_preview {
-            let dash = Rc::new(ImmutableDashStyle::new(Some(&[4.0, 3.0]), 0.0));
-            let drag_pen = make_pen(0xFFFF_E58C, 1.5, Some(dash));
+            let drag_pen = renderer.dashed_pen(0xFFFF_E58C, 1.5, DASH_GRIP_DRAG);
             context.draw_line(&drag_pen, Point::new(gx0, gy0), Point::new(gx1, gy1));
         }
 
-        // 6. Selected entity typed grips (squares for endpoints/centers/vertices, bars for midpoints,
-        //    diamonds for quadrants/axes, and 8x8 coral `#FB7185` Hot Grips on hover)
+        // 6. Selected entity typed grips — split into 2 analytic passes (all fills then all
+        //    outlines) so ProGPU coalesces up to 4,096 grips into 2 GPU draw calls!
         let mut hovering_grip = false;
         if !frame.grips.is_empty() {
-            let grip_fill = make_brush(0xFF42_9CED);
-            let grip_pen = make_pen(0xFFBD_DEFC, 1.0, None);
-            let hot_fill = make_brush(0xFFFB_7185);
-            let hot_pen = make_pen(0xFFFF_FFFF, 1.25, None);
+            let grip_fill = renderer.brush(0xFF42_9CED);
+            let grip_pen = renderer.pen(0xFFBD_DEFC, 1.0);
+            let hot_fill = renderer.brush(0xFFFB_7185);
+            let hot_pen = renderer.pen(0xFFFF_FFFF, 1.25);
+
+            // Pass 1: Cold grip fills (consecutive same-family fills -> 1 ProGPU draw call)
+            let mut hot_grips: Vec<Rect> = Vec::new();
+            let mut cold_rects: Vec<(Rect, f64)> = Vec::with_capacity(frame.grips.len());
             for (gi, &(_, _, gx, gy)) in frame.grips.iter().enumerate() {
                 let kind = frame.grip_kinds.get(gi).copied().unwrap_or("Endpoint");
                 let is_hot = frame
@@ -569,23 +659,30 @@ impl VisualImpl for CadViewportControl {
                     .is_some_and(|(cx, cy)| (cx - gx).hypot(cy - gy) <= 8.0);
                 if is_hot {
                     hovering_grip = true;
-                    let r = Rect::new(gx - 4.0, gy - 4.0, 8.0, 8.0);
-                    context.fill_rectangle(&hot_fill, r, 0.0);
-                    context.draw_rectangle_outline(&hot_pen, r, 0.0);
+                    hot_grips.push(Rect::new(gx - 4.0, gy - 4.0, 8.0, 8.0));
                 } else if kind == "Midpoint" {
                     let r = Rect::new(gx - 5.0, gy - 2.5, 10.0, 5.0);
                     context.fill_rectangle(&grip_fill, r, 0.0);
-                    context.draw_rectangle_outline(&grip_pen, r, 0.0);
+                    cold_rects.push((r, 0.0));
                 } else if matches!(kind, "Quadrant" | "Axis") {
-                    // Crisp diamond radius/axis grip
                     let r = Rect::new(gx - 3.5, gy - 3.5, 7.0, 7.0);
                     context.fill_rectangle(&grip_fill, r, 3.5);
-                    context.draw_rectangle_outline(&grip_pen, r, 3.5);
+                    cold_rects.push((r, 3.5));
                 } else {
                     let r = Rect::new(gx - 3.0, gy - 3.0, 6.0, 6.0);
                     context.fill_rectangle(&grip_fill, r, 0.0);
-                    context.draw_rectangle_outline(&grip_pen, r, 0.0);
+                    cold_rects.push((r, 0.0));
                 }
+            }
+            for &r in &hot_grips {
+                context.fill_rectangle(&hot_fill, r, 0.0);
+            }
+            // Pass 2: All grip outlines (consecutive stroked rects -> 1 ProGPU draw call)
+            for &(r, rad) in &cold_rects {
+                context.draw_rectangle_outline(&grip_pen, r, rad as f32);
+            }
+            for &r in &hot_grips {
+                context.draw_rectangle_outline(&hot_pen, r, 0.0);
             }
         }
 
@@ -597,20 +694,15 @@ impl VisualImpl for CadViewportControl {
             let rh = (m.end_y - m.start_y).abs();
             if rw > 1.0 && rh > 1.0 {
                 let rect = Rect::new(rx, ry, rw, rh);
-                let (fill_argb, stroke_argb, dashed, tag) = if active_tool == ActiveTool::ZoomWindow {
-                    (0x3638_BDF8, 0xFF60_CDFF, false, "Zoom Window")
+                let (fill_argb, stroke_argb, dash_id, tag) = if active_tool == ActiveTool::ZoomWindow {
+                    (0x3638_BDF8, 0xFF60_CDFF, 0, "Zoom Window")
                 } else if m.crossing {
-                    (0x405C_BD78, 0xFF90_E6A5, true, "Crossing")
+                    (0x405C_BD78, 0xFF90_E6A5, DASH_MARQUEE, "Crossing")
                 } else {
-                    (0x404B_95DC, 0xFF8C_BBF4, false, "Window")
+                    (0x404B_95DC, 0xFF8C_BBF4, 0, "Window")
                 };
-                let fill = make_brush(fill_argb);
-                let dash = if dashed {
-                    Some(Rc::new(ImmutableDashStyle::new(Some(&[5.0, 3.0]), 0.0)))
-                } else {
-                    None
-                };
-                let pen = make_pen(stroke_argb, 1.2, dash);
+                let fill = renderer.brush(fill_argb);
+                let pen = renderer.dashed_pen(stroke_argb, 1.2, dash_id);
                 context.fill_rectangle(&fill, rect, 0.0);
                 context.draw_rectangle_outline(&pen, rect, 0.0);
                 if rw > 48.0 && rh > 22.0 {
@@ -618,75 +710,108 @@ impl VisualImpl for CadViewportControl {
                     let bx = (rx + 4.0).clamp(4.0, (w - badge_w - 4.0).max(4.0));
                     let by = (ry + 4.0).clamp(4.0, (h - 20.0).max(4.0));
                     let pill = Rect::new(bx, by, badge_w, 17.0);
-                    context.fill_rectangle(&make_brush(0xD815_1C24), pill, 3.0);
-                    context.draw_rectangle_outline(&make_pen(stroke_argb, 0.9, None), pill, 3.0);
-                    draw_label(context, tag, bx + 5.0, by + 2.0, 9.5, stroke_argb);
+                    let pill_bg = renderer.brush(0xD815_1C24);
+                    let pill_pen = renderer.pen(stroke_argb, 0.9);
+                    context.fill_rectangle(&pill_bg, pill, 3.0);
+                    context.draw_rectangle_outline(&pill_pen, pill, 3.0);
+                    renderer.draw_cached_mono_label(context, tag, bx + 5.0, by + 2.0, 9.5, stroke_argb);
                 }
             }
         }
 
         // 8. Active OSNAP Geometric AutoSnap Marker (dark contrast halo + crisp `#A8EF68` vector + pill)
         if let Some(snap) = frame.active_snap {
-            let halo_pen = make_pen(0xCC10_161D, 4.0, None);
-            let snap_pen = make_pen(0xFFA8_EF68, 2.0, None);
             let sx = snap.screen_x.floor() + 0.5;
             let sy = snap.screen_y.floor() + 0.5;
-            let draw_snap_shape = |ctx: &mut DrawingContext, pen: &Rc<dyn IPen>| match snap.kind {
+            match snap.kind {
                 "Center" | "Tangent" => {
-                    ctx.draw_ellipse(None, Some(pen), Rect::new(sx - 6.0, sy - 6.0, 12.0, 12.0));
+                    let halo_pen = renderer.pen(0xCC10_161D, 4.0);
+                    let snap_pen = renderer.pen(0xFFA8_EF68, 2.0);
+                    let r = Rect::new(sx - 6.0, sy - 6.0, 12.0, 12.0);
+                    context.draw_ellipse(None, Some(&halo_pen), r);
+                    context.draw_ellipse(None, Some(&snap_pen), r);
                     if snap.kind == "Tangent" {
-                        ctx.draw_line(pen, Point::new(sx - 7.0, sy - 7.0), Point::new(sx + 7.0, sy - 7.0));
+                        let seg = [((sx - 7.0, sy - 7.0), (sx + 7.0, sy - 7.0))];
+                        renderer.draw_segments_halo_and_fg(context, &seg, 0xCC10_161D, 4.0, 0xFFA8_EF68, 2.0);
                     }
                 }
                 "Midpoint" => {
-                    ctx.draw_line(pen, Point::new(sx, sy - 6.0), Point::new(sx + 6.0, sy + 5.0));
-                    ctx.draw_line(pen, Point::new(sx + 6.0, sy + 5.0), Point::new(sx - 6.0, sy + 5.0));
-                    ctx.draw_line(pen, Point::new(sx - 6.0, sy + 5.0), Point::new(sx, sy - 6.0));
+                    let segs = [
+                        ((sx, sy - 6.0), (sx + 6.0, sy + 5.0)),
+                        ((sx + 6.0, sy + 5.0), (sx - 6.0, sy + 5.0)),
+                        ((sx - 6.0, sy + 5.0), (sx, sy - 6.0)),
+                    ];
+                    renderer.draw_segments_halo_and_fg(context, &segs, 0xCC10_161D, 4.0, 0xFFA8_EF68, 2.0);
                 }
                 "Quadrant" => {
-                    ctx.draw_line(pen, Point::new(sx, sy - 6.0), Point::new(sx + 6.0, sy));
-                    ctx.draw_line(pen, Point::new(sx + 6.0, sy), Point::new(sx, sy + 6.0));
-                    ctx.draw_line(pen, Point::new(sx, sy + 6.0), Point::new(sx - 6.0, sy));
-                    ctx.draw_line(pen, Point::new(sx - 6.0, sy), Point::new(sx, sy - 6.0));
+                    let segs = [
+                        ((sx, sy - 6.0), (sx + 6.0, sy)),
+                        ((sx + 6.0, sy), (sx, sy + 6.0)),
+                        ((sx, sy + 6.0), (sx - 6.0, sy)),
+                        ((sx - 6.0, sy), (sx, sy - 6.0)),
+                    ];
+                    renderer.draw_segments_halo_and_fg(context, &segs, 0xCC10_161D, 4.0, 0xFFA8_EF68, 2.0);
                 }
                 "Intersection" => {
-                    ctx.draw_line(pen, Point::new(sx - 5.5, sy - 5.5), Point::new(sx + 5.5, sy + 5.5));
-                    ctx.draw_line(pen, Point::new(sx + 5.5, sy - 5.5), Point::new(sx - 5.5, sy + 5.5));
+                    let segs = [
+                        ((sx - 5.5, sy - 5.5), (sx + 5.5, sy + 5.5)),
+                        ((sx + 5.5, sy - 5.5), (sx - 5.5, sy + 5.5)),
+                    ];
+                    renderer.draw_segments_halo_and_fg(context, &segs, 0xCC10_161D, 4.0, 0xFFA8_EF68, 2.0);
                 }
                 "Perpendicular" => {
-                    ctx.draw_line(pen, Point::new(sx - 6.0, sy + 5.0), Point::new(sx + 6.0, sy + 5.0));
-                    ctx.draw_line(pen, Point::new(sx, sy + 5.0), Point::new(sx, sy - 6.0));
-                    ctx.draw_line(pen, Point::new(sx, sy), Point::new(sx + 4.0, sy));
-                    ctx.draw_line(pen, Point::new(sx + 4.0, sy), Point::new(sx + 4.0, sy + 5.0));
+                    let segs = [
+                        ((sx - 6.0, sy + 5.0), (sx + 6.0, sy + 5.0)),
+                        ((sx, sy + 5.0), (sx, sy - 6.0)),
+                        ((sx, sy), (sx + 4.0, sy)),
+                        ((sx + 4.0, sy), (sx + 4.0, sy + 5.0)),
+                    ];
+                    renderer.draw_segments_halo_and_fg(context, &segs, 0xCC10_161D, 4.0, 0xFFA8_EF68, 2.0);
                 }
                 "Nearest" => {
-                    ctx.draw_line(pen, Point::new(sx - 5.0, sy - 5.0), Point::new(sx + 5.0, sy - 5.0));
-                    ctx.draw_line(pen, Point::new(sx + 5.0, sy - 5.0), Point::new(sx - 5.0, sy + 5.0));
-                    ctx.draw_line(pen, Point::new(sx - 5.0, sy + 5.0), Point::new(sx + 5.0, sy + 5.0));
-                    ctx.draw_line(pen, Point::new(sx + 5.0, sy + 5.0), Point::new(sx - 5.0, sy - 5.0));
+                    let segs = [
+                        ((sx - 5.0, sy - 5.0), (sx + 5.0, sy - 5.0)),
+                        ((sx + 5.0, sy - 5.0), (sx - 5.0, sy + 5.0)),
+                        ((sx - 5.0, sy + 5.0), (sx + 5.0, sy + 5.0)),
+                        ((sx + 5.0, sy + 5.0), (sx - 5.0, sy - 5.0)),
+                    ];
+                    renderer.draw_segments_halo_and_fg(context, &segs, 0xCC10_161D, 4.0, 0xFFA8_EF68, 2.0);
                 }
                 "Insertion" => {
-                    ctx.draw_rectangle_outline(pen, Rect::new(sx - 5.5, sy - 5.5, 6.5, 6.5), 0.0);
-                    ctx.draw_rectangle_outline(pen, Rect::new(sx - 1.0, sy - 1.0, 6.5, 6.5), 0.0);
+                    let halo_pen = renderer.pen(0xCC10_161D, 4.0);
+                    let snap_pen = renderer.pen(0xFFA8_EF68, 2.0);
+                    let r1 = Rect::new(sx - 5.5, sy - 5.5, 6.5, 6.5);
+                    let r2 = Rect::new(sx - 1.0, sy - 1.0, 6.5, 6.5);
+                    context.draw_rectangle_outline(&halo_pen, r1, 0.0);
+                    context.draw_rectangle_outline(&halo_pen, r2, 0.0);
+                    context.draw_rectangle_outline(&snap_pen, r1, 0.0);
+                    context.draw_rectangle_outline(&snap_pen, r2, 0.0);
                 }
                 "Grid" => {
-                    ctx.draw_line(pen, Point::new(sx - 5.0, sy), Point::new(sx + 5.0, sy));
-                    ctx.draw_line(pen, Point::new(sx, sy - 5.0), Point::new(sx, sy + 5.0));
+                    let segs = [
+                        ((sx - 5.0, sy), (sx + 5.0, sy)),
+                        ((sx, sy - 5.0), (sx, sy + 5.0)),
+                    ];
+                    renderer.draw_segments_halo_and_fg(context, &segs, 0xCC10_161D, 4.0, 0xFFA8_EF68, 2.0);
                 }
                 _ => {
-                    ctx.draw_rectangle_outline(pen, Rect::new(sx - 5.0, sy - 5.0, 10.0, 10.0), 0.0);
+                    let halo_pen = renderer.pen(0xCC10_161D, 4.0);
+                    let snap_pen = renderer.pen(0xFFA8_EF68, 2.0);
+                    let r = Rect::new(sx - 5.0, sy - 5.0, 10.0, 10.0);
+                    context.draw_rectangle_outline(&halo_pen, r, 0.0);
+                    context.draw_rectangle_outline(&snap_pen, r, 0.0);
                 }
-            };
-            draw_snap_shape(context, &halo_pen);
-            draw_snap_shape(context, &snap_pen);
+            }
 
             let pill_w = snap.kind.len() as f64 * 6.2 + 12.0;
             let px = (sx + 10.0).clamp(4.0, (w - pill_w - 4.0).max(4.0));
             let py = (sy - 24.0).clamp(4.0, (h - 22.0).max(4.0));
             let pill = Rect::new(px, py, pill_w, 18.0);
-            context.fill_rectangle(&make_brush(0xE814_1D24), pill, 3.0);
-            context.draw_rectangle_outline(&make_pen(0xCCA8_EF68, 1.0, None), pill, 3.0);
-            draw_label(context, snap.kind, px + 6.0, py + 2.5, 10.0, 0xFFA8_EF68);
+            let pill_bg = renderer.brush(0xE814_1D24);
+            let pill_pen = renderer.pen(0xCCA8_EF68, 1.0);
+            context.fill_rectangle(&pill_bg, pill, 3.0);
+            context.draw_rectangle_outline(&pill_pen, pill, 3.0);
+            renderer.draw_cached_mono_label(context, snap.kind, px + 6.0, py + 2.5, 10.0, 0xFFA8_EF68);
         }
 
         // 9. Context-Aware Pro CAD Cursor System (Crosshair / Pickbox / Aperture / Action Badges / HUD)
@@ -705,40 +830,52 @@ impl VisualImpl for CadViewportControl {
             let is_pick_only = awaiting_pick && frame.marquee.is_none();
 
             if is_pick_only {
-                // Object-Pick mode: crisp 11x11 centered Pickbox (no distracting full-screen crosshair)
                 let pb_argb = if frame.hover_highlight_id.is_some() {
                     0xFF60_CDFF
                 } else {
                     0xFFDC_E5EF
                 };
                 let pb_w = if frame.hover_highlight_id.is_some() { 1.4 } else { 1.1 };
-                let pb_pen = make_pen(pb_argb, pb_w, None);
+                let pb_pen = renderer.pen(pb_argb, pb_w);
                 context.draw_rectangle_outline(&pb_pen, Rect::new(px - 5.5, py - 5.5, 11.0, 11.0), 0.0);
             } else {
-                // Full-screen pixel-aligned split CAD crosshair (RGB X/Y in 3D/Iso, `#DCE5EF` in 2D)
+                // Full-screen pixel-aligned split CAD crosshair using analytic 1px fill_rectangle
+                // (coalesces directly into ProGPU's analytic quad batch with ZERO StreamGeometry reopen!)
                 let gap = if is_idle_select { 5.0 } else { 3.0 };
-                let (hx_argb, vy_argb) = if is_iso_3d {
-                    (0xD8EF_6B73, 0xD86E_E7B7)
+                let x_bar = px - 0.5;
+                let y_bar = py - 0.5;
+                if is_iso_3d {
+                    let h_brush = renderer.brush(0xD8EF_6B73);
+                    if px > gap {
+                        context.fill_rectangle(&h_brush, Rect::new(0.0, y_bar, px - gap, 1.0), 0.0);
+                    }
+                    if px + gap < w {
+                        context.fill_rectangle(&h_brush, Rect::new(px + gap, y_bar, w - (px + gap), 1.0), 0.0);
+                    }
+                    let v_brush = renderer.brush(0xD86E_E7B7);
+                    if py > gap {
+                        context.fill_rectangle(&v_brush, Rect::new(x_bar, 0.0, 1.0, py - gap), 0.0);
+                    }
+                    if py + gap < h {
+                        context.fill_rectangle(&v_brush, Rect::new(x_bar, py + gap, 1.0, h - (py + gap)), 0.0);
+                    }
                 } else {
-                    (0xE8DC_E5EF, 0xE8DC_E5EF)
-                };
-                let h_pen = make_pen(hx_argb, 1.0, None);
-                let v_pen = make_pen(vy_argb, 1.0, None);
-                if px > gap {
-                    context.draw_line(&h_pen, Point::new(0.0, py), Point::new(px - gap, py));
-                }
-                if px + gap < w {
-                    context.draw_line(&h_pen, Point::new(px + gap, py), Point::new(w, py));
-                }
-                if py > gap {
-                    context.draw_line(&v_pen, Point::new(px, 0.0), Point::new(px, py - gap));
-                }
-                if py + gap < h {
-                    context.draw_line(&v_pen, Point::new(px, py + gap), Point::new(px, h));
+                    let ch_brush = renderer.brush(0xE8DC_E5EF);
+                    if px > gap {
+                        context.fill_rectangle(&ch_brush, Rect::new(0.0, y_bar, px - gap, 1.0), 0.0);
+                    }
+                    if px + gap < w {
+                        context.fill_rectangle(&ch_brush, Rect::new(px + gap, y_bar, w - (px + gap), 1.0), 0.0);
+                    }
+                    if py > gap {
+                        context.fill_rectangle(&ch_brush, Rect::new(x_bar, 0.0, 1.0, py - gap), 0.0);
+                    }
+                    if py + gap < h {
+                        context.fill_rectangle(&ch_brush, Rect::new(x_bar, py + gap, 1.0, h - (py + gap)), 0.0);
+                    }
                 }
 
                 if is_idle_select {
-                    // Centered 9x9 Pickbox (glows cyan on entity hover, warm gold on hot grip)
                     let (pb_argb, pb_w) = if hovering_grip {
                         (0xFFFD_E047, 1.35)
                     } else if frame.hover_highlight_id.is_some() {
@@ -746,16 +883,14 @@ impl VisualImpl for CadViewportControl {
                     } else {
                         (0xFFDC_E5EF, 1.0)
                     };
-                    let pb_pen = make_pen(pb_argb, pb_w, None);
+                    let pb_pen = renderer.pen(pb_argb, pb_w);
                     context.draw_rectangle_outline(
                         &pb_pen,
                         Rect::new(px - 4.5, py - 4.5, 9.0, 9.0),
                         0.0,
                     );
                 } else if frame.aids.osnap && frame.marquee.is_none() {
-                    // Subtle dashed OSNAP aperture box around open-center draw crosshair
-                    let ap_dash = Rc::new(ImmutableDashStyle::new(Some(&[2.0, 2.0]), 0.0));
-                    let ap_pen = make_pen(0x5594_A3B8, 1.0, Some(ap_dash));
+                    let ap_pen = renderer.dashed_pen(0x5594_A3B8, 1.0, DASH_APERTURE);
                     context.draw_rectangle_outline(
                         &ap_pen,
                         Rect::new(px - 9.0, py - 9.0, 18.0, 18.0),
@@ -764,14 +899,13 @@ impl VisualImpl for CadViewportControl {
                 }
             }
 
-            // Context-sensitive vector CAD command badge near cursor (Zoom / Modify / Measure)
-            draw_cursor_tool_badge(context, active_tool, px, py, w, h);
+            // Context-sensitive vector CAD command badge near cursor (pooled + batched)
+            draw_cursor_tool_badge(&mut renderer, context, active_tool, px, py, w, h);
 
-            // Selection Cycling overlapping-objects yellow-gold double-square indicator (`cad/viewport.mjs:348`)
             if frame.hover_overlap_count > 1 && frame.aids.selection_cycling && is_idle_select {
                 let bx = (px + 12.0).clamp(4.0, (w - 22.0).max(4.0));
                 let by = (py + 12.0).clamp(4.0, (h - 22.0).max(4.0));
-                let sq_pen = make_pen(0xFFFF_E58C, 1.15, None);
+                let sq_pen = renderer.pen(0xFFFF_E58C, 1.15);
                 context.draw_rectangle_outline(&sq_pen, Rect::new(bx, by, 9.0, 9.0), 0.0);
                 context.draw_rectangle_outline(&sq_pen, Rect::new(bx + 4.0, by + 4.0, 9.0, 9.0), 0.0);
             }
@@ -787,8 +921,11 @@ impl VisualImpl for CadViewportControl {
             };
             if let Some(ref hud) = hud_display {
                 let is_typing = !typed_buf.is_empty();
-                let hud_bg = make_brush(if is_typing { 0xFA1B_2D42 } else { 0xF5F0_F3F7 });
-                let hud_border = make_pen(if is_typing { 0xFF60_CDFF } else { 0xFF7A_9BBB }, if is_typing { 1.4 } else { 1.0 }, None);
+                let hud_bg = renderer.brush(if is_typing { 0xFA1B_2D42 } else { 0xF5F0_F3F7 });
+                let hud_border = renderer.pen(
+                    if is_typing { 0xFF60_CDFF } else { 0xFF7A_9BBB },
+                    if is_typing { 1.4 } else { 1.0 },
+                );
                 let hud_fg = if is_typing { 0xFFF5_F9FF } else { 0xFF1B_2531 };
                 let box_w = (hud.len() as f64 * 6.8 + 16.0).clamp(110.0, 420.0);
                 let hud_y_offset = if frame.polar_guide.is_some() || frame.active_snap.is_some() {
@@ -801,9 +938,9 @@ impl VisualImpl for CadViewportControl {
                 let rect = Rect::new(hx, hy, box_w, 22.0);
                 context.fill_rectangle(&hud_bg, rect, 3.0);
                 context.draw_rectangle_outline(&hud_border, rect, 3.0);
-                draw_label(context, hud, hx + 6.0, hy + 4.0, 11.0, hud_fg);
-            } else if let Some((ref ty, ref layer, argb, ref detail)) = rollover {
-                // Dark translucent Fluent Rollover Entity Tooltip (auto-clears AutoSnap pill above cursor)
+                renderer.draw_cached_mono_label(context, hud, hx + 6.0, hy + 4.0, 11.0, hud_fg);
+            } else if let Some(ref roll_rc) = rollover {
+                let (ref ty, ref layer, argb, ref detail) = **roll_rc;
                 let line1 = format!("{ty}  ·  Layer: {layer}");
                 let max_chars = line1.chars().count().max(detail.chars().count());
                 let box_w = (max_chars as f64 * 6.4 + 26.0).clamp(150.0, 320.0);
@@ -814,24 +951,26 @@ impl VisualImpl for CadViewportControl {
                 } else {
                     (py - box_h - 14.0).clamp(6.0, (h - box_h - 6.0).max(6.0))
                 };
-                let tip_bg = make_brush(0xEE1E_252E);
-                let tip_border = make_pen(0xFF47_5569, 1.0, None);
+                let tip_bg = renderer.brush(0xEE1E_252E);
+                let tip_border = renderer.pen(0xFF47_5569, 1.0);
                 let rect = Rect::new(tx, ty_pos, box_w, box_h);
                 context.fill_rectangle(&tip_bg, rect, 4.0);
                 context.draw_rectangle_outline(&tip_border, rect, 4.0);
-                let swatch = make_brush(ensure_dark_bg_contrast(argb));
+                let swatch = renderer.brush(ensure_dark_bg_contrast(argb));
                 context.fill_rectangle(&swatch, Rect::new(tx + 7.0, ty_pos + 7.0, 9.0, 9.0), 2.0);
-                draw_label(context, &line1, tx + 21.0, ty_pos + 4.0, 10.5, 0xFFF1_F5F9);
-                draw_label(context, detail, tx + 21.0, ty_pos + 20.0, 10.0, 0xFF94_A3B8);
+                renderer.draw_cached_mono_label(context, &line1, tx + 21.0, ty_pos + 4.0, 10.5, 0xFFF1_F5F9);
+                renderer.draw_cached_mono_label(context, detail, tx + 21.0, ty_pos + 20.0, 10.0, 0xFF94_A3B8);
             }
         }
 
+        drop(renderer);
         context.pop(clip);
     }
 }
 
 /// Draws a miniature vector CAD command badge near the cursor for active Modify/Zoom/Measure tools.
 fn draw_cursor_tool_badge(
+    renderer: &mut ViewportRendererState,
     context: &mut DrawingContext,
     tool: ActiveTool,
     px: f64,
@@ -842,71 +981,86 @@ fn draw_cursor_tool_badge(
     let bx = (px + 10.0).clamp(4.0, (w - 22.0).max(4.0));
     let by = (py + 10.0).clamp(4.0, (h - 22.0).max(4.0));
     let badge_rect = Rect::new(bx, by, 16.0, 16.0);
-    let draw_bg = |ctx: &mut DrawingContext, accent: u32| {
-        ctx.fill_rectangle(&make_brush(0xD818_202A), badge_rect, 3.0);
-        ctx.draw_rectangle_outline(&make_pen(accent, 1.0, None), badge_rect, 3.0);
+    let draw_bg = |r: &mut ViewportRendererState, ctx: &mut DrawingContext, accent: u32| {
+        let bg = r.brush(0xD818_202A);
+        let pen = r.pen(accent, 1.0);
+        ctx.fill_rectangle(&bg, badge_rect, 3.0);
+        ctx.draw_rectangle_outline(&pen, badge_rect, 3.0);
     };
 
     match tool {
         ActiveTool::ZoomWindow => {
-            draw_bg(context, 0xFF60_CDFF);
-            let p = make_pen(0xFF94_CCEB, 1.25, None);
+            draw_bg(renderer, context, 0xFF60_CDFF);
+            let p = renderer.pen(0xFF94_CCEB, 1.25);
             context.draw_ellipse(None, Some(&p), Rect::new(bx + 3.0, by + 3.0, 7.0, 7.0));
             context.draw_line(&p, Point::new(bx + 9.0, by + 9.0), Point::new(bx + 13.0, by + 13.0));
         }
         ActiveTool::Move | ActiveTool::Stretch => {
-            draw_bg(context, 0xFFED_CF94);
-            let p = make_pen(0xFFED_CF94, 1.2, None);
-            context.draw_line(&p, Point::new(bx + 3.0, by + 8.0), Point::new(bx + 13.0, by + 8.0));
-            context.draw_line(&p, Point::new(bx + 8.0, by + 3.0), Point::new(bx + 8.0, by + 13.0));
+            draw_bg(renderer, context, 0xFFED_CF94);
+            let segs = [
+                ((bx + 3.0, by + 8.0), (bx + 13.0, by + 8.0)),
+                ((bx + 8.0, by + 3.0), (bx + 8.0, by + 13.0)),
+            ];
+            renderer.draw_segments_batched(context, &segs, 0xFFED_CF94, 1.2, 0);
         }
         ActiveTool::Copy | ActiveTool::ArrayRect | ActiveTool::ArrayPolar => {
-            draw_bg(context, 0xFFED_CF94);
-            let p = make_pen(0xFFED_CF94, 1.15, None);
+            draw_bg(renderer, context, 0xFFED_CF94);
+            let p = renderer.pen(0xFFED_CF94, 1.15);
             context.draw_rectangle_outline(&p, Rect::new(bx + 3.0, by + 3.0, 6.5, 6.5), 0.0);
             context.draw_rectangle_outline(&p, Rect::new(bx + 6.5, by + 6.5, 6.5, 6.5), 0.0);
         }
         ActiveTool::Rotate => {
-            draw_bg(context, 0xFFED_CF94);
-            let p = make_pen(0xFFED_CF94, 1.2, None);
+            draw_bg(renderer, context, 0xFFED_CF94);
+            let p = renderer.pen(0xFFED_CF94, 1.2);
             context.draw_ellipse(None, Some(&p), Rect::new(bx + 3.5, by + 3.5, 9.0, 9.0));
             context.draw_line(&p, Point::new(bx + 11.0, by + 3.0), Point::new(bx + 13.0, by + 6.0));
         }
         ActiveTool::Scale => {
-            draw_bg(context, 0xFFED_CF94);
-            let p = make_pen(0xFFED_CF94, 1.15, None);
+            draw_bg(renderer, context, 0xFFED_CF94);
+            let p = renderer.pen(0xFFED_CF94, 1.15);
             context.draw_rectangle_outline(&p, Rect::new(bx + 3.0, by + 7.0, 5.5, 5.5), 0.0);
-            context.draw_line(&p, Point::new(bx + 8.0, by + 8.0), Point::new(bx + 13.0, by + 3.0));
-            context.draw_line(&p, Point::new(bx + 10.0, by + 3.0), Point::new(bx + 13.0, by + 3.0));
-            context.draw_line(&p, Point::new(bx + 13.0, by + 3.0), Point::new(bx + 13.0, by + 6.0));
+            let segs = [
+                ((bx + 8.0, by + 8.0), (bx + 13.0, by + 3.0)),
+                ((bx + 10.0, by + 3.0), (bx + 13.0, by + 3.0)),
+                ((bx + 13.0, by + 3.0), (bx + 13.0, by + 6.0)),
+            ];
+            renderer.draw_segments_batched(context, &segs, 0xFFED_CF94, 1.15, 0);
         }
         ActiveTool::Mirror => {
-            draw_bg(context, 0xFFED_CF94);
-            let p = make_pen(0xFFED_CF94, 1.2, None);
-            context.draw_line(&p, Point::new(bx + 8.0, by + 2.5), Point::new(bx + 8.0, by + 13.5));
-            context.draw_line(&p, Point::new(bx + 3.5, by + 8.0), Point::new(bx + 6.0, by + 5.0));
-            context.draw_line(&p, Point::new(bx + 12.5, by + 8.0), Point::new(bx + 10.0, by + 5.0));
+            draw_bg(renderer, context, 0xFFED_CF94);
+            let segs = [
+                ((bx + 8.0, by + 2.5), (bx + 8.0, by + 13.5)),
+                ((bx + 3.5, by + 8.0), (bx + 6.0, by + 5.0)),
+                ((bx + 12.5, by + 8.0), (bx + 10.0, by + 5.0)),
+            ];
+            renderer.draw_segments_batched(context, &segs, 0xFFED_CF94, 1.2, 0);
         }
         ActiveTool::Trim | ActiveTool::Extend | ActiveTool::Break | ActiveTool::BreakAtPoint => {
-            draw_bg(context, 0xFFF8_7171);
-            let p = make_pen(0xFFF8_7171, 1.25, None);
-            context.draw_line(&p, Point::new(bx + 4.0, by + 4.0), Point::new(bx + 12.0, by + 12.0));
-            context.draw_line(&p, Point::new(bx + 12.0, by + 4.0), Point::new(bx + 4.0, by + 12.0));
+            draw_bg(renderer, context, 0xFFF8_7171);
+            let segs = [
+                ((bx + 4.0, by + 4.0), (bx + 12.0, by + 12.0)),
+                ((bx + 12.0, by + 4.0), (bx + 4.0, by + 12.0)),
+            ];
+            renderer.draw_segments_batched(context, &segs, 0xFFF8_7171, 1.25, 0);
         }
         ActiveTool::Offset | ActiveTool::Fillet | ActiveTool::Chamfer => {
-            draw_bg(context, 0xFFED_CF94);
-            let p = make_pen(0xFFED_CF94, 1.2, None);
-            context.draw_line(&p, Point::new(bx + 3.5, by + 12.5), Point::new(bx + 3.5, by + 3.5));
-            context.draw_line(&p, Point::new(bx + 3.5, by + 3.5), Point::new(bx + 12.5, by + 3.5));
-            context.draw_line(&p, Point::new(bx + 7.5, by + 12.5), Point::new(bx + 7.5, by + 7.5));
-            context.draw_line(&p, Point::new(bx + 7.5, by + 7.5), Point::new(bx + 12.5, by + 7.5));
+            draw_bg(renderer, context, 0xFFED_CF94);
+            let segs = [
+                ((bx + 3.5, by + 12.5), (bx + 3.5, by + 3.5)),
+                ((bx + 3.5, by + 3.5), (bx + 12.5, by + 3.5)),
+                ((bx + 7.5, by + 12.5), (bx + 7.5, by + 7.5)),
+                ((bx + 7.5, by + 7.5), (bx + 12.5, by + 7.5)),
+            ];
+            renderer.draw_segments_batched(context, &segs, 0xFFED_CF94, 1.2, 0);
         }
         ActiveTool::MeasureDistance | ActiveTool::MeasureArea => {
-            draw_bg(context, 0xFFC4_B9EF);
-            let p = make_pen(0xFFC4_B9EF, 1.2, None);
-            context.draw_line(&p, Point::new(bx + 3.0, by + 11.5), Point::new(bx + 13.0, by + 4.5));
-            context.draw_line(&p, Point::new(bx + 6.0, by + 9.0), Point::new(bx + 7.5, by + 11.0));
-            context.draw_line(&p, Point::new(bx + 9.5, by + 6.5), Point::new(bx + 11.0, by + 8.5));
+            draw_bg(renderer, context, 0xFFC4_B9EF);
+            let segs = [
+                ((bx + 3.0, by + 11.5), (bx + 13.0, by + 4.5)),
+                ((bx + 6.0, by + 9.0), (bx + 7.5, by + 11.0)),
+                ((bx + 9.5, by + 6.5), (bx + 11.0, by + 8.5)),
+            ];
+            renderer.draw_segments_batched(context, &segs, 0xFFC4_B9EF, 1.2, 0);
         }
         _ => {}
     }
@@ -958,334 +1112,6 @@ fn draw_rgba_bitmap(
         });
         fb.dispose();
         context.draw_image(wb, dest);
-    }
-}
-
-fn draw_grid(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h: f64) {
-    let vp = frame.viewport;
-    if !vp.zoom.is_finite() || vp.zoom <= 0.0 || !w.is_finite() || !h.is_finite() {
-        return;
-    }
-    let base_step = if frame.aids.grid_spacing.is_finite() {
-        frame.aids.grid_spacing.max(1.0)
-    } else {
-        10.0
-    };
-    // Adapt grid spacing dynamically so grid lines stay between 16px and 120px apart (bounded loop!)
-    let mut step = base_step;
-    for _ in 0..32 {
-        if step * vp.zoom >= 18.0 || !step.is_finite() {
-            break;
-        }
-        step *= 5.0;
-    }
-    for _ in 0..32 {
-        if step * vp.zoom <= 140.0 || step <= 0.05 || !step.is_finite() {
-            break;
-        }
-        step /= 5.0;
-    }
-    if !step.is_finite() || step <= 0.0 {
-        return;
-    }
-
-    let tl = vp.screen_to_world(Vec3::xy(0.0, 0.0));
-    let br = vp.screen_to_world(Vec3::xy(w, h));
-    let min_x = tl.x.min(br.x);
-    let max_x = tl.x.max(br.x);
-    let min_y = tl.y.min(br.y);
-    let max_y = tl.y.max(br.y);
-    if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
-        return;
-    }
-
-    // Exact Shadow Studio grid & axis colors (`cad/viewport.mjs:361-363`)
-    let minor_pen = make_pen(0xFF29_313B, 1.0, None);
-    let major_pen = make_pen(0xFF33_3E49, 1.0, None);
-
-    let fx0 = (min_x / step).floor();
-    let fx1 = (max_x / step).ceil();
-    if fx0.is_finite() && fx1.is_finite() && (fx1 - fx0) >= 0.0 && (fx1 - fx0) < 400.0 {
-        let ix0 = fx0 as i64;
-        let ix1 = fx1 as i64;
-        if ix0 <= ix1 && ix1.saturating_sub(ix0) < 400 {
-            for ix in ix0..=ix1 {
-                let wx = (ix as f64) * step;
-                let sx = vp.world_to_screen(Vec3::xy(wx, 0.0)).x;
-                let pen = if ix % 5 == 0 { &major_pen } else { &minor_pen };
-                context.draw_line(pen, Point::new(sx, 0.0), Point::new(sx, h));
-            }
-        }
-    }
-
-    let fy0 = (min_y / step).floor();
-    let fy1 = (max_y / step).ceil();
-    if fy0.is_finite() && fy1.is_finite() && (fy1 - fy0) >= 0.0 && (fy1 - fy0) < 400.0 {
-        let iy0 = fy0 as i64;
-        let iy1 = fy1 as i64;
-        if iy0 <= iy1 && iy1.saturating_sub(iy0) < 400 {
-            for iy in iy0..=iy1 {
-                let wy = (iy as f64) * step;
-                let sy = vp.world_to_screen(Vec3::xy(0.0, wy)).y;
-                let pen = if iy % 5 == 0 { &major_pen } else { &minor_pen };
-                context.draw_line(pen, Point::new(0.0, sy), Point::new(w, sy));
-            }
-        }
-    }
-
-    // World origin X (`#72404B`) and Y (`#386356`) axes
-    let origin = vp.world_to_screen(Vec3::ZERO);
-    if origin.y >= 0.0 && origin.y <= h {
-        let x_axis = make_pen(0xFF72_404B, 1.25, None);
-        context.draw_line(&x_axis, Point::new(0.0, origin.y), Point::new(w, origin.y));
-    }
-    if origin.x >= 0.0 && origin.x <= w {
-        let y_axis = make_pen(0xFF38_6356, 1.25, None);
-        context.draw_line(&y_axis, Point::new(origin.x, 0.0), Point::new(origin.x, h));
-    }
-}
-
-fn draw_vector_scene(context: &mut DrawingContext, frame: &ViewportFrameData, w: f64, h: f64) {
-    let vp = frame.viewport;
-    let show_lwt = frame.aids.lineweight_display;
-
-    for item in &frame.scene.items {
-        // Fast viewport frustum culling for large drawings (10k+ entities)
-        if !item.bounds.is_empty() {
-            let s0 = vp.world_to_screen(Vec3::xy(item.bounds.min_x, item.bounds.min_y));
-            let s1 = vp.world_to_screen(Vec3::xy(item.bounds.max_x, item.bounds.max_y));
-            let sx_min = s0.x.min(s1.x);
-            let sx_max = s0.x.max(s1.x);
-            let sy_min = s0.y.min(s1.y);
-            let sy_max = s0.y.max(s1.y);
-            if sx_max < -16.0 || sx_min > w + 16.0 || sy_max < -16.0 || sy_min > h + 16.0 {
-                continue;
-            }
-        }
-
-        let is_selected = frame.selection.contains(&item.entity);
-        let is_hover = frame.hover_highlight_id.as_ref() == Some(&item.entity);
-        let is_diff_added = frame.diff_added.contains(&item.entity);
-        let is_diff_changed = frame.diff_changed.contains(&item.entity);
-        let is_diff_removed = frame.diff_removed.contains(&item.entity);
-        let stroke_argb = if is_hover {
-            0xFF22_D3EE
-        } else if is_diff_added {
-            0xFF4A_DE80
-        } else if is_diff_changed {
-            0xFFF5_9E0B
-        } else if is_diff_removed {
-            0xFFEF_4444
-        } else if is_selected {
-            0xFF38_BDF8
-        } else {
-            ensure_dark_bg_contrast(item.paint.argb)
-        };
-        let stroke_width = if is_hover || is_diff_changed || is_diff_added || is_diff_removed {
-            2.6
-        } else if is_selected {
-            2.4
-        } else if show_lwt {
-            (item.paint.lineweight * 96.0 / 25.4).clamp(1.0, 5.0)
-        } else {
-            1.0
-        };
-
-        // Optional Paper Space viewport clipping rectangle
-        let item_clip_token = item
-            .clips
-            .first()
-            .or(item.clip.as_ref())
-            .filter(|c| !c.bounds.is_empty())
-            .map(|c| {
-                let c0 = vp.world_to_screen(Vec3::xy(c.bounds.min_x, c.bounds.min_y));
-                let c1 = vp.world_to_screen(Vec3::xy(c.bounds.max_x, c.bounds.max_y));
-                let cx0 = c0.x.min(c1.x);
-                let cy0 = c0.y.min(c1.y);
-                let cw = (c0.x - c1.x).abs().max(1.0);
-                let ch = (c0.y - c1.y).abs().max(1.0);
-                context.push_clip(Rect::new(cx0, cy0, cw, ch))
-            });
-
-        // 1. Filled regions (Hatches / Solids / Wide Polylines) — joint multi-contour geometry preserves islands/holes!
-        for region in &item.regions {
-            if region.contours.is_empty() {
-                continue;
-            }
-            let fill_argb = ensure_dark_bg_contrast(region.argb.unwrap_or(stroke_argb));
-            let fill_brush = make_brush(fill_argb);
-            let geom = StreamGeometry::new();
-            let mut has_fig = false;
-            {
-                let mut gctx = geom.open();
-                gctx.set_fill_rule(match region.fill_rule {
-                    netdxf_shadow_geometry::CadFillRule::NonZero => FillRule::NonZero,
-                    netdxf_shadow_geometry::CadFillRule::EvenOdd => FillRule::EvenOdd,
-                });
-                for c in &region.contours {
-                    if c.points.len() < 3 {
-                        continue;
-                    }
-                    let p0 = vp.world_to_screen(c.points[0]);
-                    gctx.begin_figure(Point::new(p0.x, p0.y), true);
-                    for &pt in &c.points[1..] {
-                        let s = vp.world_to_screen(pt);
-                        gctx.line_to(Point::new(s.x, s.y), true);
-                    }
-                    gctx.end_figure(true);
-                    has_fig = true;
-                }
-            }
-            if has_fig {
-                let base_geom: &Ref<Geometry> = geom.upcast_ref();
-                context.draw_geometry(Some(&fill_brush), None, base_geom);
-            }
-        }
-
-        // 2. Analytic DXF Linetype dash splitting + crisp strokes & dots
-        let pen = make_pen(stroke_argb, stroke_width, None);
-        let dot_brush = make_brush(stroke_argb);
-        let dot_r = (stroke_width * 0.75).max(1.0);
-
-        for c in item.contours.iter().chain(item.strokes.iter()) {
-            if let Some(ref pat) = item.paint.pattern
-                && !pat.dashes.is_empty()
-            {
-                // Apply analytic DXF dash pattern only when pattern period is visually discernible (>2px)
-                let period_px: f64 = pat.dashes.iter().map(|d| d.abs() * vp.zoom).sum();
-                if period_px >= 2.5 {
-                    for styled in pat.apply(c) {
-                        draw_contour(context, &pen, &dot_brush, dot_r, &styled, vp);
-                    }
-                } else {
-                    draw_contour(context, &pen, &dot_brush, dot_r, c, vp);
-                }
-            } else {
-                draw_contour(context, &pen, &dot_brush, dot_r, c, vp);
-            }
-        }
-
-        for grp in &item.stroke_groups {
-            let g_argb = if is_selected {
-                0xFF38_BDF8
-            } else {
-                ensure_dark_bg_contrast(grp.argb.unwrap_or(item.paint.argb))
-            };
-            let g_pen = make_pen(g_argb, stroke_width, None);
-            let g_dot = make_brush(g_argb);
-            for c in &grp.contours {
-                draw_contour(context, &g_pen, &g_dot, dot_r, c, vp);
-            }
-        }
-
-        // 3. CAD-accurate RichText / Text / MText / Attribute rendering (true scale, rotation, alignment, multiline)
-        if let (Some(ct), Some(layout)) = (&item.cad_text, &item.text_layout) {
-            let y_scale = ct.y_axis.length().max(1e-6);
-            let angle_rad = (-ct.x_axis.y).atan2(ct.x_axis.x);
-            let has_rot = angle_rad.abs() > 1e-3;
-            for run in &layout.runs {
-                if run.text.is_empty() {
-                    continue;
-                }
-                let font_px = run.style.height * y_scale * vp.zoom;
-                if !font_px.is_finite() || font_px < 1.4 {
-                    continue; // skip sub-pixel or non-finite labels
-                }
-                let draw_px = font_px.clamp(1.5, 256.0);
-                // Baseline point in world space -> screen space; top-left of text sits ~0.88*draw_px above baseline
-                let world_base = ct.origin + ct.x_axis * run.x + ct.y_axis * run.y;
-                let s = vp.world_to_screen(world_base);
-                let run_argb = if is_selected || is_hover {
-                    stroke_argb
-                } else {
-                    ensure_dark_bg_contrast(run.style.argb.unwrap_or(item.paint.argb))
-                };
-                if has_rot {
-                    let pushed = context.push_transform(Matrix::create_rotation_at(
-                        angle_rad,
-                        Point::new(s.x, s.y),
-                    ));
-                    draw_cad_text_run(context, &run.text, s.x, s.y - draw_px * 0.92, draw_px, run_argb);
-                    context.pop(pushed);
-                } else {
-                    draw_cad_text_run(context, &run.text, s.x, s.y - draw_px * 0.92, draw_px, run_argb);
-                }
-            }
-            for rule in &layout.rules {
-                let p0 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x1 + ct.y_axis * rule.y1);
-                let p1 = vp.world_to_screen(ct.origin + ct.x_axis * rule.x2 + ct.y_axis * rule.y2);
-                if (p1.x - p0.x).hypot(p1.y - p0.y) < 1.5 {
-                    continue;
-                }
-                let r_argb = if is_selected || is_hover {
-                    stroke_argb
-                } else {
-                    ensure_dark_bg_contrast(rule.color.unwrap_or(item.paint.argb))
-                };
-                let rw = rule.thickness * y_scale * vp.zoom;
-                let r_pen = make_pen(
-                    r_argb,
-                    if rw.is_finite() { rw.clamp(0.75, 3.0) } else { 1.0 },
-                    None,
-                );
-                context.draw_line(&r_pen, Point::new(p0.x, p0.y), Point::new(p1.x, p1.y));
-            }
-        } else if let Some(ref text) = item.text
-            && !text.trim().is_empty()
-        {
-            let origin = if !item.bounds.is_empty() {
-                Vec3::xy(item.bounds.min_x, item.bounds.max_y)
-            } else {
-                item.source_to_world.point(Vec3::ZERO)
-            };
-            let s = vp.world_to_screen(origin);
-            let world_h = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
-                item.bounds.height()
-            } else {
-                2.5
-            };
-            let font_px = world_h * vp.zoom;
-            if font_px >= 1.4 {
-                draw_cad_text_run(context, text, s.x, s.y, font_px.clamp(1.5, 256.0), stroke_argb);
-            }
-        }
-        if let Some(tok) = item_clip_token {
-            context.pop(tok);
-        }
-    }
-}
-
-fn draw_contour(
-    context: &mut DrawingContext,
-    pen: &Rc<dyn IPen>,
-    dot_brush: &Rc<dyn IBrush>,
-    dot_r: f64,
-    c: &netdxf_shadow_rendering::RenderContour,
-    vp: netdxf_shadow_rendering::Viewport,
-) {
-    if c.points.is_empty() {
-        return;
-    }
-    if c.points.len() == 1
-        || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
-    {
-        let s = vp.world_to_screen(c.points[0]);
-        context.draw_ellipse(
-            Some(dot_brush),
-            None,
-            Rect::new(s.x - dot_r, s.y - dot_r, dot_r * 2.0, dot_r * 2.0),
-        );
-        return;
-    }
-    let mut prev = vp.world_to_screen(c.points[0]);
-    for &p in &c.points[1..] {
-        let cur = vp.world_to_screen(p);
-        context.draw_line(pen, Point::new(prev.x, prev.y), Point::new(cur.x, cur.y));
-        prev = cur;
-    }
-    if c.closed {
-        let first = vp.world_to_screen(c.points[0]);
-        context.draw_line(pen, Point::new(prev.x, prev.y), Point::new(first.x, first.y));
     }
 }
 
@@ -1436,6 +1262,7 @@ pub fn build_viewport_overlay_host(
             style_fly.set_placement(PlacementMode::BottomEdgeAlignedLeft);
             for mode in [
                 RenderBackendMode::FerroVector,
+                RenderBackendMode::ProGpuRaster,
                 RenderBackendMode::SkiaRaster,
                 RenderBackendMode::SvgPreview,
             ] {
@@ -2385,77 +2212,6 @@ pub fn build_viewport_overlay_host(
         .into()
 }
 
-fn ensure_dark_bg_contrast(argb: u32) -> u32 {
-    // CadSceneBuilder already maps neutral ACI index 7 to DEFAULT_NEUTRAL_ARGB (0xFFE4E8EF).
-    // Preserve explicit TrueColor blacks/darks (e.g. black ink over white hatch sheets) matching .NET SkiaRenderBackend.
-    let a = if (argb >> 24) == 0 {
-        0xFF00_0000
-    } else {
-        argb & 0xFF00_0000
-    };
-    a | (argb & 0x00FF_FFFF)
-}
-
-fn argb_to_color(argb: u32) -> Color {
-    Color::new(
-        ((argb >> 24) & 0xFF) as u8,
-        ((argb >> 16) & 0xFF) as u8,
-        ((argb >> 8) & 0xFF) as u8,
-        (argb & 0xFF) as u8,
-    )
-}
-
 fn make_brush(argb: u32) -> Rc<dyn IBrush> {
     Rc::new(ImmutableSolidColorBrush::new(argb_to_color(argb)))
-}
-
-fn make_pen(argb: u32, thickness: f64, dash: Option<Rc<ImmutableDashStyle>>) -> Rc<dyn IPen> {
-    let brush: Rc<dyn IImmutableBrush> =
-        Rc::new(ImmutableSolidColorBrush::new(argb_to_color(argb)));
-    Rc::new(ImmutablePen::new(
-        Some(brush),
-        thickness,
-        dash,
-        PenLineCap::Round,
-        PenLineJoin::Round,
-        10.0,
-    ))
-}
-
-fn draw_cad_text_run(
-    context: &mut DrawingContext,
-    text: &str,
-    x: f64,
-    y: f64,
-    size: f64,
-    argb: u32,
-) {
-    let ft = FormattedText::new(
-        text,
-        locale!("en-US"),
-        FlowDirection::LeftToRight,
-        theme::ui_typeface(),
-        size,
-        Some(make_brush(argb)),
-    );
-    context.draw_text(&ft, Point::new(x, y));
-}
-
-fn draw_label(
-    context: &mut DrawingContext,
-    text: &str,
-    x: f64,
-    y: f64,
-    size: f64,
-    argb: u32,
-) {
-    let ft = FormattedText::new(
-        text,
-        locale!("en-US"),
-        FlowDirection::LeftToRight,
-        theme::mono_typeface(),
-        size,
-        Some(make_brush(argb)),
-    );
-    context.draw_text(&ft, Point::new(x, y));
 }

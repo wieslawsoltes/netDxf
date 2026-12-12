@@ -1,0 +1,23 @@
+[package]
+name = "netdxf-shadow-rendering-progpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "ProGPU CAD scene batching and offscreen rendering backend for netDxf.Shadow"
+
+[features]
+default = []
+
+[dependencies]
+netdxf-shadow.workspace = true
+netdxf-shadow-geometry.workspace = true
+netdxf-shadow-rendering.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+netdxf-shadow-rendering-skia.workspace = true
+
+[lints]
+workspace = true

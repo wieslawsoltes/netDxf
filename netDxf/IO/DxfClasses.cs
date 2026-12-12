@@ -121,8 +121,73 @@ namespace netDxf.IO
                     if (definitions.Contains(name)) definitions[name].InstanceCount = 0;
             }
             this.PrepareHelixClass(definitions);
+            this.PrepareEntityAndUnderlayClasses(definitions);
             this.PrepareDatabaseClasses(definitions);
             return definitions;
+        }
+
+        private void PrepareEntityAndUnderlayClasses(DxfClassCollection definitions)
+        {
+            int arcDimensions = 0;
+            int wipeouts = 0;
+            int pdfUnderlays = 0;
+            int dgnUnderlays = 0;
+            int dwfUnderlays = 0;
+            int meshes = 0;
+            int lights = 0;
+            int ole2Frames = 0;
+
+            foreach (Block block in this.doc.Blocks)
+            {
+                foreach (EntityObject entity in block.Entities)
+                {
+                    if (entity is ArcLengthDimension) arcDimensions = checked(arcDimensions + 1);
+                    else if (entity is Wipeout) wipeouts = checked(wipeouts + 1);
+                    else if (entity is Mesh) meshes = checked(meshes + 1);
+                    else if (entity is Light) lights = checked(lights + 1);
+                    else if (entity is Ole2Frame) ole2Frames = checked(ole2Frames + 1);
+                    else if (entity is Underlay underlay && underlay.Definition != null)
+                    {
+                        switch (underlay.Definition.Type)
+                        {
+                            case Objects.UnderlayType.PDF: pdfUnderlays = checked(pdfUnderlays + 1); break;
+                            case Objects.UnderlayType.DGN: dgnUnderlays = checked(dgnUnderlays + 1); break;
+                            case Objects.UnderlayType.DWF: dwfUnderlays = checked(dwfUnderlays + 1); break;
+                        }
+                    }
+                }
+            }
+
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.ArcDimension, SubclassMarker.ArcDimension, "ObjectDBX Classes", 1025, true, arcDimensions);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.Wipeout, SubclassMarker.Wipeout, "WipeOut", 127, true, wipeouts);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.UnderlayPdf, "AcDbPdfReference", "ObjectDBX Classes", 4095, true, pdfUnderlays);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.UnderlayPdfDefinition, "AcDbPdfDefinition", "ObjectDBX Classes", 0, false, this.doc.UnderlayPdfDefinitions.Count);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.UnderlayDgn, "AcDbDgnReference", "ObjectDBX Classes", 4095, true, dgnUnderlays);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.UnderlayDgnDefinition, "AcDbDgnDefinition", "ObjectDBX Classes", 0, false, this.doc.UnderlayDgnDefinitions.Count);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.UnderlayDwf, "AcDbDwfReference", "ObjectDBX Classes", 4095, true, dwfUnderlays);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.UnderlayDwfDefinition, "AcDbDwfDefinition", "ObjectDBX Classes", 0, false, this.doc.UnderlayDwfDefinitions.Count);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.Mesh, SubclassMarker.Mesh, "ObjectDBX Classes", 0, true, meshes);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.Light, SubclassMarker.Light, "SCENEOE", 1025, true, lights);
+            this.AddOptionalGeneratedClass(definitions, DxfObjectCode.Ole2Frame, SubclassMarker.Ole2Frame, "ObjectDBX Classes", 0, true, ole2Frames);
+        }
+
+        private void AddOptionalGeneratedClass(DxfClassCollection definitions, string name, string cppName, string appName, int flags, bool entity, int count)
+        {
+            if (definitions.Contains(name))
+            {
+                DxfClass existing = definitions[name];
+                if (count != 0 && (existing.CppClassName != cppName || existing.IsEntity != entity))
+                    throw new InvalidDataException("CLASS conflicts with the generated definition: " + name);
+                if (existing.CppClassName == cppName && existing.IsEntity == entity)
+                    existing.InstanceCount = count;
+            }
+            else if (count != 0)
+            {
+                definitions.Add(new DxfClass(name, cppName, appName)
+                {
+                    ProxyFlags = flags, IsEntity = entity, InstanceCount = count
+                });
+            }
         }
 
         private void AddGeneratedClass(DxfClassCollection definitions, string name, string cppName, int flags, bool entity, int count)

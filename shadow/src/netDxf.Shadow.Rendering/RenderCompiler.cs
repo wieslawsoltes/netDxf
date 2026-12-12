@@ -96,11 +96,28 @@ public sealed partial class RenderCompiler
     }
     private static RenderItem CreateItem(CadOccurrence occurrence, RenderGeometryData data, LinetypeMetricSpace metricSpace = LinetypeMetricSpace.World)
     {
+        var clips = ImmutableArray<RenderClip>.Empty;
+        if (!occurrence.ClipPolygons.IsDefaultOrEmpty)
+        {
+            var builder = ImmutableArray.CreateBuilder<RenderClip>(occurrence.ClipPolygons.Length);
+            for (var i = 0; i < occurrence.ClipPolygons.Length; i++)
+            {
+                var poly = occurrence.ClipPolygons[i];
+                if (poly.IsDefaultOrEmpty || poly.Length < 3) continue;
+                var b = Bounds2.Empty;
+                foreach (var p in poly) b = b.Include(p);
+                var inverted = !occurrence.ClipInversions.IsDefaultOrEmpty
+                    && i < occurrence.ClipInversions.Length
+                    && occurrence.ClipInversions[i];
+                builder.Add(new RenderClip([new RenderContour(poly, true)], b, inverted));
+            }
+            clips = builder.ToImmutable();
+        }
         var item = new RenderItem(occurrence.Key, occurrence.Entity, occurrence.InsertPath, occurrence.Style,
             data.Contours, occurrence.Geometry.Filled, occurrence.Geometry.Text, occurrence.Geometry.Image, data.Bounds)
             { Regions = data.Regions, Strokes = data.Strokes, TextLayout = data.TextLayout, SourceToWorld = occurrence.SourceToWorld,
-                IsPresentationOnly = occurrence.IsPresentationOnly, PatternToWorld = metricSpace == LinetypeMetricSpace.Definition ? occurrence.SourceToWorld : Affine3.Identity };
-        _ = StrokePattern.GetContours(item);
+                IsPresentationOnly = occurrence.IsPresentationOnly, PatternToWorld = metricSpace == LinetypeMetricSpace.Definition ? occurrence.SourceToWorld : Affine3.Identity,
+                Clips = clips };
         return item;
     }
 

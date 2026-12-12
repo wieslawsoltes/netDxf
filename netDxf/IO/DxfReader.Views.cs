@@ -34,7 +34,6 @@ namespace netDxf.IO
     {
         private View ReadView()
         {
-            Debug.Assert(this.chunk.ReadString() == SubclassMarker.View);
             string name = string.Empty;
             string sunHandle = null;
             string liveSectionHandle = null;
@@ -47,21 +46,38 @@ namespace netDxf.IO
             ViewModeFlags mode = ViewModeFlags.Off;
             ViewRenderMode renderMode = ViewRenderMode.TwoDimensionalOptimized;
             bool cameraPlottable = false;
+            string backgroundHandle = null;
+            string visualStyleHandle = null;
+            bool? defaultLightingOn = null;
+            short? defaultLightingType = null;
+            double? brightness = null;
+            double? contrast = null;
+            AciColor ambientLightColor = null;
+            string ambientLightColorName = null;
             var associatedUcs = new ViewUcsInput();
             List<XData> xData = new List<XData>();
             this.chunk.Next();
             while (this.chunk.Code != 0)
             {
                 sunContext.Observe(this.chunk.Code, this.chunk.Value);
+                if (this.chunk.Code == 1001)
+                {
+                    string appId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
+                    xData.Add(this.ReadXDataRecord(TableObject.IsValidName(appId) ? new ApplicationRegistry(appId) : ApplicationRegistry.Default));
+                    continue; // ReadXDataRecord already advanced to the following record.
+                }
+                if (!sunContext.IsPublic)
+                {
+                    this.chunk.Next();
+                    continue;
+                }
                 if (this.TryReadViewUcs(associatedUcs)) continue;
                 switch (this.chunk.Code)
                 {
                     case 334:
-                        if (!sunContext.IsPublic) break;
                         if (liveSectionHandle != null) throw new FormatException("Repeated VIEW live-section group 334.");
                         liveSectionHandle = this.chunk.ReadHex(); break;
                     case 361:
-                        if (!sunContext.IsPublic) break;
                         if (sunHandle != null) throw new FormatException("Repeated VIEW SUN group 361.");
                         sunHandle = this.chunk.ReadHex(); break;
                     case 2: name = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString()); break;
@@ -90,13 +106,26 @@ namespace netDxf.IO
                         }
                         cameraPlottable = cameraFlag == 1;
                         break;
-                    case 1001:
-                        string appId = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
-                        xData.Add(this.ReadXDataRecord(new ApplicationRegistry(appId)));
-                        continue; // ReadXDataRecord already advanced to the following record.
+                    case 332: backgroundHandle = this.chunk.ReadHex(); break;
+                    case 348: visualStyleHandle = this.chunk.ReadHex(); break;
+                    case 292: defaultLightingOn = this.chunk.ReadBool(); break;
+                    case 282: defaultLightingType = this.chunk.ReadShort(); break;
+                    case 141: brightness = this.chunk.ReadDouble(); break;
+                    case 142: contrast = this.chunk.ReadDouble(); break;
+                    case 63:
+                        short ambientIndex = this.chunk.ReadShort();
+                        if (ambientIndex >= 0 && ambientIndex <= 256 && (ambientLightColor == null || !ambientLightColor.UseTrueColor))
+                        {
+                            ambientLightColor = AciColor.FromCadIndex(ambientIndex);
+                        }
+                        break;
+                    case 421:
+                        ambientLightColor = AciColor.FromTrueColor(this.chunk.ReadInt());
+                        break;
+                    case 431:
+                        ambientLightColorName = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
+                        break;
                     default:
-                        Debug.Assert(!(this.chunk.Code >= 1000 && this.chunk.Code <= 1071),
-                            "Extended data must start with an application registry code.");
                         break;
                 }
                 this.chunk.Next();
@@ -119,7 +148,15 @@ namespace netDxf.IO
                 Flags = flags,
                 ViewMode = mode,
                 RenderMode = renderMode,
-                IsCameraPlottable = cameraPlottable
+                IsCameraPlottable = cameraPlottable,
+                BackgroundHandle = backgroundHandle,
+                VisualStyleHandle = visualStyleHandle,
+                DefaultLightingOn = defaultLightingOn,
+                DefaultLightingType = defaultLightingType,
+                Brightness = brightness,
+                Contrast = contrast,
+                AmbientLightColor = ambientLightColor,
+                AmbientLightColorName = ambientLightColorName
             };
             if (sunHandle != null) this.AddSunReference(view, sunHandle);
             if (liveSectionHandle != null) this.loadedViewSections.Add(Tuple.Create(view, liveSectionHandle));

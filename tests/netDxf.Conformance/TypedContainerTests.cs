@@ -253,12 +253,17 @@ internal static partial class Program
     private static void TypedContainerVersionGate()
     {
         var doc = new DxfDocument(DxfVersion.AutoCad2000); var line = new Line(); doc.Entities.Add(line);
-        Throws<NotSupportedException>(() => doc.Objects.CreateSortentsTable(line.Owner.Record, Array.Empty<DxfSortOrderEntry>()));
+        var authoredTable = doc.Objects.CreateSortentsTable(line.Owner.Record, Array.Empty<DxfSortOrderEntry>());
+        Check(authoredTable != null, "R2000 sortents authoring failed.");
+        Equal(0, doc.Objects.Validate().Count, "R2000 authored sortents validation");
+        using var authored = new MemoryStream(); Check(doc.Save(authored), "R2000 authored sortents save");
         using var input = File.OpenRead(Path.Combine(ContainerFixtureDirectory, "compatibility-probe", "sortentstable-R2000.dxf"));
         var loaded = DxfDocument.Load(input) ?? throw new InvalidOperationException("R2000 compatibility probe load failed.");
-        Equal(1, loaded.Objects.Items.OfType<DxfSortentsTable>().Count(), "R2000 inspectable table"); Check(loaded.Objects.Validate().Count > 0, "R2000 export gate absent");
-        using var output = new MemoryStream(); CheckSaveRejected(loaded, output); Equal(0L, output.Length, "version gate wrote output");
-        loaded.DrawingVariables.AcadVer = DxfVersion.AutoCad2004; Equal(0, loaded.Objects.Validate().Count, "promoted table"); Check(loaded.Save(output), "promoted sort save");
+        Equal(1, loaded.Objects.Items.OfType<DxfSortentsTable>().Count(), "R2000 inspectable table");
+        Equal(0, loaded.Objects.Validate().Count, "R2000 sortents validation");
+        using var output = new MemoryStream(); Check(loaded.Save(output), "R2000 sortents save");
+        loaded.DrawingVariables.AcadVer = DxfVersion.AutoCad2004; Equal(0, loaded.Objects.Validate().Count, "promoted table");
+        using var promoted = new MemoryStream(); Check(loaded.Save(promoted), "promoted sort save");
     }
     private static void TypedContainerClassPreflight()
     {

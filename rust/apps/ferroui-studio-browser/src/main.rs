@@ -4,9 +4,17 @@
 //! Native FerroUI WebAssembly browser host for `netDxf Shadow Studio`.
 //!
 //! Runs the exact same Rust CAD Studio shell (`netdxf-ferroui-studio`), Ribbon,
-//! FerroDock workspace, CAD Viewport, Command Bar, SysVars, `.scr` Script Runner,
-//! and Shadow Agents directly inside the browser via `ferroui-browser` + Skia
-//! (WebGL2 / Software2D). No server process is required.
+//! FerroDock workspace, batched CAD Viewport, Command Bar, SysVars, `.scr` Script Runner,
+//! and Shadow Agents directly inside the browser via `ferroui-browser`:
+//! - **ProGPU (default)**: JS-WebGPU binary packet bridge (`BrowserRenderer::ProGpu`, zero Skia,
+//!   zero HarfBuzz, zero `wgpu`).
+//! - **Skia (parity engine)**: WebGL2 / Software2D (`--no-default-features --features skia` or
+//!   compiled alongside ProGPU via `--features dual` and selectable via `?Renderer=Skia`).
+
+#[cfg(not(any(feature = "progpu", feature = "skia")))]
+compile_error!(
+    "netdxf-ferroui-studio-browser requires at least one render backend feature (`progpu` or `skia`)"
+);
 
 use ferrodock_settings::AppBuilderExtensions as DockAppBuilderExtensions;
 use ferroui_base::logging::LogEventLevel;
@@ -34,15 +42,37 @@ use netdxf_ferroui_studio::{
     browser_font_options, build_studio_shell, install_studio_themes, wire_global_shortcuts,
 };
 use serde_json::json;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Instant;
 use wasm_bindgen::prelude::*;
 
 ferroui_base::ferro_thread_local! {
     static INITIAL_SAMPLE: RefCell<String> = RefCell::new("pid".to_string());
     static INITIAL_WORKSPACE: RefCell<Option<String>> = const { RefCell::new(None) };
+    static ACTIVE_RENDERER_NAME: RefCell<String> = RefCell::new(default_browser_renderer().name().to_string());
+    static WEB_GPU_AVAILABLE: Cell<bool> = const { Cell::new(true) };
     static STUDIO_STATE: RefCell<Option<Rc<StudioAppState>>> = const { RefCell::new(None) };
     static STUDIO_OWNER: RefCell<Option<Owner>> = const { RefCell::new(None) };
+}
+
+fn default_browser_renderer() -> BrowserRenderer {
+    if cfg!(feature = "progpu") {
+        BrowserRenderer::ProGpu
+    } else {
+        BrowserRenderer::Skia
+    }
+}
+
+fn available_browser_renderers() -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if cfg!(feature = "progpu") {
+        out.push("ProGPU");
+    }
+    if cfg!(feature = "skia") {
+        out.push("Skia");
+    }
+    out
 }
 
 #[repr(C)]
@@ -71,9 +101,11 @@ impl ApplicationImpl for BrowserStudioApp {
         let app_ref: Ref<Application> = this.to_ref().upcast();
         let sample = INITIAL_SAMPLE.with(|s| s.borrow().clone());
         let workspace = INITIAL_WORKSPACE.with(|w| w.borrow().clone());
+        let renderer_name = ACTIVE_RENDERER_NAME.with(|r| r.borrow().clone());
 
         if let Some(lifetime) = this.application_lifetime() {
             let state = StudioAppState::new(&sample, None);
+            state.controller.borrow_mut().host_renderer_name = renderer_name;
             if let Some(ws) = workspace {
                 state.controller.borrow_mut().apply_workspace_profile(&ws);
             }
@@ -109,21 +141,44 @@ fn query_param<'a>(href: &'a str, key: &str) -> Option<&'a str> {
 }
 
 fn parse_browser_options(href: &str) -> BrowserPlatformOptions {
-    let mut options = BrowserPlatformOptions {
-        renderer: BrowserRenderer::ProGpu,
-        rendering_mode: vec![
-            BrowserRenderingMode::WebGPU,
+    let mut options = BrowserPlatformOptions::default();
+
+    // Prefer ProGPU as default whenever compiled in (even in dual ProGPU+Skia modules),
+    // automatically falling back to Skia when both are compiled in and `navigator.gpu` is absent.
+    let has_webgpu = WEB_GPU_AVAILABLE.with(Cell::get);
+    options.renderer = if cfg!(all(feature = "progpu", feature = "skia")) {
+        if has_webgpu {
+            BrowserRenderer::ProGpu
+        } else {
+            BrowserRenderer::Skia
+        }
+    } else {
+        default_browser_renderer()
+    };
+
+    if let Some(name) = query_param(href, "Renderer")
+        && let Some(requested) = BrowserRenderer::parse(name)
+        && requested.is_available()
+    {
+        options.renderer = requested;
+    }
+
+    options.rendering_mode = match options.renderer {
+        BrowserRenderer::ProGpu => vec![BrowserRenderingMode::WebGPU],
+        _ => vec![
+            BrowserRenderingMode::WebGL2,
+            BrowserRenderingMode::WebGL1,
             BrowserRenderingMode::Software2D,
         ],
-        ..Default::default()
     };
+
     if let Some(raw_modes) = query_param(href, "RenderingMode") {
         let modes: Vec<BrowserRenderingMode> = raw_modes
             .split(';')
             .filter_map(BrowserRenderingMode::parse)
             .collect();
         if !modes.is_empty() {
-            options.rendering_mode = modes;
+            options.rendering_mode = options.renderer.rendering_modes(&modes);
         }
     }
     if let Some(flag) = query_param(href, "PreferFileDialogPolyfill") {
@@ -144,6 +199,13 @@ fn active_top_level() -> Option<Ref<TopLevel>> {
 
 const INTER_ASSEMBLY: &str = "FerroUI.Fonts.Inter";
 
+/// Reports whether the host browser exposes `navigator.gpu` so dual-backend modules can
+/// select ProGPU by default and gracefully fall back to Skia on non-WebGPU browsers.
+#[wasm_bindgen(js_name = setWebGpuAvailable)]
+pub fn set_web_gpu_available(available: bool) {
+    WEB_GPU_AVAILABLE.with(|flag| flag.set(available));
+}
+
 /// Registers an externally fetched Inter font file under `ferres://FerroUI.Fonts.Inter/Assets/...`
 /// before `runMain` starts the FerroUI application, keeping font binaries out of the `.wasm` module.
 #[wasm_bindgen(js_name = registerFontAsset)]
@@ -163,6 +225,12 @@ pub fn run_main(href: &str) {
         return;
     }
 
+    #[cfg(feature = "progpu")]
+    {
+        use ferroui_progpu::ProGpuApplicationExtensions;
+        ferroui_browser::register_progpu_renderer(|b| b.use_progpu());
+    }
+
     if let Some(sample) = query_param(href, "Sample") {
         INITIAL_SAMPLE.with(|slot| *slot.borrow_mut() = sample.to_string());
     }
@@ -170,9 +238,9 @@ pub fn run_main(href: &str) {
         INITIAL_WORKSPACE.with(|slot| *slot.borrow_mut() = Some(ws.replace("%20", " ")));
     }
 
-    use ferroui_progpu::ProGpuApplicationExtensions;
-    ferroui_browser::register_progpu_renderer(|builder| builder.use_progpu());
     let options = parse_browser_options(href);
+    ACTIVE_RENDERER_NAME.with(|slot| *slot.borrow_mut() = options.renderer.name().to_string());
+
     AppBuilder::configure::<BrowserStudioApp>()
         .configure_fonts(|fm: &Rc<FontManager>| {
             let collection: Rc<dyn IFontCollection> = Rc::new(EmbeddedFontCollection::new(
@@ -203,17 +271,30 @@ pub fn studio_state() -> String {
         RENDER_TARGET_KIND_SOFTWARE => "software",
         _ => "none",
     };
+    let render_backend = FerroLocator::current()
+        .get_service::<BrowserPlatformOptions>()
+        .map_or_else(default_browser_renderer, |opts| opts.renderer)
+        .name();
+    let available_renderers = available_browser_renderers();
     let bounds = active_top_level().map(|tl| tl.bounds());
     STUDIO_STATE.with(|slot| {
         let Some(state) = slot.borrow().clone() else {
-            return json!({ "ready": false }).to_string();
+            return json!({
+                "ready": false,
+                "renderBackend": render_backend,
+                "availableRenderers": available_renderers,
+            })
+            .to_string();
         };
         let ctrl = state.controller.borrow();
         let doc = ctrl.active_doc();
         let entity_count = doc.studio.current_snapshot().entity_ids.len();
+        let vp_stats = ctrl.viewport_render_stats;
         json!({
             "ready": true,
             "runtime": "ferroui-webassembly",
+            "renderBackend": render_backend,
+            "availableRenderers": available_renderers,
             "document": doc.title,
             "documents": ctrl.documents.len(),
             "entities": entity_count,
@@ -228,6 +309,21 @@ pub fn studio_state() -> String {
             "renderKind": render_kind,
             "viewportWidth": bounds.map(|b| b.width).unwrap_or(0.0),
             "viewportHeight": bounds.map(|b| b.height).unwrap_or(0.0),
+            "viewportStats": {
+                "lastFrameMs": vp_stats.last_frame_ms,
+                "avgFrameMs": vp_stats.avg_frame_ms,
+                "totalFrames": vp_stats.total_frames,
+                "sceneItems": vp_stats.scene_items,
+                "visibleItems": vp_stats.visible_items,
+                "culledItems": vp_stats.culled_items,
+                "strokeBatches": vp_stats.stroke_batches,
+                "fillBatches": vp_stats.fill_batches,
+                "dotInstances": vp_stats.dot_instances,
+                "textRuns": vp_stats.text_runs,
+                "cacheHits": vp_stats.cache_hits,
+                "cacheRebuilds": vp_stats.cache_rebuilds,
+                "oversizedFillsClipped": vp_stats.oversized_fills_clipped,
+            },
         })
         .to_string()
     })
@@ -270,6 +366,39 @@ pub fn studio_run_script(source: &str) -> String {
         "commandsExecuted": res.commands_executed,
         "errorCount": res.errors.len(),
         "entities": entities,
+    })
+    .to_string()
+}
+
+/// Nudges the CAD viewport camera by `(dx, dy)` and optional `zoom_factor` and invalidates the
+/// viewport visual for interactive browser pan/zoom performance benchmarks.
+#[wasm_bindgen(js_name = studioStepViewport)]
+pub fn studio_step_viewport(dx: f64, dy: f64, zoom_factor: f64) -> String {
+    let start = Instant::now();
+    let state = STUDIO_STATE.with(|slot| slot.borrow().clone());
+    let Some(state) = state else {
+        return json!({ "ok": false }).to_string();
+    };
+    {
+        let mut ctrl = state.controller.borrow_mut();
+        let tab = ctrl.active_doc_mut();
+        tab.viewport.center.x += dx;
+        tab.viewport.center.y += dy;
+        if zoom_factor.is_finite() && zoom_factor > 0.0 {
+            tab.viewport.zoom = (tab.viewport.zoom * zoom_factor).clamp(1e-4, 1e5);
+        }
+    }
+    state.invalidate_viewport();
+    let stats = RenderStatistics::current();
+    let vp_stats = state.controller.borrow().viewport_render_stats;
+    json!({
+        "ok": true,
+        "stepMs": start.elapsed().as_secs_f64() * 1000.0,
+        "renderFrames": stats.frames,
+        "avgViewportMs": vp_stats.avg_frame_ms,
+        "strokeBatches": vp_stats.stroke_batches,
+        "cacheHits": vp_stats.cache_hits,
+        "cacheRebuilds": vp_stats.cache_rebuilds,
     })
     .to_string()
 }

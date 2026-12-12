@@ -40,6 +40,7 @@ namespace netDxf.Entities
 
         private Vector2 center;
         private Vector2 refPoint;
+        private double leaderLength;
 
         #endregion
 
@@ -177,6 +178,15 @@ namespace netDxf.Entities
         {
             get { return this.refPoint; }
             set { this.refPoint = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the leader length for radius dimension (group code 40, default 0.0).
+        /// </summary>
+        public double LeaderLength
+        {
+            get { return this.leaderLength; }
+            set { this.leaderLength = value; }
         }
 
         /// <summary>
@@ -364,6 +374,7 @@ namespace netDxf.Entities
                 TextReferencePoint = this.TextReferencePoint,
                 TextPositionManuallySet = this.TextPositionManuallySet,
                 TextRotation = this.TextRotation,
+                HorizontalDirection = this.HorizontalDirection,
                 AttachmentPoint = this.AttachmentPoint,
                 LineSpacingStyle = this.LineSpacingStyle,
                 LineSpacingFactor = this.LineSpacingFactor,
@@ -371,7 +382,8 @@ namespace netDxf.Entities
                 Elevation = this.Elevation,
                 //RadialDimension properties
                 CenterPoint = this.center,
-                ReferencePoint = this.refPoint
+                ReferencePoint = this.refPoint,
+                LeaderLength = this.leaderLength
             };
 
             foreach (DimensionStyleOverride styleOverride in this.StyleOverrides.Values)

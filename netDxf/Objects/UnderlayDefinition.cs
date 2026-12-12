@@ -78,7 +78,8 @@ namespace netDxf.Objects
                     this.CodeName = DxfObjectCode.UnderlayDgnDefinition;
                     break;
                 case UnderlayType.DWF:
-                    if (!ext.Equals(".DWF", StringComparison.OrdinalIgnoreCase))
+                    if (!ext.Equals(".DWF", StringComparison.OrdinalIgnoreCase) &&
+                        !ext.Equals(".DWFX", StringComparison.OrdinalIgnoreCase))
                     {
                         throw new ArgumentException("The underlay type and the file extension do not match.", nameof(file));
                     }
@@ -142,7 +143,8 @@ namespace netDxf.Objects
                         this.CodeName = DxfObjectCode.UnderlayDgnDefinition;
                         break;
                     case UnderlayType.DWF:
-                        if (!ext.Equals(".DWF", StringComparison.OrdinalIgnoreCase))
+                        if (!ext.Equals(".DWF", StringComparison.OrdinalIgnoreCase) &&
+                            !ext.Equals(".DWFX", StringComparison.OrdinalIgnoreCase))
                         {
                             throw new ArgumentException("The underlay type and the file extension do not match.", nameof(value));
                         }

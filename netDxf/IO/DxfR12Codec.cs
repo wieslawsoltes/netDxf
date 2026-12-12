@@ -149,7 +149,9 @@ namespace netDxf.IO
             {
                 if (layer == null || layer.GetType() != typeof(Layer)) throw new NotSupportedException("A plain Layer is required.");
                 Metadata(layer); Metadata(layer.Linetype);
-                if (layer.Color.UseTrueColor || !layer.Plot || layer.Lineweight != Lineweight.Default
+                if (layer.Color.UseTrueColor || layer.ColorName != null
+                    || layer.MaterialHandle != null || layer.PlotStyleNameHandle != null
+                    || !layer.Plot || layer.Lineweight != Lineweight.Default
                     || layer.Transparency.Value != 0 || layer.Transparency.StoredAlphaValue.HasValue
                     || layer.Description.Length != 0)
                     throw new NotSupportedException("The layer contains settings outside the supported R12 layer profile.");
@@ -195,6 +197,7 @@ namespace netDxf.IO
                     throw new NotSupportedException("Unsupported R12 primitive type: " + type.FullName);
                 Metadata(entity); Metadata(entity.Linetype);
                 if (entity.Color.UseTrueColor || entity.ColorName != null || entity.ShadowMode.HasValue
+                    || entity.MaterialHandle != null || entity.PlotStyleNameType.HasValue || entity.PlotStyleNameHandle != null
                     || entity.CommonData.ProxyGraphics != null || entity.Reactors.Count != 0
                     || !entity.IsVisible || entity.Lineweight != Lineweight.ByLayer || entity.LinetypeScale != 1
                     || !entity.Transparency.IsByLayer || entity.Transparency.StoredAlphaValue.HasValue)

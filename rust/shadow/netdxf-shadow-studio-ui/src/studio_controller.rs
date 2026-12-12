@@ -8,13 +8,14 @@ use netdxf_shadow_agents::{AgentOptions, AgentPermissionMode, AgentSession};
 use netdxf_shadow_agents_hosting::ExternalAgentProcess;
 use netdxf_shadow_exchange_dwg::{DrawingEncoding, DrawingExchange, DwgConverterConfig};
 use netdxf_shadow_rendering::{RenderFrame, RenderScene, Viewport};
+use netdxf_shadow_rendering_progpu::ProGpuRenderBackend;
 use netdxf_shadow_rendering_skia::SkiaRenderBackend;
 use netdxf_shadow_studio_core::{
     CadBlockBeginRequest, CadBlockFinishRequest, CadHealthRequest, PropertyRequest, Studio,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -211,6 +212,7 @@ impl ViewportProjectionMode {
 pub enum RenderBackendMode {
     #[default]
     FerroVector,
+    ProGpuRaster,
     SkiaRaster,
     SvgPreview,
 }
@@ -219,6 +221,7 @@ impl RenderBackendMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::FerroVector => "FerroUI Vector",
+            Self::ProGpuRaster => "ProGPU Raster",
             Self::SkiaRaster => "Skia Raster",
             Self::SvgPreview => "SVG Vector",
         }
@@ -226,11 +229,30 @@ impl RenderBackendMode {
 
     pub fn cycle(self) -> Self {
         match self {
-            Self::FerroVector => Self::SkiaRaster,
+            Self::FerroVector => Self::ProGpuRaster,
+            Self::ProGpuRaster => Self::SkiaRaster,
             Self::SkiaRaster => Self::SvgPreview,
             Self::SvgPreview => Self::FerroVector,
         }
     }
+}
+
+/// Real-time viewport rendering and geometry batching telemetry populated by the host CAD viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct ViewportRenderStats {
+    pub last_frame_ms: f64,
+    pub avg_frame_ms: f64,
+    pub total_frames: u64,
+    pub scene_items: usize,
+    pub visible_items: usize,
+    pub culled_items: usize,
+    pub stroke_batches: usize,
+    pub fill_batches: usize,
+    pub dot_instances: usize,
+    pub text_runs: usize,
+    pub cache_hits: u64,
+    pub cache_rebuilds: u64,
+    pub oversized_fills_clipped: usize,
 }
 
 /// Active interactive CAD tool in the viewport.
@@ -519,10 +541,10 @@ fn default_true_aid() -> bool {
 
 /// Complete frame payload passed to the FerroUI `CadViewportControl` renderer.
 pub struct ViewportFrameData {
-    pub scene: RenderScene,
+    pub scene: Arc<RenderScene>,
     pub viewport: Viewport,
     pub background_argb: u32,
-    pub selection: BTreeSet<ObjectId>,
+    pub selection: Arc<BTreeSet<ObjectId>>,
     pub grips: Vec<(ObjectId, usize, f64, f64)>,
     pub grip_kinds: Vec<&'static str>,
     pub active_snap: Option<ActiveSnapHit>,
@@ -648,7 +670,130 @@ pub struct StudioDocumentTab {
     pub redo_stack: Vec<Arc<ShadowSnapshot>>,
     pub cached_scene_revision: i64,
     pub cached_scene_layout: String,
-    pub cached_scene: Option<RenderScene>,
+    pub cached_scene: Option<Arc<RenderScene>>,
+    cached_entity_items: HashMap<ObjectId, Vec<usize>>,
+    cached_spatial_grid: SceneSpatialGrid,
+    cached_selection_vec: Vec<ObjectId>,
+    cached_selection_set: Arc<BTreeSet<ObjectId>>,
+    cached_world_grips_key: Option<(String, i64, u64)>,
+    cached_world_grips: Vec<(ObjectId, usize, &'static str, Vec3)>,
+    cached_graph_edges_key: Option<(String, i64, String)>,
+    cached_graph_edges: Vec<(Vec3, Vec3)>,
+}
+
+/// Lightweight uniform 2D spatial grid over `RenderScene::items` bounds for O(1) OSNAP & pickbox queries.
+struct SceneSpatialGrid {
+    bounds: Bounds2,
+    cols: usize,
+    rows: usize,
+    cells: Vec<Vec<usize>>,
+    overflow: Vec<usize>,
+    active: bool,
+}
+
+impl SceneSpatialGrid {
+    fn empty() -> Self {
+        Self {
+            bounds: Bounds2::EMPTY,
+            cols: 0,
+            rows: 0,
+            cells: Vec::new(),
+            overflow: Vec::new(),
+            active: false,
+        }
+    }
+
+    fn build(scene: &RenderScene) -> Self {
+        let n = scene.items.len();
+        if n < 64 || scene.bounds.is_empty() {
+            return Self::empty();
+        }
+        let w = scene.bounds.width();
+        let h = scene.bounds.height();
+        if !w.is_finite() || !h.is_finite() || w <= 1e-9 || h <= 1e-9 {
+            return Self::empty();
+        }
+        let side = if n >= 8192 { 32 } else if n >= 1024 { 16 } else { 8 };
+        let mut cells: Vec<Vec<usize>> = (0..(side * side)).map(|_| Vec::new()).collect();
+        let mut overflow = Vec::new();
+        let inv_w = (side as f64) / w;
+        let inv_h = (side as f64) / h;
+        for (idx, item) in scene.items.iter().enumerate() {
+            if item.bounds.is_empty() {
+                continue;
+            }
+            let x0 = ((item.bounds.min_x - scene.bounds.min_x) * inv_w).floor().clamp(0.0, (side - 1) as f64) as usize;
+            let x1 = ((item.bounds.max_x - scene.bounds.min_x) * inv_w).floor().clamp(0.0, (side - 1) as f64) as usize;
+            let y0 = ((item.bounds.min_y - scene.bounds.min_y) * inv_h).floor().clamp(0.0, (side - 1) as f64) as usize;
+            let y1 = ((item.bounds.max_y - scene.bounds.min_y) * inv_h).floor().clamp(0.0, (side - 1) as f64) as usize;
+            let span = (x1 - x0 + 1) * (y1 - y0 + 1);
+            if span > 16 {
+                overflow.push(idx);
+            } else {
+                for cy in y0..=y1 {
+                    let row = cy * side;
+                    for cx in x0..=x1 {
+                        cells[row + cx].push(idx);
+                    }
+                }
+            }
+        }
+        Self {
+            bounds: scene.bounds,
+            cols: side,
+            rows: side,
+            cells,
+            overflow,
+            active: true,
+        }
+    }
+
+    fn query(&self, query_bounds: Bounds2, total_items: usize, out: &mut Vec<usize>) {
+        out.clear();
+        if !self.active {
+            out.extend(0..total_items);
+            return;
+        }
+        if !bounds_intersects(self.bounds, query_bounds) {
+            return;
+        }
+        let inv_w = (self.cols as f64) / self.bounds.width();
+        let inv_h = (self.rows as f64) / self.bounds.height();
+        let x0 = ((query_bounds.min_x - self.bounds.min_x) * inv_w).floor().clamp(0.0, (self.cols - 1) as f64) as usize;
+        let x1 = ((query_bounds.max_x - self.bounds.min_x) * inv_w).floor().clamp(0.0, (self.cols - 1) as f64) as usize;
+        let y0 = ((query_bounds.min_y - self.bounds.min_y) * inv_h).floor().clamp(0.0, (self.rows - 1) as f64) as usize;
+        let y1 = ((query_bounds.max_y - self.bounds.min_y) * inv_h).floor().clamp(0.0, (self.rows - 1) as f64) as usize;
+        for cy in y0..=y1 {
+            let row = cy * self.cols;
+            for cx in x0..=x1 {
+                out.extend_from_slice(&self.cells[row + cx]);
+            }
+        }
+        out.extend_from_slice(&self.overflow);
+        if (x1 > x0 || y1 > y0) && out.len() > 1 {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+}
+
+fn hash_object_ids(ids: &[ObjectId]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    ids.len().hash(&mut h);
+    for id in ids {
+        id.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn build_entity_item_index(scene: &RenderScene) -> HashMap<ObjectId, Vec<usize>> {
+    let mut map: HashMap<ObjectId, Vec<usize>> = HashMap::with_capacity(scene.items.len());
+    for (idx, item) in scene.items.iter().enumerate() {
+        map.entry(item.entity.clone()).or_default().push(idx);
+    }
+    map
 }
 
 impl StudioDocumentTab {
@@ -660,7 +805,9 @@ impl StudioDocumentTab {
             height: 600.0,
             ..Viewport::default()
         };
-        let scene = studio.compile_render_scene("Model");
+        let scene = Arc::new(studio.compile_render_scene("Model"));
+        let entity_index = build_entity_item_index(&scene);
+        let spatial_grid = SceneSpatialGrid::build(&scene);
         fit_viewport_to_bounds(&mut viewport, scene.bounds, 0.12);
         let rev = studio.current_snapshot().revision;
         Self {
@@ -680,6 +827,14 @@ impl StudioDocumentTab {
             cached_scene_revision: rev,
             cached_scene_layout: "Model".to_string(),
             cached_scene: Some(scene),
+            cached_entity_items: entity_index,
+            cached_spatial_grid: spatial_grid,
+            cached_selection_vec: Vec::new(),
+            cached_selection_set: Arc::new(BTreeSet::new()),
+            cached_world_grips_key: None,
+            cached_world_grips: Vec::new(),
+            cached_graph_edges_key: None,
+            cached_graph_edges: Vec::new(),
         }
     }
 
@@ -697,7 +852,9 @@ impl StudioDocumentTab {
             height: 600.0,
             ..Viewport::default()
         };
-        let scene = studio.compile_render_scene("Model");
+        let scene = Arc::new(studio.compile_render_scene("Model"));
+        let entity_index = build_entity_item_index(&scene);
+        let spatial_grid = SceneSpatialGrid::build(&scene);
         fit_viewport_to_bounds(&mut viewport, scene.bounds, 0.12);
         let rev = studio.current_snapshot().revision;
         Ok(Self {
@@ -717,7 +874,91 @@ impl StudioDocumentTab {
             cached_scene_revision: rev,
             cached_scene_layout: "Model".to_string(),
             cached_scene: Some(scene),
+            cached_entity_items: entity_index,
+            cached_spatial_grid: spatial_grid,
+            cached_selection_vec: Vec::new(),
+            cached_selection_set: Arc::new(BTreeSet::new()),
+            cached_world_grips_key: None,
+            cached_world_grips: Vec::new(),
+            cached_graph_edges_key: None,
+            cached_graph_edges: Vec::new(),
         })
+    }
+
+    /// Returns a cached `Arc<BTreeSet<ObjectId>>` of the current selection, rebuilding only when
+    /// `studio.selection` changes (O(1) `Arc::clone` during pan/zoom!).
+    pub fn selection_set(&mut self) -> Arc<BTreeSet<ObjectId>> {
+        if self.cached_selection_vec != self.studio.selection {
+            self.cached_selection_vec = self.studio.selection.clone();
+            self.cached_selection_set = Arc::new(self.studio.selection.iter().cloned().collect());
+        }
+        Arc::clone(&self.cached_selection_set)
+    }
+
+    /// Returns cached world-space typed grips for the active selection, keyed by
+    /// `(doc_id, revision, selection_hash)` so pan/zoom frames only project cached world points.
+    fn world_typed_grips(&mut self) -> &[(ObjectId, usize, &'static str, Vec3)] {
+        if self.studio.selection.is_empty() {
+            if !self.cached_world_grips.is_empty() || self.cached_world_grips_key.is_some() {
+                self.cached_world_grips.clear();
+                self.cached_world_grips_key = None;
+            }
+            return &[];
+        }
+        let rev = self.studio.current_snapshot().revision;
+        let sel_hash = hash_object_ids(&self.studio.selection);
+        let hit = match self.cached_world_grips_key {
+            Some((ref doc_id, cached_rev, cached_hash)) => {
+                cached_rev == rev && cached_hash == sel_hash && doc_id == &self.id
+            }
+            None => false,
+        };
+        if !hit {
+            self.cached_world_grips.clear();
+            for id in &self.studio.selection {
+                for (idx, (kind, g)) in self.studio.cad_typed_grips(id).into_iter().enumerate() {
+                    self.cached_world_grips.push((id.clone(), idx, kind, g));
+                }
+            }
+            self.cached_world_grips_key = Some((self.id.clone(), rev, sel_hash));
+        }
+        &self.cached_world_grips
+    }
+
+    /// Returns cached world-space topology graph reference edges keyed by
+    /// `(doc_id, revision, active_layout)` instead of scanning `snap.objects` every render frame.
+    fn world_graph_edges(&mut self, scene: &RenderScene) -> &[(Vec3, Vec3)] {
+        let rev = self.studio.current_snapshot().revision;
+        let hit = match self.cached_graph_edges_key {
+            Some((ref doc_id, cached_rev, ref layout)) => {
+                cached_rev == rev && doc_id == &self.id && layout == &self.active_layout
+            }
+            None => false,
+        };
+        if !hit {
+            self.cached_graph_edges.clear();
+            let mut centers: HashMap<&ObjectId, Vec3> = HashMap::with_capacity(scene.items.len());
+            for item in &scene.items {
+                if !item.bounds.is_empty() {
+                    centers.insert(&item.entity, item.bounds.center());
+                }
+            }
+            let snap = self.studio.current_snapshot();
+            for (oid, obj) in &snap.objects {
+                let Some(&from_pt) = centers.get(oid) else {
+                    continue;
+                };
+                for val in obj.properties.values() {
+                    if let ShadowValue::Reference(r) = val {
+                        if let Some(&to_pt) = centers.get(&r.id) {
+                            self.cached_graph_edges.push((from_pt, to_pt));
+                        }
+                    }
+                }
+            }
+            self.cached_graph_edges_key = Some((self.id.clone(), rev, self.active_layout.clone()));
+        }
+        &self.cached_graph_edges
     }
 
     /// Commits a batch of upserts/removals onto the active snapshot with full Undo/Redo history.
@@ -759,22 +1000,30 @@ impl StudioDocumentTab {
         }
     }
 
-    pub fn render_scene(&mut self) -> RenderScene {
+    pub fn render_scene(&mut self) -> Arc<RenderScene> {
         let rev = self.studio.current_snapshot().revision;
         if self.cached_scene_revision == rev && self.cached_scene_layout == self.active_layout {
             if let Some(ref scene) = self.cached_scene {
-                return scene.clone();
+                return Arc::clone(scene);
             }
         }
-        let scene = self.studio.compile_render_scene(&self.active_layout);
+        let scene = Arc::new(self.studio.compile_render_scene(&self.active_layout));
+        self.cached_entity_items = build_entity_item_index(&scene);
+        self.cached_spatial_grid = SceneSpatialGrid::build(&scene);
         self.cached_scene_revision = rev;
         self.cached_scene_layout = self.active_layout.clone();
-        self.cached_scene = Some(scene.clone());
+        self.cached_scene = Some(Arc::clone(&scene));
         scene
     }
 
     pub fn invalidate_scene(&mut self) {
         self.cached_scene = None;
+        self.cached_entity_items.clear();
+        self.cached_spatial_grid = SceneSpatialGrid::empty();
+        self.cached_world_grips_key = None;
+        self.cached_world_grips.clear();
+        self.cached_graph_edges_key = None;
+        self.cached_graph_edges.clear();
     }
 
     pub fn zoom_extents(&mut self) {
@@ -861,8 +1110,11 @@ pub struct StudioController {
     pub ribbon_state_json: Option<String>,
     pub recent_files: Vec<String>,
 
-    // Embedded Skia backend, Agent session, and optional external child-process RPC host
+    // Embedded ProGPU + Skia backends, active host renderer info, Agent session, and RPC host
+    pub progpu_backend: ProGpuRenderBackend,
     pub skia_backend: SkiaRenderBackend,
+    pub host_renderer_name: String,
+    pub viewport_render_stats: ViewportRenderStats,
     pub agent_session: AgentSession,
     pub external_agent: Option<ExternalAgentProcess>,
     pub external_agent_status: String,
@@ -1001,7 +1253,10 @@ impl StudioController {
             attached_agent_references: Vec::new(),
             ribbon_state_json: None,
             recent_files: Vec::new(),
+            progpu_backend: ProGpuRenderBackend::new(),
             skia_backend: SkiaRenderBackend::new(),
+            host_renderer_name: "ProGPU".to_string(),
+            viewport_render_stats: ViewportRenderStats::default(),
             agent_session: AgentSession::new(agent_opts),
             external_agent: None,
             external_agent_status: "Disconnected (local in-process MCP active)".to_string(),
@@ -1262,7 +1517,17 @@ impl StudioController {
             background_argb: bg,
             ..RenderFrame::default()
         };
-        self.skia_backend.render_pixels(&scene, &frame)
+        match self.render_backend {
+            RenderBackendMode::ProGpuRaster => self.progpu_backend.render_pixels(&scene, &frame),
+            RenderBackendMode::SkiaRaster => self.skia_backend.render_pixels(&scene, &frame),
+            RenderBackendMode::FerroVector | RenderBackendMode::SvgPreview => {
+                if self.host_renderer_name.to_ascii_lowercase().contains("progpu") {
+                    self.progpu_backend.render_pixels(&scene, &frame)
+                } else {
+                    self.skia_backend.render_pixels(&scene, &frame)
+                }
+            }
+        }
     }
 
     pub fn load_shx_font_bytes(&mut self, name: &str, bytes: &[u8]) {
@@ -1849,7 +2114,15 @@ impl StudioController {
                 max_y: world.y + tol_world * 1.6,
             };
             let mut all_segments: Vec<(Vec3, Vec3)> = Vec::new();
-            for item in &scene.items {
+            let mut candidates: Vec<usize> = Vec::new();
+            self.active_doc()
+                .cached_spatial_grid
+                .query(aperture_bounds, scene.items.len(), &mut candidates);
+            for &idx in &candidates {
+                let item = &scene.items[idx];
+                if !item.bounds.is_empty() && !bounds_intersects(item.bounds, aperture_bounds) {
+                    continue;
+                }
                 let obj_opt = snap_doc.objects.get(&item.entity);
                 let short_ty = obj_opt.map(|o| o.short_type()).unwrap_or("");
 
@@ -2174,8 +2447,27 @@ impl StudioController {
             return;
         }
 
-        let world = self.resolve_world_point(screen_x, screen_y);
-        self.cursor_world = world;
+        // Skip the 9-mode OSNAP scan when idle in Select with no grip drag or active pick prompt.
+        let idle_select = self.active_tool == ActiveTool::Select
+            && self.dragging_grip.is_none()
+            && !self.copy_base_pending
+            && !self.paste_clip_pending
+            && self.pending_sysvar_prompt.is_none()
+            && self.pending_tool_option_prompt.is_none()
+            && self.one_shot_osnap.is_none()
+            && self.tool_points.is_empty()
+            && !self.is_awaiting_pick_object();
+        if idle_select {
+            self.cursor_world = self
+                .active_doc()
+                .viewport
+                .screen_to_world(Vec3::xy(screen_x, screen_y));
+            self.active_snap = None;
+            self.polar_guide_world = None;
+        } else {
+            let world = self.resolve_world_point(screen_x, screen_y);
+            self.cursor_world = world;
+        }
 
         // Live hover entity highlight, rollover tooltip target & selection-cycling overlap badge
         if (self.active_tool == ActiveTool::Select || self.is_awaiting_pick_object())
@@ -3612,15 +3904,11 @@ impl StudioController {
                 if let Some(ShadowValue::Sequence(seq)) = updated.properties.get_mut("Vertexes") {
                     if let Some(item) = seq.items.get_mut(grip_idx) {
                         match item {
-                            ShadowValue::Structure(st) => {
-                                if st.fields.contains_key("Position") {
-                                    st.fields.insert(
-                                        "Position".into(),
-                                        ShadowValue::from_vec3(new_pos, false),
-                                    );
-                                } else {
-                                    *item = ShadowValue::from_vec3(new_pos, false);
-                                }
+                            ShadowValue::Structure(st) if st.fields.contains_key("Position") => {
+                                st.fields.insert(
+                                    "Position".into(),
+                                    ShadowValue::from_vec3(new_pos, false),
+                                );
                             }
                             _ => {
                                 *item = ShadowValue::from_vec3(new_pos, false);
@@ -5221,8 +5509,19 @@ impl StudioController {
             .screen_to_world(Vec3::xy(sx, sy));
         let tol = (pixel_tol / self.active_doc().viewport.zoom.max(1e-6)).max(1e-5);
         let scene = self.active_doc_mut().render_scene();
+        let pick_bounds = Bounds2 {
+            min_x: world.x - tol,
+            min_y: world.y - tol,
+            max_x: world.x + tol,
+            max_y: world.y + tol,
+        };
+        let mut candidates: Vec<usize> = Vec::new();
+        self.active_doc()
+            .cached_spatial_grid
+            .query(pick_bounds, scene.items.len(), &mut candidates);
         let mut scored: Vec<(f64, ObjectId)> = Vec::new();
-        for item in &scene.items {
+        for &idx in &candidates {
+            let item = &scene.items[idx];
             if item.bounds.is_empty() {
                 continue;
             }
@@ -5262,20 +5561,36 @@ impl StudioController {
     /// Builds all scene geometry + CAD overlays needed to render one frame of the viewport.
     pub fn viewport_frame_data(&mut self, width: f64, height: f64) -> ViewportFrameData {
         self.resize_viewport(width, height);
-        let scene = self.active_doc_mut().render_scene();
+        let need_graph = self.aids.graph_overlay;
+        let (scene, selection, grips, grip_kinds, graph_edges) = {
+            let tab = self.active_doc_mut();
+            let s = tab.render_scene();
+            let sel = tab.selection_set();
+            let vp = tab.viewport;
+            let world_grips = tab.world_typed_grips();
+            let mut grips = Vec::with_capacity(world_grips.len());
+            let mut grip_kinds = Vec::with_capacity(world_grips.len());
+            for (id, idx, kind, g) in world_grips {
+                let pt = vp.world_to_screen(*g);
+                grips.push((id.clone(), *idx, pt.x, pt.y));
+                grip_kinds.push(*kind);
+            }
+            let graph_edges = if need_graph {
+                let we = tab.world_graph_edges(&s);
+                let mut out = Vec::with_capacity(we.len());
+                for &(a, b) in we {
+                    let sa = vp.world_to_screen(a);
+                    let sb = vp.world_to_screen(b);
+                    out.push(((sa.x, sa.y), (sb.x, sb.y)));
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            (s, sel, grips, grip_kinds, graph_edges)
+        };
         let tab = self.active_doc();
         let vp = tab.viewport;
-        let selection: BTreeSet<ObjectId> = tab.studio.selection.iter().cloned().collect();
-
-        let mut grips = Vec::new();
-        let mut grip_kinds = Vec::new();
-        for id in &tab.studio.selection {
-            for (idx, (kind, g)) in tab.studio.cad_typed_grips(id).into_iter().enumerate() {
-                let s = vp.world_to_screen(g);
-                grips.push((id.clone(), idx, s.x, s.y));
-                grip_kinds.push(kind);
-            }
-        }
 
         // Rubber-band drafting preview
         let mut preview_segments = Vec::new();
@@ -5499,13 +5814,16 @@ impl StudioController {
                         let a = vp.world_to_screen(base);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
                         let delta = cur_w - base;
-                        for item in &scene.items {
-                            if selection.contains(&item.entity) {
-                                for c in item.contours.iter().chain(item.strokes.iter()) {
-                                    for win in c.points.windows(2) {
-                                        let sa = vp.world_to_screen(win[0] + delta);
-                                        let sb = vp.world_to_screen(win[1] + delta);
-                                        preview_ghost_segments.push(((sa.x, sa.y), (sb.x, sb.y)));
+                        for sel_id in selection.iter() {
+                            if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                for &idx in indices {
+                                    let item = &scene.items[idx];
+                                    for c in item.contours.iter().chain(item.strokes.iter()) {
+                                        for win in c.points.windows(2) {
+                                            let sa = vp.world_to_screen(win[0] + delta);
+                                            let sb = vp.world_to_screen(win[1] + delta);
+                                            preview_ghost_segments.push(((sa.x, sa.y), (sb.x, sb.y)));
+                                        }
                                     }
                                 }
                             }
@@ -5523,13 +5841,16 @@ impl StudioController {
                             let dy = p.y - pivot.y;
                             Vec3::new(pivot.x + dx * ca - dy * sa, pivot.y + dx * sa + dy * ca, p.z)
                         };
-                        for item in &scene.items {
-                            if selection.contains(&item.entity) {
-                                for c in item.contours.iter().chain(item.strokes.iter()) {
-                                    for win in c.points.windows(2) {
-                                        let p0 = vp.world_to_screen(rot(win[0]));
-                                        let p1 = vp.world_to_screen(rot(win[1]));
-                                        preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                        for sel_id in selection.iter() {
+                            if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                for &idx in indices {
+                                    let item = &scene.items[idx];
+                                    for c in item.contours.iter().chain(item.strokes.iter()) {
+                                        for win in c.points.windows(2) {
+                                            let p0 = vp.world_to_screen(rot(win[0]));
+                                            let p1 = vp.world_to_screen(rot(win[1]));
+                                            preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                                        }
                                     }
                                 }
                             }
@@ -5541,28 +5862,36 @@ impl StudioController {
                         let a = vp.world_to_screen(pivot);
                         preview_segments.push(((a.x, a.y), (cur_s.x, cur_s.y)));
                         let mut max_d = 0.0_f64;
-                        for item in &scene.items {
-                            if selection.contains(&item.entity) && !item.bounds.is_empty() {
-                                for corner in [
-                                    Vec3::xy(item.bounds.min_x, item.bounds.min_y),
-                                    Vec3::xy(item.bounds.max_x, item.bounds.min_y),
-                                    Vec3::xy(item.bounds.max_x, item.bounds.max_y),
-                                    Vec3::xy(item.bounds.min_x, item.bounds.max_y),
-                                ] {
-                                    max_d = max_d.max((corner - pivot).length());
+                        for sel_id in selection.iter() {
+                            if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                for &idx in indices {
+                                    let item = &scene.items[idx];
+                                    if !item.bounds.is_empty() {
+                                        for corner in [
+                                            Vec3::xy(item.bounds.min_x, item.bounds.min_y),
+                                            Vec3::xy(item.bounds.max_x, item.bounds.min_y),
+                                            Vec3::xy(item.bounds.max_x, item.bounds.max_y),
+                                            Vec3::xy(item.bounds.min_x, item.bounds.max_y),
+                                        ] {
+                                            max_d = max_d.max((corner - pivot).length());
+                                        }
+                                    }
                                 }
                             }
                         }
                         let ref_dist = if max_d > 1e-3 { max_d } else { 10.0 };
                         let factor = ((cur_w - pivot).length() / ref_dist).clamp(0.05, 50.0);
                         let sc = |p: Vec3| pivot + (p - pivot) * factor;
-                        for item in &scene.items {
-                            if selection.contains(&item.entity) {
-                                for c in item.contours.iter().chain(item.strokes.iter()) {
-                                    for win in c.points.windows(2) {
-                                        let p0 = vp.world_to_screen(sc(win[0]));
-                                        let p1 = vp.world_to_screen(sc(win[1]));
-                                        preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                        for sel_id in selection.iter() {
+                            if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                for &idx in indices {
+                                    let item = &scene.items[idx];
+                                    for c in item.contours.iter().chain(item.strokes.iter()) {
+                                        for win in c.points.windows(2) {
+                                            let p0 = vp.world_to_screen(sc(win[0]));
+                                            let p1 = vp.world_to_screen(sc(win[1]));
+                                            preview_ghost_segments.push(((p0.x, p0.y), (p1.x, p1.y)));
+                                        }
                                     }
                                 }
                             }
@@ -5579,13 +5908,16 @@ impl StudioController {
                                 let rel = v - p1;
                                 p1 + dir * (2.0 * Vec3::dot(rel, dir)) - rel
                             };
-                            for item in &scene.items {
-                                if selection.contains(&item.entity) {
-                                    for c in item.contours.iter().chain(item.strokes.iter()) {
-                                        for win in c.points.windows(2) {
-                                            let s0 = vp.world_to_screen(refl(win[0]));
-                                            let s1 = vp.world_to_screen(refl(win[1]));
-                                            preview_ghost_segments.push(((s0.x, s0.y), (s1.x, s1.y)));
+                            for sel_id in selection.iter() {
+                                if let Some(indices) = tab.cached_entity_items.get(sel_id) {
+                                    for &idx in indices {
+                                        let item = &scene.items[idx];
+                                        for c in item.contours.iter().chain(item.strokes.iter()) {
+                                            for win in c.points.windows(2) {
+                                                let s0 = vp.world_to_screen(refl(win[0]));
+                                                let s1 = vp.world_to_screen(refl(win[1]));
+                                                preview_ghost_segments.push(((s0.x, s0.y), (s1.x, s1.y)));
+                                            }
                                         }
                                     }
                                 }
@@ -5711,31 +6043,6 @@ impl StudioController {
             ));
             ((os.x, os.y), (target_s.x, target_s.y))
         });
-
-        // Optional topology graph overlay connecting referencing entity centers
-        let mut graph_edges = Vec::new();
-        if self.aids.graph_overlay {
-            let mut centers: BTreeMap<ObjectId, (f64, f64)> = BTreeMap::new();
-            for item in &scene.items {
-                if !item.bounds.is_empty() {
-                    let s = vp.world_to_screen(item.bounds.center());
-                    centers.insert(item.entity.clone(), (s.x, s.y));
-                }
-            }
-            let snap = tab.studio.current_snapshot();
-            for (oid, obj) in &snap.objects {
-                let Some(&from_pt) = centers.get(oid) else {
-                    continue;
-                };
-                for val in obj.properties.values() {
-                    if let ShadowValue::Reference(r) = val {
-                        if let Some(&to_pt) = centers.get(&r.id) {
-                            graph_edges.push((from_pt, to_pt));
-                        }
-                    }
-                }
-            }
-        }
 
         let (diff_added, diff_changed, diff_removed) = match &self.active_edit_preview {
             Some(ep) => (

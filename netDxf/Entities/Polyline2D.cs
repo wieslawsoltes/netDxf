@@ -443,7 +443,7 @@ namespace netDxf.Entities
             }
 
             int degree = this.smoothType == PolylineSmoothType.Quadratic ? 2 : 3;
-            int splineSegs = this.Owner == null ? DefaultSplineSegs : this.Owner.Record.Owner.Owner.DrawingVariables.SplineSegs;
+            int splineSegs = this.Owner?.Record?.Owner?.Owner?.DrawingVariables.SplineSegs ?? DefaultSplineSegs;
             int precision = this.IsClosed ? splineSegs * this.Vertexes.Count : splineSegs * (this.Vertexes.Count - 1);
             List<Vector3> splinePoints = Spline.NurbsEvaluator(wcsVertexes, null, null, degree, false, this.IsClosed, precision);
 

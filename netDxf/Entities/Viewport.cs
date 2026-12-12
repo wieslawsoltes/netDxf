@@ -92,6 +92,24 @@ namespace netDxf.Entities
         private Vector3 ucsYAxis;
         private double elevation;
         private EntityObject boundary;
+        private string plotStyleSheet;
+        private short? ucsPerViewport;
+        private short? displayUcsIconAtOrigin;
+        private short? ucsOrthographicType;
+        private string namedUcsHandle;
+        private string baseUcsHandle;
+        private short? renderMode;
+        private short? shadePlotMode;
+        private string shadePlotHandle;
+        private string backgroundHandle;
+        private string visualStyleHandle;
+        private bool? defaultLightingOn;
+        private short? defaultLightingType;
+        private double? brightness;
+        private double? contrast;
+        private short? majorGridLines;
+        private AciColor ambientLightColor;
+        private string ambientLightColorName;
 
         #endregion
 
@@ -110,8 +128,8 @@ namespace netDxf.Entities
             :this(2)
         {
             this.center = new Vector3((topRightCorner.X + bottomLeftCorner.X) * 0.5, (topRightCorner.Y + bottomLeftCorner.Y) * 0.5, 0);
-            this.width = (topRightCorner.X - bottomLeftCorner.X) * 0.5;
-            this.height = (topRightCorner.Y - bottomLeftCorner.Y) * 0.5;
+            this.width = Math.Abs(topRightCorner.X - bottomLeftCorner.X);
+            this.height = Math.Abs(topRightCorner.Y - bottomLeftCorner.Y);
         }
 
         public Viewport(Vector2 center, double width, double height)
@@ -398,6 +416,168 @@ namespace netDxf.Entities
         }
 
         /// <summary>
+        /// Gets or sets the optional plot style sheet name (group code 1).
+        /// </summary>
+        public string PlotStyleSheet
+        {
+            get { return this.plotStyleSheet; }
+            set { this.plotStyleSheet = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional UCS-per-viewport flag (group code 71).
+        /// </summary>
+        public short? UcsPerViewport
+        {
+            get { return this.ucsPerViewport; }
+            set { this.ucsPerViewport = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional display UCS icon at origin flag (group code 74).
+        /// </summary>
+        public short? DisplayUcsIconAtOrigin
+        {
+            get { return this.displayUcsIconAtOrigin; }
+            set { this.displayUcsIconAtOrigin = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional UCS orthographic type (group code 79).
+        /// </summary>
+        public short? UcsOrthographicType
+        {
+            get { return this.ucsOrthographicType; }
+            set { this.ucsOrthographicType = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional named UCS handle (group code 345).
+        /// </summary>
+        public string NamedUcsHandle
+        {
+            get { return this.namedUcsHandle; }
+            set { this.namedUcsHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional base UCS handle (group code 346).
+        /// </summary>
+        public string BaseUcsHandle
+        {
+            get { return this.baseUcsHandle; }
+            set { this.baseUcsHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional render mode (group code 281).
+        /// </summary>
+        public short? RenderMode
+        {
+            get { return this.renderMode; }
+            set { this.renderMode = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional shade plot mode (group code 170).
+        /// </summary>
+        public short? ShadePlotMode
+        {
+            get { return this.shadePlotMode; }
+            set { this.shadePlotMode = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional shade plot object handle (group code 333).
+        /// </summary>
+        public string ShadePlotHandle
+        {
+            get { return this.shadePlotHandle; }
+            set { this.shadePlotHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional background object handle (group code 332).
+        /// </summary>
+        public string BackgroundHandle
+        {
+            get { return this.backgroundHandle; }
+            set { this.backgroundHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional visual style object handle (group code 348).
+        /// </summary>
+        public string VisualStyleHandle
+        {
+            get { return this.visualStyleHandle; }
+            set { this.visualStyleHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional default lighting enabled flag (group code 292).
+        /// </summary>
+        public bool? DefaultLightingOn
+        {
+            get { return this.defaultLightingOn; }
+            set { this.defaultLightingOn = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional default lighting type (group code 282).
+        /// </summary>
+        public short? DefaultLightingType
+        {
+            get { return this.defaultLightingType; }
+            set { this.defaultLightingType = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional viewport brightness (group code 141).
+        /// </summary>
+        public double? Brightness
+        {
+            get { return this.brightness; }
+            set { this.brightness = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional viewport contrast (group code 142).
+        /// </summary>
+        public double? Contrast
+        {
+            get { return this.contrast; }
+            set { this.contrast = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional frequency of major grid lines compared to minor grid lines (group code 61, R2007+).
+        /// </summary>
+        public short? MajorGridLines
+        {
+            get { return this.majorGridLines; }
+            set { this.majorGridLines = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional ambient light color (group codes 63 and 421, R2007+).
+        /// </summary>
+        public AciColor AmbientLightColor
+        {
+            get { return this.ambientLightColor; }
+            set { this.ambientLightColor = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional ambient light color book name (group code 431, R2007+).
+        /// </summary>
+        public string AmbientLightColorName
+        {
+            get { return this.ambientLightColorName; }
+            set { this.ambientLightColorName = value; }
+        }
+
+        /// <summary>
         /// Entity that serves as the viewport clipping boundary (only present if viewport is non-rectangular).
         /// </summary>
         /// <remarks>
@@ -428,7 +608,8 @@ namespace netDxf.Entities
                             break;
                         case EntityType.Polyline2D:
                             Polyline2D poly2D = (Polyline2D) value;
-                            abbr = new BoundingRectangle(poly2D.PolygonalVertexes(6, MathHelper.Epsilon, MathHelper.Epsilon));
+                            List<Vector2> poly2DPoints = poly2D.PolygonalVertexes(6, MathHelper.Epsilon, MathHelper.Epsilon);
+                            abbr = poly2DPoints.Count > 0 ? new BoundingRectangle(poly2DPoints) : null;
                             break;
                         case EntityType.Polyline3D:
                             Polyline3D poly3D = (Polyline3D) value;
@@ -437,24 +618,37 @@ namespace netDxf.Entities
                             {
                                 pPoints.Add(new Vector2(point.X, point.Y));
                             }
-                            abbr = new BoundingRectangle(pPoints);
+                            abbr = pPoints.Count > 0 ? new BoundingRectangle(pPoints) : null;
                             break;
                         case EntityType.Spline:
                             Spline spline = (Spline) value;
                             List<Vector2> sPoints = new List<Vector2>();
-                            foreach (Vector3 point in spline.ControlPoints)
+                            if (spline.ControlPoints.Length > 0)
                             {
-                                sPoints.Add(new Vector2(point.X, point.Y));
+                                foreach (Vector3 point in spline.ControlPoints)
+                                {
+                                    sPoints.Add(new Vector2(point.X, point.Y));
+                                }
                             }
-                            abbr = new BoundingRectangle(sPoints);
+                            else
+                            {
+                                foreach (Vector3 point in spline.FitPoints)
+                                {
+                                    sPoints.Add(new Vector2(point.X, point.Y));
+                                }
+                            }
+                            abbr = sPoints.Count > 0 ? new BoundingRectangle(sPoints) : null;
                             break;
                         default:
                             throw new ArgumentException("Only lightweight polylines, polylines, circles, ellipses and splines are allowed as a viewport clipping boundary.");
                     }
 
-                    this.width = abbr.Width;
-                    this.height = abbr.Height;
-                    this.center = new Vector3(abbr.Center.X, abbr.Center.Y, 0.0);
+                    if (abbr != null)
+                    {
+                        this.width = abbr.Width;
+                        this.height = abbr.Height;
+                        this.center = new Vector3(abbr.Center.X, abbr.Center.Y, 0.0);
+                    }
                     this.status |= ViewportStatusFlags.NonRectangularClipping;
                 }
                 else
@@ -462,26 +656,45 @@ namespace netDxf.Entities
                     this.status &= ~ViewportStatusFlags.NonRectangularClipping;
                 }
 
-                // nothing else to do if it is the same
-                if (ReferenceEquals(this.boundary, value))
-                    return;
-
-                // remove the previous clipping boundary
-                if (this.boundary != null)
-                {
-                    this.boundary.RemoveReactor(this);
-                    this.OnClippingBoundaryRemovedEvent(this.boundary);
-                }
-
-                // add the new clipping boundary
-                if (value != null)
-                {
-                    value.AddReactor(this);
-                    this.OnClippingBoundaryAddedEvent(value);
-                }
-
-                this.boundary = value;
+                this.AttachClippingBoundary(value);
             }
+        }
+
+        internal void RestoreClippingBoundary(EntityObject value)
+        {
+            if (value != null)
+            {
+                this.status |= ViewportStatusFlags.NonRectangularClipping;
+            }
+            else
+            {
+                this.status &= ~ViewportStatusFlags.NonRectangularClipping;
+            }
+
+            this.AttachClippingBoundary(value);
+        }
+
+        private void AttachClippingBoundary(EntityObject value)
+        {
+            // nothing else to do if it is the same
+            if (ReferenceEquals(this.boundary, value))
+                return;
+
+            // remove the previous clipping boundary
+            if (this.boundary != null)
+            {
+                this.boundary.RemoveReactor(this);
+                this.OnClippingBoundaryRemovedEvent(this.boundary);
+            }
+
+            // add the new clipping boundary
+            if (value != null)
+            {
+                value.AddReactor(this);
+                this.OnClippingBoundaryAddedEvent(value);
+            }
+
+            this.boundary = value;
         }
 
         #endregion
@@ -546,7 +759,6 @@ namespace netDxf.Entities
                 Normal = this.Normal,
                 IsVisible = this.IsVisible,
                 //viewport properties
-                ClippingBoundary = (EntityObject) this.boundary?.Clone(),
                 Center = this.center,
                 Width = this.width,
                 Height = this.height,
@@ -569,8 +781,32 @@ namespace netDxf.Entities
                 UcsOrigin = this.ucsOrigin,
                 UcsXAxis = this.ucsXAxis,
                 UcsYAxis = this.ucsYAxis,
-                Elevation = this.elevation
+                Elevation = this.elevation,
+                PlotStyleSheet = this.plotStyleSheet,
+                UcsPerViewport = this.ucsPerViewport,
+                DisplayUcsIconAtOrigin = this.displayUcsIconAtOrigin,
+                UcsOrthographicType = this.ucsOrthographicType,
+                NamedUcsHandle = this.namedUcsHandle,
+                BaseUcsHandle = this.baseUcsHandle,
+                RenderMode = this.renderMode,
+                ShadePlotMode = this.shadePlotMode,
+                ShadePlotHandle = this.shadePlotHandle,
+                BackgroundHandle = this.backgroundHandle,
+                VisualStyleHandle = this.visualStyleHandle,
+                DefaultLightingOn = this.defaultLightingOn,
+                DefaultLightingType = this.defaultLightingType,
+                Brightness = this.brightness,
+                Contrast = this.contrast,
+                MajorGridLines = this.majorGridLines,
+                AmbientLightColor = (AciColor) this.ambientLightColor?.Clone(),
+                AmbientLightColorName = this.ambientLightColorName
             };
+
+            if (this.boundary != null)
+            {
+                viewport.RestoreClippingBoundary((EntityObject) this.boundary.Clone());
+                viewport.Status = this.status;
+            }
 
             foreach (Layer layer in this.frozenLayers)
                 viewport.frozenLayers.Add((Layer) layer.Clone());

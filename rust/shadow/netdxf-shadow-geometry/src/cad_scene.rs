@@ -50,11 +50,23 @@ impl Default for CadStyle {
 pub struct CadContour {
     pub curves: Vec<Curve3>,
     pub closed: bool,
+    #[serde(default)]
+    pub restart_linetype_at_curves: bool,
 }
 
 impl CadContour {
+    #[inline]
+    pub fn new(curves: Vec<Curve3>, closed: bool) -> Self {
+        Self {
+            curves,
+            closed,
+            restart_linetype_at_curves: false,
+        }
+    }
+
+    #[inline]
     pub fn restart_linetype_at_curves(&self) -> bool {
-        false
+        self.restart_linetype_at_curves
     }
 }
 
@@ -163,6 +175,10 @@ pub struct CadOccurrence {
     pub geometry: CadGeometry,
     pub bounds: Bounds2,
     pub components: Vec<CadComponent>,
+    #[serde(default)]
+    pub clip_polygons: Vec<Vec<Vec3>>,
+    #[serde(default)]
+    pub clip_inversions: Vec<bool>,
 }
 
 impl CadOccurrence {

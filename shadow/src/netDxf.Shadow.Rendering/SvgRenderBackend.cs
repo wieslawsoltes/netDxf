@@ -38,7 +38,9 @@ public sealed partial class SvgRenderBackend : IRenderBackend
                 var selected = frame.Selection?.Contains(item.Key) == true; var color = selected ? frame.SelectionColor : item.Style.Argb;
                 foreach (var region in item.Regions)
                 {
-                    var regionColor = selected ? color : RenderPaint.Resolve(region.Argb, color);
+                    var regionColor = region.Argb == CadRegion.BackgroundMaskArgb
+                        ? frame.Background
+                        : (selected ? color : RenderPaint.Resolve(region.Argb, color));
                     var fill = Writer.Color(regionColor);
                     if (!selected && region.Gradient is { } gradient) fill = "url(#" + writer.Gradient(gradient) + ")";
                     writer.Path(region.Contours, fill, null, region.FillRule, regionColor, 0);
@@ -81,7 +83,7 @@ public sealed partial class SvgRenderBackend : IRenderBackend
                     xml.WriteStartElement("defs"); xml.WriteStartElement("clipPath");
                     xml.WriteAttributeString("id", id); xml.WriteAttributeString("clipPathUnits", "userSpaceOnUse");
                     xml.WriteAttributeString("clip-rule", "evenodd");
-                    writer.Path(clip.Contours, "#000000", null, CadFillRule.EvenOdd, 0xff000000, 0);
+                    writer.ClipPath(clip);
                     xml.WriteEndElement(); xml.WriteEndElement();
                 }
                 xml.WriteStartElement("g"); xml.WriteAttributeString("clip-path", "url(#" + id + ")");

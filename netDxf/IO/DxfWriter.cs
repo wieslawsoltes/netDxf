@@ -133,6 +133,9 @@ namespace netDxf.IO
                 this.doc.Layouts.Add(new Layout("Layout1"));
             }
             
+            // Ensure synthetic handle allocation starts above every existing handle in the document.
+            this.EnsureNumHandlesExceedsExistingObjects();
+
             // Smoothed Polylines2d, polylines3d, and PolyfaceMesh entities are all saved as a DXF Polyline
             // Create the EndSequence object of Insert entities
             this.PreprocessEntities();
@@ -247,15 +250,16 @@ namespace netDxf.IO
             databaseErrors = this.doc.Objects.ValidateForSave();
             if (databaseErrors.Count > 0) throw new InvalidOperationException("Invalid OBJECTS database: " + string.Join("; ", databaseErrors));
 
+            this.EnsureNumHandlesExceedsExistingObjects();
             this.doc.DrawingVariables.HandleSeed = this.doc.NumHandles.ToString("X");
 
             if (this.isBinary)
             {
-                this.chunk = new BinaryCodeValueWriter(new BinaryWriter(stream, outputEncoding));
+                this.chunk = new BinaryCodeValueWriter(new BinaryWriter(stream, outputEncoding), false, true);
             }
             else
             {
-                this.chunk = new TextCodeValueWriter(new StreamWriter(stream, outputEncoding));
+                this.chunk = new TextCodeValueWriter(new StreamWriter(stream, outputEncoding), true);
 
                 // The comment group, 999, is not used in binary DXF files.
                 foreach (string comment in this.doc.Comments)
@@ -346,7 +350,7 @@ namespace netDxf.IO
             this.BeginSection(DxfObjectCode.TablesSection);
 
             //registered application tables
-            this.BeginTable(this.doc.ApplicationRegistries.CodeName, this.doc.ApplicationRegistries.Handle, (short) this.doc.ApplicationRegistries.Count, this.doc.ApplicationRegistries.XData);
+            this.BeginTable(this.doc.ApplicationRegistries.CodeName, this.doc.ApplicationRegistries.Handle, (short) Math.Min(this.doc.ApplicationRegistries.Count, short.MaxValue), this.doc.ApplicationRegistries.XData);
             foreach (ApplicationRegistry id in this.doc.ApplicationRegistries.Items)
             {
                 this.WriteApplicationRegistry(id);
@@ -354,7 +358,7 @@ namespace netDxf.IO
             this.EndTable();
 
             //viewport tables
-            this.BeginTable(this.doc.VPorts.CodeName, this.doc.VPorts.Handle, (short)Math.Min(this.doc.VPorts.Records.Count, short.MaxValue), this.doc.VPorts.XData);
+            this.BeginTable(this.doc.VPorts.CodeName, this.doc.VPorts.Handle, (short) Math.Min(this.doc.VPorts.Records.Count, short.MaxValue), this.doc.VPorts.XData);
             foreach (VPort vport in this.doc.VPorts.Records)
             {
                 this.WriteVPort(vport);
@@ -364,7 +368,7 @@ namespace netDxf.IO
             //line type tables
             //The LTYPE table always precedes the LAYER table. I guess because the layers reference the line types,
             //why this same rule is not applied to DIMSTYLE tables is a mystery, since they also reference text styles and block records
-            this.BeginTable(this.doc.Linetypes.CodeName, this.doc.Linetypes.Handle, (short) this.doc.Linetypes.Count, this.doc.Linetypes.XData);
+            this.BeginTable(this.doc.Linetypes.CodeName, this.doc.Linetypes.Handle, (short) Math.Min(this.doc.Linetypes.Count, short.MaxValue), this.doc.Linetypes.XData);
             foreach (Linetype linetype in this.doc.Linetypes.Items)
             {
                 this.WriteLinetype(linetype);
@@ -372,7 +376,7 @@ namespace netDxf.IO
             this.EndTable();
 
             //layer tables
-            this.BeginTable(this.doc.Layers.CodeName, this.doc.Layers.Handle, (short) this.doc.Layers.Count, this.doc.Layers.XData);
+            this.BeginTable(this.doc.Layers.CodeName, this.doc.Layers.Handle, (short) Math.Min(this.doc.Layers.Count, short.MaxValue), this.doc.Layers.XData);
             foreach (Layer layer in this.doc.Layers.Items)
             {
                 this.WriteLayer(layer);
@@ -384,7 +388,7 @@ namespace netDxf.IO
             XDataDictionary xdata = new XDataDictionary();
             xdata.AddRange(this.doc.TextStyles.XData.Values);
             xdata.AddRange(this.doc.ShapeStyles.XData.Values);
-            this.BeginTable(this.doc.TextStyles.CodeName, this.doc.TextStyles.Handle, (short) this.doc.TextStyles.Count, xdata);
+            this.BeginTable(this.doc.TextStyles.CodeName, this.doc.TextStyles.Handle, (short) Math.Min(this.doc.TextStyles.Count + this.doc.ShapeStyles.Count, short.MaxValue), xdata);
             foreach (TextStyle style in this.doc.TextStyles.Items)
             {
                 this.WriteTextStyle(style);
@@ -396,7 +400,7 @@ namespace netDxf.IO
             this.EndTable();
 
             //dimension style tables
-            this.BeginTable(this.doc.DimensionStyles.CodeName, this.doc.DimensionStyles.Handle, (short) this.doc.DimensionStyles.Count, this.doc.DimensionStyles.XData);
+            this.BeginTable(this.doc.DimensionStyles.CodeName, this.doc.DimensionStyles.Handle, (short) Math.Min(this.doc.DimensionStyles.Count, short.MaxValue), this.doc.DimensionStyles.XData);
             foreach (DimensionStyle style in this.doc.DimensionStyles.Items)
             {
                 this.WriteDimensionStyle(style);
@@ -404,7 +408,7 @@ namespace netDxf.IO
             this.EndTable();
 
             //view
-            this.BeginTable(this.doc.Views.CodeName, this.doc.Views.Handle, (short) this.doc.Views.Count, this.doc.Views.XData);
+            this.BeginTable(this.doc.Views.CodeName, this.doc.Views.Handle, (short) Math.Min(this.doc.Views.Count, short.MaxValue), this.doc.Views.XData);
             foreach (View view in this.doc.Views.Items)
             {
                 this.WriteView(view);
@@ -412,7 +416,7 @@ namespace netDxf.IO
             this.EndTable();
 
             //UCS
-            this.BeginTable(this.doc.UCSs.CodeName, this.doc.UCSs.Handle, (short) this.doc.UCSs.Count, this.doc.UCSs.XData);
+            this.BeginTable(this.doc.UCSs.CodeName, this.doc.UCSs.Handle, (short) Math.Min(this.doc.UCSs.Count, short.MaxValue), this.doc.UCSs.XData);
             foreach (UCS ucs in this.doc.UCSs.Items)
             {
                 this.WriteUCS(ucs);
@@ -420,7 +424,7 @@ namespace netDxf.IO
             this.EndTable();
 
             //block record table
-            this.BeginTable(this.doc.Blocks.CodeName, this.doc.Blocks.Handle, (short) this.doc.Blocks.Count, this.doc.Blocks.XData);
+            this.BeginTable(this.doc.Blocks.CodeName, this.doc.Blocks.Handle, (short) Math.Min(this.doc.Blocks.Count, short.MaxValue), this.doc.Blocks.XData);
             foreach (Block block in this.doc.Blocks.Items)
             {
                 this.WriteBlockRecord(block.Record);
@@ -635,9 +639,23 @@ namespace netDxf.IO
 
         private void WriteComment(string comment)
         {
-            if (!string.IsNullOrEmpty(comment))
+            if (string.IsNullOrEmpty(comment))
             {
-                this.chunk.Write(999, comment);
+                return;
+            }
+            string sanitized = comment.Replace("\0", string.Empty);
+            if (sanitized.IndexOf('\r') < 0 && sanitized.IndexOf('\n') < 0)
+            {
+                if (sanitized.Length > 0)
+                {
+                    this.chunk.Write(999, sanitized);
+                }
+                return;
+            }
+            string[] lines = sanitized.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+            foreach (string line in lines)
+            {
+                this.chunk.Write(999, line);
             }
         }
 
@@ -1216,6 +1234,11 @@ namespace netDxf.IO
             this.chunk.Write(48, DimensionToleranceSettings.Lower(style.Tolerances));
             this.chunk.Write(49, style.ExtLineFixedLength);
 
+            if (style.JogAngle.HasValue && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2007)
+            {
+                this.chunk.Write(50, style.JogAngle.Value);
+            }
+
             if (style.TextFillColor != null)
             {
                 this.chunk.Write(69, (short) 2);
@@ -1274,6 +1297,11 @@ namespace netDxf.IO
 
             this.chunk.Write(79, angSupress);
 
+            if (style.ArcLengthSymbol.HasValue && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2007)
+            {
+                this.chunk.Write(90, style.ArcLengthSymbol.Value);
+            }
+
             this.chunk.Write(140, style.TextHeight);
             this.chunk.Write(141, style.CenterMarkSize);
             this.chunk.Write(142, style.TickSize);
@@ -1293,6 +1321,10 @@ namespace netDxf.IO
             this.chunk.Write(177, style.ExtLineColor.Index);
             this.chunk.Write(178, style.TextColor.Index);
             this.chunk.Write(179, style.AngularPrecision);
+            if (style.StoredDimUnit.HasValue)
+            {
+                this.chunk.Write(270, style.StoredDimUnit.Value);
+            }
             this.chunk.Write(271, style.LengthPrecision);
             this.chunk.Write(272, style.Tolerances.Precision);
             switch (style.AlternateUnits.LengthUnits)
@@ -1341,6 +1373,10 @@ namespace netDxf.IO
                     style.Tolerances.AlternateSuppressLinearTrailingZeros,
                     style.Tolerances.AlternateSuppressZeroFeet,
                     style.Tolerances.AlternateSuppressZeroInches));
+            if (style.StoredDimFit.HasValue)
+            {
+                this.chunk.Write(287, style.StoredDimFit.Value);
+            }
             this.chunk.Write(288, style.UserPositionedText ? (short) 1 : (short) 0);
             this.chunk.Write(289, (short) style.FitOptions);
             this.chunk.Write(290, style.ExtLineFixed);
@@ -1422,6 +1458,7 @@ namespace netDxf.IO
             // internal blocks do not need more information
             if (blockRecord.IsForInternalUseOnly)
             {
+                this.WriteBlockRecordPreviewIcon(blockRecord.PreviewIcon);
                 this.WriteXData(blockRecord.XData);
                 return;
             }
@@ -1431,7 +1468,26 @@ namespace netDxf.IO
             this.chunk.Write(280, blockRecord.AllowExploding ? (short) 1 : (short) 0);
             this.chunk.Write(281, blockRecord.ScaleUniformly ? (short) 1 : (short) 0);
 
+            this.WriteBlockRecordPreviewIcon(blockRecord.PreviewIcon);
+
             this.WriteBlockRecordXData(blockRecord);
+        }
+
+        private void WriteBlockRecordPreviewIcon(byte[] previewIcon)
+        {
+            if (previewIcon == null || previewIcon.Length == 0)
+            {
+                return;
+            }
+
+            for (int offset = 0; offset < previewIcon.Length;)
+            {
+                int count = Math.Min(127, previewIcon.Length - offset);
+                byte[] part = new byte[count];
+                Buffer.BlockCopy(previewIcon, offset, part, 0, count);
+                this.chunk.Write(310, part);
+                offset += count;
+            }
         }
 
         /// <summary>
@@ -1476,6 +1532,10 @@ namespace netDxf.IO
                         {
                             this.chunk.Write(74, (short)3);
                         }
+                        else if (textSegment.RotationType == LinetypeSegmentRotationType.Upright)
+                        {
+                            this.chunk.Write(74, (short)10);
+                        }
                         else
                         {
                             this.chunk.Write(74, (short)2);
@@ -1495,6 +1555,10 @@ namespace netDxf.IO
                         if (shapeSegment.RotationType == LinetypeSegmentRotationType.Absolute)
                         {
                             this.chunk.Write(74, (short)5);
+                        }
+                        else if (shapeSegment.RotationType == LinetypeSegmentRotationType.Upright)
+                        {
+                            this.chunk.Write(74, (short)12);
                         }
                         else
                         {
@@ -1561,12 +1625,21 @@ namespace netDxf.IO
 
             this.WriteTrueColor(layer.Color);
 
+            if (layer.ColorName != null && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2004)
+            {
+                this.chunk.Write(430, this.EncodeDatabaseString(layer.ColorName).Replace("\0", "\\U+0000").Replace("\r", "\\U+000D").Replace("\n", "\\U+000A"));
+            }
+
             this.chunk.Write(6, this.EncodeNonAsciiCharacters(layer.Linetype.Name));
 
             this.chunk.Write(290, layer.Plot);
             this.chunk.Write(370, (short) layer.Lineweight);
             // Hard pointer ID/handle of PlotStyleName object
-            this.chunk.Write(390, "0");
+            this.chunk.Write(390, string.IsNullOrEmpty(layer.PlotStyleNameHandle) ? "0" : layer.PlotStyleNameHandle);
+            if (!string.IsNullOrEmpty(layer.MaterialHandle) && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2007)
+            {
+                this.chunk.Write(347, layer.MaterialHandle);
+            }
 
             // description is stored in XData
             this.WriteLayerXData(layer);
@@ -1790,15 +1863,13 @@ namespace netDxf.IO
                 return;
             }
 
-            if (entity.Type == EntityType.Polyline3D && ((Polyline3D)entity).Vertexes.Count < 2)
+            if (entity.Type == EntityType.Polyline3D && ((Polyline3D)entity).Vertexes.Count < 2 && !((Polyline3D)entity).HasStoredRecords)
             {
-                Debug.Assert(false, "Polyline3D entities with less than two vertexes are not allowed." + "Entity handle: " + entity.Handle);
                 return;
             }
 
             if (entity.Type == EntityType.Polyline2D && ((Polyline2D)entity).Vertexes.Count < 2 && !((Polyline2D)entity).HasStoredRecords)
             {
-                Debug.Assert(false, "Polyline2D entities with less than two vertexes are not allowed." + "Entity handle: " + entity.Handle);
                 return;
             }
 
@@ -1852,7 +1923,7 @@ namespace netDxf.IO
                 case EntityType.Polyline2D:
                     Polyline2D polyline2D = (Polyline2D) entity;
                     if (polyline2D.HasStoredRecords) this.WriteStoredPolyline2DRecords(polyline2D);
-                    else if (polyline2D.SmoothType == PolylineSmoothType.NoSmooth)
+                    else if (polyline2D.SmoothType == PolylineSmoothType.NoSmooth || !this.polylines.ContainsKey(polyline2D.Handle))
                     {
                         this.WriteLwPolyline(polyline2D);
                     }
@@ -1971,6 +2042,7 @@ namespace netDxf.IO
         private void WriteWipeout(Wipeout wipeout)
         {
             this.chunk.Write(100, SubclassMarker.Wipeout);
+            this.chunk.Write(90, 0);
 
             BoundingRectangle br = new BoundingRectangle(wipeout.ClippingBoundary.Vertexes);
 
@@ -1978,6 +2050,10 @@ namespace netDxf.IO
             double w = br.Width;
             double h = br.Height;
             double max = w >= h ? w : h;
+            if (max <= MathHelper.Epsilon)
+            {
+                max = 1.0;
+            }
             Vector3 ocsUx = new Vector3(max, 0.0, 0.0);
             Vector3 ocsUy = new Vector3(0.0, max, 0.0);
 
@@ -2000,6 +2076,8 @@ namespace netDxf.IO
 
             this.chunk.Write(13, 1.0);
             this.chunk.Write(23, 1.0);
+
+            this.chunk.Write(70, (short) 7);
 
             //this.chunk.Write(280, wipeout.ShowClippingFrame ? (short) 1 : (short) 0);
             this.chunk.Write(280, (short) 1);
@@ -2034,6 +2112,10 @@ namespace netDxf.IO
                     this.chunk.Write(14, x);
                     this.chunk.Write(24, y);
                 }
+            }
+            if (wipeout.ClipModeInverted && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2010)
+            {
+                this.chunk.Write(290, true);
             }
             this.WriteXData(wipeout.XData);
         }
@@ -2113,7 +2195,7 @@ namespace netDxf.IO
         {
             this.chunk.Write(100, SubclassMarker.Leader);
 
-            this.chunk.Write(3, leader.Style.Name);
+            this.chunk.Write(3, this.EncodeNonAsciiCharacters(leader.Style.Name));
 
             if (leader.ShowArrowhead)
             {
@@ -2147,11 +2229,17 @@ namespace netDxf.IO
                 this.chunk.Write(73, (short) 3);
             }
 
-            this.chunk.Write(74, (short) 0);
+            this.chunk.Write(74, leader.HooklineDirection);
             this.chunk.Write(75, leader.HasHookline ? (short) 1 : (short) 0);
 
-            //this.chunk.Write(40, 0.0);
-            //this.chunk.Write(41, 0.0);
+            if (leader.AnnotationHeight.HasValue)
+            {
+                this.chunk.Write(40, leader.AnnotationHeight.Value);
+            }
+            if (leader.AnnotationWidth.HasValue)
+            {
+                this.chunk.Write(41, leader.AnnotationWidth.Value);
+            }
 
             List<Vector3> ocsVertexes = new List<Vector3>();
             foreach (Vector2 vector in leader.Vertexes)
@@ -2180,10 +2268,21 @@ namespace netDxf.IO
             this.chunk.Write(230, leader.Normal.Z);
 
             Vector3 xDir = MathHelper.Transform(leader.Direction, leader.Normal, 0.0);
+            if (Vector3.Equals(Vector3.Zero, xDir, 0.0))
+            {
+                xDir = MathHelper.Transform(Vector2.UnitX, leader.Normal, 0.0);
+            }
             xDir.Normalize();
             this.chunk.Write(211, xDir.X);
             this.chunk.Write(221, xDir.Y);
             this.chunk.Write(231, xDir.Z);
+
+            if (leader.BlockOffset.HasValue)
+            {
+                this.chunk.Write(212, leader.BlockOffset.Value.X);
+                this.chunk.Write(222, leader.BlockOffset.Value.Y);
+                this.chunk.Write(232, leader.BlockOffset.Value.Z);
+            }
 
             Vector3 wcsOffset = MathHelper.Transform(leader.Offset, leader.Normal, leader.Elevation);
             this.chunk.Write(213, wcsOffset.X);
@@ -2264,7 +2363,7 @@ namespace netDxf.IO
             this.chunk.Write(20, ocsBasePoint.Y);
             this.chunk.Write(30, ocsBasePoint.Z);
             this.chunk.Write(40, shape.Size);
-            this.chunk.Write(2, shape.Name);
+            this.chunk.Write(2, this.EncodeNonAsciiCharacters(shape.Name));
             this.chunk.Write(50, shape.Rotation);
             this.chunk.Write(41, shape.WidthFactor);
             this.chunk.Write(51, shape.ObliqueAngle);
@@ -2448,9 +2547,17 @@ namespace netDxf.IO
         {
             this.chunk.Write(100, SubclassMarker.Spline);
 
+            if (!(spline is Helix) && spline.HasPlanarNormal && !Vector3.Equals(spline.Normal, Vector3.UnitZ))
+            {
+                this.chunk.Write(210, spline.Normal.X);
+                this.chunk.Write(220, spline.Normal.Y);
+                this.chunk.Write(230, spline.Normal.Z);
+            }
+
             // CreationMethod is an ordinal API enum, not a DXF bit mask.
             // Compose flags with OR so closure cannot carry into periodicity.
             SplineTypeFlags flags = SplineTypeFlags.Rational;
+            if (spline.HasPlanarNormal) flags |= SplineTypeFlags.Planar;
             if (spline.IsClosed || spline.IsClosedPeriodic) flags |= SplineTypeFlags.Closed;
             if (spline.IsClosedPeriodic) flags |= SplineTypeFlags.Periodic | SplineTypeFlags.ClosedPeriodicSpline;
             if (spline.CreationMethod == SplineCreationMethod.FitPoints) flags |= SplineTypeFlags.FitPointCreationMethod;
@@ -2490,7 +2597,7 @@ namespace netDxf.IO
                 this.chunk.Write(40, knot);
             }
 
-            if (spline.IsClosedPeriodic && !spline.HasExplicitPeriodicControlPoints)
+            if (spline.IsClosedPeriodic && !spline.HasExplicitPeriodicControlPoints && spline.ControlPoints.Length >= spline.Degree)
             {
                 for (int i = 0; i < spline.Degree; i++)
                 {
@@ -2773,6 +2880,11 @@ namespace netDxf.IO
         private void WriteText(Text text)
         {
             this.chunk.Write(100, SubclassMarker.Text);
+
+            if (!MathHelper.IsZero(text.Thickness))
+            {
+                this.chunk.Write(39, text.Thickness);
+            }
 
             this.chunk.Write(1, this.EncodeNonAsciiCharacters(text.Value));
 
@@ -3301,6 +3413,10 @@ namespace netDxf.IO
                 {
                     flags |= DimensionTypeFlags.OrdinateType;
                 }
+            }
+            else if (!MathHelper.IsZero(dim.HorizontalDirection))
+            {
+                this.chunk.Write(51, dim.HorizontalDirection);
             }
             this.chunk.Write(53, dim.TextRotation);
             this.chunk.Write(70, (short) flags);
@@ -3897,6 +4013,11 @@ namespace netDxf.IO
             this.chunk.Write(24, wcsPoints[1].Y);
             this.chunk.Write(34, wcsPoints[1].Z);
 
+            if (!MathHelper.IsZero(dim.ObliqueAngle))
+            {
+                this.chunk.Write(52, dim.ObliqueAngle);
+            }
+
             this.WriteDimensionStyleXData(dim.XData,
                 this.CreateDimensionStyleOverridesXData(dim.StyleOverrides, dim.Style));
         }
@@ -3917,8 +4038,10 @@ namespace netDxf.IO
 
             this.chunk.Write(50, dim.Rotation);
 
-            // AutoCAD is unable to recognized code 52 for oblique dimension line even though it appears as valid in the DXF documentation
-            // this.chunk.Write(52, dim.ObliqueAngle);
+            if (!MathHelper.IsZero(dim.ObliqueAngle))
+            {
+                this.chunk.Write(52, dim.ObliqueAngle);
+            }
 
             this.chunk.Write(100, SubclassMarker.LinearDimension);
 
@@ -3936,7 +4059,7 @@ namespace netDxf.IO
             this.chunk.Write(25, wcsPoint.Y);
             this.chunk.Write(35, wcsPoint.Z);
 
-            this.chunk.Write(40, 0.0);
+            this.chunk.Write(40, dim.LeaderLength);
 
             this.WriteDimensionStyleXData(dim.XData,
                 this.CreateDimensionStyleOverridesXData(dim.StyleOverrides, dim.Style));
@@ -3952,7 +4075,7 @@ namespace netDxf.IO
             this.chunk.Write(25, wcsPoint.Y);
             this.chunk.Write(35, wcsPoint.Z);
 
-            this.chunk.Write(40, 0.0);
+            this.chunk.Write(40, dim.LeaderLength);
 
             this.WriteDimensionStyleXData(dim.XData,
                 this.CreateDimensionStyleOverridesXData(dim.StyleOverrides, dim.Style));
@@ -4048,6 +4171,36 @@ namespace netDxf.IO
             this.chunk.Write(25, wcsPoints[2].Y);
             this.chunk.Write(35, wcsPoints[2].Z);
 
+            if (dim.LeaderPoint1.HasValue)
+            {
+                this.chunk.Write(16, dim.LeaderPoint1.Value.X);
+                this.chunk.Write(26, dim.LeaderPoint1.Value.Y);
+                this.chunk.Write(36, dim.LeaderPoint1.Value.Z);
+            }
+
+            if (dim.LeaderPoint2.HasValue)
+            {
+                this.chunk.Write(17, dim.LeaderPoint2.Value.X);
+                this.chunk.Write(27, dim.LeaderPoint2.Value.Y);
+                this.chunk.Write(37, dim.LeaderPoint2.Value.Z);
+            }
+
+            if (dim.IsPartial)
+            {
+                this.chunk.Write(70, (short) 1);
+            }
+
+            if (dim.IsPartial || !MathHelper.IsZero(dim.ArcStartParameter) || !MathHelper.IsZero(dim.ArcEndParameter))
+            {
+                this.chunk.Write(41, dim.ArcStartParameter);
+                this.chunk.Write(42, dim.ArcEndParameter);
+            }
+
+            if (dim.HasLeader)
+            {
+                this.chunk.Write(71, (short) 1);
+            }
+
             //this.chunk.Write(40, 0.0);
 
             this.WriteDimensionStyleXData(dim.XData,
@@ -4113,6 +4266,11 @@ namespace netDxf.IO
                 this.chunk.Write(24, image.ClippingBoundary.Vertexes[0].Y - 0.5);
             }
 
+            if (image.ClipModeInverted && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2010)
+            {
+                this.chunk.Write(290, true);
+            }
+
             this.WriteXData(image.XData);
         }
 
@@ -4128,7 +4286,8 @@ namespace netDxf.IO
             this.chunk.Write(70, (short) mLine.Justification);
             this.chunk.Write(71, (short) mLine.Flags);
             this.chunk.Write(72, (short) mLine.Vertexes.Count);
-            this.chunk.Write(73, (short) mLine.Style.Elements.Count);
+            int styleElementCount = mLine.Style.Elements.Count;
+            this.chunk.Write(73, (short) styleElementCount);
 
             // the MLine information is in OCS we need to save it in WCS
             // this behavior is similar to the LWPolyline, the info is in OCS because these entities are strictly 2d.
@@ -4176,14 +4335,39 @@ namespace netDxf.IO
                 this.chunk.Write(23, wcsMiter.Y);
                 this.chunk.Write(33, wcsMiter.Z);
 
-                foreach (List<double> distances in mLine.Vertexes[i].Distances)
+                MLineVertex mlineVertex = mLine.Vertexes[i];
+                for (int j = 0; j < styleElementCount; j++)
                 {
-                    this.chunk.Write(74, (short) distances.Count);
-                    foreach (double distance in distances)
+                    List<double> distances = mlineVertex.Distances != null && j < mlineVertex.Distances.Length
+                        ? mlineVertex.Distances[j]
+                        : null;
+                    if (distances != null && distances.Count > 0)
                     {
-                        this.chunk.Write(41, distance);
+                        this.chunk.Write(74, (short) distances.Count);
+                        foreach (double distance in distances)
+                        {
+                            this.chunk.Write(41, distance);
+                        }
                     }
-                    this.chunk.Write(75, (short) 0);
+                    else
+                    {
+                        this.chunk.Write(74, (short) 0);
+                    }
+                    List<double> fillParams = mlineVertex.AreaFillParameters != null && j < mlineVertex.AreaFillParameters.Length
+                        ? mlineVertex.AreaFillParameters[j]
+                        : null;
+                    if (fillParams != null && fillParams.Count > 0)
+                    {
+                        this.chunk.Write(75, (short) fillParams.Count);
+                        foreach (double param in fillParams)
+                        {
+                            this.chunk.Write(42, param);
+                        }
+                    }
+                    else
+                    {
+                        this.chunk.Write(75, (short) 0);
+                    }
                 }
             }
 
@@ -4233,6 +4417,11 @@ namespace netDxf.IO
             this.WriteEntityCommonData(def.CommonData);
 
             this.chunk.Write(100, SubclassMarker.Text);
+
+            if (!MathHelper.IsZero(def.Thickness))
+            {
+                this.chunk.Write(39, def.Thickness);
+            }
 
             Vector3 ocsBasePoint = MathHelper.Transform(def.Position, def.Normal, CoordinateSystem.World, CoordinateSystem.Object);
 
@@ -4393,6 +4582,11 @@ namespace netDxf.IO
 
             this.chunk.Write(100, SubclassMarker.Entity);
 
+            if (attrib.Owner?.Owner?.Record?.Layout != null && attrib.Owner.Owner.Record.Layout.IsPaperSpace)
+            {
+                this.chunk.Write(67, (short) 1);
+            }
+
             this.chunk.Write(8, this.EncodeNonAsciiCharacters(attrib.Layer.Name));
 
             this.chunk.Write(62, attrib.Color.Index);
@@ -4411,6 +4605,11 @@ namespace netDxf.IO
             this.WriteEntityCommonData(attrib.CommonData);
 
             this.chunk.Write(100, SubclassMarker.Text);
+
+            if (!MathHelper.IsZero(attrib.Thickness))
+            {
+                this.chunk.Write(39, attrib.Thickness);
+            }
 
             Vector3 ocsBasePoint = MathHelper.Transform(attrib.Position, attrib.Normal, CoordinateSystem.World, CoordinateSystem.Object);
 
@@ -4616,6 +4815,27 @@ namespace netDxf.IO
                 this.chunk.Write(340, vp.ClippingBoundary.Handle);
             }
 
+            if (vp.PlotStyleSheet != null)
+            {
+                this.chunk.Write(1, this.EncodeNonAsciiCharacters(vp.PlotStyleSheet));
+            }
+
+            DxfVersion acadVer = this.doc.DrawingVariables.AcadVer;
+            if (vp.RenderMode.HasValue)
+            {
+                this.chunk.Write(281, vp.RenderMode.Value);
+            }
+
+            if (vp.UcsPerViewport.HasValue)
+            {
+                this.chunk.Write(71, vp.UcsPerViewport.Value);
+            }
+
+            if (vp.DisplayUcsIconAtOrigin.HasValue)
+            {
+                this.chunk.Write(74, vp.DisplayUcsIconAtOrigin.Value);
+            }
+
             this.chunk.Write(110, vp.UcsOrigin.X);
             this.chunk.Write(120, vp.UcsOrigin.Y);
             this.chunk.Write(130, vp.UcsOrigin.Z);
@@ -4627,6 +4847,76 @@ namespace netDxf.IO
             this.chunk.Write(112, vp.UcsYAxis.X);
             this.chunk.Write(122, vp.UcsYAxis.Y);
             this.chunk.Write(132, vp.UcsYAxis.Z);
+
+            if (vp.UcsOrthographicType.HasValue)
+            {
+                this.chunk.Write(79, vp.UcsOrthographicType.Value);
+            }
+
+            this.chunk.Write(146, vp.Elevation);
+
+            if (!string.IsNullOrEmpty(vp.NamedUcsHandle) && vp.NamedUcsHandle != "0")
+            {
+                this.chunk.Write(345, vp.NamedUcsHandle);
+            }
+
+            if (!string.IsNullOrEmpty(vp.BaseUcsHandle) && vp.BaseUcsHandle != "0")
+            {
+                this.chunk.Write(346, vp.BaseUcsHandle);
+            }
+
+            if (vp.ShadePlotMode.HasValue && acadVer >= DxfVersion.AutoCad2004)
+            {
+                this.chunk.Write(170, vp.ShadePlotMode.Value);
+            }
+
+            if (acadVer >= DxfVersion.AutoCad2007)
+            {
+                if (!string.IsNullOrEmpty(vp.ShadePlotHandle) && vp.ShadePlotHandle != "0")
+                {
+                    this.chunk.Write(333, vp.ShadePlotHandle);
+                }
+                if (!string.IsNullOrEmpty(vp.BackgroundHandle) && vp.BackgroundHandle != "0")
+                {
+                    this.chunk.Write(332, vp.BackgroundHandle);
+                }
+                if (!string.IsNullOrEmpty(vp.VisualStyleHandle) && vp.VisualStyleHandle != "0")
+                {
+                    this.chunk.Write(348, vp.VisualStyleHandle);
+                }
+                if (vp.DefaultLightingOn.HasValue)
+                {
+                    this.chunk.Write(292, vp.DefaultLightingOn.Value);
+                }
+                if (vp.DefaultLightingType.HasValue)
+                {
+                    this.chunk.Write(282, vp.DefaultLightingType.Value);
+                }
+                if (vp.Brightness.HasValue)
+                {
+                    this.chunk.Write(141, vp.Brightness.Value);
+                }
+                if (vp.Contrast.HasValue)
+                {
+                    this.chunk.Write(142, vp.Contrast.Value);
+                }
+                if (vp.MajorGridLines.HasValue)
+                {
+                    this.chunk.Write(61, vp.MajorGridLines.Value);
+                }
+                if (vp.AmbientLightColor != null)
+                {
+                    this.chunk.Write(63, vp.AmbientLightColor.Index);
+                    if (vp.AmbientLightColor.UseTrueColor)
+                    {
+                        this.chunk.Write(421, AciColor.ToTrueColor(vp.AmbientLightColor));
+                    }
+                }
+                if (!string.IsNullOrEmpty(vp.AmbientLightColorName))
+                {
+                    this.chunk.Write(431, this.EncodeNonAsciiCharacters(vp.AmbientLightColorName));
+                }
+            }
 
             this.WriteSunReference(vp);
             this.WriteXData(vp.XData);
@@ -4699,7 +4989,7 @@ namespace netDxf.IO
                     this.chunk.Write(2, this.EncodeNonAsciiCharacters(((UnderlayDgnDefinition) underlayDef).Layout));
                     break;
                 case UnderlayType.DWF:
-                    this.chunk.Write(2, string.Empty);
+                    this.chunk.Write(2, this.EncodeNonAsciiCharacters(((UnderlayDwfDefinition) underlayDef).Sheet));
                     break;
                 case UnderlayType.PDF:
                     this.chunk.Write(2, this.EncodeNonAsciiCharacters(((UnderlayPdfDefinition) underlayDef).Page));
@@ -4735,7 +5025,7 @@ namespace netDxf.IO
             this.chunk.Write(330, ownerHandle);
 
             this.chunk.Write(100, SubclassMarker.RasterImageDef);
-            this.chunk.Write(1, imageDefinition.File);
+            this.chunk.Write(1, this.EncodeNonAsciiCharacters(imageDefinition.File));
 
             this.chunk.Write(10, (double) imageDefinition.Width);
             this.chunk.Write(20, (double) imageDefinition.Height);
@@ -4832,7 +5122,10 @@ namespace netDxf.IO
 
             this.chunk.Write(100, SubclassMarker.Layout);
             this.chunk.Write(1, this.EncodeNonAsciiCharacters(layout.Name));
-            //this.chunk.Write(70, (short) 1);
+            if (layout.ControlFlags.HasValue)
+            {
+                this.chunk.Write(70, layout.ControlFlags.Value);
+            }
             this.chunk.Write(71, layout.TabOrder);
 
             this.chunk.Write(10, layout.MinLimit.X);
@@ -4867,9 +5160,24 @@ namespace netDxf.IO
             this.chunk.Write(27, layout.UcsYAxis.Y);
             this.chunk.Write(37, layout.UcsYAxis.Z);
 
-            this.chunk.Write(76, (short) 0);
+            this.chunk.Write(76, layout.UcsOrthographicType);
 
             this.chunk.Write(330, layout.AssociatedBlock.Owner.Handle);
+
+            if (!string.IsNullOrEmpty(layout.LastActiveViewportHandle) && layout.LastActiveViewportHandle != "0")
+            {
+                this.chunk.Write(331, layout.LastActiveViewportHandle);
+            }
+
+            if (!string.IsNullOrEmpty(layout.NamedUcsHandle) && layout.NamedUcsHandle != "0")
+            {
+                this.chunk.Write(345, layout.NamedUcsHandle);
+            }
+
+            if (!string.IsNullOrEmpty(layout.BaseUcsHandle) && layout.BaseUcsHandle != "0")
+            {
+                this.chunk.Write(346, layout.BaseUcsHandle);
+            }
 
             this.WriteXData(layout.XData);
         }
@@ -4899,16 +5207,30 @@ namespace netDxf.IO
 
         private void WriteLayerStateProperties(LayerStateProperties properties)
         {
-            // both options seems to work storing the handle (code 330) or the name (code 8) of the layer
-            this.chunk.Write(330, this.doc.Layers[properties.Name].Handle);
-            //this.chunk.Write(8, this.EncodeNonAsciiCharacters(properties.Name));
+            // both options work: store the handle (code 330) when the layer is in the document, or fall back to name (code 8)
+            Layer layer = this.doc.Layers[properties.Name];
+            if (layer != null && !string.IsNullOrEmpty(layer.Handle))
+            {
+                this.chunk.Write(330, layer.Handle);
+            }
+            else
+            {
+                this.chunk.Write(8, this.EncodeNonAsciiCharacters(properties.Name));
+            }
 
             this.chunk.Write(90, (int) properties.Flags);
             this.chunk.Write(62, properties.Color.Index);
             this.chunk.Write(370, (short) properties.Lineweight);
 
-            //this.chunk.Write(6, properties.LinetypeName);
-            this.chunk.Write(331, this.doc.Linetypes[properties.LinetypeName].Handle);
+            Linetype linetype = string.IsNullOrEmpty(properties.LinetypeName) ? null : this.doc.Linetypes[properties.LinetypeName];
+            if (linetype != null && !string.IsNullOrEmpty(linetype.Handle))
+            {
+                this.chunk.Write(331, linetype.Handle);
+            }
+            else if (!string.IsNullOrEmpty(properties.LinetypeName))
+            {
+                this.chunk.Write(6, this.EncodeNonAsciiCharacters(properties.LinetypeName));
+            }
 
             //this.chunk.Write(1, properties.PlotStyleName);
             this.chunk.Write(440, properties.Transparency.StoredAlphaValue ?? (properties.Transparency.Value == 0 ? 0 : Transparency.ToAlphaValue(properties.Transparency)));
@@ -4923,6 +5245,18 @@ namespace netDxf.IO
         #endregion
 
         #region private methods
+
+        private void EnsureNumHandlesExceedsExistingObjects()
+        {
+            foreach (string existing in this.doc.AddedObjects.Keys)
+            {
+                if (long.TryParse(existing, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out long value) &&
+                    value >= this.doc.NumHandles && value < long.MaxValue)
+                {
+                    this.doc.NumHandles = value + 1;
+                }
+            }
+        }
 
         private void PreprocessEntities()
         {
@@ -4964,6 +5298,10 @@ namespace netDxf.IO
                 };
                 stored.XData.AddRange(poly3D.XData.Values); this.polylines.Add(poly3D.Handle, stored); return;
             }
+            if (poly3D.Vertexes.Count < 2)
+            {
+                return;
+            }
             List<Vertex> vertexes = new List<Vertex>();
 
             // first create the polyline vertexes
@@ -4980,8 +5318,10 @@ namespace netDxf.IO
                 vertexes.Add(v);
             }
 
-            // if the polyline is smooth then create the additional vertexes
-            if (poly3D.SmoothType != PolylineSmoothType.NoSmooth)
+            // if the polyline is smooth and has enough control points then create the additional vertexes
+            int minSmooth3D = poly3D.SmoothType == PolylineSmoothType.Cubic ? 4
+                : poly3D.SmoothType == PolylineSmoothType.Quadratic ? 3 : 2;
+            if (poly3D.SmoothType != PolylineSmoothType.NoSmooth && poly3D.Vertexes.Count >= minSmooth3D)
             {
                 short splineSegs = this.doc.DrawingVariables.SplineSegs;
                 int precision = poly3D.IsClosed ? splineSegs * poly3D.Vertexes.Count : splineSegs * (poly3D.Vertexes.Count - 1);
@@ -5026,8 +5366,8 @@ namespace netDxf.IO
 
         private void PreProcessPolyline2D(Polyline2D poly2D)
         {
-            // only for smoothed polylines
-            if (poly2D.SmoothType == PolylineSmoothType.NoSmooth)
+            // only for smoothed polylines without stored records and with at least 2 vertexes
+            if (poly2D.HasStoredRecords || poly2D.SmoothType == PolylineSmoothType.NoSmooth || poly2D.Vertexes.Count < 2)
             {
                 return;
             }
@@ -5053,23 +5393,28 @@ namespace netDxf.IO
                 vertexes.Add(v);
             }
 
-            // if the polyline is smooth then create the additional vertexes
-            short splineSegs = this.doc.DrawingVariables.SplineSegs;
-            int precision = poly2D.IsClosed ? splineSegs * poly2D.Vertexes.Count : splineSegs * (poly2D.Vertexes.Count - 1);
-            List<Vector2> points = poly2D.PolygonalVertexes(precision);
-            foreach (Vector2 p in points)
+            // if the polyline is smooth and has enough control points for spline degree then create the additional vertexes
+            int minSmooth2D = poly2D.SmoothType == PolylineSmoothType.Cubic ? 4
+                : poly2D.SmoothType == PolylineSmoothType.Quadratic ? 3 : 2;
+            if (poly2D.Vertexes.Count >= minSmooth2D)
             {
-                Vertex v = new Vertex
+                short splineSegs = this.doc.DrawingVariables.SplineSegs;
+                int precision = poly2D.IsClosed ? splineSegs * poly2D.Vertexes.Count : splineSegs * (poly2D.Vertexes.Count - 1);
+                List<Vector2> points = poly2D.PolygonalVertexes(precision);
+                foreach (Vector2 p in points)
                 {
-                    Position = new Vector3(p.X, p.Y, poly2D.Elevation),
-                    Owner = poly2D,
-                    StartWidth = width,
-                    EndWidth = width,
-                    Flags = VertexTypeFlags.SplineVertexFromSplineFitting,
-                    SubclassMarker = SubclassMarker.Polyline2DVertex
-                };
-                this.doc.NumHandles = v.AssignHandle(this.doc.NumHandles);
-                vertexes.Add(v);
+                    Vertex v = new Vertex
+                    {
+                        Position = new Vector3(p.X, p.Y, poly2D.Elevation),
+                        Owner = poly2D,
+                        StartWidth = width,
+                        EndWidth = width,
+                        Flags = VertexTypeFlags.SplineVertexFromSplineFitting,
+                        SubclassMarker = SubclassMarker.Polyline2DVertex
+                    };
+                    this.doc.NumHandles = v.AssignHandle(this.doc.NumHandles);
+                    vertexes.Add(v);
+                }
             }
 
             EndSequence endSequence = new EndSequence

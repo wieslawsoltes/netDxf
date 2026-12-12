@@ -43,6 +43,31 @@ public sealed partial class SvgRenderBackend
             Flush(); xml.WriteEndAttribute();
             void Flush() { if (count > 0) xml.WriteChars(numberBuffer, 0, count); count = 0; }
         }
+        public void ClipPath(RenderClip clip)
+        {
+            if (clip.Contours.IsDefaultOrEmpty) return;
+            var contours = clip.Contours;
+            if (clip.Inverted)
+            {
+                var wb = frame.Viewport.WorldBounds;
+                var pad = Math.Max(wb.Width, wb.Height) * 0.25 + 1.0;
+                var outer = new RenderContour([
+                    new(wb.MinX - pad, wb.MinY - pad),
+                    new(wb.MaxX + pad, wb.MinY - pad),
+                    new(wb.MaxX + pad, wb.MaxY + pad),
+                    new(wb.MinX - pad, wb.MaxY + pad)
+                ], true);
+                var builder = ImmutableArray.CreateBuilder<RenderContour>(clip.Contours.Length + 1);
+                builder.Add(outer);
+                builder.AddRange(clip.Contours);
+                contours = builder.MoveToImmutable();
+            }
+            if (!contours.Any(static contour => !contour.Points.IsEmpty || contour.Closed)) return;
+            xml.WriteStartElement("path"); PathData(contours);
+            xml.WriteAttributeString("clip-rule", "evenodd");
+            xml.WriteAttributeString("fill-rule", "evenodd");
+            xml.WriteEndElement();
+        }
         public void Path(ImmutableArray<RenderContour> contours, string fill, string? stroke, CadFillRule rule, uint color, double width)
         {
             if (!contours.Any(static contour => !contour.Points.IsEmpty || contour.Closed)) return;

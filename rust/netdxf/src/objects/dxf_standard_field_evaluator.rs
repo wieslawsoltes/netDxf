@@ -18,8 +18,12 @@ pub struct DxfStoredField {
     pub value: DxfFieldDataValue,
     pub filing_option: i32,
     pub evaluation_option: i32,
+    pub field_state: i32,
+    pub eval_status_raw: Option<i32>,
+    pub child_handles: Vec<String>,
     pub object_ids: Vec<String>,
     pub children: Vec<DxfStoredField>,
+    pub ac_value_tags: Vec<(i16, String)>,
     pub stored_source_version: Option<crate::header::DxfVersion>,
 }
 
@@ -40,8 +44,12 @@ impl DxfStoredField {
             value: DxfFieldDataValue::Empty,
             filing_option: 0,
             evaluation_option: 0,
+            field_state: 0,
+            eval_status_raw: None,
+            child_handles: Vec::new(),
             object_ids: Vec::new(),
             children: Vec::new(),
+            ac_value_tags: Vec::new(),
             stored_source_version: None,
         }
     }

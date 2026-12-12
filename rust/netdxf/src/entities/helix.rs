@@ -39,6 +39,7 @@ pub struct Helix {
     pub constrain: i16,
     pub major_release_number: i32,
     pub maintenance_release_number: i32,
+    pub spline: Option<Spline>,
 }
 
 impl Helix {
@@ -61,6 +62,7 @@ impl Helix {
             constrain: HelixConstraint::Turns as i16,
             major_release_number: 29,
             maintenance_release_number: 63,
+            spline: None,
         }
     }
 

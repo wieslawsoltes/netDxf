@@ -53,10 +53,13 @@ pub struct PlotSettings {
     pub page_setup_name: String,
     pub plotter_name: String,
     pub paper_size_name: String,
+    pub plot_view_name: String,
     pub current_style_sheet: String,
     pub paper_margin: PaperMargin,
     pub paper_size: Vector2,
     pub origin: Vector2,
+    pub plot_window_min: Vector2,
+    pub plot_window_max: Vector2,
     pub paper_image_origin: Vector2,
     pub paper_units: PlotPaperUnits,
     pub paper_rotation: PlotRotation,
@@ -64,6 +67,7 @@ pub struct PlotSettings {
     pub flags: i16,
     pub print_scale_numerator: f64,
     pub print_scale_denominator: f64,
+    pub scale_factor: f64,
     pub standard_scale_type_value: i16,
     pub scale_to_fit: bool,
     pub shade_plot_mode: i16,
@@ -82,11 +86,11 @@ impl PlotSettings {
         }
     }
 
-    #[inline] pub fn standard_scale_factor(&self) -> f64 { self.print_scale() }
+    #[inline] pub fn standard_scale_factor(&self) -> f64 { self.scale_factor }
     #[inline] pub fn standard_scale_type(&self) -> i16 { self.standard_scale_type_value }
-    #[inline] pub fn view_name(&self) -> &str { &self.page_setup_name }
-    #[inline] pub fn window_bottom_left(&self) -> Vector2 { self.origin }
-    #[inline] pub fn window_up_right(&self) -> Vector2 { self.paper_size }
+    #[inline] pub fn view_name(&self) -> &str { &self.plot_view_name }
+    #[inline] pub fn window_bottom_left(&self) -> Vector2 { self.plot_window_min }
+    #[inline] pub fn window_up_right(&self) -> Vector2 { self.plot_window_max }
 }
 
 impl Default for PlotSettings {
@@ -95,10 +99,13 @@ impl Default for PlotSettings {
             page_setup_name: String::new(),
             plotter_name: "none_device".to_string(),
             paper_size_name: "ISO_A4_(210.00_x_297.00_MM)".to_string(),
+            plot_view_name: String::new(),
             current_style_sheet: String::new(),
             paper_margin: PaperMargin::default(),
             paper_size: Vector2::new(210.0, 297.0),
             origin: Vector2::ZERO,
+            plot_window_min: Vector2::ZERO,
+            plot_window_max: Vector2::ZERO,
             paper_image_origin: Vector2::ZERO,
             paper_units: PlotPaperUnits::Millimeters,
             paper_rotation: PlotRotation::Degrees90,
@@ -106,6 +113,7 @@ impl Default for PlotSettings {
             flags: 688,
             print_scale_numerator: 1.0,
             print_scale_denominator: 1.0,
+            scale_factor: 1.0,
             standard_scale_type_value: 0,
             scale_to_fit: false,
             shade_plot_mode: 0,

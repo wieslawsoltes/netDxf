@@ -71,7 +71,7 @@ namespace netDxf.Objects
         }
         internal override void ValidateDatabaseSchema(DxfObjectDatabase database, List<string> errors)
         {
-            if (database.Document.DrawingVariables.AcadVer < DxfVersion.AutoCad2004) errors.Add("SORTENTSTABLE export requires AutoCAD 2004 or later.");
+            if (database.Document.DrawingVariables.AcadVer < DxfVersion.AutoCad2000) errors.Add("SORTENTSTABLE export requires DXF 2000 or later.");
             if (this.BlockRecord == null) errors.Add("SORTENTSTABLE has no block record.");
             if (!(this.Owner is DxfDictionary dictionary) || dictionary.Owner != this.BlockRecord || dictionary.Database != null && this.BlockRecord?.ExtensionDictionary != dictionary || !dictionary.Entries.Any(e => e.Name.Equals("ACAD_SORTENTS", StringComparison.OrdinalIgnoreCase) && e.Target == this))
                 errors.Add("SORTENTSTABLE must occupy ACAD_SORTENTS in its block record's extension dictionary.");

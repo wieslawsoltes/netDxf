@@ -31,13 +31,20 @@ pub struct Attribute {
     pub lineweight: Lineweight,
     pub transparency: Transparency,
     pub normal: Vector3,
+    pub thickness: f64,
+    pub field_length: i16,
+    pub material_handle: Option<String>,
+    pub plot_style_handle: Option<String>,
     pub color_name: String,
     pub is_position_locked: bool,
+    pub is_paper_space: bool,
+    pub is_entity_visible: bool,
     pub linetype_scale_value: f64,
     pub definition_tag: Option<String>,
     pub shadow_mode_value: crate::entities::EntityShadowMode,
     pub proxy_graphics_data: Option<Vec<u8>>,
     pub mtext: Option<crate::entities::AttributeMText>,
+    pub second_alignment_point: Option<crate::vector2::Vector2>,
 }
 
 impl Attribute {
@@ -62,13 +69,20 @@ impl Attribute {
             lineweight: Lineweight::ByLayer,
             transparency: Transparency::BY_LAYER,
             normal: Vector3::UNIT_Z,
+            thickness: 0.0,
+            field_length: 0,
+            material_handle: None,
+            plot_style_handle: None,
             color_name: String::new(),
             is_position_locked: false,
+            is_paper_space: false,
+            is_entity_visible: true,
             linetype_scale_value: 1.0,
             definition_tag: None,
             shadow_mode_value: crate::entities::EntityShadowMode::CastAndReceive,
             proxy_graphics_data: None,
             mtext: None,
+            second_alignment_point: None,
         }
     }
 
@@ -93,13 +107,20 @@ impl Attribute {
             lineweight: def.lineweight,
             transparency: def.transparency,
             normal: def.normal,
+            thickness: def.thickness,
+            field_length: def.field_length,
+            material_handle: def.material_handle.clone(),
+            plot_style_handle: def.plot_style_handle.clone(),
             color_name: def.color_name.clone(),
             is_position_locked: def.is_position_locked,
+            is_paper_space: def.is_paper_space,
+            is_entity_visible: def.is_entity_visible,
             linetype_scale_value: def.linetype_scale_value,
             definition_tag: Some(def.tag.clone()),
             shadow_mode_value: def.shadow_mode_value,
             proxy_graphics_data: def.proxy_graphics_data.clone(),
             mtext: def.mtext.clone(),
+            second_alignment_point: def.second_alignment_point,
         }
     }
 

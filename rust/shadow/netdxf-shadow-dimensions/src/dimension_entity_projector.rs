@@ -1,7 +1,7 @@
 use crate::DimensionSnapshotReader;
 use netdxf::entities::DimensionBlock;
 use netdxf::DxfDocument;
-use netdxf_shadow::{ObjectId, ShadowSnapshot};
+use netdxf_shadow::{Affine3, ObjectId, ShadowReader, ShadowSnapshot, Vec3};
 use netdxf_shadow_geometry::{
     CadComponent, CadComponentStyle, CadGeometry, CadSceneBuilder, CadStyleSource,
     ICacheableEntityProjector, IEntityProjector, SceneOptions,
@@ -85,19 +85,22 @@ impl IEntityProjector for DimensionEntityProjector {
                                 ..Default::default()
                             },
                         );
+                        let child_reader = snapshot.read(child_id.clone());
+                        let (color_src, lw_src, lt_src, inherit_layer) =
+                            classify_style_sources(&child_reader);
                         for occ in scene.occurrences {
                             components.push(CadComponent {
                                 key: format!("{}:block:{idx}", entity_id.0),
                                 geometry: occ.geometry,
                                 style: Some(CadComponentStyle {
                                     value: occ.style,
-                                    color: CadStyleSource::Explicit,
-                                    lineweight: CadStyleSource::Explicit,
-                                    linetype: CadStyleSource::Explicit,
+                                    color: color_src,
+                                    lineweight: lw_src,
+                                    linetype: lt_src,
                                     alpha: None,
                                     dashes: Vec::new(),
                                     dash_scale: 1.0,
-                                    inherit_layer: false,
+                                    inherit_layer,
                                 }),
                             });
                         }
@@ -141,8 +144,25 @@ impl IEntityProjector for DimensionEntityProjector {
             },
         );
 
+        let normal = Vec3::new(dim.common.normal.x, dim.common.normal.y, dim.common.normal.z);
+        let ocs_to_wcs = if (normal - Vec3::UNIT_Z).length() > 1e-9 || dim.elevation.abs() > 1e-12 {
+            let n = if normal.length() > 1e-12 {
+                normal.normalized()
+            } else {
+                Vec3::UNIT_Z
+            };
+            Some(Affine3::object_coordinates(n) * Affine3::move_by(Vec3::new(0.0, 0.0, dim.elevation)))
+        } else {
+            None
+        };
+
         let mut out = CadGeometry::default();
-        for (idx, occ) in scene.occurrences.into_iter().enumerate() {
+        for (idx, mut occ) in scene.occurrences.into_iter().enumerate() {
+            if let Some(xf) = ocs_to_wcs {
+                transform_cad_geometry(&mut occ.geometry, xf);
+            }
+            let src_reader = captured.read(occ.entity.clone());
+            let (color_src, lw_src, lt_src, inherit_layer) = classify_style_sources(&src_reader);
             out.contours.extend(occ.geometry.contours.clone());
             out.regions.extend(occ.geometry.regions.clone());
             out.texts.extend(occ.geometry.texts.clone());
@@ -152,17 +172,93 @@ impl IEntityProjector for DimensionEntityProjector {
                 geometry: occ.geometry,
                 style: Some(CadComponentStyle {
                     value: occ.style,
-                    color: CadStyleSource::Explicit,
-                    lineweight: CadStyleSource::Explicit,
-                    linetype: CadStyleSource::Explicit,
+                    color: color_src,
+                    lineweight: lw_src,
+                    linetype: lt_src,
                     alpha: None,
                     dashes: Vec::new(),
                     dash_scale: 1.0,
-                    inherit_layer: false,
+                    inherit_layer,
                 }),
             });
         }
         Some(out)
+    }
+}
+
+fn classify_style_sources(
+    reader: &ShadowReader<'_>,
+) -> (CadStyleSource, CadStyleSource, CadStyleSource, bool) {
+    let color_field = reader.field("Color");
+    let color_src = if color_field.exists() && color_field.field("IsByBlock").boolean(false) {
+        CadStyleSource::ByBlock
+    } else if !color_field.exists() || color_field.field("IsByLayer").boolean(false) {
+        CadStyleSource::ByLayer
+    } else {
+        CadStyleSource::Explicit
+    };
+
+    let lw_raw = reader.field("Lineweight").number(-1.0).round() as i16;
+    let lw_src = match lw_raw {
+        -2 => CadStyleSource::ByBlock,
+        -1 => CadStyleSource::ByLayer,
+        _ => CadStyleSource::Explicit,
+    };
+
+    let lt_f = reader.field("Linetype");
+    let lt_txt = lt_f.text();
+    let lt_src = if lt_txt.eq_ignore_ascii_case("ByBlock") {
+        CadStyleSource::ByBlock
+    } else if lt_txt.is_empty() || lt_txt.eq_ignore_ascii_case("ByLayer") {
+        CadStyleSource::ByLayer
+    } else {
+        CadStyleSource::Explicit
+    };
+
+    let layer_f = reader.field("Layer");
+    let layer_txt = layer_f.text();
+    let inherit_layer = layer_txt.is_empty() || layer_txt == "0";
+    (color_src, lw_src, lt_src, inherit_layer)
+}
+
+fn transform_cad_geometry(geom: &mut CadGeometry, m: Affine3) {
+    for c in &mut geom.contours {
+        for curve in &mut c.curves {
+            *curve = curve.transform(m);
+        }
+    }
+    for r in &mut geom.regions {
+        for c in &mut r.contours {
+            for curve in &mut c.curves {
+                *curve = curve.transform(m);
+            }
+        }
+        if let Some(ref mut grad) = r.gradient {
+            grad.frame = m * grad.frame;
+        }
+    }
+    for sg in &mut geom.stroke_groups {
+        for c in &mut sg.contours {
+            for curve in &mut c.curves {
+                *curve = curve.transform(m);
+            }
+        }
+    }
+    for t in &mut geom.texts {
+        t.origin = m.point(t.origin);
+        t.x_axis = m.direction(t.x_axis);
+        t.y_axis = m.direction(t.y_axis);
+    }
+    for img in &mut geom.images {
+        for c in &mut img.corners {
+            *c = m.point(*c);
+        }
+        for p in &mut img.clip_polygon {
+            *p = m.point(*p);
+        }
+    }
+    for p in &mut geom.points {
+        *p = m.point(*p);
     }
 }
 

@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using System.Runtime.InteropServices;
 
 namespace netDxf.Shadow.Rendering;
 
@@ -23,6 +24,12 @@ public sealed record RenderFrame(RenderScene Scene, Viewport Viewport, Immutable
     uint Background = 0xff151923, uint SelectionColor = 0xffffbc5c)
 {
     public IEnumerable<RenderItem> VisibleItems() => Scene.Index.Query(Viewport.WorldBounds).Order().Select(i => Scene.Items[i]).Where(i => i.Style.Visible);
+
+    public void FillVisibleItemIndices(List<int> indices)
+    {
+        Scene.Index.Query(Viewport.WorldBounds, indices);
+        CollectionsMarshal.AsSpan(indices).Sort();
+    }
 }
 public sealed record RenderImage(byte[] Bytes, string ContentType);
 public interface IRenderBackend : IDisposable

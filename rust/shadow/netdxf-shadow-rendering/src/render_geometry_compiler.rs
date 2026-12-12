@@ -12,6 +12,7 @@ pub struct RenderGeometryData {
     pub strokes: Vec<RenderStrokeGroup>,
     pub bounds: Bounds2,
     pub text_layout: Option<RichTextLayoutResult>,
+    pub text_layouts: Vec<Option<RichTextLayoutResult>>,
 }
 
 /// Samples analytic [`CadGeometry`] curves, regions, stroke groups, text, and images into
@@ -29,7 +30,8 @@ impl RenderGeometryCompiler {
         let mut bounds = Bounds2::EMPTY;
         let mut total_points = 0usize;
 
-        let contours = compile_contours(&geometry.contours, sampling, &mut bounds, &mut total_points);
+        let mut contours =
+            compile_contours(&geometry.contours, sampling, &mut bounds, &mut total_points);
         let mut regions = Vec::with_capacity(geometry.regions.len());
         for region in &geometry.regions {
             regions.push(RenderRegion {
@@ -37,6 +39,7 @@ impl RenderGeometryCompiler {
                 fill_rule: region.fill_rule,
                 argb: region.argb,
                 gradient: region.gradient.clone(),
+                is_background_mask: region.argb == Some(netdxf_shadow_geometry::BACKGROUND_MASK_ARGB),
             });
         }
         let mut strokes = Vec::with_capacity(geometry.stroke_groups.len());
@@ -47,9 +50,10 @@ impl RenderGeometryCompiler {
             });
         }
 
-        let mut text_layout = None;
+        let text_layout = None;
+        let mut text_layouts = Vec::with_capacity(geometry.texts.len());
         for text in &geometry.texts {
-            if text.height > 0.0 {
+            if text.height > 0.0 && !text.content.is_empty() {
                 let doc = crate::RichText::parse_with_mode(
                     &text.content,
                     crate::RichTextStyle {
@@ -71,10 +75,11 @@ impl RenderGeometryCompiler {
                     &crate::RichTextParseOptions::default(),
                     text.multiline,
                 );
-                let layout = crate::RichTextLayout::layout_aligned(
+                let layout = crate::RichTextLayout::layout_aligned_with_options(
                     &doc,
                     text_engine,
                     text.line_spacing.factor,
+                    text.line_spacing.exact,
                     text.width,
                     &text.alignment,
                 );
@@ -87,8 +92,81 @@ impl RenderGeometryCompiler {
                         }
                     }
                 }
-                if text_layout.is_none() {
-                    text_layout = Some(layout);
+                text_layouts.push(Some(layout));
+            } else {
+                text_layouts.push(None);
+            }
+        }
+
+        // Refine MText background mask and text frame bounds from compiled RichTextLayout.layout_bounds
+        if !geometry.texts.is_empty() && geometry.texts.iter().all(|t| t.multiline) {
+            let has_mask = regions.len() == 1
+                && regions[0].contours.len() == 1
+                && regions[0].contours[0].closed
+                && regions[0].contours[0].points.len() == 4;
+            let has_frame = contours.len() == 1
+                && contours[0].closed
+                && contours[0].points.len() == 4;
+            if has_mask || has_frame {
+                let base_t = &geometry.texts[0];
+                let x_len_sq = base_t.x_axis.length() * base_t.x_axis.length();
+                let y_len_sq = base_t.y_axis.length() * base_t.y_axis.length();
+                if x_len_sq > 1e-12 && y_len_sq > 1e-12 {
+                    let mut min_lx = f64::INFINITY;
+                    let mut max_lx = f64::NEG_INFINITY;
+                    let mut min_ly = f64::INFINITY;
+                    let mut max_ly = f64::NEG_INFINITY;
+                    for (t, opt_lay) in geometry.texts.iter().zip(text_layouts.iter()) {
+                        let Some(ref lay) = opt_lay else {
+                            continue;
+                        };
+                        let lb = if !lay.layout_bounds.is_empty() {
+                            lay.layout_bounds
+                        } else {
+                            lay.bounds
+                        };
+                        if lb.is_empty() {
+                            continue;
+                        }
+                        for cx in [lb.min_x, lb.max_x] {
+                            for cy in [lb.min_y, lb.max_y] {
+                                let wpt = t.origin + t.x_axis * cx + t.y_axis * cy;
+                                let rel = wpt - base_t.origin;
+                                let lx = Vec3::dot(rel, base_t.x_axis) / x_len_sq;
+                                let ly = Vec3::dot(rel, base_t.y_axis) / y_len_sq;
+                                min_lx = min_lx.min(lx);
+                                max_lx = max_lx.max(lx);
+                                min_ly = min_ly.min(ly);
+                                max_ly = max_ly.max(ly);
+                            }
+                        }
+                    }
+                    if min_lx.is_finite() && max_lx > min_lx && max_ly > min_ly {
+                        let margin = (base_t.height * 0.25).max(1e-3);
+                        let x0 = min_lx - margin;
+                        let x1 = max_lx + margin;
+                        let y0 = min_ly - margin;
+                        let y1 = max_ly + margin;
+                        let quad = vec![
+                            base_t.origin + base_t.x_axis * x0 + base_t.y_axis * y0,
+                            base_t.origin + base_t.x_axis * x1 + base_t.y_axis * y0,
+                            base_t.origin + base_t.x_axis * x1 + base_t.y_axis * y1,
+                            base_t.origin + base_t.x_axis * x0 + base_t.y_axis * y1,
+                        ];
+                        for &qp in &quad {
+                            bounds = bounds.include(qp);
+                        }
+                        let quad_contour = RenderContour {
+                            points: quad,
+                            closed: true,
+                        };
+                        if has_mask {
+                            regions[0].contours = vec![quad_contour.clone()];
+                        }
+                        if has_frame {
+                            contours = vec![quad_contour];
+                        }
+                    }
                 }
             }
         }
@@ -111,6 +189,7 @@ impl RenderGeometryCompiler {
             strokes,
             bounds,
             text_layout,
+            text_layouts,
         }
     }
 }
@@ -123,48 +202,22 @@ fn compile_contours(
 ) -> Vec<RenderContour> {
     let mut result = Vec::with_capacity(source.len());
     for contour in source {
-        let mut vertices: Vec<Vec3> = Vec::with_capacity(contour.curves.len().min(1023) + 1);
-        for curve in &contour.curves {
-            match curve {
-                Curve3::Line(line) => {
-                    let skip_first = vertices
-                        .last()
-                        .copied()
-                        .is_some_and(|last| Vec3::distance(last, line.a) < 1e-12);
-                    if !skip_first && *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS
-                    {
-                        *total_points += 1;
-                        vertices.push(line.a);
-                        *bounds = bounds.include(line.a);
-                    }
-                    if *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
-                        *total_points += 1;
-                        vertices.push(line.b);
-                        *bounds = bounds.include(line.b);
-                    }
-                }
-                other => {
-                    let sampled = CurveSampler::sample(other, sampling);
-                    let start_idx = if !sampled.is_empty()
-                        && vertices
-                            .last()
-                            .copied()
-                            .is_some_and(|last| Vec3::distance(last, sampled[0]) < 1e-12)
-                    {
-                        1
-                    } else {
-                        0
-                    };
-                    for &pt in sampled.iter().skip(start_idx) {
-                        if *total_points >= RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
-                            break;
-                        }
-                        *total_points += 1;
-                        vertices.push(pt);
-                        *bounds = bounds.include(pt);
-                    }
+        if contour.restart_linetype_at_curves() && contour.curves.len() > 1 {
+            for curve in &contour.curves {
+                let mut vertices: Vec<Vec3> = Vec::with_capacity(4);
+                append_curve_points(curve, sampling, bounds, total_points, &mut vertices);
+                if !vertices.is_empty() {
+                    result.push(RenderContour {
+                        points: vertices,
+                        closed: false,
+                    });
                 }
             }
+            continue;
+        }
+        let mut vertices: Vec<Vec3> = Vec::with_capacity(contour.curves.len().min(1023) + 1);
+        for curve in &contour.curves {
+            append_curve_points(curve, sampling, bounds, total_points, &mut vertices);
         }
         result.push(RenderContour {
             points: vertices,
@@ -172,4 +225,52 @@ fn compile_contours(
         });
     }
     result
+}
+
+fn append_curve_points(
+    curve: &Curve3,
+    sampling: &SamplingOptions,
+    bounds: &mut Bounds2,
+    total_points: &mut usize,
+    vertices: &mut Vec<Vec3>,
+) {
+    match curve {
+        Curve3::Line(line) => {
+            let skip_first = vertices
+                .last()
+                .copied()
+                .is_some_and(|last| Vec3::distance(last, line.a) < 1e-12);
+            if !skip_first && *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
+                *total_points += 1;
+                vertices.push(line.a);
+                *bounds = bounds.include(line.a);
+            }
+            if *total_points < RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
+                *total_points += 1;
+                vertices.push(line.b);
+                *bounds = bounds.include(line.b);
+            }
+        }
+        other => {
+            let sampled = CurveSampler::sample(other, sampling);
+            let start_idx = if !sampled.is_empty()
+                && vertices
+                    .last()
+                    .copied()
+                    .is_some_and(|last| Vec3::distance(last, sampled[0]) < 1e-12)
+            {
+                1
+            } else {
+                0
+            };
+            for &pt in sampled.iter().skip(start_idx) {
+                if *total_points >= RenderGeometryCompiler::MAXIMUM_ENTITY_POINTS {
+                    break;
+                }
+                *total_points += 1;
+                vertices.push(pt);
+                *bounds = bounds.include(pt);
+            }
+        }
+    }
 }

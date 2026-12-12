@@ -23,6 +23,8 @@
 //
 #endregion
 
+using System;
+using System.Globalization;
 using netDxf.Collections;
 using netDxf.Objects;
 
@@ -30,9 +32,65 @@ namespace netDxf.IO
 {
     internal sealed partial class DxfReader
     {
+        private bool hasHandleSeed;
+
+        private void EnsureSyntheticHandleSeed()
+        {
+            if (!this.hasHandleSeed && this.doc.NumHandles < 0x7FFF0000)
+            {
+                this.doc.NumHandles = 0x7FFF0000;
+            }
+        }
+
+        private void ObserveSyntheticHandle(string handle)
+        {
+            if (string.IsNullOrEmpty(handle))
+            {
+                return;
+            }
+            if (long.TryParse(handle, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out long value) &&
+                value >= this.doc.NumHandles && value < long.MaxValue)
+            {
+                this.doc.NumHandles = value + 1;
+            }
+        }
+
+        private void AdvanceSyntheticHandleSeed()
+        {
+            this.EnsureSyntheticHandleSeed();
+
+            foreach (string existing in this.doc.AddedObjects.Keys)
+            {
+                this.ObserveSyntheticHandle(existing);
+            }
+            if (this.dictionaries != null)
+            {
+                foreach (string existing in this.dictionaries.Keys)
+                {
+                    this.ObserveSyntheticHandle(existing);
+                }
+            }
+            if (this.xRecords != null)
+            {
+                foreach (string existing in this.xRecords.Keys)
+                {
+                    this.ObserveSyntheticHandle(existing);
+                }
+            }
+            foreach (string existing in this.entityDatabaseMetadata.Keys)
+            {
+                this.ObserveSyntheticHandle(existing);
+            }
+            for (int i = 0; i < this.databaseRecords.Count; i++)
+            {
+                this.ObserveSyntheticHandle(this.databaseRecords[i].Object?.Handle);
+            }
+        }
+
         // Idempotent: collections parsed from TABLES retain their handles and metadata.
         private void EnsureTableCollections()
         {
+            this.EnsureSyntheticHandleSeed();
             // check if all table collections has been created
             if (this.doc.ApplicationRegistries == null)
             {
@@ -79,6 +137,7 @@ namespace netDxf.IO
         // A real named-object dictionary takes precedence. Synthesize only when absent.
         private void EnsureObjectCollections()
         {
+            this.EnsureSyntheticHandleSeed();
             if (this.doc.Layouts == null)
             {
                 this.CreateObjectCollection(new DictionaryObject(null));

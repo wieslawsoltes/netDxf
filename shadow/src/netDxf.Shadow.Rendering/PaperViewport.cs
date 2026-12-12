@@ -4,7 +4,7 @@ using netDxf.Shadow.Geometry;
 namespace netDxf.Shadow.Rendering;
 
 /// <summary>A shared immutable paper-space clip. No backend path or mutable source object is retained.</summary>
-public sealed record RenderClip(ImmutableArray<RenderContour> Contours, Bounds2 Bounds);
+public sealed record RenderClip(ImmutableArray<RenderContour> Contours, Bounds2 Bounds, bool Inverted = false);
 
 /// <summary>Paper-view provenance. Affine mapping is invertible only for orthographic views;
 /// a non-null Perspective supplies projective mapping and picking rays.</summary>

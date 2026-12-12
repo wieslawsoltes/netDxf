@@ -115,7 +115,8 @@ impl DimensionStyleOverride {
                 | T::ArrowSize
                 | T::DimRoundoff
                 | T::AltUnitsRoundoff
-                | T::TickSize,
+                | T::TickSize
+                | T::DimBaselineSpacing,
                 V::Float64(v),
             ) => v.is_finite() && *v >= 0.0,
             (
@@ -131,7 +132,8 @@ impl DimensionStyleOverride {
                 | T::DimScaleLinear
                 | T::TolerancesUpperLimit
                 | T::TolerancesLowerLimit
-                | T::TextVerticalPosition,
+                | T::TextVerticalPosition
+                | T::JogAngle,
                 V::Float64(v),
             ) => v.is_finite(),
             (
@@ -139,7 +141,8 @@ impl DimensionStyleOverride {
                 | T::LengthPrecision
                 | T::AltUnitsLengthPrecision
                 | T::TolerancesPrecision
-                | T::TolerancesAlternatePrecision,
+                | T::TolerancesAlternatePrecision
+                | T::ArcLengthSymbol,
                 V::Int16(v),
             ) => *v >= 0,
             (T::DecimalSeparator, V::Char(_)) => true,

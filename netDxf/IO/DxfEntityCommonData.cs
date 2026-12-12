@@ -20,6 +20,9 @@ namespace netDxf.IO
             internal MemoryStream Payload;
             internal int ActualLength;
             internal byte[] ProxyGraphics;
+            internal string MaterialHandle;
+            internal short? PlotStyleNameType;
+            internal string PlotStyleNameHandle;
 
             internal void Complete()
             {
@@ -73,6 +76,17 @@ namespace netDxf.IO
                     data.Payload.Write(bytes, 0, bytes.Length);
                     data.ActualLength += bytes.Length;
                     break;
+                case 347:
+                    string materialHandle = this.chunk.ReadHex();
+                    data.MaterialHandle = string.IsNullOrEmpty(materialHandle) || materialHandle == "0" ? null : materialHandle;
+                    break;
+                case 380:
+                    data.PlotStyleNameType = this.chunk.ReadShort();
+                    break;
+                case 390:
+                    string plotStyleHandle = this.chunk.ReadHex();
+                    data.PlotStyleNameHandle = string.IsNullOrEmpty(plotStyleHandle) || plotStyleHandle == "0" ? null : plotStyleHandle;
+                    break;
             }
         }
     }
@@ -108,6 +122,12 @@ namespace netDxf.IO
         private void WriteEntityCommonData(CommonEntityData entity)
         {
             if (entity.ColorName != null) this.chunk.Write(430, this.EncodeDatabaseString(entity.ColorName).Replace("\0", "\\U+0000").Replace("\r", "\\U+000D").Replace("\n", "\\U+000A"));
+            if (!string.IsNullOrEmpty(entity.MaterialHandle) && this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2007)
+                this.chunk.Write(347, entity.MaterialHandle);
+            if (entity.PlotStyleNameType.HasValue)
+                this.chunk.Write(380, entity.PlotStyleNameType.Value);
+            if (!string.IsNullOrEmpty(entity.PlotStyleNameHandle))
+                this.chunk.Write(390, entity.PlotStyleNameHandle);
             if (entity.ShadowMode.HasValue) this.chunk.Write(284, (short)entity.ShadowMode.Value);
             byte[] bytes = entity.ProxyGraphics;
             if (bytes == null) return;

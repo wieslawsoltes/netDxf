@@ -1,5 +1,6 @@
 use bitflags::bitflags;
 
+use crate::aci_color::AciColor;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::entity_object::EntityCommon;
 use crate::entities::entity_type::EntityType;
@@ -61,8 +62,28 @@ pub struct Viewport {
     pub frozen_layers: Vec<String>,
     pub elevation: f64,
     pub ucs_origin: Vector3,
+    pub ucs_x_axis_dir: Vector3,
+    pub ucs_y_axis_dir: Vector3,
+    pub ucs_orthographic_type: i16,
     pub clipping_boundary: Option<String>,
+    pub plot_style_sheet: String,
+    pub render_mode: i16,
+    pub ucs_per_viewport: Option<i16>,
+    pub ucs_icon: Option<i16>,
+    pub named_ucs_handle: Option<String>,
+    pub base_ucs_handle: Option<String>,
+    pub shade_plot_mode: Option<i16>,
+    pub major_grid_lines: Option<i16>,
     pub sun: Option<String>,
+    pub background_handle: Option<String>,
+    pub shade_plot_handle: Option<String>,
+    pub visual_style_handle: Option<String>,
+    pub default_lighting_on: Option<bool>,
+    pub default_lighting_type: Option<i16>,
+    pub brightness: Option<f64>,
+    pub contrast: Option<f64>,
+    pub ambient_light_color: Option<AciColor>,
+    pub ambient_light_color_name: Option<String>,
 }
 
 impl Viewport {
@@ -93,14 +114,34 @@ impl Viewport {
             frozen_layers: Vec::new(),
             elevation: 0.0,
             ucs_origin: Vector3::ZERO,
+            ucs_x_axis_dir: Vector3::UNIT_X,
+            ucs_y_axis_dir: Vector3::UNIT_Y,
+            ucs_orthographic_type: 0,
             clipping_boundary: None,
+            plot_style_sheet: String::new(),
+            render_mode: 0,
+            ucs_per_viewport: None,
+            ucs_icon: None,
+            named_ucs_handle: None,
+            base_ucs_handle: None,
+            shade_plot_mode: None,
+            major_grid_lines: None,
             sun: None,
+            background_handle: None,
+            shade_plot_handle: None,
+            visual_style_handle: None,
+            default_lighting_on: None,
+            default_lighting_type: None,
+            brightness: None,
+            contrast: None,
+            ambient_light_color: None,
+            ambient_light_color_name: None,
         }
     }
 
     #[inline] pub fn snap_base(&self) -> Vector2 { self.snap_base_point }
-    #[inline] pub fn ucs_x_axis(&self) -> Vector3 { Vector3::UNIT_X }
-    #[inline] pub fn ucs_y_axis(&self) -> Vector3 { Vector3::UNIT_Y }
+    #[inline] pub fn ucs_x_axis(&self) -> Vector3 { self.ucs_x_axis_dir }
+    #[inline] pub fn ucs_y_axis(&self) -> Vector3 { self.ucs_y_axis_dir }
 
     pub fn transform_by(&mut self, transformation: crate::matrix3::Matrix3, translation: Vector3) {
         self.center = transformation * self.center + translation;

@@ -84,4 +84,7 @@ pub enum DimensionStyleOverrideType {
     TickSize,
     TextVerticalPosition,
     UserPositionedText,
+    DimBaselineSpacing,
+    JogAngle,
+    ArcLengthSymbol,
 }

@@ -1109,7 +1109,7 @@ impl StudioController {
             "Entities" | "Total Objects" => "Total drawable CAD entities and indexed Shadow objects in this document.",
             "Layers" | "Blocks" => "Number of layer table entries and reusable block definitions in the drawing.",
             "Projection" => "Active viewport camera projection mode (Top 2D, SE Isometric, or Perspective).",
-            "Visual Style" => "Active viewport rendering engine (FerroUI Vector, Skia Raster, or SVG Preview).",
+            "Visual Style" => "Active viewport rendering engine (FerroUI Vector, ProGPU Raster, Skia Raster, or SVG Preview).",
             "Zoom" => "Current viewport magnification factor relative to world drawing units.",
             "Display Grid (F7)" => "Toggles the viewport background engineering grid and origin axes.",
             "Snap Mode (F9)" => "Constrains pointer input to discrete grid snap spacing increments.",

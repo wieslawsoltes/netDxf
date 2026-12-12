@@ -24,6 +24,7 @@ public sealed partial class SkiaTextLayoutEngine : ITextLayoutEngine, ITextOutli
     private readonly object gate = new();
     private readonly Dictionary<(string Family, bool Bold, bool Italic), FontEntry> fonts = new();
     private ConditionalWeakTable<CadText, RichTextLayoutResult> layouts = new();
+    private SKPaint? drawPaint = new() { IsAntialias = true, Style = SKPaintStyle.Fill };
     private long revision;
     private bool disposed;
     public long Revision => Interlocked.Read(ref revision);
@@ -80,36 +81,54 @@ public sealed partial class SkiaTextLayoutEngine : ITextLayoutEngine, ITextOutli
                 SkewX = F(-text.YAxis.X * scale), ScaleY = F(text.YAxis.Y * scale),
                 TransX = F(origin.X), TransY = F(origin.Y), Persp2 = 1
             };
-            using var paint = new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
+            var paint = drawPaint ?? new SKPaint { IsAntialias = true, Style = SKPaintStyle.Fill };
+            drawPaint = null;
             canvas.Save();
             try
             {
+                paint.Style = SKPaintStyle.Fill;
                 canvas.Concat(in matrix);
                 foreach (var run in layout.Runs)
                 {
                     using var shaped = GetShapedRun(run.Style, run.Text);
+                    if (shaped.Value.Blob is not { } blob) continue;
                     paint.Color = new SKColor(Resolve(run.Style.Color));
-                    var local = new SKMatrix
+                    if (run.Style.WidthFactor == 1.0 && run.Style.ObliqueDegrees == 0.0)
                     {
-                        ScaleX = F(run.Style.WidthFactor), SkewX = F(-Math.Tan(run.Style.ObliqueDegrees * Math.PI / 180)), ScaleY = 1,
-                        TransX = F(run.X), TransY = F(run.Y), Persp2 = 1
-                    };
-                    canvas.Save();
-                    try
-                    {
-                        canvas.Concat(in local);
-                        if (shaped.Value.Blob is { } blob) canvas.DrawText(blob, 0, 0, paint);
+                        canvas.DrawText(blob, F(run.X), F(run.Y), paint);
                     }
-                    finally { canvas.Restore(); }
+                    else
+                    {
+                        var local = new SKMatrix
+                        {
+                            ScaleX = F(run.Style.WidthFactor), SkewX = F(-Math.Tan(run.Style.ObliqueDegrees * Math.PI / 180)), ScaleY = 1,
+                            TransX = F(run.X), TransY = F(run.Y), Persp2 = 1
+                        };
+                        canvas.Save();
+                        try
+                        {
+                            canvas.Concat(in local);
+                            canvas.DrawText(blob, 0, 0, paint);
+                        }
+                        finally { canvas.Restore(); }
+                    }
                 }
-                paint.Style = SKPaintStyle.Stroke;
-                foreach (var rule in layout.Rules)
+                if (!layout.Rules.IsDefaultOrEmpty)
                 {
-                    paint.Color = new SKColor(Resolve(rule.Color)); paint.StrokeWidth = F(rule.Thickness);
-                    canvas.DrawLine(F(rule.X1), F(rule.Y1), F(rule.X2), F(rule.Y2), paint);
+                    paint.Style = SKPaintStyle.Stroke;
+                    foreach (var rule in layout.Rules)
+                    {
+                        paint.Color = new SKColor(Resolve(rule.Color)); paint.StrokeWidth = F(rule.Thickness);
+                        canvas.DrawLine(F(rule.X1), F(rule.Y1), F(rule.X2), F(rule.Y2), paint);
+                    }
                 }
             }
-            finally { canvas.Restore(); }
+            finally
+            {
+                canvas.Restore();
+                if (drawPaint is null && !disposed) drawPaint = paint;
+                else paint.Dispose();
+            }
             uint Resolve(uint? authored) => selected || authored is null ? color :
                 (authored.Value & 0xffffffu) | ((authored.Value >> 24) * (color >> 24) / 255) << 24;
         }
@@ -140,6 +159,7 @@ public sealed partial class SkiaTextLayoutEngine : ITextLayoutEngine, ITextOutli
         {
             if (disposed) return;
             disposed = true; ClearShapedRuns(); foreach (var entry in fonts.Values) entry.Dispose(); fonts.Clear(); layouts = new(); ClearSharedLayouts();
+            drawPaint?.Dispose(); drawPaint = null;
         }
     }
 }

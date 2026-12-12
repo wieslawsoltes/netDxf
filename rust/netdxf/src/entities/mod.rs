@@ -133,7 +133,7 @@ pub use polyface_mesh::{PolyfaceMesh, PolyfaceMeshFace};
 pub use polyface_mesh_record::PolyfaceMeshRecord;
 pub use polygon_mesh::PolygonMesh;
 pub use polygon_mesh_record::PolygonMeshRecord;
-pub use polyline2d::{Polyline2D, PolylineSmoothType, PolylineTypeFlags};
+pub use polyline2d::{Polyline2D, PolylineSmoothType, PolylineTypeFlags, VertexTypeFlags};
 pub use polyline2d_record::Polyline2DRecord;
 pub use polyline2d_vertex::Polyline2DVertex;
 pub use polyline3d::Polyline3D;

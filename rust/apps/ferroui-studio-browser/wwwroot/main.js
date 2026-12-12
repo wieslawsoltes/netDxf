@@ -147,6 +147,9 @@ try {
       fontsPromise,
     ]);
     FerroExports.attach(runtime);
+    if (typeof runtime.setWebGpuAvailable === "function") {
+      runtime.setWebGpuAvailable(Boolean(globalThis.navigator?.gpu));
+    }
     for (const [assetPath, bytes] of fonts) {
       runtime.registerFontAsset(assetPath, bytes);
     }

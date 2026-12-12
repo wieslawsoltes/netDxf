@@ -67,6 +67,18 @@ namespace netDxf.IO
             if (this.doc.DrawingVariables.AcadVer >= DxfVersion.AutoCad2007)
             {
                 this.chunk.Write(73, view.IsCameraPlottable ? (short)1 : (short)0);
+                if (!string.IsNullOrEmpty(view.BackgroundHandle)) this.chunk.Write(332, view.BackgroundHandle);
+                if (!string.IsNullOrEmpty(view.VisualStyleHandle)) this.chunk.Write(348, view.VisualStyleHandle);
+                if (view.DefaultLightingOn.HasValue) this.chunk.Write(292, view.DefaultLightingOn.Value);
+                if (view.DefaultLightingType.HasValue) this.chunk.Write(282, view.DefaultLightingType.Value);
+                if (view.Brightness.HasValue) this.chunk.Write(141, view.Brightness.Value);
+                if (view.Contrast.HasValue) this.chunk.Write(142, view.Contrast.Value);
+                if (view.AmbientLightColor != null)
+                {
+                    this.chunk.Write(63, view.AmbientLightColor.Index);
+                    if (view.AmbientLightColor.UseTrueColor) this.chunk.Write(421, AciColor.ToTrueColor(view.AmbientLightColor));
+                }
+                if (!string.IsNullOrEmpty(view.AmbientLightColorName)) this.chunk.Write(431, this.EncodeNonAsciiCharacters(view.AmbientLightColorName));
             }
             if (view.HasStoredLiveSection) this.chunk.Write(334, view.LiveSection == null ? "0" : view.LiveSection.Handle);
             this.WriteSunReference(view);

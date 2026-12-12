@@ -235,3 +235,731 @@ fn round2_shadow_parity_dimensions_units_hatch_islands_paperspace_and_singleline
         "SVG from SkiaRenderBackend should include viewport clipPath"
     );
 }
+
+#[test]
+fn round2_extended_cad_entities_gradients_stacked_fractions_and_hit_testing() {
+    use netdxf_shadow::{Affine3, Bounds2, ObjectId, Vec3};
+    use netdxf_shadow_geometry::{CadFillRule, CadGradient};
+    use netdxf_shadow_rendering::{
+        GradientPlan, RenderContour, RenderHitTesting, RenderItem, RenderPaint, RenderRegion,
+        RenderScene,
+    };
+
+    // 1. Point ($PDMODE=35, $PDSIZE=4), Wipeout (WIPEOUTFRAME=1), Leader with arrowhead,
+    //    locked layer 50% alpha fade, and MText with background mask + stacked fraction \S1/2;
+    let dxf = concat!(
+        "0\nSECTION\n2\nHEADER\n",
+        "9\n$ACADVER\n1\nAC1018\n",
+        "9\n$PDMODE\n70\n35\n",
+        "9\n$PDSIZE\n40\n4.0\n",
+        "0\nENDSEC\n",
+        "0\nSECTION\n2\nTABLES\n",
+        "0\nTABLE\n2\nLAYER\n",
+        "0\nLAYER\n5\n10\n2\n0\n70\n0\n62\n7\n6\nContinuous\n",
+        "0\nLAYER\n5\n11\n2\nLOCKED_LAYER\n70\n4\n62\n1\n6\nContinuous\n",
+        "0\nENDTAB\n0\nENDSEC\n",
+        "0\nSECTION\n2\nENTITIES\n",
+        // Point at (10, 10) -> PDMODE=35 (X + circle) emits multiple contours
+        "0\nPOINT\n5\n200\n8\n0\n10\n10\n20\n10\n30\n0\n",
+        // Locked-layer diagonal line (0,0)-(100,100) -> 50% alpha fade + diagonal hit testing
+        "0\nLINE\n5\n201\n8\nLOCKED_LAYER\n62\n256\n10\n0\n20\n0\n30\n0\n11\n100\n21\n100\n31\n0\n",
+        // Leader from (20, 20) to (40, 20) to (50, 30) with arrowhead (71=1)
+        "0\nLEADER\n5\n202\n8\n0\n71\n1\n72\n0\n75\n1\n76\n3\n",
+        "10\n20\n20\n20\n30\n0\n",
+        "10\n40\n20\n20\n30\n0\n",
+        "10\n50\n20\n30\n30\n0\n",
+        // MText with stacked fraction \S1/2; and background fill (90=3)
+        "0\nMTEXT\n5\n203\n8\n0\n10\n60\n20\n10\n30\n0\n40\n5\n41\n40\n71\n1\n1\nDIM \\S1/2; IN\n90\n3\n45\n1.25\n",
+        "0\nENDSEC\n0\nEOF\n"
+    );
+
+    let doc = DxfDocument::load_from_bytes(dxf.as_bytes()).expect("extended DXF should parse");
+    let snap = ShadowSession::capture(&doc, "extended-test", ShadowCaptureOptions::default());
+    let scene = CadSceneBuilder::new().build(&snap, &SceneOptions::default());
+    let compile_opts = RenderCompileOptions {
+        background_argb: 0xFF10_1820,
+        ..RenderCompileOptions::default()
+    };
+    let render_scene = RenderCompiler::new().compile(&scene, &compile_opts);
+
+    // Point PDMODE=35 emits circle + X marker contours (3 contours)
+    let point_item = render_scene
+        .items
+        .iter()
+        .find(|i| i.entity.as_str().contains("200"))
+        .expect("POINT entity should compile");
+    assert!(
+        point_item.contours.len() >= 3,
+        "PDMODE=35 point should emit X + circle contours, got {}",
+        point_item.contours.len()
+    );
+
+    // Locked layer line should have ~50% alpha (<= 0x88)
+    let locked_line = render_scene
+        .items
+        .iter()
+        .find(|i| i.entity.as_str().contains("201"))
+        .expect("LOCKED_LAYER line should compile");
+    let locked_alpha = (locked_line.paint.argb >> 24) & 0xFF;
+    assert!(
+        (0x70..=0x88).contains(&locked_alpha),
+        "Locked layer line should fade to ~50% alpha, got 0x{locked_alpha:02X}"
+    );
+
+    // Exact hit testing on diagonal line (0,0)-(100,100): hits midpoint (50,50), misses corner (0,100)
+    assert!(
+        RenderHitTesting::contains(locked_line, Vec3::xy(50.0, 50.0), 1.0),
+        "Diagonal line midpoint (50,50) must hit"
+    );
+    assert!(
+        !RenderHitTesting::contains(locked_line, Vec3::xy(0.0, 100.0), 1.0),
+        "Diagonal line empty AABB corner (0,100) must NOT hit"
+    );
+
+    // Leader with arrowhead emits filled arrowhead region
+    let leader_item = render_scene
+        .items
+        .iter()
+        .find(|i| i.entity.as_str().contains("202"))
+        .expect("LEADER entity should compile");
+    assert!(
+        !leader_item.regions.is_empty(),
+        "Leader with arrowhead should emit filled arrowhead triangle region"
+    );
+
+    // MText background mask resolves BACKGROUND_MASK_ARGB -> compile_opts.background_argb
+    let mtext_item = render_scene
+        .items
+        .iter()
+        .find(|i| i.entity.as_str().contains("203"))
+        .expect("MTEXT entity should compile");
+    assert!(
+        mtext_item
+            .regions
+            .iter()
+            .any(|r| r.argb == Some(0xFF10_1820)),
+        "MText background fill mask should resolve to compile background_argb"
+    );
+
+    // Stacked fraction \S1/2; parses into numerator + denominator runs and emits a fraction bar rule
+    let stacked_doc = RichText::parse(
+        "DIM \\S1/2; IN",
+        RichTextStyle {
+            height: 5.0,
+            ..RichTextStyle::default()
+        },
+        &RichTextParseOptions::default(),
+    );
+    let stacked_layout =
+        RichTextLayout::layout(&stacked_doc, &ApproximateTextLayoutEngine, 1.0);
+    assert!(
+        !stacked_layout.rules.is_empty(),
+        "Stacked fraction \\S1/2; should emit a horizontal fraction bar rule"
+    );
+    assert!(
+        stacked_layout.runs.iter().any(|r| r.text == "1")
+            && stacked_layout.runs.iter().any(|r| r.text == "2"),
+        "Stacked fraction should lay out numerator '1' and denominator '2'"
+    );
+
+    // GradientPlan::from_cad_gradient + SVG <linearGradient>/<radialGradient>
+    let lin_grad = CadGradient {
+        kind: "Linear".to_string(),
+        color1: 0xFFFF_0000,
+        color2: 0xFF00_00FF,
+        shift: 0.0,
+        frame: Affine3 {
+            x: Vec3::new(100.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 50.0, 0.0),
+            z: Vec3::new(0.0, 0.0, 1.0),
+            translation: Vec3::xy(0.0, 0.0),
+        },
+    };
+    let plan = GradientPlan::from_cad_gradient(&lin_grad, 255);
+    assert_eq!(plan.colors.len(), 2);
+
+    let grad_scene = RenderScene {
+        document_id: "grad".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 50.0),
+        diagnostics: Vec::new(),
+        items: vec![RenderItem {
+            key: "g1".to_string(),
+            entity: ObjectId::new("g1"),
+            paint: RenderPaint::default(),
+            bounds: Bounds2::new(0.0, 0.0, 100.0, 50.0),
+            regions: vec![RenderRegion {
+                contours: vec![RenderContour {
+                    points: vec![
+                        Vec3::xy(0.0, 0.0),
+                        Vec3::xy(100.0, 0.0),
+                        Vec3::xy(100.0, 50.0),
+                        Vec3::xy(0.0, 50.0),
+                    ],
+                    closed: true,
+                }],
+                fill_rule: CadFillRule::EvenOdd,
+                argb: None,
+                gradient: Some(lin_grad),
+                is_background_mask: false,
+            }],
+            ..RenderItem::default()
+        }],
+    };
+    let mut gframe = RenderFrame::default();
+    gframe.viewport.width = 200.0;
+    gframe.viewport.height = 100.0;
+    gframe.viewport.fit(grad_scene.bounds, 0.05);
+    let svg = SvgRenderBackend.render_svg_string(&grad_scene, &gframe);
+    assert!(
+        svg.contains("<linearGradient"),
+        "SVG backend should emit <linearGradient> for CadGradient regions"
+    );
+}
+
+#[test]
+fn round3_multi_text_tolerance_sortents_masks_and_rich_text_parity() {
+    use netdxf::entities::{
+        EntityObject, Line, MText, MTextBackgroundFill, MTextBackgroundFillFlags, Tolerance,
+        Wipeout,
+    };
+    use netdxf::objects::{DxfDatabaseObjectPayload, DxfSortOrderEntry, DxfSortentsTable};
+    use netdxf::{AciColor, ClippingBoundary, DxfDocument, Vector2, Vector3};
+    use netdxf_shadow_geometry::{CadSceneBuilder, SceneOptions};
+    use netdxf_shadow_netdxf::{ShadowCaptureOptions, ShadowSession};
+    use netdxf_shadow_rendering::{
+        RenderCompileOptions, RenderCompiler, RichText, RichTextParseOptions, RichTextStyle,
+    };
+
+    // 1. Combined %%u%%o decoration bitflags and non-breaking \~
+    let rt = RichText::parse(
+        r"%%u%%oBOTH%%uONLY_OVER%%o A\~B",
+        RichTextStyle::default(),
+        &RichTextParseOptions::default(),
+    );
+    assert!(rt
+        .inlines
+        .iter()
+        .any(|i| i.text == "BOTH" && i.style.has_underline() && i.style.has_overline()));
+    assert!(rt
+        .inlines
+        .iter()
+        .any(|i| i.text == "ONLY_OVER" && !i.style.has_underline() && i.style.has_overline()));
+    assert!(rt.inlines.iter().any(|i| i.text.contains('\u{00A0}')));
+
+    // 2. Multi-text Tolerance renders ALL cells + MText TextFrame + Wipeout background mask + SORTENTSTABLE
+    let mut doc = DxfDocument::new();
+    let mut l1 = Line::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 0.0, 0.0));
+    l1.common.object.handle = Some("A1".into());
+    let mut l2 = Line::new(Vector3::new(0.0, 5.0, 0.0), Vector3::new(10.0, 5.0, 0.0));
+    l2.common.object.handle = Some("A2".into());
+    doc.add_entity(EntityObject::Line(Box::new(l1)));
+    doc.add_entity(EntityObject::Line(Box::new(l2)));
+    let mut st = DxfSortentsTable::new();
+    st.entries = vec![
+        DxfSortOrderEntry {
+            entity_handle: "A2".into(),
+            sort_handle: "10".into(),
+        },
+        DxfSortOrderEntry {
+            entity_handle: "A1".into(),
+            sort_handle: "20".into(),
+        },
+    ];
+    doc.object_database
+        .register(
+            DxfDatabaseObjectPayload::SortentsTable(st),
+            Some("C"),
+            Some("S1"),
+        )
+        .expect("register sortents");
+
+    let mut tol = Tolerance::new("{\\Fgdt;j}%%v0.05%%vA%%vB", Vector3::new(20.0, 20.0, 0.0));
+    tol.text_height = 2.5;
+    doc.add_entity(EntityObject::Tolerance(Box::new(tol)));
+
+    let mut mt = MText::new("Framed Note", Vector3::new(50.0, 20.0, 0.0), 3.0);
+    mt.background_fill = Some(MTextBackgroundFill {
+        flags: MTextBackgroundFillFlags::USE_DRAWING_WINDOW_COLOR
+            | MTextBackgroundFillFlags::TEXT_FRAME,
+        scale_factor: 1.5,
+        color: Some(AciColor::from_cad_index(1)),
+        color_name: None,
+        transparency: None,
+    });
+    doc.add_entity(EntityObject::MText(Box::new(mt)));
+
+    let wo = Wipeout::new(ClippingBoundary::rectangular(
+        Vector2::new(0.0, 0.0),
+        Vector2::new(8.0, 8.0),
+    ));
+    doc.add_entity(EntityObject::Wipeout(Box::new(wo)));
+
+    let snap = ShadowSession::capture(&doc, "round3", ShadowCaptureOptions::default());
+    let mut builder = CadSceneBuilder::new();
+    let cad_scene = builder.build(&snap, &SceneOptions::default());
+
+    // SORTENTSTABLE puts A2 before A1
+    let pos_a2 = cad_scene
+        .occurrences
+        .iter()
+        .position(|o| o.entity.as_str() == "H:A2")
+        .expect("A2");
+    let pos_a1 = cad_scene
+        .occurrences
+        .iter()
+        .position(|o| o.entity.as_str() == "H:A1")
+        .expect("A1");
+    assert!(pos_a2 < pos_a1, "SORTENTSTABLE must order H:A2 before H:A1");
+
+    let mut compiler = RenderCompiler::new();
+    let rscene = compiler.compile(&cad_scene, &RenderCompileOptions::default());
+
+    // All 4 tolerance cells emitted (not just the first!)
+    let tol_texts: Vec<&str> = rscene
+        .items
+        .iter()
+        .filter_map(|i| i.text.as_deref())
+        .filter(|t| matches!(*t, "⌖" | "0.05" | "A" | "B"))
+        .collect();
+    assert_eq!(
+        tol_texts.len(),
+        4,
+        "RenderCompiler must emit all 4 Tolerance cell texts, got: {tol_texts:?}"
+    );
+
+    // Wipeout & MText background mask regions flagged with is_background_mask
+    let mask_count = rscene
+        .items
+        .iter()
+        .flat_map(|i| i.regions.iter())
+        .filter(|r| r.is_background_mask)
+        .count();
+    assert!(
+        mask_count >= 2,
+        "Wipeout + MText background mask must both set is_background_mask, got {mask_count}"
+    );
+
+    // MText TextFrame emits a closed frame contour
+    let framed_mtext = rscene
+        .items
+        .iter()
+        .find(|i| i.text.as_deref() == Some("Framed Note"))
+        .expect("Framed Note MText");
+    assert!(
+        !framed_mtext.contours.is_empty(),
+        "MText with TEXT_FRAME flag must emit border contour"
+    );
+}
+
+#[test]
+fn round4_perf_curve_bounds_sweep_line_hatch_and_render_compiler_cache() {
+    use netdxf::entities::{EntityObject, Line};
+    use netdxf::Vector3;
+    use netdxf_shadow::Vec3;
+    use netdxf_shadow_geometry::{
+        CadPatternLine, Curve3, EllipseCurve, HatchPatternGenerator, HatchPatternOptions,
+        LineCurve, NurbsCurve,
+    };
+
+    // 1. Analytical Curve3::bounds() on Line, Ellipse (cardinal extrema), and NURBS (stack blend)
+    let line_b = Curve3::Line(LineCurve {
+        a: Vec3::xy(-5.0, 2.0),
+        b: Vec3::xy(10.0, -3.0),
+    })
+    .bounds();
+    assert!((line_b.min_x - (-5.0)).abs() < 1e-9 && (line_b.max_x - 10.0).abs() < 1e-9);
+    assert!((line_b.min_y - (-3.0)).abs() < 1e-9 && (line_b.max_y - 2.0).abs() < 1e-9);
+
+    let arc_b = Curve3::Ellipse(EllipseCurve {
+        center: Vec3::xy(10.0, 20.0),
+        u: Vec3::xy(5.0, 0.0),
+        v: Vec3::xy(0.0, 3.0),
+        start_angle: 0.0,
+        sweep: std::f64::consts::PI, // top half: includes (15,20), (10,23), (5,20)
+    })
+    .bounds();
+    assert!((arc_b.min_x - 5.0).abs() < 1e-6 && (arc_b.max_x - 15.0).abs() < 1e-6);
+    assert!((arc_b.min_y - 20.0).abs() < 1e-6 && (arc_b.max_y - 23.0).abs() < 1e-6);
+
+    let nurbs = NurbsCurve {
+        degree: 3,
+        control_points: vec![
+            Vec3::xy(0.0, 0.0),
+            Vec3::xy(2.0, 8.0),
+            Vec3::xy(8.0, 8.0),
+            Vec3::xy(10.0, 0.0),
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        weights: vec![1.0; 4],
+    };
+    let mid = nurbs.at(0.5);
+    assert!((mid.x - 5.0).abs() < 1e-6 && mid.y > 5.0);
+    let nb = Curve3::Nurbs(nurbs).bounds();
+    assert!((nb.min_x - 0.0).abs() < 1e-9 && (nb.max_x - 10.0).abs() < 1e-9);
+    assert!((nb.max_y - 8.0).abs() < 1e-9);
+
+    // 2. Active-edge sweep-line HatchPatternGenerator::generate_clipped with outer loop + inner hole
+    let outer = vec![
+        Vec3::xy(0.0, 0.0),
+        Vec3::xy(20.0, 0.0),
+        Vec3::xy(20.0, 20.0),
+        Vec3::xy(0.0, 20.0),
+    ];
+    let hole = vec![
+        Vec3::xy(6.0, 6.0),
+        Vec3::xy(14.0, 6.0),
+        Vec3::xy(14.0, 14.0),
+        Vec3::xy(6.0, 14.0),
+    ];
+    let pat = CadPatternLine {
+        origin: Vec3::ZERO,
+        angle: 0.0,
+        delta: Vec3::xy(0.0, 2.0),
+        dashes: Vec::new(),
+    };
+    let segs = HatchPatternGenerator::generate_clipped(
+        &[outer, hole],
+        &pat,
+        0.0,
+        &HatchPatternOptions::default(),
+    );
+    assert!(segs.len() >= 10, "expected clipped scanlines split by hole");
+    // Row at y = 10.0 must be split into two segments: (0..6) and (14..20), never crossing (6..14)
+    let row10: Vec<_> = segs
+        .iter()
+        .filter(|(a, b)| (a.y - 10.0).abs() < 1e-6 && (b.y - 10.0).abs() < 1e-6)
+        .collect();
+    assert_eq!(row10.len(), 2, "y=10 scanline must split around inner hole, got {row10:?}");
+
+    // 3. RenderCompiler caches unchanged occurrences across repeated compile() calls
+    let mut doc = DxfDocument::new();
+    for i in 0..8 {
+        doc.add_entity(EntityObject::Line(Box::new(Line::new(
+            Vector3::new(0.0, i as f64 * 5.0, 0.0),
+            Vector3::new(50.0, i as f64 * 5.0, 0.0),
+        ))));
+    }
+    let snap = ShadowSession::capture(&doc, "cache-doc", ShadowCaptureOptions::default());
+    let cad_scene = CadSceneBuilder::new().build(&snap, &SceneOptions::default());
+    let mut compiler = RenderCompiler::new();
+    let opts = RenderCompileOptions::default();
+    let r1 = compiler.compile(&cad_scene, &opts);
+    assert_eq!(r1.items.len(), 8);
+    assert_eq!(compiler.statistics.item_hits, 0);
+    let r2 = compiler.compile(&cad_scene, &opts);
+    assert_eq!(r2.items.len(), 8);
+    assert_eq!(compiler.statistics.item_hits, 8);
+    assert_eq!(compiler.statistics.items_reused, 8);
+}
+
+#[test]
+fn round4_complex_linetype_svg_image_entities_and_paper_overrides() {
+    use netdxf::entities::{EntityObject, Line, Polyline2D, Polyline2DVertex, Spline};
+    use netdxf::tables::{Linetype, LinetypeSegment, LinetypeSegmentRotationType};
+    use netdxf::{Vector2, Vector3};
+    use netdxf_shadow::{Bounds2, ObjectId, ShadowObject, ShadowObjectKind, ShadowValue, Vec3};
+    use netdxf_shadow_geometry::{
+        CadContour, CadHatchIslandStyle, CadImage, CadTextProjection, Curve3,
+        HatchIslandOptions, HatchIslandResolver, IEntityProjector, LineCurve,
+        StandardEntityProjector,
+    };
+    use netdxf_shadow_rendering::{
+        ISvgImageResolver, PaperSpaceCompiler, PaperSpaceOptions, RenderContour, RenderItem,
+        RenderPaint, RenderScene, ResolvedSvgRenderBackend, SvgImageData, Viewport,
+        ViewportLayerOverride,
+    };
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    // 1. Complex linetype with text segment expands decoration RenderItems
+    let mut doc = DxfDocument::new();
+    let mut lt = Linetype::new("GAS_LINE").expect("valid linetype");
+    lt.segments.push(LinetypeSegment::Simple { length: 10.0 });
+    lt.segments.push(LinetypeSegment::Simple { length: -2.0 });
+    lt.segments.push(LinetypeSegment::Text {
+        length: -4.0,
+        text: "GAS".to_string(),
+        style: "Standard".to_string(),
+        offset: Vector2::ZERO,
+        rotation_type: LinetypeSegmentRotationType::Upright,
+        rotation: 0.0,
+        scale: 1.5,
+    });
+    lt.segments.push(LinetypeSegment::Simple { length: -2.0 });
+    doc.linetypes.add(lt);
+
+    let mut line = Line::new(Vector3::new(0.0, 0.0, 0.0), Vector3::new(80.0, 0.0, 0.0));
+    line.common.linetype = "GAS_LINE".to_string();
+    doc.add_entity(EntityObject::Line(Box::new(line)));
+
+    // Wide L-shaped Polyline2D with convex-hull bevel join + LinetypeGeneration
+    let make_wide_v = |x: f64, y: f64| Polyline2DVertex {
+        position: Vector2::new(x, y),
+        start_width: 4.0,
+        end_width: 4.0,
+        bulge: 0.0,
+        identifier: 0,
+    };
+    let mut pl = Polyline2D::new(
+        vec![
+            make_wide_v(0.0, 20.0),
+            make_wide_v(30.0, 20.0),
+            make_wide_v(30.0, 50.0),
+        ],
+        false,
+    );
+    pl.linetype_generation = true;
+    doc.add_entity(EntityObject::Polyline2D(Box::new(pl)));
+
+    // Fit-points-only Spline -> cubic NURBS interpolation
+    let sp = Spline::from_fit_points(
+        vec![
+            Vector3::new(0.0, 60.0, 0.0),
+            Vector3::new(10.0, 70.0, 0.0),
+            Vector3::new(20.0, 65.0, 0.0),
+            Vector3::new(30.0, 75.0, 0.0),
+        ],
+        3,
+    );
+    doc.add_entity(EntityObject::Spline(Box::new(sp)));
+
+    let snap = ShadowSession::capture(&doc, "r4-complex", ShadowCaptureOptions::default());
+    let cad_scene = CadSceneBuilder::new().build(&snap, &SceneOptions::default());
+    let mut compiler = RenderCompiler::new();
+    let rscene = compiler.compile(&cad_scene, &RenderCompileOptions::default());
+
+    let gas_labels = rscene
+        .items
+        .iter()
+        .filter(|i| i.text.as_deref() == Some("GAS"))
+        .count();
+    assert!(
+        gas_labels >= 2,
+        "complex linetype GAS_LINE must emit GAS text decorations along line, got {gas_labels}"
+    );
+
+    // Verify fit-points-only spline projected as Curve3::Nurbs
+    let has_nurbs = cad_scene.occurrences.iter().any(|occ| {
+        occ.geometry
+            .contours
+            .iter()
+            .flat_map(|c| c.curves.iter())
+            .any(|cv| matches!(cv, Curve3::Nurbs(_)))
+    });
+    assert!(has_nurbs, "fit-points-only spline must interpolate as NURBS");
+
+    // Verify wide L-polyline emitted 2 segment strips + 1 convex-hull bevel join = 3 regions
+    let poly_occ = cad_scene
+        .occurrences
+        .iter()
+        .find(|o| o.geometry.regions.len() >= 3);
+    assert!(
+        poly_occ.is_some(),
+        "wide L-polyline should emit strip regions plus convex-hull bevel join"
+    );
+
+    // 2. SvgRenderBackend with ISvgImageResolver, clip_outside, and feColorMatrix
+    struct DummyResolver;
+    impl ISvgImageResolver for DummyResolver {
+        fn resolve(&self, file_name: &str) -> Option<SvgImageData> {
+            (file_name == "site.png").then(|| SvgImageData {
+                mime_type: "image/png".to_string(),
+                bytes: vec![0x89, 0x50, 0x4E, 0x47],
+            })
+        }
+    }
+    let img_item = RenderItem {
+        key: "svg-img".to_string(),
+        entity: ObjectId::new("si1"),
+        cad_image: Some(CadImage {
+            file_name: "site.png".to_string(),
+            corners: vec![
+                Vec3::xy(0.0, 0.0),
+                Vec3::xy(40.0, 0.0),
+                Vec3::xy(40.0, 30.0),
+                Vec3::xy(0.0, 30.0),
+            ],
+            clip_polygon: vec![
+                Vec3::xy(10.0, 10.0),
+                Vec3::xy(20.0, 10.0),
+                Vec3::xy(20.0, 20.0),
+                Vec3::xy(10.0, 20.0),
+            ],
+            clip_outside: true,
+            brightness: 70,
+            contrast: 65,
+            fade: 0,
+            visible: true,
+        }),
+        bounds: Bounds2::new(0.0, 0.0, 40.0, 30.0),
+        ..RenderItem::default()
+    };
+    let img_scene = RenderScene {
+        document_id: "svg-img-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![img_item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 40.0, 30.0),
+    };
+    let mut vp = Viewport {
+        width: 200.0,
+        height: 150.0,
+        ..Viewport::default()
+    };
+    vp.fit(img_scene.bounds, 0.1);
+    let frame = RenderFrame {
+        viewport: vp,
+        background_argb: 0xFF18_1A1F,
+        background: 0xFF18_1A1F,
+        selection_color: 0xFF38_BDF8,
+        device_pixel_ratio: 1.0,
+        scene: None,
+        selection: Vec::new(),
+        visible_items: Vec::new(),
+    };
+    let svg = ResolvedSvgRenderBackend::new(Arc::new(DummyResolver))
+        .render_svg_string(&img_scene, &frame);
+    assert!(svg.contains("data:image/png;base64,"), "SVG must embed data URI via ISvgImageResolver");
+    assert!(svg.contains("clip-rule=\"evenodd\""), "SVG clip_outside must emit evenodd clipPath");
+    assert!(svg.contains("<feColorMatrix"), "SVG non-default brightness/contrast must emit feColorMatrix");
+
+    // 3. HatchIslandResolver::select_contours (3 concentric squares: Outer keeps 2, Ignore keeps 1)
+    let make_sq = |a: f64, b: f64| CadContour {
+        curves: vec![
+            Curve3::Line(LineCurve { a: Vec3::xy(a, a), b: Vec3::xy(b, a) }),
+            Curve3::Line(LineCurve { a: Vec3::xy(b, a), b: Vec3::xy(b, b) }),
+            Curve3::Line(LineCurve { a: Vec3::xy(b, b), b: Vec3::xy(a, b) }),
+            Curve3::Line(LineCurve { a: Vec3::xy(a, b), b: Vec3::xy(a, a) }),
+        ],
+        closed: true,
+        restart_linetype_at_curves: false,
+    };
+    let loops = vec![make_sq(0.0, 100.0), make_sq(10.0, 90.0), make_sq(25.0, 75.0)];
+    assert_eq!(
+        HatchIslandResolver::select_contours(&loops, CadHatchIslandStyle::Ignore, &HatchIslandOptions::default()),
+        vec![0]
+    );
+    assert_eq!(
+        HatchIslandResolver::select_contours(&loops, CadHatchIslandStyle::Outer, &HatchIslandOptions::default()),
+        vec![0, 1]
+    );
+
+    // 4. TextStyle inheritance (WidthFactor, ObliqueAngle, IsBackward) + AttributeDefinition Tag
+    let mut style_snap = ShadowSession::capture(&DxfDocument::new(), "style-inh", ShadowCaptureOptions::default());
+    let ts_id = ObjectId::new("O:TextStyle:NARROW");
+    let mut ts = ShadowObject::new(ts_id.clone(), "netDxf.Tables.TextStyle");
+    ts.properties.insert("Name".into(), ShadowValue::from_string("NARROW"));
+    ts.properties.insert("WidthFactor".into(), ShadowValue::from_f64(0.75));
+    ts.properties.insert("ObliqueAngle".into(), ShadowValue::from_f64(15.0));
+    ts.properties.insert("IsBackward".into(), ShadowValue::from_bool(true));
+    style_snap.objects.insert(ts_id.clone(), Arc::new(ts));
+    let ad_id = ObjectId::new("E:ATTDEF:1");
+    let mut ad = ShadowObject::new(ad_id.clone(), "netDxf.Entities.AttributeDefinition");
+    ad.kind = ShadowObjectKind::ENTITY;
+    ad.properties.insert("Tag".into(), ShadowValue::from_string("DOOR_NO"));
+    ad.properties.insert("Value".into(), ShadowValue::from_string("D-01"));
+    ad.properties.insert("Height".into(), ShadowValue::from_f64(3.0));
+    ad.properties.insert("Style".into(), ShadowValue::reference(ts_id));
+    style_snap.objects.insert(ad_id.clone(), Arc::new(ad));
+    let src = CadTextProjection::read_display_source(&style_snap, &ad_id).expect("attdef src");
+    assert_eq!(src.text.content, "DOOR_NO");
+    assert!((src.text.width_factor - 0.75).abs() < 1e-6);
+    assert!((src.text.oblique_angle - 15.0).abs() < 1e-6);
+    assert!(src.text.x_axis.x < 0.0, "IsBackward from TextStyle must mirror x_axis");
+
+    // 5. StoredTable sparse cells, merge spans, and cell background fill
+    let tbl_id = ObjectId::new("E:TBL:1");
+    let mut tbl = ShadowObject::new(tbl_id.clone(), "netDxf.Entities.StoredTable");
+    tbl.kind = ShadowObjectKind::ENTITY;
+    tbl.properties.insert("Position".into(), ShadowValue::from_vec3(Vec3::ZERO, false));
+    tbl.properties.insert("RowHeights".into(), ShadowValue::sequence(vec![ShadowValue::from_f64(10.0), ShadowValue::from_f64(10.0)]));
+    tbl.properties.insert("ColumnWidths".into(), ShadowValue::sequence(vec![ShadowValue::from_f64(20.0), ShadowValue::from_f64(20.0)]));
+    let mut c00 = BTreeMap::new();
+    c00.insert("Row".into(), ShadowValue::from_f64(0.0));
+    c00.insert("Column".into(), ShadowValue::from_f64(0.0));
+    c00.insert("ColumnSpan".into(), ShadowValue::from_f64(2.0));
+    c00.insert("Text".into(), ShadowValue::from_string("TITLE"));
+    c00.insert("BackgroundColorArgb".into(), ShadowValue::from_f64(0xFF33_4455u32 as f64));
+    c00.insert("Alignment".into(), ShadowValue::from_string("TopLeft"));
+    tbl.properties.insert(
+        "Cells".into(),
+        ShadowValue::sequence(vec![ShadowValue::Structure(netdxf_shadow::Structure {
+            type_name: "TableCell".to_string(),
+            fields: c00,
+        })]),
+    );
+    style_snap.objects.insert(tbl_id.clone(), Arc::new(tbl));
+    let tbl_geom = StandardEntityProjector.project(&style_snap, &tbl_id).expect("table geom");
+    assert_eq!(tbl_geom.regions.len(), 1, "merged title cell should emit 1 background fill region");
+    assert_eq!(tbl_geom.texts.len(), 1);
+    assert_eq!(tbl_geom.texts[0].alignment, "TopLeft");
+
+    // 6. PaperSpaceCompiler perspective viewport + per-viewport layer color override
+    let mut vp_snap = ShadowSession::capture(&DxfDocument::new(), "vp-persp", ShadowCaptureOptions::default());
+    let vp_id = ObjectId::new("E:VP:1");
+    let mut vp_obj = ShadowObject::new(vp_id.clone(), "netDxf.Entities.Viewport");
+    vp_obj.kind = ShadowObjectKind::ENTITY;
+    vp_obj.properties.insert("Stacking".into(), ShadowValue::from_f64(2.0));
+    vp_obj.properties.insert("Id".into(), ShadowValue::from_f64(2.0));
+    vp_obj.properties.insert("Status".into(), ShadowValue::from_f64(1.0)); // PerspectiveMode = 1
+    vp_obj.properties.insert("Center".into(), ShadowValue::from_vec3(Vec3::xy(100.0, 100.0), false));
+    vp_obj.properties.insert("Width".into(), ShadowValue::from_f64(100.0));
+    vp_obj.properties.insert("Height".into(), ShadowValue::from_f64(100.0));
+    vp_obj.properties.insert("ViewHeight".into(), ShadowValue::from_f64(100.0));
+    vp_obj.properties.insert("ViewDirection".into(), ShadowValue::from_vec3(Vec3::new(0.0, 0.0, 100.0), false));
+    vp_snap.objects.insert(vp_id, Arc::new(vp_obj));
+
+    let model_item = RenderItem {
+        key: "m1".to_string(),
+        entity: ObjectId::new("me1"),
+        layer: "WALLS".to_string(),
+        paint: RenderPaint { argb: 0xFFFF_FFFF, lineweight: 0.25, ..RenderPaint::default() },
+        contours: vec![RenderContour { points: vec![Vec3::new(-10.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)], closed: false }],
+        bounds: Bounds2::new(-10.0, 0.0, 10.0, 0.0),
+        ..RenderItem::default()
+    };
+    let model_scene = RenderScene {
+        document_id: "vp-persp".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![model_item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(-10.0, 0.0, 10.0, 0.0),
+    };
+    let mut paper_scene = RenderScene {
+        document_id: "vp-persp".to_string(),
+        revision: 1,
+        layout: String::new(),
+        items: Vec::new(),
+        diagnostics: Vec::new(),
+        bounds: Bounds2::EMPTY,
+    };
+    let mut ov_map = BTreeMap::new();
+    ov_map.insert(
+        "WALLS".to_string(),
+        ViewportLayerOverride {
+            layer: "WALLS".to_string(),
+            rgb: Some(0x0000_FF00),
+            ..Default::default()
+        },
+    );
+    PaperSpaceCompiler::new().compose_with_overrides(
+        &vp_snap,
+        "",
+        &model_scene,
+        &mut paper_scene,
+        &PaperSpaceOptions {
+            respect_layer_overrides: true,
+            perspective: true,
+            ..Default::default()
+        },
+        None,
+        &ov_map,
+    );
+    assert_eq!(paper_scene.items.len(), 1);
+    assert_eq!(paper_scene.items[0].projection.as_deref(), Some("Perspective"));
+    assert_eq!(paper_scene.items[0].paint.argb, 0xFF00_FF00);
+}

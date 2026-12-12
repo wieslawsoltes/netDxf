@@ -23,7 +23,8 @@ impl From<&Polyline2D> for Polyline2DRecord {
             vertexes: poly.vertexes.clone(),
             is_closed: poly.is_closed,
             elevation: poly.elevation,
-            smooth_type: PolylineSmoothType::NoSmooth,
+            smooth_type: poly.smooth_type,
+            seqend_handle: poly.end_sequence_handle.clone(),
             ..Default::default()
         }
     }

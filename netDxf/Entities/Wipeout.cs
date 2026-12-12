@@ -43,6 +43,7 @@ namespace netDxf.Entities
 
         private ClippingBoundary clippingBoundary;
         private double elevation;
+        private bool clipModeInverted;
 
         #endregion
 
@@ -117,6 +118,20 @@ namespace netDxf.Entities
         {
             get { return this.elevation; }
             set { PrimitiveGeometryMutation.Assign(this, ref this.elevation, value); }
+        }
+
+        /// <summary>
+        /// Gets or sets whether the clipping boundary is inverted (group code 290, DXF 2010+).
+        /// </summary>
+        public bool ClipModeInverted
+        {
+            get { return this.clipModeInverted; }
+            set
+            {
+                bool changed = this.clipModeInverted != value;
+                this.clipModeInverted = value;
+                if (changed) this.ClearProxyGraphics();
+            }
         }
 
         #endregion
@@ -201,7 +216,8 @@ namespace netDxf.Entities
                 Normal = this.Normal,
                 IsVisible = this.IsVisible,
                 //Wipeout properties
-                Elevation = this.elevation
+                Elevation = this.elevation,
+                ClipModeInverted = this.clipModeInverted
             };
 
             foreach (XData data in this.XData.Values)

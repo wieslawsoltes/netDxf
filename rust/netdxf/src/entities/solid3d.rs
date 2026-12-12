@@ -26,6 +26,18 @@ impl Solid3D {
         s.acis.set_sat_lines(lines)?;
         Ok(s)
     }
+
+    pub fn transform_by(
+        &mut self,
+        transformation: crate::matrix3::Matrix3,
+        _translation: crate::vector3::Vector3,
+    ) {
+        if let Some(n) =
+            crate::vector3::Vector3::normalize_finite_direction(transformation * self.common.normal)
+        {
+            self.common.normal = n;
+        }
+    }
 }
 
 impl Default for Solid3D {

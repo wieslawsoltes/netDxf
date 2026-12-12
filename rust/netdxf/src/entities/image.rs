@@ -4,6 +4,7 @@ use crate::clipping_boundary::ClippingBoundary;
 use crate::dxf_object_code::DxfObjectCode;
 use crate::entities::entity_object::EntityCommon;
 use crate::entities::entity_type::EntityType;
+use crate::vector2::Vector2;
 use crate::vector3::Vector3;
 
 bitflags! {
@@ -23,12 +24,15 @@ pub struct Image {
     pub common: EntityCommon,
     pub definition_name: String,
     pub definition_handle: Option<String>,
+    pub reactor_handle: Option<String>,
     pub position: Vector3,
+    pub image_size: Vector2,
     pub width: f64,
     pub height: f64,
     pub rotation: f64,
     pub display_options: ImageDisplayFlags,
     pub clipping: bool,
+    pub clip_mode_inverted: bool,
     pub brightness: i16,
     pub contrast: i16,
     pub fade: i16,
@@ -46,7 +50,12 @@ impl Image {
             common: EntityCommon::new(EntityType::Image, DxfObjectCode::IMAGE),
             definition_name: definition_name.into(),
             definition_handle: None,
+            reactor_handle: None,
             position,
+            image_size: Vector2::new(
+                if width > 0.0 { width } else { 1.0 },
+                if height > 0.0 { height } else { 1.0 },
+            ),
             width,
             height,
             rotation: 0.0,
@@ -54,6 +63,7 @@ impl Image {
                 | ImageDisplayFlags::SHOW_IMAGE_WHEN_NOT_ALIGNED_WITH_SCREEN
                 | ImageDisplayFlags::USE_CLIPPING_BOUNDARY,
             clipping: false,
+            clip_mode_inverted: false,
             brightness: 50,
             contrast: 50,
             fade: 0,

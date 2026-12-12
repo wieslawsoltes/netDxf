@@ -27,6 +27,8 @@ pub struct RenderRegion {
     pub fill_rule: CadFillRule,
     pub argb: Option<u32>,
     pub gradient: Option<CadGradient>,
+    #[serde(default)]
+    pub is_background_mask: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -52,6 +54,8 @@ pub struct RenderItem {
     pub clip: Option<RenderClip>,
     pub clips: Vec<RenderClip>,
     pub image: Option<String>,
+    #[serde(default)]
+    pub cad_image: Option<netdxf_shadow_geometry::CadImage>,
     pub image_clip: Option<RenderClip>,
     pub style: Option<String>,
     pub text: Option<String>,
@@ -76,6 +80,26 @@ pub struct RenderScene {
 impl RenderScene {
     pub fn index(&self) -> usize {
         self.items.len()
+    }
+
+    /// Builds a 2D AABB BVH [`SpatialIndex`](netdxf_shadow_geometry::SpatialIndex) over all
+    /// render items with non-empty bounds for fast viewport culling and pick-box queries.
+    pub fn spatial_index(&self) -> netdxf_shadow_geometry::SpatialIndex {
+        netdxf_shadow_geometry::SpatialIndex::from_bounds(
+            self.items
+                .iter()
+                .enumerate()
+                .filter(|(_, item)| !item.bounds.is_empty())
+                .map(|(i, item)| (item.bounds, i)),
+        )
+    }
+
+    /// Queries indices of render items whose bounds intersect `region` via BVH acceleration.
+    pub fn query_bounds(&self, region: Bounds2) -> Vec<usize> {
+        if self.items.is_empty() || region.is_empty() {
+            return Vec::new();
+        }
+        self.spatial_index().query_bounds(region)
     }
 }
 

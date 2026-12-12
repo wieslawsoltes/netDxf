@@ -24,6 +24,7 @@ pub struct Mesh {
     pub faces: Vec<Vec<i32>>,
     pub edges: Vec<MeshEdge>,
     pub subdivision_level: u8,
+    pub blend_crease: bool,
 }
 
 impl Mesh {
@@ -34,6 +35,7 @@ impl Mesh {
             faces,
             edges: Vec::new(),
             subdivision_level: 0,
+            blend_crease: false,
         }
     }
 

@@ -27,21 +27,26 @@ public sealed partial class SkiaTextLayoutEngine
                     { LinearMetrics = true, Subpixel = true, Hinting = SKFontHinting.None };
                 var shaped = entry.Shaper.Shape(run.Text, font);
                 var contours = ImmutableArray.CreateBuilder<CadContour>();
+                var points = new SKPoint[4];
+                var singleGlyph = new ushort[1];
+                var curves = ImmutableArray.CreateBuilder<Curve3>();
                 for (var g = 0; g < shaped.Codepoints.Length; g++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     if (++work > maximumCurves) throw new InvalidOperationException("Text outline work budget exceeded.");
-                    using var path = font.GetGlyphPath(checked((ushort)shaped.Codepoints[g]));
+                    var gid = checked((ushort)shaped.Codepoints[g]);
+                    using var path = font.GetGlyphPath(gid);
                     if (path is null)
                     {
                         // Spaces may be blank; bitmap/color-only visible glyphs must not disappear silently.
-                        font.GetGlyphWidths(new ushort[] { checked((ushort)shaped.Codepoints[g]) }, out SKRect[] ink);
+                        singleGlyph[0] = gid;
+                        font.GetGlyphWidths(singleGlyph, out SKRect[] ink);
                         if (ink.Any(bounds => !bounds.IsEmpty))
                             throw new NotSupportedException("A visible glyph has no scalable outline; projective bitmap glyph rendering is not supported.");
                         continue;
                     }
                     using var iterator = path.CreateRawIterator();
-                    var points = new SKPoint[4]; var curves = ImmutableArray.CreateBuilder<Curve3>();
+                    curves.Clear();
                     Vec3 start = default, end = default;
                     Vec3 Point(int index)
                     {

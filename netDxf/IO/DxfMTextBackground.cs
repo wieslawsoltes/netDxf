@@ -37,21 +37,32 @@ namespace netDxf.IO
         private bool TryReadMTextBackground(ref MTextBackgroundFill background)
         {
             short code = this.chunk.Code;
-            if (code != 90 && code != 45 && code != 63 && code != 421 && code != 431 && code != 441)
+            bool isTrueColor = code >= 421 && code <= 429;
+            bool isColorName = code >= 431 && code <= 439;
+            if (code != 90 && code != 45 && code != 63 && !isTrueColor && !isColorName && code != 441)
                 return false;
 
             if (background == null)
                 background = new MTextBackgroundFill { Flags = MTextBackgroundFillFlags.None, ScaleFactor = null, ColorIndex = null };
             try
             {
-                switch (code)
+                if (isTrueColor)
                 {
-                    case 90: background.Flags = (MTextBackgroundFillFlags) this.chunk.ReadInt(); break;
-                    case 45: background.ScaleFactor = this.chunk.ReadDouble(); break;
-                    case 63: background.ColorIndex = this.chunk.ReadShort(); break;
-                    case 421: background.TrueColor = this.chunk.ReadInt(); break;
-                    case 431: background.ColorName = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString()); break;
-                    case 441: background.Transparency = this.chunk.ReadInt(); break;
+                    background.TrueColor = this.chunk.ReadInt();
+                }
+                else if (isColorName)
+                {
+                    background.ColorName = this.DecodeEncodedNonAsciiCharacters(this.chunk.ReadString());
+                }
+                else
+                {
+                    switch (code)
+                    {
+                        case 90: background.Flags = (MTextBackgroundFillFlags) this.chunk.ReadInt(); break;
+                        case 45: background.ScaleFactor = this.chunk.ReadDouble(); break;
+                        case 63: background.ColorIndex = this.chunk.ReadShort(); break;
+                        case 441: background.Transparency = this.chunk.ReadInt(); break;
+                    }
                 }
             }
             catch (ArgumentException exception)
@@ -67,11 +78,10 @@ namespace netDxf.IO
         private static void ValidateMTextBackgroundVersion(MTextBackgroundFill background, DxfVersion version)
         {
             if (background == null) return;
-            // Deliberately conservative DXF profile; do not infer DXF legality from native DWG fields.
-            if (version < DxfVersion.AutoCad2007)
-                throw new NotSupportedException("MTEXT background data requires the AutoCAD 2007 or later DXF writer profile. Remove BackgroundFill explicitly before down-saving.");
+            if (version < DxfVersion.AutoCad2004)
+                throw new NotSupportedException("MTEXT background data requires the DXF 2004 (AC1018) or later writer profile. Remove BackgroundFill explicitly before down-saving.");
             if ((background.Flags & MTextBackgroundFillFlags.TextFrame) != 0 && version < DxfVersion.AutoCad2018)
-                throw new NotSupportedException("MTEXT text frames require the AutoCAD 2018 DXF writer profile. Remove the frame flag explicitly before down-saving.");
+                throw new NotSupportedException("MTEXT text frames require the DXF 2018 writer profile. Remove the frame flag explicitly before down-saving.");
         }
 
         private void ValidateMTextBackgroundVersions()
@@ -98,7 +108,7 @@ namespace netDxf.IO
             if (active || background.ScaleFactor.HasValue) this.chunk.Write(45, background.ScaleFactor ?? 1.5);
             if (active || background.ColorIndex.HasValue) this.chunk.Write(63, background.ColorIndex ?? (short) 7);
             if (background.TrueColor.HasValue) this.chunk.Write(421, background.TrueColor.Value);
-            if (background.ColorName != null) this.chunk.Write(431, this.EncodeNonAsciiCharacters(background.ColorName));
+            if (background.ColorName != null) this.chunk.Write(431, this.EncodeNonAsciiCharacters(background.ColorName).Replace("\0", "\\U+0000").Replace("\r", "\\U+000D").Replace("\n", "\\U+000A"));
             if (background.Transparency.HasValue) this.chunk.Write(441, background.Transparency.Value);
         }
     }

@@ -32,7 +32,7 @@ namespace netDxf.Objects
                 if (copy.Count == short.MaxValue) throw new ArgumentException("A spatial boundary cannot exceed 32767 vertices.", nameof(vertices));
                 copy.Add(vertex);
             }
-            if (copy.Count < 2) throw new ArgumentException("A spatial boundary needs at least two vertices.", nameof(vertices));
+            if (copy.Count == 1) throw new ArgumentException("A spatial boundary needs at least two vertices when non-empty.", nameof(vertices));
             this.boundary = copy.ToArray();
         }
         /// <summary>Gets or sets the nonzero OCS normal; its magnitude is retained.</summary>
@@ -45,6 +45,8 @@ namespace netDxf.Objects
         public Vector3 Origin { get { return this.origin; } set { CheckVector(value); this.origin = value; } }
         /// <summary>Gets or sets the clipping-enabled flag.</summary>
         public bool IsClippingEnabled { get; set; } = true;
+        /// <summary>Gets or sets whether the clipping boundary is inverted (group code 290).</summary>
+        public bool IsInverted { get; set; }
         /// <summary>Gets or sets the front plane distance, or null when no front plane is enabled.</summary>
         public double? FrontClippingDistance { get { return this.front; } set { if (value.HasValue) Finite(value.Value); this.front = value; } }
         /// <summary>Gets or sets the back plane distance, or null when no back plane is enabled.</summary>
@@ -62,7 +64,7 @@ namespace netDxf.Objects
         }
         internal override DxfDatabaseObject CloneShell()
         {
-            DxfSpatialFilter copy = new DxfSpatialFilter { Normal = this.Normal, Origin = this.Origin, IsClippingEnabled = this.IsClippingEnabled, FrontClippingDistance = this.FrontClippingDistance, BackClippingDistance = this.BackClippingDistance, InverseInsertTransform = this.InverseInsertTransform, ClipBoundaryTransform = this.ClipBoundaryTransform };
+            DxfSpatialFilter copy = new DxfSpatialFilter { Normal = this.Normal, Origin = this.Origin, IsClippingEnabled = this.IsClippingEnabled, IsInverted = this.IsInverted, FrontClippingDistance = this.FrontClippingDistance, BackClippingDistance = this.BackClippingDistance, InverseInsertTransform = this.InverseInsertTransform, ClipBoundaryTransform = this.ClipBoundaryTransform };
             copy.SetBoundary(this.boundary); return copy;
         }
         internal override void ValidateDatabaseSchema(DxfObjectDatabase database, List<string> errors)

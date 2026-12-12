@@ -33,7 +33,7 @@ namespace netDxf.Objects
             if (blockRecord == null) throw new ArgumentNullException(nameof(blockRecord));
             if (entries == null) throw new ArgumentNullException(nameof(entries));
             this.CheckRegistered(blockRecord);
-            if (this.Document.DrawingVariables.AcadVer < DxfVersion.AutoCad2004) throw new NotSupportedException("SORTENTSTABLE authoring requires AutoCAD 2004 or later.");
+            if (this.Document.DrawingVariables.AcadVer < DxfVersion.AutoCad2000) throw new NotSupportedException("SORTENTSTABLE authoring requires DXF 2000 or later.");
             DxfSortentsTable table = new DxfSortentsTable(blockRecord);
             foreach (DxfSortOrderEntry entry in entries) { if (entry != null) this.CheckRegistered(entry.Target); table.Entries.Add(entry); }
             DxfDictionary extension = blockRecord.ExtensionDictionary;

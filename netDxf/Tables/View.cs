@@ -48,6 +48,14 @@ namespace netDxf.Tables
         private ViewRenderMode renderMode;
         private ViewFlags flags;
         private bool cameraPlottable;
+        private string backgroundHandle;
+        private string visualStyleHandle;
+        private bool? defaultLightingOn;
+        private short? defaultLightingType;
+        private double? brightness;
+        private double? contrast;
+        private AciColor ambientLightColor;
+        private string ambientLightColorName;
 
         /// <summary>
         /// Initializes a new instance of the <c>View</c> class.
@@ -272,6 +280,78 @@ namespace netDxf.Tables
         }
 
         /// <summary>
+        /// Gets or sets the optional background object handle (group code 332, R2007+).
+        /// </summary>
+        public string BackgroundHandle
+        {
+            get { return this.backgroundHandle; }
+            set { this.backgroundHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional visual style object handle (group code 348, R2007+).
+        /// </summary>
+        public string VisualStyleHandle
+        {
+            get { return this.visualStyleHandle; }
+            set { this.visualStyleHandle = string.IsNullOrEmpty(value) || value == "0" ? null : value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional default lighting enabled flag (group code 292, R2007+).
+        /// </summary>
+        public bool? DefaultLightingOn
+        {
+            get { return this.defaultLightingOn; }
+            set { this.defaultLightingOn = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional default lighting type (group code 282, R2007+).
+        /// </summary>
+        public short? DefaultLightingType
+        {
+            get { return this.defaultLightingType; }
+            set { this.defaultLightingType = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional view brightness (group code 141, R2007+).
+        /// </summary>
+        public double? Brightness
+        {
+            get { return this.brightness; }
+            set { this.brightness = value.HasValue ? (double?)RequireFinite(value.Value, nameof(Brightness)) : null; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional view contrast (group code 142, R2007+).
+        /// </summary>
+        public double? Contrast
+        {
+            get { return this.contrast; }
+            set { this.contrast = value.HasValue ? (double?)RequireFinite(value.Value, nameof(Contrast)) : null; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional ambient light color (group codes 63 and 421, R2007+).
+        /// </summary>
+        public AciColor AmbientLightColor
+        {
+            get { return this.ambientLightColor; }
+            set { this.ambientLightColor = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional ambient light color book name (group code 431, R2007+).
+        /// </summary>
+        public string AmbientLightColorName
+        {
+            get { return this.ambientLightColorName; }
+            set { this.ambientLightColorName = value; }
+        }
+
+        /// <summary>
         /// Gets the owner of the view.
         /// </summary>
         public new Views Owner
@@ -321,6 +401,14 @@ namespace netDxf.Tables
                 Flags = this.flags,
                 RenderMode = this.renderMode,
                 IsCameraPlottable = this.cameraPlottable,
+                BackgroundHandle = this.backgroundHandle,
+                VisualStyleHandle = this.visualStyleHandle,
+                DefaultLightingOn = this.defaultLightingOn,
+                DefaultLightingType = this.defaultLightingType,
+                Brightness = this.brightness,
+                Contrast = this.contrast,
+                AmbientLightColor = (AciColor)this.ambientLightColor?.Clone(),
+                AmbientLightColorName = this.ambientLightColorName,
                 Ucs = this.Ucs == null ? null : (ViewUcs)this.Ucs.Clone(),
                 liveSection = this.liveSection,
                 hasStoredLiveSection = this.hasStoredLiveSection

@@ -82,8 +82,17 @@ opt-level = 3
 [profile.browser.package.ferroui-markup]
 opt-level = 3
 
+[profile.browser.package.ferroui-progpu]
+opt-level = "s"
+
+[profile.browser.package.netdxf-ferroui-studio]
+opt-level = "s"
+
 [profile.browser.package.netdxf-shadow-geometry]
 opt-level = "s"
 
 [profile.browser.package.netdxf-shadow-rendering]
+opt-level = "s"
+
+[profile.browser.package.netdxf-shadow-rendering-progpu]
 opt-level = "s"

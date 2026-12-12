@@ -78,6 +78,13 @@ namespace netDxf
                 foreach (Layout layout in this.document.Layouts)
                     if (layout.PlotSettings?.ShadePlotObject != null)
                         this.Minimum(DxfVersion.AutoCad2007, "PLOT_SHADE_REFERENCE_PROFILE", layout, "PlotSettings.ShadePlotObject", "A layout shade-plot reference");
+                foreach (Layer layer in this.document.Layers)
+                {
+                    if (layer.ColorName != null && this.target < DxfVersion.AutoCad2004)
+                        this.Add("LAYER_COLOR_NAME_OMITTED", layer, "ColorName", "The pre-R2004 writer omits layer color names (group 430).", DxfVersionCompatibilityKind.DataOmission);
+                    if (!string.IsNullOrEmpty(layer.MaterialHandle) && this.target < DxfVersion.AutoCad2007)
+                        this.Add("LAYER_MATERIAL_HANDLE_OMITTED", layer, "MaterialHandle", "The pre-R2007 writer omits layer material handles (group 347).", DxfVersionCompatibilityKind.DataOmission);
+                }
                 if (this.target == DxfVersion.AutoCad2000)
                 {
                     if (!string.IsNullOrEmpty(this.document.DrawingVariables.LastSavedBy))
@@ -92,6 +99,8 @@ namespace netDxf
             {
                 if (data.ColorName != null) this.Minimum(DxfVersion.AutoCad2004, "ENTITY_COLOR_NAME_PROFILE", source, "ColorName", "Entity color-name data");
                 if (data.ShadowMode.HasValue) this.Minimum(DxfVersion.AutoCad2007, "ENTITY_SHADOW_MODE_PROFILE", source, "ShadowMode", "Entity shadow-mode data");
+                if (!string.IsNullOrEmpty(data.MaterialHandle) && this.target < DxfVersion.AutoCad2007)
+                    this.Add("ENTITY_MATERIAL_HANDLE_OMITTED", source, "MaterialHandle", "The pre-R2007 writer omits entity material handles (group 347).", DxfVersionCompatibilityKind.DataOmission);
             }
             private void Entity(EntityObject entity)
             {
@@ -122,7 +131,7 @@ namespace netDxf
             {
                 if (text.BackgroundFill != null)
                 {
-                    this.Minimum(DxfVersion.AutoCad2007, "MTEXT_BACKGROUND_PROFILE", text, "BackgroundFill", "Stored MTEXT background data");
+                    this.Minimum(DxfVersion.AutoCad2004, "MTEXT_BACKGROUND_PROFILE", text, "BackgroundFill", "Stored MTEXT background data");
                     if ((text.BackgroundFill.Flags & MTextBackgroundFillFlags.TextFrame) != 0)
                         this.Minimum(DxfVersion.AutoCad2018, "MTEXT_FRAME_PROFILE", text, "BackgroundFill.Flags", "MTEXT text frames");
                 }
@@ -187,7 +196,7 @@ namespace netDxf
                 else if (item is DxfSun) this.Minimum(DxfVersion.AutoCad2007, "SUN_PROFILE", item, "StoredVersion", "Typed SUN data");
                 else if (item is DxfMLeaderStyle) this.Minimum(DxfVersion.AutoCad2007, "MLEADERSTYLE_PROFILE", item, "Properties", "Typed MLEADERSTYLE data");
                 else if (item is DxfSectionSettings) this.Minimum(DxfVersion.AutoCad2007, "SECTIONSETTINGS_PROFILE", item, "TypeSettings", "Typed SECTIONSETTINGS data");
-                else if (item is DxfSortentsTable) this.Minimum(DxfVersion.AutoCad2004, "SORTENTSTABLE_PROFILE", item, "Entries", "SORTENTSTABLE data");
+                else if (item is DxfSortentsTable) this.Minimum(DxfVersion.AutoCad2000, "SORTENTSTABLE_PROFILE", item, "Entries", "SORTENTSTABLE data");
                 else if (item is DxfPlotSettingsObject page && page.Settings.ShadePlotObject != null)
                     this.Minimum(DxfVersion.AutoCad2007, "PLOT_SHADE_REFERENCE_PROFILE", item, "Settings.ShadePlotObject", "A page-setup shade-plot reference");
             }

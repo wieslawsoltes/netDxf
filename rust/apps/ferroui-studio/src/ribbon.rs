@@ -1151,7 +1151,7 @@ fn build_application_menu(
         "app.export.png",
         "Export PNG Image…",
         cad_icons::EXPORT,
-        Some("Rasterize current viewport via Skia to a PNG image."),
+        Some("Rasterize current viewport via ProGPU or Skia to a PNG image."),
         false,
     )));
     export_item.items().add(Some(app_menu_item(

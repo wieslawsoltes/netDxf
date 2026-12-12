@@ -267,10 +267,14 @@ pub struct HatchGradientPattern {
     pub gradient_type: HatchGradientPatternType,
     pub color1: AciColor,
     pub color2: AciColor,
+    pub color_name1: String,
+    pub color_name2: String,
     pub single_color: bool,
     pub tint: f64,
     pub angle: f64,
     pub centered: bool,
+    pub shift: f64,
+    pub color_stops: Vec<f64>,
 }
 
 impl HatchGradientPattern {
@@ -283,10 +287,14 @@ impl HatchGradientPattern {
             gradient_type,
             color1: color,
             color2: color,
+            color_name1: String::new(),
+            color_name2: String::new(),
             single_color: true,
             tint: tint.clamp(0.0, 1.0),
             angle: 0.0,
             centered: true,
+            shift: 0.0,
+            color_stops: vec![0.0, 1.0],
         }
     }
 
@@ -299,10 +307,14 @@ impl HatchGradientPattern {
             gradient_type,
             color1,
             color2,
+            color_name1: String::new(),
+            color_name2: String::new(),
             single_color: false,
             tint: 1.0,
             angle: 0.0,
             centered: true,
+            shift: 0.0,
+            color_stops: vec![0.0, 1.0],
         }
     }
 
@@ -314,7 +326,16 @@ impl HatchGradientPattern {
         self.color2.index
     }
 
-    #[inline] pub fn shift(&self) -> f64 { if self.centered { 0.0 } else { 1.0 } }
+    #[inline]
+    pub fn shift(&self) -> f64 {
+        if self.shift != 0.0 {
+            self.shift
+        } else if self.centered {
+            0.0
+        } else {
+            1.0
+        }
+    }
     #[inline] pub fn is_color1_aci_index_automatic(&self) -> bool { self.color1.use_true_color }
     #[inline] pub fn is_color2_aci_index_automatic(&self) -> bool { self.color2.use_true_color }
     #[inline] pub fn reset_color1_aci_index(&mut self) { self.color1.use_true_color = true; }
@@ -350,6 +371,8 @@ pub enum HatchBoundaryPathEdge {
         knots: Vec<f64>,
         control_points: Vec<(Vector2, f64)>,
         fit_points: Vec<Vector2>,
+        start_tangent: Option<Vector2>,
+        end_tangent: Option<Vector2>,
     },
     Polyline {
         vertexes: Vec<(Vector2, f64)>,
@@ -362,6 +385,7 @@ pub enum HatchBoundaryPathEdge {
 pub struct HatchBoundaryPath {
     pub path_type_flags: HatchBoundaryPathTypeFlags,
     pub edges: Vec<HatchBoundaryPathEdge>,
+    pub source_handles: Vec<String>,
 }
 
 impl HatchBoundaryPath {
@@ -375,6 +399,7 @@ impl HatchBoundaryPath {
         Self {
             path_type_flags: flags,
             edges,
+            source_handles: Vec::new(),
         }
     }
 
@@ -392,6 +417,7 @@ impl HatchBoundaryPath {
         Self {
             path_type_flags: flags,
             edges,
+            source_handles: Vec::new(),
         }
     }
 

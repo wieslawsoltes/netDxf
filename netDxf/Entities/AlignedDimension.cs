@@ -41,6 +41,7 @@ namespace netDxf.Entities
         private Vector2 firstRefPoint;
         private Vector2 secondRefPoint;
         private double offset;
+        private double obliqueAngle;
 
         #endregion
 
@@ -190,6 +191,15 @@ namespace netDxf.Entities
         {
             get { return this.offset; }
             set { this.offset = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the extension line oblique angle in degrees (group code 52, default 0.0).
+        /// </summary>
+        public double ObliqueAngle
+        {
+            get { return this.obliqueAngle; }
+            set { this.obliqueAngle = value; }
         }
 
         /// <summary>
@@ -372,6 +382,7 @@ namespace netDxf.Entities
                 TextReferencePoint = this.TextReferencePoint,
                 TextPositionManuallySet = this.TextPositionManuallySet,
                 TextRotation = this.TextRotation,
+                HorizontalDirection = this.HorizontalDirection,
                 AttachmentPoint = this.AttachmentPoint,
                 LineSpacingStyle = this.LineSpacingStyle,
                 LineSpacingFactor = this.LineSpacingFactor,
@@ -380,7 +391,8 @@ namespace netDxf.Entities
                 //AlignedDimension properties
                 FirstReferencePoint = this.firstRefPoint,
                 SecondReferencePoint = this.secondRefPoint,
-                Offset = this.offset
+                Offset = this.offset,
+                ObliqueAngle = this.obliqueAngle
             };
 
             foreach (DimensionStyleOverride styleOverride in this.StyleOverrides.Values)

@@ -97,7 +97,8 @@ internal static partial class Program
     {
         DxfDocument document = CompatibilityFeature(feature); var report = CompatibilityAnalyze(document, target);
         bool reject = feature switch {
-            "color" or "datatable" or "sortents" => target < DxfVersion.AutoCad2004,
+            "sortents" => target < DxfVersion.AutoCad2000,
+            "color" or "datatable" or "background" => target < DxfVersion.AutoCad2004,
             "mesh" or "hatch-fit" or "mleader-optional" or "sun-view" or "geodata" => target < DxfVersion.AutoCad2010,
             "vertex-id" or "mleader-extend" => target < DxfVersion.AutoCad2013,
             "frame" or "columns-embedded" => target < DxfVersion.AutoCad2018,

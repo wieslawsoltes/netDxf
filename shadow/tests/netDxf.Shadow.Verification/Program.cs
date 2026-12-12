@@ -42,7 +42,8 @@ internal static class Program
             ("sample/state, render, graph, synchronization and save", IntegratedStudio),
             ("performance/10k lines and snapshot acquisition", PerformanceSmoke),
             ("backport/reader legacy codepage, dimstyle code 5, text width, paper space 67", BackportReaderFixes),
-            ("backport/geometry face3d edgeflags, polyfacemesh invisible edges, hatch fallback", BackportGeometryFixes)
+            ("backport/geometry face3d edgeflags, polyfacemesh invisible edges, hatch fallback", BackportGeometryFixes),
+            ("render/extended entities, wipeout/mtext masks, locked fade, skia pan cache", ExtendedRenderingAndSkiaOptimizations)
         ];
         var failures = 0;
         foreach (var test in tests)
@@ -442,5 +443,84 @@ internal static class Program
 
         var hatchOcc = scene.Occurrences.First(o => o.Entity == Id(hatch));
         Require(hatchOcc.Geometry.Contours.Length >= 1, "Degenerate hatch pattern should fall back to boundary contours instead of empty geometry.");
+    }
+
+    private static void ExtendedRenderingAndSkiaOptimizations()
+    {
+        var doc = new DxfDocument();
+        doc.DrawingVariables.PdMode = netDxf.Header.PointShape.CircleCross;
+        doc.DrawingVariables.PdSize = 4.0;
+
+        var pt = new Point(new Vector3(5, 5, 0));
+        var ray = new Ray(new Vector3(0, 0, 0), new Vector3(1, 0, 0));
+        var xline = new XLine(new Vector3(0, 10, 0), new Vector3(0, 1, 0));
+        var wipeout = new Wipeout(new ClippingBoundary(0, 0, 10, 10));
+        var leader = new Leader([new Vector2(20, 0), new Vector2(30, 10), new Vector2(40, 10)])
+        {
+            ShowArrowhead = true,
+            HasHookline = true
+        };
+        var mline = new MLine([new Vector2(0, 20), new Vector2(20, 20), new Vector2(20, 35)]);
+        var pmesh = new PolygonMesh(2, 2, [new Vector3(30, 20, 0), new Vector3(40, 20, 0), new Vector3(30, 30, 0), new Vector3(40, 30, 0)]);
+        var tol = new Tolerance(new ToleranceEntry { GeometricSymbol = ToleranceGeometricSymbol.Position, Tolerance1 = new ToleranceValue(true, "0.05", ToleranceMaterialCondition.None) })
+        {
+            Position = new Vector3(50, 10, 0)
+        };
+        var mtext = new MText("MASKED", new Vector3(50, 25, 0), 3.0)
+        {
+            BackgroundFill = new MTextBackgroundFill { Flags = MTextBackgroundFillFlags.UseColor | MTextBackgroundFillFlags.UseDrawingWindowColor, ScaleFactor = 1.5 }
+        };
+        var lockedLayer = doc.Layers.Add(new netDxf.Tables.Layer("LOCKED_FADE") { IsLocked = true });
+        var lockedLine = new Line(new Vector2(0, -10), new Vector2(20, -10)) { Layer = lockedLayer };
+
+        doc.Entities.Add(pt);
+        doc.Entities.Add(ray);
+        doc.Entities.Add(xline);
+        doc.Entities.Add(wipeout);
+        doc.Entities.Add(leader);
+        doc.Entities.Add(mline);
+        doc.Entities.Add(pmesh);
+        doc.Entities.Add(tol);
+        doc.Entities.Add(mtext);
+        doc.Entities.Add(lockedLine);
+
+        var session = new ShadowSession(doc);
+        var compiler = new RenderCompiler();
+        var renderScene = compiler.Compile(session.Current);
+
+        // Verify new entity projections emitted geometry
+        Require(renderScene.Items.Any(i => i.Entity == Id(pt) && i.Contours.Length >= 3), "Point with PDMODE=CircleCross should emit cross + circle contours.");
+        Require(renderScene.Items.Any(i => i.Entity == Id(ray) && !i.Contours.IsDefaultOrEmpty), "Ray should emit contour.");
+        Require(renderScene.Items.Any(i => i.Entity == Id(xline) && !i.Contours.IsDefaultOrEmpty), "XLine should emit contour.");
+        Require(renderScene.Items.Any(i => i.Entity == Id(wipeout) && !i.Regions.IsDefaultOrEmpty && i.Regions[0].Argb == CadRegion.BackgroundMaskArgb), "Wipeout should emit background-masked fill region.");
+        Require(renderScene.Items.Any(i => i.Entity == Id(leader) && !i.Regions.IsDefaultOrEmpty), "Leader with ShowArrowhead should emit filled arrowhead region.");
+        Require(renderScene.Items.Any(i => i.Entity == Id(mline) && i.Contours.Length >= 2), "MLine should emit parallel offset contours.");
+        Require(renderScene.Items.Any(i => i.Entity == Id(pmesh) && i.Contours.Length >= 4), "PolygonMesh 2x2 should emit U and V grid contours.");
+        Require(renderScene.Items.Any(i => i.Entity == Id(tol)), "Tolerance should emit frame and text components.");
+        Require(renderScene.Items.Any(i => i.Entity == Id(mtext) && !i.Regions.IsDefaultOrEmpty), "MText with BackgroundFill should emit mask region.");
+
+        var lockedItem = renderScene.Items.First(i => i.Entity == Id(lockedLine));
+        Require((lockedItem.Style.Argb >> 24) < 200, "Entity on locked layer should be alpha-faded.");
+
+        // Verify zero-alloc SpatialIndex.Query(rect, List<int>) matches Query(rect)
+        var listResults = new List<int>();
+        renderScene.Index.Query(renderScene.Bounds, listResults);
+        listResults.Sort();
+        var immResults = renderScene.Index.Query(renderScene.Bounds).Order().ToList();
+        Require(listResults.SequenceEqual(immResults), "Zero-alloc SpatialIndex.Query(rect, List<int>) must match Query(rect).");
+
+        // Verify SVG resolves BackgroundMaskArgb to actual frame background & SkiaSharp pan-invariant picture works
+        var vp = Viewport.Fit(renderScene.Bounds, 320, 240);
+        var frame1 = new RenderFrame(renderScene, vp, Background: 0xff112233u);
+        var svgBytes = new SvgRenderBackend().Render(frame1).Bytes;
+        var svg = Encoding.UTF8.GetString(svgBytes);
+        Require(svg.Contains("#112233", StringComparison.OrdinalIgnoreCase), "SVG should resolve Wipeout/MText BackgroundMaskArgb to frame background.");
+
+        using var skia = new SkiaRenderBackend();
+        var px1 = skia.RenderPixels(frame1).Bytes;
+        var vpPanned = vp with { Center = vp.Center + new Vec3(5, -3) };
+        var px2 = skia.RenderPixels(frame1 with { Viewport = vpPanned }).Bytes;
+        Require(px1.Length == 320 * 240 * 4 && px2.Length == 320 * 240 * 4, "SkiaSharp pooled surface & pan-invariant SKPicture must produce full RGBA buffers.");
+        Require(!px1.AsSpan().SequenceEqual(px2), "Panned Skia render should visibly translate rendered scene.");
     }
 }

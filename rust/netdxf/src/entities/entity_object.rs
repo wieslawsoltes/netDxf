@@ -63,6 +63,8 @@ pub struct EntityCommon {
     pub normal: Vector3,
     pub color_name: String,
     pub shadow_mode: EntityShadowMode,
+    pub plot_style_handle: Option<String>,
+    pub material_handle: Option<String>,
     pub proxy_graphics: Option<Vec<u8>>,
     pub reactors: Vec<String>,
 }
@@ -83,6 +85,8 @@ impl EntityCommon {
             normal: Vector3::UNIT_Z,
             color_name: String::new(),
             shadow_mode: EntityShadowMode::CastAndReceive,
+            plot_style_handle: None,
+            material_handle: None,
             proxy_graphics: None,
             reactors: Vec::new(),
         }
@@ -255,7 +259,9 @@ impl EntityObject {
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
         match self {
             Self::Arc(e) => e.transform_by(transformation, translation),
+            Self::Body(e) => e.transform_by(transformation, translation),
             Self::Circle(e) => e.transform_by(transformation, translation),
+            Self::Dimension(e) => e.transform_by(transformation, translation),
             Self::Ellipse(e) => e.transform_by(transformation, translation),
             Self::Face3D(e) => e.transform_by(transformation, translation),
             Self::Insert(e) => e.transform_by(transformation, translation),
@@ -264,9 +270,11 @@ impl EntityObject {
             Self::Helix(e) => e.transform_by(transformation, translation),
             Self::Image(e) => e.transform_by(transformation, translation),
             Self::Leader(e) => e.transform_by(transformation, translation),
+            Self::Light(e) => e.transform_by(transformation, translation),
             Self::Mesh(e) => e.transform_by(transformation, translation),
             Self::MLine(e) => e.transform_by(transformation, translation),
             Self::MText(e) => e.transform_by(transformation, translation),
+            Self::MultiLeader(e) => e.transform_by(transformation, translation),
             Self::Ole2Frame(e) => e.transform_by(transformation, translation),
             Self::OleFrame(e) => e.transform_by(transformation, translation),
             Self::Point(e) => e.transform_by(transformation, translation),
@@ -275,9 +283,11 @@ impl EntityObject {
             Self::Polyline2D(e) => e.transform_by(transformation, translation),
             Self::Polyline3D(e) => e.transform_by(transformation, translation),
             Self::Ray(e) => e.transform_by(transformation, translation),
+            Self::Region(e) => e.transform_by(transformation, translation),
             Self::Section(e) => e.transform_by(transformation, translation),
             Self::Shape(e) => e.transform_by(transformation, translation),
             Self::Solid(e) => e.transform_by(transformation, translation),
+            Self::Solid3D(e) => e.transform_by(transformation, translation),
             Self::Spline(e) => e.transform_by(transformation, translation),
             Self::Table(e) => e.transform_by(transformation, translation),
             Self::Text(e) => e.transform_by(transformation, translation),
@@ -287,7 +297,7 @@ impl EntityObject {
             Self::Viewport(e) => e.transform_by(transformation, translation),
             Self::Wipeout(e) => e.transform_by(transformation, translation),
             Self::XLine(e) => e.transform_by(transformation, translation),
-            _ => {}
+            Self::Opaque(e) => e.transform_by(transformation, translation),
         }
     }
 
@@ -400,4 +410,15 @@ pub enum EntityShadowMode {
     Cast = 1,
     Receive = 2,
     Ignore = 3,
+}
+
+impl EntityShadowMode {
+    pub const fn from_i16(value: i16) -> Self {
+        match value {
+            1 => Self::Cast,
+            2 => Self::Receive,
+            3 => Self::Ignore,
+            _ => Self::CastAndReceive,
+        }
+    }
 }

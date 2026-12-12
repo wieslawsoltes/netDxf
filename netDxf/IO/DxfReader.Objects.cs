@@ -256,9 +256,10 @@ namespace netDxf.IO
                 }
             }
         }
-        private DictionaryObject ReadDictionaryDatabaseRecord()
+        private DictionaryObject ReadDictionaryDatabaseRecord(out string ownerHandle)
         {
             DatabaseRecord record = this.ReadDatabaseRecord();
+            ownerHandle = record.Metadata.Owner;
             DxfDictionary typed = (DxfDictionary)record.Object;
             DictionaryObject legacy = new DictionaryObject(null) { Handle = typed.Handle, IsHardOwner = typed.IsHardOwner, Cloning = typed.Cloning };
             foreach (Tuple<string, string, bool> entry in record.Entries)

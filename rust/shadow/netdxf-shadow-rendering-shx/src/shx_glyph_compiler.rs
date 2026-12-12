@@ -67,6 +67,7 @@ impl ShxGlyphCompiler {
             vec![CadContour {
                 curves: vm.curves,
                 closed: false,
+                restart_linetype_at_curves: false,
             }]
         };
 

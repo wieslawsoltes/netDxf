@@ -21,6 +21,9 @@ pub struct Layer {
     pub lineweight: Lineweight,
     pub transparency: Transparency,
     pub description: String,
+    pub color_name: String,
+    pub plot_style_handle: Option<String>,
+    pub material_handle: Option<String>,
 }
 
 impl Layer {
@@ -39,6 +42,9 @@ impl Layer {
             lineweight: Lineweight::Default,
             transparency: Transparency::from_cad_index(0),
             description: String::new(),
+            color_name: String::new(),
+            plot_style_handle: None,
+            material_handle: None,
         })
     }
 
@@ -55,6 +61,9 @@ impl Layer {
             lineweight: Lineweight::Default,
             transparency: Transparency::from_cad_index(0),
             description: String::new(),
+            color_name: String::new(),
+            plot_style_handle: None,
+            material_handle: None,
         }
     }
 
@@ -62,6 +71,9 @@ impl Layer {
         let mut f = LayerFlags::NONE;
         if self.is_frozen {
             f |= LayerFlags::FROZEN;
+        }
+        if self.is_frozen_in_new_viewports {
+            f |= LayerFlags::FROZEN_IN_NEW_VIEWPORTS;
         }
         if self.is_locked {
             f |= LayerFlags::LOCKED;

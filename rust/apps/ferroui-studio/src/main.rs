@@ -16,6 +16,11 @@
 //! - Resizable Command Line (`F2` history toggle, `Ctrl+F2` Text Window) + Layout Tabs
 //! - Native `--screenshot <path>` capture via `RenderTargetBitmap` for visual verification
 
+#[cfg(not(any(feature = "progpu", feature = "skia")))]
+compile_error!(
+    "netdxf-ferroui-studio desktop binary requires at least one render backend feature (`progpu` or `skia`)"
+);
+
 use ferrodock_settings::AppBuilderExtensions as DockAppBuilderExtensions;
 use ferroui_base::input::{InputElement, KeyModifiers};
 use ferroui_base::media::imaging::{
@@ -25,21 +30,23 @@ use ferroui_base::styling::ThemeVariant;
 use ferroui_base::threading::{DispatcherPriority, DispatcherTimer};
 use ferroui_base::{PixelSize, Ref, Vector, Visual};
 use ferroui_controls::{AppBuilder, Application, Window};
+#[cfg(feature = "skia")]
 use ferroui_desktop::AppBuilderDesktopExtensions;
-use ferroui_progpu::ProGpuApplicationExtensions;
 use ferroui_view::prelude::*;
 use netdxf_ferroui_studio::ribbon::ribbon_font_options;
 use netdxf_ferroui_studio::state::{StudioAppState, StudioModal};
 use netdxf_ferroui_studio::{build_studio_shell, install_studio_themes, wire_global_shortcuts};
 use netdxf_shadow_studio_ui::PaletteId;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 struct CliOptions {
     args: Vec<String>,
     sample: String,
     open_file: Option<String>,
     screenshot_path: Option<String>,
+    renderer: Option<String>,
+    bench_frames: Option<u32>,
     agent_open: bool,
     initial_palette: Option<String>,
     ribbon_tab: Option<String>,
@@ -48,11 +55,24 @@ struct CliOptions {
     self_test_shots: Option<String>,
 }
 
+fn available_renderer_names() -> Vec<&'static str> {
+    let mut list = Vec::new();
+    if cfg!(feature = "progpu") {
+        list.push("progpu");
+    }
+    if cfg!(feature = "skia") {
+        list.push("skia");
+    }
+    list
+}
+
 fn parse_cli_args() -> CliOptions {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut sample = "pid".to_string();
     let mut open_file = None;
     let mut screenshot_path = None;
+    let mut renderer = None;
+    let mut bench_frames = None;
     let mut agent_open = false;
     let mut initial_palette = None;
     let mut ribbon_tab = None;
@@ -72,6 +92,22 @@ fn parse_cli_args() -> CliOptions {
             }
             "--screenshot" if i + 1 < args.len() => {
                 screenshot_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--renderer" if i + 1 < args.len() => {
+                renderer = Some(args[i + 1].trim().to_ascii_lowercase());
+                i += 2;
+            }
+            "--progpu" => {
+                renderer = Some("progpu".to_string());
+                i += 1;
+            }
+            "--skia" => {
+                renderer = Some("skia".to_string());
+                i += 1;
+            }
+            "--bench-frames" if i + 1 < args.len() => {
+                bench_frames = args[i + 1].parse::<u32>().ok().filter(|&n| n > 0);
                 i += 2;
             }
             "--palette" if i + 1 < args.len() => {
@@ -101,9 +137,16 @@ fn parse_cli_args() -> CliOptions {
             }
             "--help" | "-h" => {
                 println!(
-                    "netdxf-ferroui-studio [file.dxf|.dwg] [--sample pid|electrical|piping|empty] [--palette properties|layers|blocks|graph|explorer|...] [--ribbon-tab home|insert|annotate|graph|view|manage|output|modules|agents] [--agent-open] [--select-first] [--self-test] [--self-test-shots dir] [--screenshot out.png]"
+                    "netdxf-ferroui-studio [file.dxf|.dwg] [--renderer progpu|skia] [--progpu] [--skia] [--sample pid|electrical|piping|empty] [--palette properties|layers|blocks|graph|explorer|...] [--ribbon-tab home|insert|annotate|graph|view|manage|output|modules|agents] [--agent-open] [--select-first] [--self-test] [--self-test-shots dir] [--bench-frames N] [--screenshot out.png]"
                 );
                 std::process::exit(0);
+            }
+            arg if arg.starts_with("--renderer=") => {
+                let value = arg.trim_start_matches("--renderer=").trim();
+                if !value.is_empty() {
+                    renderer = Some(value.to_ascii_lowercase());
+                }
+                i += 1;
             }
             arg if !arg.starts_with('-') => {
                 if arg.ends_with(".dxf") || arg.ends_with(".dwg") {
@@ -118,17 +161,96 @@ fn parse_cli_args() -> CliOptions {
             }
         }
     }
+    if renderer.is_none()
+        && let Ok(env_ren) = std::env::var("FERROUI_RENDERER")
+    {
+        let trimmed = env_ren.trim();
+        if !trimmed.is_empty() {
+            renderer = Some(trimmed.to_ascii_lowercase());
+        }
+    }
     CliOptions {
         args,
         sample,
         open_file,
         screenshot_path,
+        renderer,
+        bench_frames,
         agent_open,
         initial_palette,
         ribbon_tab,
         select_first,
         self_test,
         self_test_shots,
+    }
+}
+
+fn configure_desktop_platform(builder: AppBuilder) -> AppBuilder {
+    #[cfg(feature = "skia")]
+    {
+        builder.use_platform_detect()
+    }
+    #[cfg(not(feature = "skia"))]
+    {
+        #[cfg(target_os = "macos")]
+        let builder = {
+            use ferroui_native::FerroNativePlatformExtensions;
+            builder.use_ferro_native()
+        };
+        #[cfg(windows)]
+        let builder = {
+            use ferroui_win32::Win32ApplicationExtensions;
+            builder.use_win32()
+        };
+        #[cfg(target_os = "linux")]
+        let builder = {
+            use ferroui_x11::FerroX11PlatformExtensions;
+            builder.use_x11()
+        };
+        builder
+    }
+}
+
+fn apply_requested_renderer(
+    builder: AppBuilder,
+    requested: Option<&str>,
+) -> Result<(AppBuilder, &'static str), String> {
+    let effective = match requested {
+        None | Some("default") => {
+            if cfg!(feature = "progpu") {
+                "progpu"
+            } else {
+                "skia"
+            }
+        }
+        Some(other) => other,
+    };
+    match effective {
+        "progpu" => {
+            #[cfg(feature = "progpu")]
+            {
+                use ferroui_progpu::ProGpuApplicationExtensions;
+                Ok((builder.use_progpu(), "ProGPU"))
+            }
+            #[cfg(not(feature = "progpu"))]
+            {
+                Err("ProGPU backend is not compiled into this binary (rebuild with `--features progpu`)".to_string())
+            }
+        }
+        "skia" => {
+            #[cfg(feature = "skia")]
+            {
+                Ok((builder, "Skia"))
+            }
+            #[cfg(not(feature = "skia"))]
+            {
+                Err("Skia backend is not compiled into this binary (rebuild with `--features skia` or `--features dual`)".to_string())
+            }
+        }
+        other => Err(format!(
+            "unknown render backend {other:?} (available in this build: {})",
+            available_renderer_names().join(", ")
+        )),
     }
 }
 
@@ -1638,12 +1760,214 @@ fn run_ui_self_test(window: Ref<Window>, state: Rc<StudioAppState>, shots_dir: O
     wait_until_ready(steps, window, state, failures, 25);
 }
 
+fn find_active_viewport_control(
+    window: &Ref<Window>,
+    state: &Rc<StudioAppState>,
+) -> Option<Ref<netdxf_ferroui_studio::viewport_control::CadViewportControl>> {
+    let active_doc_id = state.controller.borrow().active_doc().id.clone();
+    let mut all_v = Vec::new();
+    collect_visuals(&window.clone().upcast(), &mut all_v);
+    all_v
+        .iter()
+        .filter_map(|v| {
+            v.clone()
+                .cast::<netdxf_ferroui_studio::viewport_control::CadViewportControl>()
+        })
+        .find(|v| {
+            v.bound_doc_id().as_deref() == Some(active_doc_id.as_str())
+                && v.bounds().width > 100.0
+                && v.bounds().height > 100.0
+        })
+        .or_else(|| {
+            all_v
+                .iter()
+                .filter_map(|v| {
+                    v.clone()
+                        .cast::<netdxf_ferroui_studio::viewport_control::CadViewportControl>()
+                })
+                .find(|v| v.bounds().width > 100.0 && v.bounds().height > 100.0)
+        })
+        .or_else(|| {
+            state
+                .viewport_control
+                .borrow()
+                .clone()
+                .filter(|v| v.bounds().width > 100.0 && v.bounds().height > 100.0)
+        })
+}
+
+fn run_pan_zoom_benchmark(
+    window: Ref<Window>,
+    state: Rc<StudioAppState>,
+    renderer_name: &'static str,
+    frame_count: u32,
+) {
+    fn wait_and_bench(
+        window: Ref<Window>,
+        state: Rc<StudioAppState>,
+        renderer_name: &'static str,
+        frame_count: u32,
+        attempts_left: u32,
+    ) {
+        let _ = DispatcherTimer::run_once(
+            move || {
+                let vp_ctrl_opt = find_active_viewport_control(&window, &state);
+                if vp_ctrl_opt.is_none() && attempts_left > 0 {
+                    wait_and_bench(
+                        window.clone(),
+                        Rc::clone(&state),
+                        renderer_name,
+                        frame_count,
+                        attempts_left - 1,
+                    );
+                    return;
+                }
+                let scaling = window.render_scaling().max(1.0);
+                let size = window.client_size();
+                let pw = (size.width * scaling).ceil().max(1.0) as i32;
+                let ph = (size.height * scaling).ceil().max(1.0) as i32;
+                let bitmap = RenderTargetBitmap::with_dpi(
+                    PixelSize::new(pw, ph),
+                    Vector::new(96.0 * scaling, 96.0 * scaling),
+                );
+                let root_vis: Ref<Visual> = window.clone().upcast();
+
+                let initial_vp = state.controller.borrow().active_doc().viewport;
+
+                // Warmup frame populates StaticSceneCache & GPU atlases
+                bitmap.render(&root_vis);
+
+                let mut frame_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
+                let mut vp_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
+                let total_start = Instant::now();
+                for step in 0..frame_count {
+                    {
+                        let mut ctrl = state.controller.borrow_mut();
+                        let tab = ctrl.active_doc_mut();
+                        let phase = f64::from(step) * 0.25;
+                        tab.viewport.center.x += phase.cos() * 2.5;
+                        tab.viewport.center.y += phase.sin() * 2.5;
+                        if step % 10 == 0 {
+                            tab.viewport.zoom *=
+                                if (step / 10) % 2 == 0 { 1.03 } else { 1.0 / 1.03 };
+                        }
+                    }
+                    state.invalidate_viewport();
+                    let t0 = Instant::now();
+                    bitmap.render(&root_vis);
+                    frame_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    vp_ms.push(state.controller.borrow().viewport_render_stats.last_frame_ms);
+                }
+                let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+                bitmap.dispose();
+
+                // Clean viewport-only benchmark (isolates pure CAD viewport from ribbon/dock/chrome)
+                let mut vp_only_ms: Vec<f64> = Vec::with_capacity(frame_count as usize);
+                if let Some(vp_ctrl) = vp_ctrl_opt {
+                    let vb = vp_ctrl.bounds();
+                    if vb.width >= 1.0 && vb.height >= 1.0 {
+                        state.controller.borrow_mut().active_doc_mut().viewport = initial_vp;
+                        let vpw = (vb.width * scaling).ceil().max(1.0) as i32;
+                        let vph = (vb.height * scaling).ceil().max(1.0) as i32;
+                        let vp_bitmap = RenderTargetBitmap::with_dpi(
+                            PixelSize::new(vpw, vph),
+                            Vector::new(96.0 * scaling, 96.0 * scaling),
+                        );
+                        let vp_vis: Ref<Visual> = vp_ctrl.upcast();
+                        vp_bitmap.render(&vp_vis);
+                        for step in 0..frame_count {
+                            {
+                                let mut ctrl = state.controller.borrow_mut();
+                                let tab = ctrl.active_doc_mut();
+                                let phase = f64::from(step) * 0.25;
+                                tab.viewport.center.x += phase.cos() * 2.5;
+                                tab.viewport.center.y += phase.sin() * 2.5;
+                                if step % 10 == 0 {
+                                    tab.viewport.zoom *=
+                                        if (step / 10) % 2 == 0 { 1.03 } else { 1.0 / 1.03 };
+                                }
+                            }
+                            let t0 = Instant::now();
+                            vp_bitmap.render(&vp_vis);
+                            vp_only_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                        }
+                        vp_bitmap.dispose();
+                    }
+                }
+
+                frame_ms.sort_by(f64::total_cmp);
+                vp_ms.sort_by(f64::total_cmp);
+                vp_only_ms.sort_by(f64::total_cmp);
+                let n = frame_ms.len().max(1);
+                let avg_ms = frame_ms.iter().sum::<f64>() / n as f64;
+                let p50_ms = frame_ms[n / 2];
+                let p95_ms = frame_ms[(n * 95 / 100).min(n - 1)];
+                let vp_avg_ms = vp_ms.iter().sum::<f64>() / n as f64;
+                let vp_p50_ms = vp_ms[n / 2];
+                let vp_p95_ms = vp_ms[(n * 95 / 100).min(n - 1)];
+                let (vp_only_avg_ms, vp_only_p50_ms, vp_only_p95_ms, vp_only_fps) =
+                    if vp_only_ms.is_empty() {
+                        (0.0, 0.0, 0.0, 0.0)
+                    } else {
+                        let vn = vp_only_ms.len();
+                        let a = vp_only_ms.iter().sum::<f64>() / vn as f64;
+                        let p50 = vp_only_ms[vn / 2];
+                        let p95 = vp_only_ms[(vn * 95 / 100).min(vn - 1)];
+                        let vfps = if a > 1e-6 { 1000.0 / a } else { 0.0 };
+                        (a, p50, p95, vfps)
+                    };
+                let fps = if avg_ms > 1e-6 { 1000.0 / avg_ms } else { 0.0 };
+                let stats = state.controller.borrow().viewport_render_stats;
+                let entities = state
+                    .controller
+                    .borrow()
+                    .active_doc()
+                    .studio
+                    .current_snapshot()
+                    .entity_ids
+                    .len();
+
+                println!(
+                    "BENCH_RESULT:{{\"renderer\":\"{renderer_name}\",\"entities\":{entities},\"frames\":{frame_count},\"pixelWidth\":{pw},\"pixelHeight\":{ph},\"totalMs\":{total_ms:.2},\"avgMs\":{avg_ms:.3},\"p50Ms\":{p50_ms:.3},\"p95Ms\":{p95_ms:.3},\"viewportAvgMs\":{vp_avg_ms:.3},\"viewportP50Ms\":{vp_p50_ms:.3},\"viewportP95Ms\":{vp_p95_ms:.3},\"viewportOnlyAvgMs\":{vp_only_avg_ms:.3},\"viewportOnlyP50Ms\":{vp_only_p50_ms:.3},\"viewportOnlyP95Ms\":{vp_only_p95_ms:.3},\"viewportOnlyFps\":{vp_only_fps:.1},\"fps\":{fps:.1},\"strokeBatches\":{},\"fillBatches\":{},\"textRuns\":{},\"cacheHits\":{},\"cacheRebuilds\":{},\"oversizedFillsClipped\":{}}}",
+                    stats.stroke_batches,
+                    stats.fill_batches,
+                    stats.text_runs,
+                    stats.cache_hits,
+                    stats.cache_rebuilds,
+                    stats.oversized_fills_clipped
+                );
+                window.close();
+            },
+            Duration::from_millis(200),
+            DispatcherPriority::NORMAL,
+        )
+        .detach();
+    }
+    wait_and_bench(window, state, renderer_name, frame_count, 25);
+}
+
+fn mount_studio_window(view: impl FnOnce() -> Element) -> Ref<Window> {
+    let (control, owner) = view().mount_root();
+    let win = match control.cast::<Window>() {
+        Some(w) => w,
+        None => {
+            let w = Window::new();
+            w.set_content(Some(ferroui_controls::Control::boxed(&control)));
+            w
+        }
+    };
+    win.closed(move || owner.dispose()).detach();
+    win
+}
+
 fn main() {
     let CliOptions {
         args,
         sample,
         open_file,
         screenshot_path,
+        renderer,
+        bench_frames,
         agent_open,
         initial_palette,
         ribbon_tab,
@@ -1659,9 +1983,17 @@ fn main() {
         ..Default::default()
     }));
 
+    let builder = configure_desktop_platform(builder);
+    let (builder, active_renderer) = match apply_requested_renderer(builder, renderer.as_deref()) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("netdxf-ferroui-studio: {err}");
+            std::process::exit(2);
+        }
+    };
+    eprintln!("netdxf-ferroui-studio: active render engine = {active_renderer}");
+
     builder
-        .use_platform_detect()
-        .use_progpu()
         .show_dockable_preview_on_drag(true)
         .set_drag_preview_opacity(0.76)
         .use_floating_dock_adorner(true)
@@ -1681,8 +2013,9 @@ fn main() {
                 let tab_c = ribbon_tab.clone();
                 let app_for_view = app.clone();
 
-                let window = ferroui_view::mount_window(move || {
+                let window = mount_studio_window(move || {
                     let state = StudioAppState::new(&sample_c, open_c.as_deref());
+                    state.controller.borrow_mut().host_renderer_name = active_renderer.to_string();
                     if self_test {
                         state
                             .controller
@@ -1776,7 +2109,11 @@ fn main() {
                         .detach();
                 }
 
-                if self_test {
+                if let Some(frames) = bench_frames {
+                    if let Some(st) = state_holder.borrow().clone() {
+                        run_pan_zoom_benchmark(window.clone(), st, active_renderer, frames);
+                    }
+                } else if self_test {
                     if let Some(st) = state_holder.borrow().clone() {
                         run_ui_self_test(window.clone(), st, self_test_shots.clone());
                     }

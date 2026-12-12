@@ -111,7 +111,7 @@ namespace netDxf.Objects
                 throw new ArgumentNullException(nameof(file));
             }
 
-            if (file.IndexOfAny(Path.GetInvalidPathChars()) == 0)
+            if (file.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
             {
                 throw new ArgumentException("File path contains invalid characters.", nameof(file));
             }
@@ -251,7 +251,7 @@ namespace netDxf.Objects
                     throw new ArgumentNullException(nameof(value));
                 }
 
-                if (value.IndexOfAny(Path.GetInvalidPathChars()) == 0)
+                if (value.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
                 {
                     throw new ArgumentException("File path contains invalid characters.", nameof(value));
                 }

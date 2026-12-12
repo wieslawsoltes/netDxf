@@ -20,6 +20,7 @@ pub mod dxf_standard_field_evaluator;
 pub mod dxf_stored_dim_assoc;
 pub mod dxf_sun;
 pub mod dxf_table_style;
+pub mod dxf_typed_objects;
 pub mod dxf_vba_project;
 pub mod dxf_wipeout_variables;
 pub mod group;
@@ -88,6 +89,10 @@ pub use dxf_table_style::{
     DxfTableContentStyleReference, DxfTableContentStyleReferenceKind, DxfTableStyle,
     DxfTableStyleBorderValues, DxfTableStyleHeader, DxfTableStyleRow, DxfTableStyleRowBorders,
     DxfTableStyleRowDataTypes, DxfTableStyleRowEdit, DxfTableStyleRowValues,
+};
+pub use dxf_typed_objects::{
+    DxfCellStyleMap, DxfFieldList, DxfMaterial, DxfObjectPtr, DxfScale, DxfTableContent,
+    DxfTableGeometry, DxfVisualStyle,
 };
 pub use dxf_vba_project::DxfVbaProject;
 pub use dxf_wipeout_variables::DxfWipeoutVariables;

@@ -27,6 +27,36 @@ internal static class RenderGeometryCompiler
                 foreach (var x in new[] { rectangle.MinX, rectangle.MaxX })
                     foreach (var y in new[] { rectangle.MinY, rectangle.MaxY })
                         bounds = bounds.Include(text.Origin + text.XAxis * x - text.YAxis * y);
+            // Refine MText background mask / text frame bounds from compiled RichTextLayout.LayoutBounds
+            // (retaining the projector heuristic only when layout bounds are absent).
+            if (text.Multiline)
+            {
+                var layoutBox = !textLayout.LayoutBounds.IsEmpty ? textLayout.LayoutBounds : textLayout.Bounds;
+                if (!layoutBox.IsEmpty)
+                {
+                    var hasMask = regions.Count == 1
+                        && regions[0].Contours.Length == 1
+                        && regions[0].Contours[0].Closed
+                        && regions[0].Contours[0].Points.Length == 4;
+                    var hasFrame = contours.Length == 1
+                        && contours[0].Closed
+                        && contours[0].Points.Length == 4;
+                    if (hasMask || hasFrame)
+                    {
+                        var margin = Math.Max(text.Height * 0.25, 1e-3);
+                        var x0 = layoutBox.MinX - margin;
+                        var x1 = layoutBox.MaxX + margin;
+                        var y0 = layoutBox.MinY - margin;
+                        var y1 = layoutBox.MaxY + margin;
+                        Vec3 At(double lx, double ly) => text.Origin + text.XAxis * lx - text.YAxis * ly;
+                        ImmutableArray<Vec3> quadPts = [At(x0, y0), At(x1, y0), At(x1, y1), At(x0, y1)];
+                        foreach (var qp in quadPts) bounds = bounds.Include(qp);
+                        var quadContour = new RenderContour(quadPts, true);
+                        if (hasMask) regions[0] = regions[0] with { Contours = [quadContour] };
+                        if (hasFrame) contours = [quadContour];
+                    }
+                }
+            }
         }
         if (geometry.Image is { Visible: true } image) foreach (var point in image.Corners) bounds = bounds.Include(point);
         return new(contours, regions.MoveToImmutable(), strokes, bounds, textLayout);

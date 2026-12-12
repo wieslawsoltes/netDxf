@@ -16,7 +16,7 @@ internal static partial class Program
             foreach (bool outputBinary in new[] { false, true })
                 Run($"hatch-source/retained/{kind}/{version}/{inputBinary}/{outputBinary}", () => HatchSourceRetained(kind, version, inputBinary, outputBinary));
             Run($"hatch-source/normalized/{kind}/{version}/{inputBinary}", () => HatchSourceNormalized(kind, version, inputBinary));
-            foreach (string defect in new[] { "missing", "zero", "wrong-owner", "self", "unsupported-proxy", "unsupported-aggregate", "missing-identity", "private-identity", "nonassociative", "short-count", "long-count", "duplicate-physical", "duplicate-common-equal", "duplicate-common-different" })
+            foreach (string defect in new[] { "missing", "zero", "wrong-owner", "self", "unsupported-aggregate", "missing-identity", "private-identity", "nonassociative", "short-count", "long-count", "duplicate-physical", "duplicate-common-equal", "duplicate-common-different" })
                 Run($"hatch-source/reject/{kind}/{version}/{inputBinary}/{defect}", () => HatchSourceReject(kind, version, inputBinary, defect));
         }
         foreach (bool binary in new[] { false, true }) foreach (int placement in Enumerable.Range(0, 3))

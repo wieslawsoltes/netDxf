@@ -34,7 +34,8 @@ impl DxfGroupCode {
             return Some(DxfTagValueType::Handle);
         }
         match code {
-            0..=9
+            -5..=-1
+            | 0..=9
             | 100..=102
             | 300..=309
             | 410..=419

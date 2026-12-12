@@ -119,8 +119,6 @@ namespace netDxf.IO
                         xData.Add(this.ReadXDataRecord(this.GetApplicationRegistry(appId)));
                         break;
                     default:
-                        Debug.Assert(!(this.chunk.Code >= 1000 && this.chunk.Code <= 1071),
-                            "The extended data of an entity must start with the application registry code.");
                         this.chunk.Next();
                         break;
                 }

@@ -37,6 +37,7 @@ namespace netDxf.IO
         #region private fields
 
         private readonly TextWriter writer;
+        private readonly bool rejectNonFiniteDoubles;
         private long currentPosition;
         private short dxfCode;
         private object dxfValue;
@@ -46,8 +47,14 @@ namespace netDxf.IO
         #region constructors
 
         public TextCodeValueWriter(TextWriter writer)
+            : this(writer, false)
+        {
+        }
+
+        internal TextCodeValueWriter(TextWriter writer, bool rejectNonFiniteDoubles)
         {
             this.writer = writer;
+            this.rejectNonFiniteDoubles = rejectNonFiniteDoubles;
             this.currentPosition = 0;
             this.dxfCode = 0;
             this.dxfValue = null;
@@ -338,14 +345,17 @@ namespace netDxf.IO
 
         public void WriteDouble(double value)
         {
+            if (this.rejectNonFiniteDoubles && (double.IsNaN(value) || double.IsInfinity(value)))
+            {
+                throw new ArgumentOutOfRangeException(nameof(value), value, "DXF floating-point values must be finite.");
+            }
             // G17 preserves all significant binary64 digits on every target, including
             // .NET Framework where the R format has known round-trip limitations.
             // Keep signed zero explicit even on runtimes whose formatter normalizes it.
             string text = value == 0.0
                 ? (BitConverter.DoubleToInt64Bits(value) < 0 ? "-0.0" : "0.0")
                 : value.ToString("G17", CultureInfo.InvariantCulture);
-            if (text.IndexOf('.') < 0 && text.IndexOf('E') < 0 &&
-                !double.IsNaN(value) && !double.IsInfinity(value)) text += ".0";
+            if (text.IndexOf('.') < 0 && text.IndexOf('E') < 0) text += ".0";
             this.writer.WriteLine(text);
         }
 
@@ -356,6 +366,35 @@ namespace netDxf.IO
 
         public void WriteString(string value)
         {
+            if (!string.IsNullOrEmpty(value) &&
+                (value.IndexOf('\0') >= 0 || value.IndexOf('\r') >= 0 || value.IndexOf('\n') >= 0))
+            {
+                StringBuilder sanitized = new StringBuilder(value.Length);
+                for (int i = 0; i < value.Length; i++)
+                {
+                    char c = value[i];
+                    if (c == '\0')
+                    {
+                        continue;
+                    }
+                    if (c == '\r')
+                    {
+                        if (i + 1 < value.Length && value[i + 1] == '\n')
+                        {
+                            i++;
+                        }
+                        sanitized.Append(' ');
+                        continue;
+                    }
+                    if (c == '\n')
+                    {
+                        sanitized.Append(' ');
+                        continue;
+                    }
+                    sanitized.Append(c);
+                }
+                value = sanitized.ToString();
+            }
             this.writer.WriteLine(value);
         }
 

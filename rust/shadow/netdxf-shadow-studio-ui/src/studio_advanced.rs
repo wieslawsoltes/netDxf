@@ -887,9 +887,10 @@ impl StudioController {
 
     pub fn select_all_visible(&mut self) {
         let scene = self.active_doc_mut().render_scene();
-        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::with_capacity(scene.items.len());
+        let mut ids = Vec::with_capacity(scene.items.len());
         for item in &scene.items {
-            if !ids.contains(&item.entity) {
+            if seen.insert(&item.entity) {
                 ids.push(item.entity.clone());
             }
         }
@@ -2102,7 +2103,9 @@ impl StudioController {
         let scene = self.active_doc_mut().render_scene();
         let tab = self.active_doc();
         let snap = tab.studio.current_snapshot();
+        let stats = self.viewport_render_stats;
         let mut lines = vec![
+            format!("Host render engine: {}", self.host_renderer_name),
             format!("Render backend: {}", self.render_backend.label()),
             format!("Projection: {}", self.viewport_projection.label()),
             format!("Active layout: {}", tab.active_layout),
@@ -2110,6 +2113,23 @@ impl StudioController {
             format!("Snapshot revision: r{} ({} objects, {} entities)", snap.revision, snap.objects.len(), snap.entity_ids.len()),
             format!("Viewport: {:.0}x{:.0} @ zoom {:.3}x", tab.viewport.width, tab.viewport.height, tab.viewport.zoom),
             format!("Bounds: ({:.2}, {:.2}) .. ({:.2}, {:.2})", scene.bounds.min_x, scene.bounds.min_y, scene.bounds.max_x, scene.bounds.max_y),
+            format!(
+                "Viewport frame: {:.2} ms (avg {:.2} ms, {} frames)",
+                stats.last_frame_ms, stats.avg_frame_ms, stats.total_frames
+            ),
+            format!(
+                "GPU batches: {} strokes · {} fills · {} dots · {} text runs (culled {} / {})",
+                stats.stroke_batches,
+                stats.fill_batches,
+                stats.dot_instances,
+                stats.text_runs,
+                stats.culled_items,
+                stats.scene_items
+            ),
+            format!(
+                "Geometry cache: {} hits · {} rebuilds · {} oversized fills clipped",
+                stats.cache_hits, stats.cache_rebuilds, stats.oversized_fills_clipped
+            ),
             format!("Undo stack: {} · Redo stack: {}", tab.undo_stack.len(), tab.redo_stack.len()),
         ];
         if let Some(ref blk) = tab.studio.active_block {

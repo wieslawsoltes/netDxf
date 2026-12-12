@@ -8,7 +8,7 @@ use ferroui_base::platform::storage::{
     FilePickerFileType, FilePickerOpenOptions, FilePickerSaveOptions, IStorageItem,
     IStorageProvider,
 };
-use ferroui_base::threading::Dispatcher;
+use ferroui_base::threading::{Dispatcher, DispatcherPriority, DispatcherTimer};
 use ferroui_base::{Ref, WeakRef};
 use ferroui_cad_controls::theme;
 use ferroui_controls::{TopLevel, Window};
@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 ferroui_base::ferro_thread_local! {
     static UI_THREAD_STATE: RefCell<Option<Weak<StudioAppState>>> = const { RefCell::new(None) };
@@ -162,6 +163,10 @@ pub struct StudioAppState {
     pub annotation_scale: Signal<f64>,
     pub zoom_syncing: Cell<bool>,
     pub shutting_down: Cell<bool>,
+    last_hud_sync: Cell<Option<Instant>>,
+    last_wheel_chrome_sync: Cell<Option<Instant>>,
+    hud_trailing_pending: Cell<bool>,
+    wheel_chrome_trailing_pending: Cell<bool>,
     pub top_level: RefCell<Option<Ref<TopLevel>>>,
     pub window: RefCell<Option<Ref<Window>>>,
     pub viewport_control: RefCell<Option<Ref<CadViewportControl>>>,
@@ -294,6 +299,10 @@ impl StudioAppState {
             annotation_scale: signal(1.0),
             zoom_syncing: Cell::new(false),
             shutting_down: Cell::new(false),
+            last_hud_sync: Cell::new(None),
+            last_wheel_chrome_sync: Cell::new(None),
+            hud_trailing_pending: Cell::new(false),
+            wheel_chrome_trailing_pending: Cell::new(false),
             top_level: RefCell::new(None),
             window: RefCell::new(None),
             viewport_control: RefCell::new(None),
@@ -416,9 +425,13 @@ impl StudioAppState {
 
     /// Two-way sync from viewport zoom to the status bar `RibbonZoomControl` without feedback loops.
     pub fn sync_zoom_control(&self) {
+        self.last_wheel_chrome_sync.set(Some(Instant::now()));
         let zc = self.zoom_control.borrow().clone();
-        if let Some(zc) = zc {
-            let zoom = self.controller.borrow().active_doc().viewport.zoom;
+        if let Some(zc) = zc
+            && let Ok(ctrl) = self.controller.try_borrow()
+        {
+            let zoom = ctrl.active_doc().viewport.zoom;
+            drop(ctrl);
             if zoom.is_finite() && zoom > 0.0 {
                 let pct = (100.0 * zoom.powf(0.45)).clamp(10.0, 500.0);
                 if (zc.value() - pct).abs() > 0.5 {
@@ -427,6 +440,44 @@ impl StudioAppState {
                     self.zoom_syncing.set(false);
                 }
             }
+        }
+    }
+
+    /// Coalesced/throttled status-bar HUD & zoom slider sync during rapid wheel/trackpad bursts
+    /// so pointer-wheel ticks only invalidate `CadViewportControl` instead of repainting chrome
+    /// synchronously every tick.
+    pub fn sync_wheel_chrome_throttled(self: &Rc<Self>) {
+        if self.shutting_down.get() {
+            return;
+        }
+        const WHEEL_CHROME_THROTTLE: Duration = Duration::from_millis(45);
+        let now = Instant::now();
+        if self
+            .last_wheel_chrome_sync
+            .get()
+            .is_none_or(|t| now.saturating_duration_since(t) >= WHEEL_CHROME_THROTTLE)
+        {
+            self.update_cursor_hud();
+            self.sync_zoom_control();
+            return;
+        }
+        if !self.wheel_chrome_trailing_pending.get() {
+            self.wheel_chrome_trailing_pending.set(true);
+            let weak = Rc::downgrade(self);
+            DispatcherTimer::run_once(
+                move || {
+                    if let Some(s) = weak.upgrade() {
+                        s.wheel_chrome_trailing_pending.set(false);
+                        if !s.shutting_down.get() {
+                            s.update_cursor_hud();
+                            s.sync_zoom_control();
+                        }
+                    }
+                },
+                WHEEL_CHROME_THROTTLE,
+                DispatcherPriority::NORMAL,
+            )
+            .detach();
         }
     }
 
@@ -537,30 +588,74 @@ impl StudioAppState {
     }
 
     pub fn update_cursor_hud(&self) {
-        let mode = self.coords_mode.get_untracked();
-        if mode == 2 {
-            self.cursor_text.set("Coords: OFF".to_string());
+        self.last_hud_sync.set(Some(Instant::now()));
+        if !self.status_show_coords.get_untracked() {
             return;
         }
-        let units_fmt = self.units_format.get_untracked();
-        let prec = self.units_precision.get_untracked();
-        let (w, last_pt) = {
-            let c = self.controller.borrow();
-            (c.cursor_world, c.tool_points.last().copied())
-        };
-        if mode == 1
-            && let Some(anchor) = last_pt
-        {
-            let d = w - anchor;
-            let dist = (d.x * d.x + d.y * d.y).sqrt();
-            let ang = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
-            let dist_str = format_linear_units(dist, &units_fmt, prec.min(3));
-            self.cursor_text.set(format!("@{dist_str} < {ang:.1}°"));
+        let mode = self.coords_mode.get_untracked();
+        let next = if mode == 2 {
+            "Coords: OFF".to_string()
         } else {
-            let xs = format_linear_units(w.x, &units_fmt, prec);
-            let ys = format_linear_units(w.y, &units_fmt, prec);
-            let zs = format_linear_units(w.z, &units_fmt, prec);
-            self.cursor_text.set(format!("{xs}, {ys}, {zs}"));
+            let units_fmt = self.units_format.get_untracked();
+            let prec = self.units_precision.get_untracked();
+            let (w, last_pt) = {
+                let Ok(c) = self.controller.try_borrow() else {
+                    return;
+                };
+                (c.cursor_world, c.tool_points.last().copied())
+            };
+            if mode == 1
+                && let Some(anchor) = last_pt
+            {
+                let d = w - anchor;
+                let dist = (d.x * d.x + d.y * d.y).sqrt();
+                let ang = d.y.atan2(d.x).to_degrees().rem_euclid(360.0);
+                let dist_str = format_linear_units(dist, &units_fmt, prec.min(3));
+                format!("@{dist_str} < {ang:.1}°")
+            } else {
+                let xs = format_linear_units(w.x, &units_fmt, prec);
+                let ys = format_linear_units(w.y, &units_fmt, prec);
+                let zs = format_linear_units(w.z, &units_fmt, prec);
+                format!("{xs}, {ys}, {zs}")
+            }
+        };
+        if self.cursor_text.get_untracked() != next {
+            self.cursor_text.set(next);
+        }
+    }
+
+    /// Throttled (~30Hz) cursor coordinate HUD sync with guaranteed trailing update so 120Hz
+    /// mouse moves don't re-layout the status bar every frame.
+    pub fn update_cursor_hud_throttled(self: &Rc<Self>) {
+        if self.shutting_down.get() || !self.status_show_coords.get_untracked() {
+            return;
+        }
+        const HUD_THROTTLE: Duration = Duration::from_millis(33);
+        let now = Instant::now();
+        if self
+            .last_hud_sync
+            .get()
+            .is_none_or(|t| now.saturating_duration_since(t) >= HUD_THROTTLE)
+        {
+            self.update_cursor_hud();
+            return;
+        }
+        if !self.hud_trailing_pending.get() {
+            self.hud_trailing_pending.set(true);
+            let weak = Rc::downgrade(self);
+            DispatcherTimer::run_once(
+                move || {
+                    if let Some(s) = weak.upgrade() {
+                        s.hud_trailing_pending.set(false);
+                        if !s.shutting_down.get() {
+                            s.update_cursor_hud();
+                        }
+                    }
+                },
+                HUD_THROTTLE,
+                DispatcherPriority::NORMAL,
+            )
+            .detach();
         }
     }
 

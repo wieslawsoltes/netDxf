@@ -22,6 +22,7 @@ pub struct Text {
     pub is_upside_down: bool,
     pub style: String,
     pub thickness: f64,
+    pub second_alignment_point: Option<crate::vector2::Vector2>,
 }
 
 impl Text {
@@ -41,12 +42,69 @@ impl Text {
             is_upside_down: false,
             style: TextStyle::DEFAULT_NAME.to_string(),
             thickness: 0.0,
+            second_alignment_point: None,
         }
     }
 
     #[inline]
     pub fn width(&self) -> f64 {
         self.width_factor
+    }
+
+    /// Decodes DXF control codes (`%%c`, `%%d`, `%%p`, `%%o`, `%%u`, `%%%`, `%%nnn`) and
+    /// `\U+XXXX` / `\M+nXXXX` escapes into plain display text.
+    pub fn plain_text(&self) -> String {
+        let decoded = crate::io::decode_dxf_escapes(&self.value);
+        let mut out = String::with_capacity(decoded.len());
+        let mut chars = decoded.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '%' && chars.peek() == Some(&'%') {
+                chars.next();
+                match chars.peek().copied() {
+                    Some('c' | 'C') => {
+                        chars.next();
+                        out.push('Ø');
+                    }
+                    Some('d' | 'D') => {
+                        chars.next();
+                        out.push('°');
+                    }
+                    Some('p' | 'P') => {
+                        chars.next();
+                        out.push('±');
+                    }
+                    Some('o' | 'O' | 'u' | 'U') => {
+                        chars.next();
+                    }
+                    Some('%') => {
+                        chars.next();
+                        out.push('%');
+                    }
+                    Some(d) if d.is_ascii_digit() => {
+                        let mut num = String::with_capacity(3);
+                        for _ in 0..3 {
+                            if let Some(&dc) = chars.peek() {
+                                if dc.is_ascii_digit() {
+                                    num.push(dc);
+                                    chars.next();
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        if let Ok(code) = num.parse::<u32>() {
+                            if let Some(ch) = char::from_u32(code) {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    _ => out.push_str("%%"),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
     }
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
@@ -62,11 +120,24 @@ impl Text {
             old_normal,
             0.0,
         );
+        let (_, old_elev) =
+            crate::math_helper::MathHelper::transform_wcs_to_ocs(self.position, old_normal);
+        let old_second_wcs = self.second_alignment_point.map(|p2| {
+            crate::math_helper::MathHelper::transform_ocs_to_wcs(p2, old_normal, old_elev)
+        });
         let new_x = transformation * old_x;
         let new_y = transformation * old_y;
         self.position = transformation * self.position + translation;
         if let Some(n) = Vector3::normalize_finite_direction(transformation * old_normal) {
             self.common.normal = n;
+        }
+        if let Some(s_wcs) = old_second_wcs {
+            let new_s_wcs = transformation * s_wcs + translation;
+            let (s_ocs, _) = crate::math_helper::MathHelper::transform_wcs_to_ocs(
+                new_s_wcs,
+                self.common.normal,
+            );
+            self.second_alignment_point = Some(s_ocs);
         }
         let (x_ocs, _) =
             crate::math_helper::MathHelper::transform_wcs_to_ocs(new_x, self.common.normal);

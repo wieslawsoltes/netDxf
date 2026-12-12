@@ -62,6 +62,7 @@ namespace netDxf.Entities
         private double height;
         private ImageDefinition imageDefinition;
         private bool clipping;
+        private bool clipModeInverted;
         private short brightness;
         private short contrast;
         private short fade;
@@ -266,6 +267,20 @@ namespace netDxf.Entities
         }
 
         /// <summary>
+        /// Gets or sets whether the clipping boundary is inverted (group code 290, DXF 2010+).
+        /// </summary>
+        public bool ClipModeInverted
+        {
+            get { return this.clipModeInverted; }
+            set
+            {
+                bool changed = this.clipModeInverted != value;
+                this.clipModeInverted = value;
+                if (changed) this.ClearProxyGraphics();
+            }
+        }
+
+        /// <summary>
         /// Gets or sets the brightness value (0-100; default = 50)
         /// </summary>
         public short Brightness
@@ -393,6 +408,7 @@ namespace netDxf.Entities
                 //Rotation = this.rotation,
                 Definition = (ImageDefinition) this.imageDefinition.Clone(),
                 Clipping = this.clipping,
+                ClipModeInverted = this.clipModeInverted,
                 Brightness = this.brightness,
                 Contrast = this.contrast,
                 Fade = this.fade,

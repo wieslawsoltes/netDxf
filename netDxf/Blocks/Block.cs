@@ -638,6 +638,7 @@ namespace netDxf.Blocks
             copy.Record.Units = block.Record.Units;
             copy.Record.AllowExploding = block.Record.AllowExploding;
             copy.Record.ScaleUniformly = block.Record.ScaleUniformly;
+            copy.Record.PreviewIcon = block.Record.PreviewIcon == null ? null : (byte[]) block.Record.PreviewIcon.Clone();
 
             // remove anonymous flag for renamed anonymous blocks
             if (checkName)

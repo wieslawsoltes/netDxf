@@ -425,7 +425,7 @@ namespace netDxf
                 transPoints.Add(new Vector2(p.X, p.Y));
             }
 
-            elevation /= transPoints.Count;
+            elevation = transPoints.Count > 0 ? elevation / transPoints.Count : 0.0;
             return transPoints;
         }
 

@@ -71,6 +71,9 @@ pub struct DxfStoredSunStudy {
     pub interval_seconds: i32,
     pub raw_hour_flags: Vec<i32>,
     pub page_setup: Option<String>,
+    pub text_style_handle: Option<String>,
+    pub view_handle: Option<String>,
+    pub visual_style_handle: Option<String>,
     pub lock_view_viewport: bool,
     pub shade_plot_type: i16,
     pub viewports_per_page: i32,
@@ -84,9 +87,9 @@ impl DxfStoredSunStudy {
     #[inline] pub fn start_time(&self) -> i32 { self.start_time_seconds }
     #[inline] pub fn end_time(&self) -> i32 { self.end_time_seconds }
     #[inline] pub fn interval(&self) -> i32 { self.interval_seconds }
-    #[inline] pub fn text_style(&self) -> Option<&str> { self.page_setup.as_deref() }
-    #[inline] pub fn view(&self) -> Option<&str> { self.page_setup.as_deref() }
-    #[inline] pub fn visual_style(&self) -> Option<&str> { self.page_setup.as_deref() }
+    #[inline] pub fn text_style(&self) -> Option<&str> { self.text_style_handle.as_deref().or(self.page_setup.as_deref()) }
+    #[inline] pub fn view(&self) -> Option<&str> { self.view_handle.as_deref().or(self.page_setup.as_deref()) }
+    #[inline] pub fn visual_style(&self) -> Option<&str> { self.visual_style_handle.as_deref().or(self.page_setup.as_deref()) }
     #[inline] pub fn payload(&self) -> &[i32] { &self.raw_hour_flags }
 
     pub fn select_dates(&mut self, dates: impl IntoIterator<Item = (i32, i32)>) {
@@ -130,6 +133,9 @@ impl Default for DxfStoredSunStudy {
             interval_seconds: 3_600,
             raw_hour_flags: Vec::new(),
             page_setup: None,
+            text_style_handle: None,
+            view_handle: None,
+            visual_style_handle: None,
             lock_view_viewport: false,
             shade_plot_type: 0,
             viewports_per_page: 1,

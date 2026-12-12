@@ -140,6 +140,8 @@ namespace netDxf.IO
 
             private void TextEntity(Text text, Vector3 normal, short verticalCode = 73)
             {
+                if (Finite(text.Thickness) != 0)
+                    throw new NotSupportedException("R12 TEXT/ATTDEF/ATTRIB writer does not support nonzero extrusion thickness.");
                 StylePacket style = StylePacket.Capture(text.Style);
                 if (this.textStyles.TryGetValue(style.Name, out StylePacket previous))
                 {

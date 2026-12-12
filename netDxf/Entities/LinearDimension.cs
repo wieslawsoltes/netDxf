@@ -42,6 +42,7 @@ namespace netDxf.Entities
         private Vector2 secondRefPoint;
         private double offset;
         private double rotation;
+        private double obliqueAngle;
 
         #endregion
 
@@ -207,6 +208,15 @@ namespace netDxf.Entities
         }
 
         /// <summary>
+        /// Gets or sets the extension line oblique angle in degrees (group code 52, default 0.0).
+        /// </summary>
+        public double ObliqueAngle
+        {
+            get { return this.obliqueAngle; }
+            set { this.obliqueAngle = value; }
+        }
+
+        /// <summary>
         /// Gets the actual measurement.
         /// </summary>
         public override double Measurement
@@ -315,7 +325,7 @@ namespace netDxf.Entities
             this.defPoint = new Vector2(v.X, v.Y);
 
             Vector2 refAxis = Vector2.Rotate(Vector2.UnitX, this.Rotation * MathHelper.DegToRad);
-            v = transOW * new Vector3(refAxis.X, refAxis.Y, this.Elevation);
+            v = transOW * new Vector3(refAxis.X, refAxis.Y, 0.0);
             v = transformation * v;
             v = transWO * v;
             Vector2 axis = new Vector2(v.X, v.Y);
@@ -419,6 +429,7 @@ namespace netDxf.Entities
                 TextReferencePoint = this.TextReferencePoint,
                 TextPositionManuallySet = this.TextPositionManuallySet,
                 TextRotation = this.TextRotation,
+                HorizontalDirection = this.HorizontalDirection,
                 AttachmentPoint = this.AttachmentPoint,
                 LineSpacingStyle = this.LineSpacingStyle,
                 LineSpacingFactor = this.LineSpacingFactor,
@@ -428,6 +439,7 @@ namespace netDxf.Entities
                 SecondReferencePoint = this.secondRefPoint,
                 Rotation = this.rotation,
                 Offset = this.offset,
+                ObliqueAngle = this.obliqueAngle,
                 Elevation = this.Elevation
             };
 

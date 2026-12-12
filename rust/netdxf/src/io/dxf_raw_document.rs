@@ -54,12 +54,17 @@ impl DxfRawDocument {
     /// Loads a `DxfRawDocument` from any seekable reader (ASCII or Binary).
     pub fn load_from_reader<R: Read + Seek>(mut stream: R) -> Result<Self> {
         let start = stream.stream_position()?;
-        let (version, is_binary) = DxfReader::check_version(&mut stream)?;
-        let encoding: &'static Encoding = if version.uses_utf8() {
+        let (version, is_binary, legacy_group_codes, code_page) =
+            DxfReader::probe_stream(&mut stream)?;
+        let use_utf8 = version.uses_utf8();
+        let encoding: &'static Encoding = if use_utf8 {
             UTF_8
+        } else if let Some(ref cp) = code_page {
+            crate::io::resolve_dxf_encoding(cp)
         } else {
             WINDOWS_1252
         };
+        let effective_cp = if use_utf8 { None } else { code_page };
         stream.seek(SeekFrom::Start(start))?;
 
         let mut sentinel = [0u8; 22];
@@ -72,10 +77,12 @@ impl DxfRawDocument {
 
         let buf = BufReader::new(stream);
         let tags = if binary {
-            let mut reader = BinaryCodeValueReader::new(buf, encoding, false)?;
+            let mut reader = BinaryCodeValueReader::new(buf, encoding, legacy_group_codes)?;
+            reader.set_code_page(effective_cp);
             Self::read_all_tags(&mut reader)?
         } else {
             let mut reader = TextCodeValueReader::new(buf, encoding);
+            reader.set_code_page(effective_cp);
             Self::read_all_tags(&mut reader)?
         };
 
@@ -84,15 +91,76 @@ impl DxfRawDocument {
 
     fn read_all_tags(reader: &mut dyn ICodeValueReader) -> Result<Vec<DxfTag>> {
         let mut tags = Vec::new();
+        let mut expect_section_name = false;
+        let mut in_objects_section = false;
         while reader.next()? {
             let code = reader.code();
             let value = reader.value().clone();
+            if expect_section_name && code != 999 {
+                expect_section_name = false;
+                in_objects_section = code == 2
+                    && value
+                        .as_str()
+                        .eq_ignore_ascii_case(DxfObjectCode::OBJECTS_SECTION);
+            }
+            if code == 0 {
+                let s = value.as_str();
+                if s.eq_ignore_ascii_case(DxfObjectCode::BEGIN_SECTION) {
+                    expect_section_name = true;
+                    reader.set_code5_is_string(false);
+                } else if s.eq_ignore_ascii_case(DxfObjectCode::END_SECTION) {
+                    in_objects_section = false;
+                    reader.set_code5_is_string(false);
+                } else if s.eq_ignore_ascii_case(DxfObjectCode::DIM_STYLE) {
+                    reader.set_code5_is_string(true);
+                } else if in_objects_section {
+                    let is_known_handle5_object = s.eq_ignore_ascii_case("DICTIONARY")
+                        || s.eq_ignore_ascii_case("ACDBDICTIONARYWDFLT")
+                        || s.eq_ignore_ascii_case("DICTIONARYVAR")
+                        || s.eq_ignore_ascii_case("XRECORD")
+                        || s.eq_ignore_ascii_case("IDBUFFER")
+                        || s.eq_ignore_ascii_case("ACDBPLACEHOLDER")
+                        || s.eq_ignore_ascii_case("SORTENTSTABLE")
+                        || s.eq_ignore_ascii_case("SPATIAL_FILTER")
+                        || s.eq_ignore_ascii_case("SPATIAL_INDEX")
+                        || s.eq_ignore_ascii_case("LAYER_INDEX")
+                        || s.eq_ignore_ascii_case("LIGHTLIST")
+                        || s.eq_ignore_ascii_case("PLOTSETTINGS")
+                        || s.eq_ignore_ascii_case("SECTIONSETTINGS")
+                        || s.eq_ignore_ascii_case("SECTIONMANAGER")
+                        || s.eq_ignore_ascii_case("DATATABLE")
+                        || s.eq_ignore_ascii_case("VBA_PROJECT")
+                        || s.eq_ignore_ascii_case("WIPEOUTVARIABLES")
+                        || s.eq_ignore_ascii_case("TABLESTYLE")
+                        || s.eq_ignore_ascii_case("MLEADERSTYLE")
+                        || s.eq_ignore_ascii_case("GEODATA")
+                        || s.eq_ignore_ascii_case("SUN")
+                        || s.eq_ignore_ascii_case("SUNSTUDY")
+                        || s.eq_ignore_ascii_case("FIELD")
+                        || s.eq_ignore_ascii_case("DIMASSOC")
+                        || s.eq_ignore_ascii_case("GROUP")
+                        || s.eq_ignore_ascii_case("LAYOUT")
+                        || s.eq_ignore_ascii_case("MLINESTYLE")
+                        || s.eq_ignore_ascii_case("IMAGEDEF")
+                        || s.eq_ignore_ascii_case("IMAGEDEF_REACTOR")
+                        || s.eq_ignore_ascii_case("RASTERVARIABLES")
+                        || s.eq_ignore_ascii_case("DGNDEFINITION")
+                        || s.eq_ignore_ascii_case("DWFDEFINITION")
+                        || s.eq_ignore_ascii_case("PDFDEFINITION");
+                    reader.set_code5_is_string(!is_known_handle5_object);
+                } else {
+                    reader.set_code5_is_string(false);
+                }
+            } else if code == 100 && value.as_str().eq_ignore_ascii_case("AcDbXrecord") {
+                reader.set_code5_is_string(true);
+            }
             let is_eof = code == 0 && value.as_str().eq_ignore_ascii_case(DxfObjectCode::END_OF_FILE);
             tags.push(DxfTag::new(code, value));
             if is_eof {
                 break;
             }
         }
+        reader.set_code5_is_string(false);
         if tags.is_empty() {
             return Err(DxfError::UnexpectedEof);
         }
@@ -226,16 +294,21 @@ impl DxfRawDocument {
             .find(|s| s.name.eq_ignore_ascii_case(name))
     }
 
-    /// Finds a record across all sections by its DXF handle (group code 5 or 105).
+    /// Finds a record across all sections by its DXF handle (first group code 5 or 105 before any subclass marker 100).
     pub fn find_record_by_handle(&self, handle: &str) -> Option<&DxfRawRecord> {
         let target = handle.trim();
         for section in &self.sections {
             for rec in &section.records {
-                if rec.tags.iter().any(|t| {
-                    (t.code == 5 || t.code == 105)
-                        && t.value.as_str().trim().eq_ignore_ascii_case(target)
-                }) {
-                    return Some(rec);
+                for t in &rec.tags {
+                    if t.code == 100 {
+                        break;
+                    }
+                    if t.code == 5 || t.code == 105 {
+                        if t.value.as_str().trim().eq_ignore_ascii_case(target) {
+                            return Some(rec);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -506,15 +579,37 @@ impl DxfRawDocument {
 
     /// Serializes the raw document to any writer.
     pub fn save_to_writer<W: Write>(&self, writer: W, is_binary: bool) -> Result<()> {
+        let ver = self.version();
+        let use_utf8 = match ver {
+            None => true,
+            Some(v) => v == crate::header::DxfVersion::Unknown || v.uses_utf8(),
+        };
+        let legacy = ver.is_some_and(|v| {
+            v != crate::header::DxfVersion::Unknown && v <= crate::header::DxfVersion::AutoCad13
+        });
+        let cp = self.code_page().unwrap_or("ANSI_1252");
         if is_binary {
-            let mut bw = BinaryCodeValueWriter::new(writer, false)?;
+            let mut bw = BinaryCodeValueWriter::with_code_page(writer, legacy, cp, use_utf8)?;
             Self::write_tags(&self.tags, &mut bw, true)?;
             bw.flush()
         } else {
-            let mut tw = TextCodeValueWriter::new(writer);
+            let mut tw = TextCodeValueWriter::with_code_page(writer, cp, use_utf8);
             Self::write_tags(&self.tags, &mut tw, false)?;
             tw.flush()
         }
+    }
+
+    /// Returns the `$DWGCODEPAGE` string if present in the `HEADER` section.
+    pub fn code_page(&self) -> Option<&str> {
+        let mut saw_var = false;
+        for tag in &self.tags {
+            if tag.code == 9 {
+                saw_var = tag.value.as_str().eq_ignore_ascii_case("$DWGCODEPAGE");
+            } else if saw_var && tag.code == 3 {
+                return Some(tag.value.as_str());
+            }
+        }
+        None
     }
 
     fn write_tags(tags: &[DxfTag], w: &mut dyn ICodeValueWriter, is_binary: bool) -> Result<()> {

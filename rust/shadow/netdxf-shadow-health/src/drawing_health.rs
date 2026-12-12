@@ -450,31 +450,29 @@ impl<'a> Analyzer<'a> {
                     .collect();
                     dup_key = Some(parts.join(";"));
                 }
-                "Polyline2D" | "Polyline3D" => {
-                    if !e.field("IsClosed").boolean(false) {
-                        let verts = e.field("Vertexes").items();
-                        if let (Some(first), Some(last)) = (verts.first(), verts.last()) {
-                            let is_2d = ty == "Polyline2D";
-                            if !is_2d || (normal.is_finite() && normal.length() > 0.0) {
-                                let frame = if is_2d {
-                                    Affine3::object_coordinates(normal)
+                "Polyline2D" | "Polyline3D" if !e.field("IsClosed").boolean(false) => {
+                    let verts = e.field("Vertexes").items();
+                    if let (Some(first), Some(last)) = (verts.first(), verts.last()) {
+                        let is_2d = ty == "Polyline2D";
+                        if !is_2d || (normal.is_finite() && normal.length() > 0.0) {
+                            let frame = if is_2d {
+                                Affine3::object_coordinates(normal)
+                            } else {
+                                Affine3::IDENTITY
+                            };
+                            let elev = e.field("Elevation").number(0.0);
+                            for v in [first, last] {
+                                let p = if v.field("Position").exists() {
+                                    v.field("Position").vector(Vec3::ZERO)
                                 } else {
-                                    Affine3::IDENTITY
+                                    v.vector(Vec3::ZERO)
                                 };
-                                let elev = e.field("Elevation").number(0.0);
-                                for v in [first, last] {
-                                    let p = if v.field("Position").exists() {
-                                        v.field("Position").vector(Vec3::ZERO)
-                                    } else {
-                                        v.vector(Vec3::ZERO)
-                                    };
-                                    let pt = if is_2d {
-                                        frame.point(Vec3::new(p.x, p.y, elev))
-                                    } else {
-                                        frame.point(p)
-                                    };
-                                    self.push_endpoint(&id, &owner, pt);
-                                }
+                                let pt = if is_2d {
+                                    frame.point(Vec3::new(p.x, p.y, elev))
+                                } else {
+                                    frame.point(p)
+                                };
+                                self.push_endpoint(&id, &owner, pt);
                             }
                         }
                     }

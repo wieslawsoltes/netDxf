@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 #[allow(unused_imports)]
 use std::f64::consts::TAU;
 
+/// Sentinel ARGB value indicating a region fill should match the active canvas background
+/// (used by `Wipeout` and `MText` "Use Background Color" masks; substituted by `RenderCompiler`).
+pub const BACKGROUND_MASK_ARGB: u32 = 0x0000_0001;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum CadFillRule {
     #[default]
@@ -29,6 +33,7 @@ impl CadStrokeGroup {
                 .map(|c| CadContour {
                     curves: c.curves.iter().map(|cv| cv.transform(m)).collect(),
                     closed: c.closed,
+                    restart_linetype_at_curves: c.restart_linetype_at_curves,
                 })
                 .collect(),
             argb: self.argb,
@@ -62,6 +67,7 @@ impl CadRegion {
                 .map(|c| CadContour {
                     curves: c.curves.iter().map(|cv| cv.transform(m)).collect(),
                     closed: c.closed,
+                    restart_linetype_at_curves: c.restart_linetype_at_curves,
                 })
                 .collect(),
             fill_rule: self.fill_rule,

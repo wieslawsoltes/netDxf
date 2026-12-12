@@ -16,6 +16,8 @@ pub enum PerspectiveFieldOfView {
     Vertical,
     Horizontal,
     TargetPlaneHeight,
+    ViewHeight,
+    LensLength,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -149,9 +151,10 @@ impl PerspectiveCamera {
         let aspect = (width / height.max(1.0)).max(1e-6);
         let half_tan = (self.options.fov_degrees.to_radians() * 0.5).tan();
         let (tan_x, tan_y) = match self.options.fov_mode {
-            PerspectiveFieldOfView::Vertical | PerspectiveFieldOfView::TargetPlaneHeight => {
-                (half_tan * aspect, half_tan)
-            }
+            PerspectiveFieldOfView::Vertical
+            | PerspectiveFieldOfView::TargetPlaneHeight
+            | PerspectiveFieldOfView::ViewHeight
+            | PerspectiveFieldOfView::LensLength => (half_tan * aspect, half_tan),
             PerspectiveFieldOfView::Horizontal => (half_tan, half_tan / aspect),
         };
         let ndc_x = x / (z * tan_x);
@@ -167,9 +170,10 @@ impl PerspectiveCamera {
         let aspect = (width / height.max(1.0)).max(1e-6);
         let half_tan = (self.options.fov_degrees.to_radians() * 0.5).tan();
         let (tan_x, tan_y) = match self.options.fov_mode {
-            PerspectiveFieldOfView::Vertical | PerspectiveFieldOfView::TargetPlaneHeight => {
-                (half_tan * aspect, half_tan)
-            }
+            PerspectiveFieldOfView::Vertical
+            | PerspectiveFieldOfView::TargetPlaneHeight
+            | PerspectiveFieldOfView::ViewHeight
+            | PerspectiveFieldOfView::LensLength => (half_tan * aspect, half_tan),
             PerspectiveFieldOfView::Horizontal => (half_tan, half_tan / aspect),
         };
         let ndc_x = (screen_x / width.max(1.0)) * 2.0 - 1.0;

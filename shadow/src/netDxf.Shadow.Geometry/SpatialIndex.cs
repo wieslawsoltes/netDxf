@@ -137,10 +137,13 @@ public sealed class SpatialIndex
     {
         if (nodes.IsEmpty || rectangle.IsEmpty) return [];
         var result = ImmutableArray.CreateBuilder<int>();
-        var stack = new Stack<int>();
-        stack.Push(0);
-        while (stack.TryPop(out var index))
+        Span<int> smallStack = stackalloc int[64];
+        var top = 0;
+        Stack<int>? overflow = null;
+        smallStack[top++] = 0;
+        while (top > 0 || (overflow is not null && overflow.Count > 0))
         {
+            var index = overflow is not null && overflow.Count > 0 ? overflow.Pop() : smallStack[--top];
             var node = nodes[index];
             if (!NodeBounds(index).Intersects(rectangle)) continue;
             if (node.Count > 0)
@@ -151,8 +154,41 @@ public sealed class SpatialIndex
                     if (ItemBounds(item).Intersects(rectangle)) result.Add(item);
                 }
             }
-            else { stack.Push(node.Left); stack.Push(node.Right); }
+            else
+            {
+                if (top + 2 <= smallStack.Length) { smallStack[top++] = node.Left; smallStack[top++] = node.Right; }
+                else { overflow ??= new Stack<int>(); overflow.Push(node.Left); overflow.Push(node.Right); }
+            }
         }
         return result.ToImmutable();
+    }
+
+    public void Query(Bounds2 rectangle, List<int> results)
+    {
+        results.Clear();
+        if (nodes.IsEmpty || rectangle.IsEmpty) return;
+        Span<int> smallStack = stackalloc int[64];
+        var top = 0;
+        Stack<int>? overflow = null;
+        smallStack[top++] = 0;
+        while (top > 0 || (overflow is not null && overflow.Count > 0))
+        {
+            var index = overflow is not null && overflow.Count > 0 ? overflow.Pop() : smallStack[--top];
+            var node = nodes[index];
+            if (!NodeBounds(index).Intersects(rectangle)) continue;
+            if (node.Count > 0)
+            {
+                for (var i = node.Start; i < node.Start + node.Count; i++)
+                {
+                    var item = order[i];
+                    if (ItemBounds(item).Intersects(rectangle)) results.Add(item);
+                }
+            }
+            else
+            {
+                if (top + 2 <= smallStack.Length) { smallStack[top++] = node.Left; smallStack[top++] = node.Right; }
+                else { overflow ??= new Stack<int>(); overflow.Push(node.Left); overflow.Push(node.Right); }
+            }
+        }
     }
 }

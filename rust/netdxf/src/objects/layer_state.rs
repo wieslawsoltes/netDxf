@@ -179,11 +179,12 @@ impl LayerState {
 
         while idx + 1 < lines.len() {
             let code_str = lines[idx].trim();
-            let val = lines[idx + 1].trim();
-            idx += 2;
             let Ok(code) = code_str.parse::<i32>() else {
+                idx += 1;
                 continue;
             };
+            let val = lines[idx + 1].trim();
+            idx += 2;
             match code {
                 1 => {
                     if current_prop.is_none() && !val.is_empty() {
@@ -249,7 +250,7 @@ impl LayerState {
                 }
                 440 => {
                     if let (Some(prop), Ok(raw)) = (current_prop.as_mut(), val.parse::<i32>()) {
-                        prop.transparency = Transparency::from_alpha_value(raw);
+                        prop.transparency = Transparency::from_dxf_alpha_value(raw);
                     }
                 }
                 _ => {}

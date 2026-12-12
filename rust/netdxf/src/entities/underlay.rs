@@ -47,6 +47,7 @@ pub struct Underlay {
     pub definition_handle: Option<String>,
     pub position: Vector3,
     pub scale: Vector2,
+    pub scale_z_value: f64,
     pub rotation: f64,
     pub contrast: i16,
     pub fade: i16,
@@ -63,6 +64,7 @@ impl Underlay {
             definition_handle: None,
             position: Vector3::ZERO,
             scale: Vector2::new(1.0, 1.0),
+            scale_z_value: 1.0,
             rotation: 0.0,
             contrast: 100,
             fade: 0,
@@ -73,7 +75,7 @@ impl Underlay {
     }
 
     #[inline] pub fn definition(&self) -> &str { &self.definition_name }
-    #[inline] pub fn scale_z(&self) -> f64 { 1.0 }
+    #[inline] pub fn scale_z(&self) -> f64 { self.scale_z_value }
 
     pub fn transform_by(&mut self, transformation: crate::matrix3::Matrix3, translation: Vector3) {
         self.position = transformation * self.position + translation;

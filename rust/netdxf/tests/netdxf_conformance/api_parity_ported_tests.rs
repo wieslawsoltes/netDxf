@@ -273,6 +273,7 @@ fn entities_objects_and_raw_io_ported_types_work() {
         DxfLightList {
             entries: vec![DxfLightListEntry {
                 light_handle: "200".into(),
+                light_name: "Light1".into(),
             }],
             ..DxfLightList::new()
         },

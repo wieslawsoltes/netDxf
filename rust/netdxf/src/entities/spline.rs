@@ -59,6 +59,7 @@ pub struct Spline {
     pub fit_points: Vec<Vector3>,
     pub creation_method: SplineCreationMethod,
     pub knot_parameterization: SplineKnotParameterization,
+    pub has_planar_normal: bool,
 }
 
 impl Spline {
@@ -90,6 +91,7 @@ impl Spline {
             fit_points: Vec::new(),
             creation_method: SplineCreationMethod::ControlPoints,
             knot_parameterization: SplineKnotParameterization::FitChord,
+            has_planar_normal: false,
         }
     }
 
@@ -97,7 +99,7 @@ impl Spline {
         Self {
             common: EntityCommon::new(EntityType::Spline, DxfObjectCode::SPLINE),
             degree: degree.clamp(1, 10),
-            flags: SplineTypeFlags::NONE,
+            flags: SplineTypeFlags::FIT_POINT_CREATION_METHOD | SplineTypeFlags::FIT_CHORD,
             knot_tolerance: 1e-7,
             control_point_tolerance: 1e-7,
             fit_tolerance: 1e-10,
@@ -109,6 +111,7 @@ impl Spline {
             fit_points,
             creation_method: SplineCreationMethod::FitPoints,
             knot_parameterization: SplineKnotParameterization::FitChord,
+            has_planar_normal: false,
         }
     }
 
@@ -127,15 +130,59 @@ impl Spline {
         knots
     }
 
-    /// Evaluates the NURBS curve at parameter `u` using Cox-de Boor recursion.
-    pub fn evaluate(&self, u: f64) -> Option<Vector3> {
-        let p = self.degree as usize;
+    /// Builds effective `(control_points, weights, knots)` for evaluation, wrapping
+    /// unwrapped closed-periodic splines seamlessly.
+    fn effective_nurbs_data(&self) -> Option<(Vec<Vector3>, Vec<f64>, Vec<f64>)> {
+        let p = self.degree.max(0) as usize;
         let n = self.control_points.len();
-        if n == 0 || self.knots.len() < n + p + 1 {
+        if n == 0 || p == 0 {
             return None;
         }
-        let u_min = self.knots[p];
-        let u_max = self.knots[n];
+        if self.is_closed_periodic() && !self.has_explicit_periodic_control_points() {
+            let expanded_n = n + p;
+            let mut pts = Vec::with_capacity(expanded_n);
+            pts.extend_from_slice(&self.control_points);
+            for i in 0..p {
+                pts.push(self.control_points[i % n]);
+            }
+            let mut wts = Vec::with_capacity(expanded_n);
+            for i in 0..expanded_n {
+                wts.push(self.weights.get(i % n).copied().unwrap_or(1.0));
+            }
+            let required_knots = expanded_n + p + 1;
+            let knots = if self.knots.len() >= required_knots
+                && self.knots[expanded_n] > self.knots[p]
+            {
+                self.knots[..required_knots].to_vec()
+            } else {
+                // Uniform periodic knot vector with domain [knots[p], knots[expanded_n]] == [0.0, 1.0].
+                (0..required_knots)
+                    .map(|i| (i as f64 - p as f64) / n as f64)
+                    .collect()
+            };
+            return Some((pts, wts, knots));
+        }
+        if self.knots.len() < n + p + 1 {
+            return None;
+        }
+        let wts = if self.weights.len() == n {
+            self.weights.clone()
+        } else {
+            vec![1.0; n]
+        };
+        Some((self.control_points.clone(), wts, self.knots.clone()))
+    }
+
+    /// Evaluates the NURBS curve at parameter `u` using Cox-de Boor recursion.
+    pub fn evaluate(&self, u: f64) -> Option<Vector3> {
+        let p = self.degree.max(0) as usize;
+        let (cps, wts, knots) = self.effective_nurbs_data()?;
+        let n = cps.len();
+        if n == 0 || knots.len() < n + p + 1 {
+            return None;
+        }
+        let u_min = knots[p];
+        let u_max = knots[n];
         let t = u.clamp(u_min, u_max);
 
         let span = if t >= u_max {
@@ -145,9 +192,9 @@ impl Spline {
             let mut high = n;
             let mut mid = (low + high) / 2;
             let mut guard = 0usize;
-            while (t < self.knots[mid] || t >= self.knots[mid + 1]) && guard < 64 {
+            while (t < knots[mid] || t >= knots[mid + 1]) && guard < 64 {
                 guard += 1;
-                if t < self.knots[mid] {
+                if t < knots[mid] {
                     high = mid;
                 } else {
                     low = mid;
@@ -166,8 +213,8 @@ impl Spline {
         let mut right = vec![0.0; p + 1];
         basis[0] = 1.0;
         for j in 1..=p {
-            left[j] = t - self.knots[span + 1 - j];
-            right[j] = self.knots[span + j] - t;
+            left[j] = t - knots[span + 1 - j];
+            right[j] = knots[span + j] - t;
             let mut saved = 0.0;
             for r in 0..j {
                 let denom = right[r + 1] + left[j - r];
@@ -186,9 +233,9 @@ impl Spline {
         let mut denom = 0.0;
         for (j, &b_val) in basis.iter().enumerate().take(p + 1) {
             let idx = span - p + j;
-            let w = self.weights.get(idx).copied().unwrap_or(1.0);
+            let w = wts.get(idx).copied().unwrap_or(1.0);
             let bw = b_val * w;
-            numerator += self.control_points[idx] * bw;
+            numerator += cps[idx] * bw;
             denom += bw;
         }
         if denom.abs() > 0.0 {
@@ -199,14 +246,17 @@ impl Spline {
     }
 
     pub fn polygonal_vertexes(&self, precision: usize) -> Vec<Vector3> {
-        let p = self.degree as usize;
-        let n = self.control_points.len();
-        if n == 0 || self.knots.len() < n + p + 1 {
+        let p = self.degree.max(0) as usize;
+        let Some((cps, _wts, knots)) = self.effective_nurbs_data() else {
+            return self.fit_points.clone();
+        };
+        let n = cps.len();
+        if n == 0 || knots.len() < n + p + 1 {
             return self.fit_points.clone();
         }
         let samples = precision.max(2);
-        let u_min = self.knots[p];
-        let u_max = self.knots[n];
+        let u_min = knots[p];
+        let u_max = knots[n];
         let step = (u_max - u_min) / (samples - 1) as f64;
         let mut pts = Vec::with_capacity(samples);
         for i in 0..samples {
@@ -244,22 +294,9 @@ impl Spline {
 
     /// Evaluates the first derivative (tangent vector) at parameter `u`.
     pub fn evaluate_derivative(&self, u: f64) -> Option<Vector3> {
-        let p = self.degree as usize;
-        let n = self.control_points.len();
-        if n == 0 || self.knots.len() < n + p + 1 {
-            return None;
-        }
-        let weights = if self.weights.len() == n {
-            self.weights.clone()
-        } else {
-            vec![1.0; n]
-        };
-        let curve = crate::gte::NURBSCurve::from_knots(
-            p,
-            self.knots.clone(),
-            self.control_points.clone(),
-            weights,
-        );
+        let p = self.degree.max(0) as usize;
+        let (cps, weights, knots) = self.effective_nurbs_data()?;
+        let curve = crate::gte::NURBSCurve::from_knots(p, knots, cps, weights);
         Some(curve.evaluate(u, 1)[1])
     }
 

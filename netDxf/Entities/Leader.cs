@@ -107,6 +107,10 @@ namespace netDxf.Entities
         private double elevation;
         private Vector2 offset;
         private Vector2 direction;
+        private short hooklineDirection;
+        private double? annotationHeight;
+        private double? annotationWidth;
+        private Vector3? blockOffset;
         private readonly DimensionStyleOverrideDictionary styleOverrides;
 
         #endregion
@@ -272,7 +276,7 @@ namespace netDxf.Entities
         }
 
         /// <summary>
-        /// Gets or sets the way the leader is drawn.
+        /// Gets or sets the leader path type.
         /// </summary>
         public LeaderPathType PathType
         {
@@ -394,6 +398,42 @@ namespace netDxf.Entities
             {
                 this.lineColor = value ?? throw new ArgumentNullException(nameof(value));
             }
+        }
+
+        /// <summary>
+        /// Gets or sets the hookline direction flag (group code 74, default 0).
+        /// </summary>
+        public short HooklineDirection
+        {
+            get { return this.hooklineDirection; }
+            set { this.hooklineDirection = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional text annotation height (group code 40).
+        /// </summary>
+        public double? AnnotationHeight
+        {
+            get { return this.annotationHeight; }
+            set { this.annotationHeight = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional text annotation width (group code 41).
+        /// </summary>
+        public double? AnnotationWidth
+        {
+            get { return this.annotationWidth; }
+            set { this.annotationWidth = value; }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional offset of last leader vertex from block reference insertion point (group codes 212/222/232).
+        /// </summary>
+        public Vector3? BlockOffset
+        {
+            get { return this.blockOffset; }
+            set { this.blockOffset = value; }
         }
 
         /// <summary>
@@ -958,10 +998,24 @@ namespace netDxf.Entities
                 newElevation = v.Z;
             }
 
-            Vector3 newOffset = transOW * new Vector3(this.Offset.X, this.Offset.Y, this.Elevation);
+            Vector3 newOffset = transOW * new Vector3(this.Offset.X, this.Offset.Y, 0.0);
             newOffset = transformation * newOffset;
             newOffset = transWO * newOffset;
             this.Offset = new Vector2(newOffset.X, newOffset.Y);
+
+            Vector3 newDirection = transOW * new Vector3(this.direction.X, this.direction.Y, 0.0);
+            newDirection = transformation * newDirection;
+            newDirection = transWO * newDirection;
+            Vector2 transformedDir = new Vector2(newDirection.X, newDirection.Y);
+            if (!Vector2.Equals(Vector2.Zero, transformedDir))
+            {
+                this.Direction = transformedDir;
+            }
+
+            if (this.blockOffset.HasValue)
+            {
+                this.blockOffset = transformation * this.blockOffset.Value;
+            }
 
             this.Elevation = newElevation;
             this.Normal = newNormal;
@@ -995,7 +1049,11 @@ namespace netDxf.Entities
                 Annotation = (EntityObject) this.annotation?.Clone(),
                 Offset = this.offset,
                 direction = this.direction,
-                hasHookline = this.hasHookline
+                hasHookline = this.hasHookline,
+                hooklineDirection = this.hooklineDirection,
+                annotationHeight = this.annotationHeight,
+                annotationWidth = this.annotationWidth,
+                blockOffset = this.blockOffset
             };
 
             foreach (DimensionStyleOverride styleOverride in this.StyleOverrides.Values)

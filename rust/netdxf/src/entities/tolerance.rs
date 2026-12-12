@@ -22,6 +22,7 @@ pub struct Tolerance {
     pub show_projected_tolerance_zone_symbol: bool,
     pub datum_identifier: String,
     pub text_height: f64,
+    pub style_overrides: Vec<crate::tables::DimensionStyleOverride>,
 }
 
 impl Tolerance {
@@ -39,6 +40,7 @@ impl Tolerance {
             show_projected_tolerance_zone_symbol: false,
             datum_identifier: String::new(),
             text_height: 0.0,
+            style_overrides: Vec::new(),
         };
         if !raw.is_empty() {
             tol.parse_string_representation(&raw);

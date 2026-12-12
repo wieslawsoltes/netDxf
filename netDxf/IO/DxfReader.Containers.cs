@@ -33,8 +33,10 @@ namespace netDxf.IO
                 record.ContainerReferences.Add((string)body[1].Value);
                 for (int i = 2; i < body.Count; i += 2)
                 {
-                    if (i + 1 >= body.Count || body[i].Code != 331 || body[i + 1].Code != 5 || (string)body[i].Value == "0") throw new FormatException("SORTENTSTABLE requires complete nonnull entity/key pairs.");
-                    record.ContainerReferences.Add((string)body[i].Value);
+                    if (i + 1 >= body.Count || body[i].Code != 331 || body[i + 1].Code != 5) throw new FormatException("SORTENTSTABLE requires complete entity/key pairs.");
+                    string targetHandle = (string)body[i].Value;
+                    if (string.IsNullOrEmpty(targetHandle) || targetHandle == "0") continue;
+                    record.ContainerReferences.Add(targetHandle);
                     record.SortKeys.Add((string)body[i + 1].Value);
                 }
             }
@@ -66,7 +68,7 @@ namespace netDxf.IO
                         if (!pointComplete || (double)tag.Value != 0) throw new FormatException("SPATIAL_FILTER boundary vertices must be 2D.");
                         pointComplete = false; break;
                     case 40: matrix.Add((double)tag.Value); break;
-                    case 70: case 71: case 72: case 73: case 210: case 220: case 230: case 11: case 21: case 31: case 41:
+                    case 70: case 71: case 72: case 73: case 210: case 220: case 230: case 11: case 21: case 31: case 41: case 290:
                         if (fields.ContainsKey(tag.Code)) throw new FormatException("Duplicate SPATIAL_FILTER scalar field: " + tag.Code);
                         fields.Add(tag.Code, tag); break;
                     default: throw new FormatException("Unsupported SPATIAL_FILTER field: " + tag.Code);
@@ -74,11 +76,17 @@ namespace netDxf.IO
             }
             if (pointX.HasValue || !fields.TryGetValue(70, out DxfTag count) || (short)count.Value != boundary.Count) throw new FormatException("SPATIAL_FILTER boundary count or coordinates are incomplete.");
             bool enabled = ContainerFlag(fields, 71, true), front = ContainerFlag(fields, 72, false), back = ContainerFlag(fields, 73, false);
-            if (matrix.Count != (front ? 25 : 24)) throw new FormatException("SPATIAL_FILTER requires two complete affine matrices and its enabled front-plane distance.");
+            bool inverted = fields.TryGetValue(290, out DxfTag invertedTag) && (bool)invertedTag.Value;
+            int expectedDual = front ? 25 : 24;
+            int expectedSingle = front ? 13 : 12;
+            int expectedEmpty = front ? 1 : 0;
+            bool allowEmptyMatrices = boundary.Count == 0 && !enabled && matrix.Count == expectedEmpty;
+            if (matrix.Count != expectedDual && matrix.Count != expectedSingle && !allowEmptyMatrices) throw new FormatException("SPATIAL_FILTER requires one or two complete affine matrices and its enabled front-plane distance.");
             if (fields.ContainsKey(41) != back) throw new FormatException("SPATIAL_FILTER back-plane distance does not match its enabled flag.");
             DxfSpatialFilter result = new DxfSpatialFilter
             {
                 IsClippingEnabled = enabled,
+                IsInverted = inverted,
                 Normal = ContainerVector(fields, 210, Vector3.UnitZ),
                 Origin = ContainerVector(fields, 11, Vector3.Zero),
                 FrontClippingDistance = front ? (double?)matrix[0] : null,
@@ -86,8 +94,8 @@ namespace netDxf.IO
             };
             result.SetBoundary(boundary);
             int offset = front ? 1 : 0;
-            result.InverseInsertTransform = ContainerMatrix(matrix, offset);
-            result.ClipBoundaryTransform = ContainerMatrix(matrix, offset + 12);
+            result.InverseInsertTransform = allowEmptyMatrices ? Matrix4.Identity : ContainerMatrix(matrix, offset);
+            result.ClipBoundaryTransform = matrix.Count == expectedDual ? ContainerMatrix(matrix, offset + 12) : Matrix4.Identity;
             return result;
         }
         private static bool ContainerFlag(Dictionary<short, DxfTag> fields, short code, bool fallback)
@@ -127,8 +135,9 @@ namespace netDxf.IO
                 for (int i = 1; i < record.ContainerReferences.Count; i++)
                 {
                     DxfObject target = this.GetObjectBySourceHandle(record.ContainerReferences[i]);
-                    if (!(target is EntityObject) && !(target is AttributeDefinition))
-                        throw new FormatException("SORTENTSTABLE reference does not identify a graphical entity or attribute definition.");
+                    if (target == null) continue;
+                    if (!(target is EntityObject) && !(target is AttributeDefinition)) continue;
+                    if (table.Entries.Any(e => ReferenceEquals(e.Target, target))) continue;
                     table.Entries.Add(new DxfSortOrderEntry(target, record.SortKeys[i - 1]));
                 }
             }

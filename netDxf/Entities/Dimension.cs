@@ -107,6 +107,7 @@ namespace netDxf.Entities
         private MTextLineSpacingStyle lineSpacingStyle;
         private Block block;
         private double textRotation;
+        private double horizontalDirection;
         private string userText;
         private double lineSpacing;
         private double elevation;
@@ -284,6 +285,15 @@ namespace netDxf.Entities
         {
             get { return this.textRotation; }
             set { this.textRotation = MathHelper.NormalizeAngle(value); }
+        }
+
+        /// <summary>
+        /// Gets or sets the optional horizontal direction angle in degrees for the dimension entity (group code 51).
+        /// </summary>
+        public double HorizontalDirection
+        {
+            get { return this.horizontalDirection; }
+            set { this.horizontalDirection = MathHelper.NormalizeAngle(value); }
         }
 
         /// <summary>

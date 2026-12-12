@@ -68,7 +68,7 @@ namespace netDxf.IO
             if (((int)flags & ~135) != 0) throw new FormatException("The AcDb2dPolyline subclass cannot contain 3D or mesh roles.");
             // Preserve the existing fitted reader path; retained ordinary records do not claim that schema.
             if (((int)flags & 6) != 0 || smooth != 0)
-                return this.ReadFittedLegacyPolyline2D(flags, normal, elevation, thickness, smooth, xdata);
+                return this.ReadFittedLegacyPolyline2D(flags, normal, elevation, thickness, smooth, xdata, startWidth ?? 0.0, endWidth ?? 0.0);
             int pointCount = indices.Keys.Count(code => code == 10 || code == 20 || code == 30);
             if (pointCount != 0 && pointCount != 3)
                 throw new FormatException("A retained legacy POLYLINE requires a complete dummy point or its complete omission.");
@@ -93,10 +93,10 @@ namespace netDxf.IO
             return result;
         }
         private Polyline2D ReadFittedLegacyPolyline2D(PolylineTypeFlags flags, Vector3 normal, double elevation,
-            double thickness, short smooth, List<XData> xdata)
+            double thickness, short smooth, List<XData> xdata, double defaultStartWidth = 0.0, double defaultEndWidth = 0.0)
         {
             var vertices = new List<Vertex>();
-            while (this.chunk.Code == 0 && this.chunk.ReadString() == DxfObjectCode.Vertex) vertices.Add(this.ReadVertex(false));
+            while (this.chunk.Code == 0 && this.chunk.ReadString() == DxfObjectCode.Vertex) vertices.Add(this.ReadVertex(false, defaultStartWidth, defaultEndWidth));
             if (this.chunk.Code != 0 || this.chunk.ReadString() != DxfObjectCode.EndSequence)
                 throw new FormatException("A fitted legacy POLYLINE requires SEQEND.");
             this.chunk.Next(); while (this.chunk.Code != 0) this.chunk.Next();

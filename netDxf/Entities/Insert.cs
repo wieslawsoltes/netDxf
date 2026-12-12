@@ -288,7 +288,11 @@ namespace netDxf.Entities
             }
             else
             {
-                insUnits = this.Owner.Record.Layout == null ? this.Owner.Record.Units : this.Owner.Record.Owner.Owner.DrawingVariables.InsUnits;
+                insUnits = this.Owner.Record == null
+                    ? DefaultInsUnits
+                    : this.Owner.Record.Layout == null
+                        ? this.Owner.Record.Units
+                        : this.Owner.Record.Owner?.Owner?.DrawingVariables.InsUnits ?? DefaultInsUnits;
             }
 
             double docScale = UnitHelper.ConversionFactor(this.Block.Record.Units, insUnits);
@@ -403,6 +407,7 @@ namespace netDxf.Entities
                                 //Ellipse properties
                                 Thickness = circle.Thickness
                             };
+                            CopyExplodedMetadata(entity, ellipse);
 
                             ellipse.TransformBy(transformation, translation);
                             entities.Add(ellipse);
@@ -427,6 +432,7 @@ namespace netDxf.Entities
                                 EndAngle = arc.EndAngle,
                                 Thickness = arc.Thickness
                             };
+                            CopyExplodedMetadata(entity, ellipse);
 
                             ellipse.TransformBy(transformation, translation);
                             entities.Add(ellipse);
@@ -456,6 +462,7 @@ namespace netDxf.Entities
                                         EndAngle = arc.EndAngle,
                                         Thickness = arc.Thickness
                                     };
+                                    CopyExplodedMetadata(entity, ellipse);
 
                                     ellipse.TransformBy(transformation, translation);
                                     entities.Add(ellipse);
@@ -492,6 +499,7 @@ namespace netDxf.Entities
                                         EndAngle = arc.EndAngle,
                                         Thickness = arc.Thickness
                                     };
+                                    CopyExplodedMetadata(entity, ellipse);
 
                                     ellipse.TransformBy(transformation, translation);
                                     entities.Add(ellipse);
@@ -530,7 +538,9 @@ namespace netDxf.Entities
                     embedded.Layer = (Layer)attribute.Layer.Clone(); embedded.Linetype = (Linetype)attribute.Linetype.Clone();
                     embedded.Color = (AciColor)attribute.Color.Clone(); embedded.Lineweight = attribute.Lineweight;
                     embedded.Transparency = (Transparency)attribute.Transparency.Clone(); embedded.LinetypeScale = attribute.LinetypeScale;
-                    embedded.IsVisible = attribute.IsVisible; entities.Add(embedded); continue;
+                    embedded.IsVisible = attribute.IsVisible;
+                    CopyExplodedMetadata(attribute, embedded);
+                    entities.Add(embedded); continue;
                 }
                 // the attributes will be exploded as a Text entity
                 Text text = new Text
@@ -544,6 +554,7 @@ namespace netDxf.Entities
                     LinetypeScale = attribute.LinetypeScale,
                     Normal = attribute.Normal,
                     IsVisible = attribute.IsVisible,
+                    Thickness = attribute.Thickness,
                     Height = attribute.Height,
                     WidthFactor = attribute.WidthFactor,
                     ObliqueAngle = attribute.ObliqueAngle,
@@ -555,10 +566,29 @@ namespace netDxf.Entities
                     IsBackward = attribute.IsBackward,
                     IsUpsideDown = attribute.IsUpsideDown
                 };
+                CopyExplodedMetadata(attribute, text);
                 entities.Add(text);
             }
 
             return entities;
+        }
+
+        private static void CopyExplodedMetadata(EntityObject source, EntityObject target)
+        {
+            source.CommonData.CopyTo(target.CommonData);
+            foreach (XData data in source.XData.Values)
+            {
+                target.XData.Add((XData) data.Clone());
+            }
+        }
+
+        private static void CopyExplodedMetadata(Attribute source, EntityObject target)
+        {
+            source.CommonData.CopyTo(target.CommonData);
+            foreach (XData data in source.XData.Values)
+            {
+                target.XData.Add((XData) data.Clone());
+            }
         }
 
         #endregion

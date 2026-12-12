@@ -6,12 +6,14 @@ use crate::entities::DxfTag as EntityDxfTag;
 use crate::error::{DxfError, Result};
 use crate::io::{DxfGroupCode, DxfHandleKind};
 use crate::objects::{
-    DxfDataTable, DxfDictionary, DxfDictionaryEntry, DxfDictionaryVariable,
-    DxfDictionaryWithDefault, DxfFieldResult, DxfGeoData, DxfIdBuffer, DxfLayerIndex,
-    DxfLightList, DxfMLeaderStyle, DxfOpaqueObject, DxfPlaceholder, DxfPlotSettingsObject,
-    DxfSectionSettings, DxfSortentsTable, DxfSpatialFilter, DxfSpatialIndex,
-    DxfStandardFieldEvaluator, DxfStoredDimAssoc, DxfStoredField, DxfStoredSectionManager,
-    DxfStoredSunStudy, DxfSun, DxfTableStyle, DxfVbaProject, DxfWipeoutVariables, DxfXRecord,
+    DxfCellStyleMap, DxfDataTable, DxfDictionary, DxfDictionaryEntry, DxfDictionaryVariable,
+    DxfDictionaryWithDefault, DxfFieldList, DxfFieldResult, DxfGeoData, DxfIdBuffer,
+    DxfLayerFilter, DxfLayerIndex, DxfLightList, DxfMLeaderStyle, DxfMaterial, DxfObjectPtr,
+    DxfOpaqueObject, DxfPlaceholder, DxfPlotSettingsObject, DxfScale, DxfSectionSettings,
+    DxfSortentsTable, DxfSpatialFilter, DxfSpatialIndex, DxfStandardFieldEvaluator,
+    DxfStoredDimAssoc, DxfStoredField, DxfStoredSectionManager, DxfStoredSunStudy, DxfSun,
+    DxfTableContent, DxfTableGeometry, DxfTableStyle, DxfVbaProject, DxfVisualStyle,
+    DxfWipeoutVariables, DxfXRecord,
 };
 
 /// Typed payload stored in a [`DxfObjectDatabase`] record.
@@ -27,6 +29,15 @@ pub enum DxfDatabaseObjectPayload {
     SpatialFilter(DxfSpatialFilter),
     SpatialIndex(DxfSpatialIndex),
     LayerIndex(DxfLayerIndex),
+    LayerFilter(DxfLayerFilter),
+    ObjectPtr(DxfObjectPtr),
+    CellStyleMap(DxfCellStyleMap),
+    TableContent(DxfTableContent),
+    TableGeometry(DxfTableGeometry),
+    FieldList(DxfFieldList),
+    Scale(DxfScale),
+    Material(DxfMaterial),
+    VisualStyle(DxfVisualStyle),
     LightList(DxfLightList),
     PlotSettings(DxfPlotSettingsObject),
     SectionSettings(DxfSectionSettings),
@@ -58,6 +69,15 @@ impl DxfDatabaseObjectPayload {
             Self::SpatialFilter(_) => "SPATIAL_FILTER",
             Self::SpatialIndex(_) => "SPATIAL_INDEX",
             Self::LayerIndex(_) => "LAYER_INDEX",
+            Self::LayerFilter(_) => "LAYER_FILTER",
+            Self::ObjectPtr(_) => "OBJECT_PTR",
+            Self::CellStyleMap(_) => "CELLSTYLEMAP",
+            Self::TableContent(_) => "TABLECONTENT",
+            Self::TableGeometry(_) => "TABLEGEOMETRY",
+            Self::FieldList(_) => "FIELDLIST",
+            Self::Scale(_) => "SCALE",
+            Self::Material(_) => "MATERIAL",
+            Self::VisualStyle(_) => "VISUALSTYLE",
             Self::LightList(_) => "LIGHTLIST",
             Self::PlotSettings(_) => "PLOTSETTINGS",
             Self::SectionSettings(_) => "SECTIONSETTINGS",
@@ -73,6 +93,46 @@ impl DxfDatabaseObjectPayload {
             Self::Field(_) => "FIELD",
             Self::DimAssoc(_) => "DIMASSOC",
             Self::Opaque(_) => "OPAQUE",
+        }
+    }
+
+    /// Returns a reference to the underlying [`crate::dxf_object::DxfObject`] metadata.
+    pub fn dxf_object(&self) -> &crate::dxf_object::DxfObject {
+        match self {
+            Self::Dictionary(v) => &v.object,
+            Self::DictionaryWithDefault(v) => &v.dictionary.object,
+            Self::DictionaryVariable(v) => &v.object,
+            Self::XRecord(v) => &v.object,
+            Self::IdBuffer(v) => &v.object,
+            Self::Placeholder(v) => &v.object,
+            Self::SortentsTable(v) => &v.object,
+            Self::SpatialFilter(v) => &v.object,
+            Self::SpatialIndex(v) => &v.object,
+            Self::LayerIndex(v) => &v.object,
+            Self::LayerFilter(v) => &v.object,
+            Self::ObjectPtr(v) => &v.object,
+            Self::CellStyleMap(v) => &v.object,
+            Self::TableContent(v) => &v.object,
+            Self::TableGeometry(v) => &v.object,
+            Self::FieldList(v) => &v.object,
+            Self::Scale(v) => &v.object,
+            Self::Material(v) => &v.object,
+            Self::VisualStyle(v) => &v.object,
+            Self::LightList(v) => &v.object,
+            Self::PlotSettings(v) => &v.object,
+            Self::SectionSettings(v) => &v.object,
+            Self::SectionManager(v) => &v.object,
+            Self::DataTable(v) => &v.object,
+            Self::VbaProject(v) => &v.object,
+            Self::WipeoutVariables(v) => &v.object,
+            Self::TableStyle(v) => &v.table.object,
+            Self::MLeaderStyle(v) => &v.table.object,
+            Self::GeoData(v) => &v.object,
+            Self::Sun(v) => &v.object,
+            Self::SunStudy(v) => &v.object,
+            Self::Field(v) => &v.object,
+            Self::DimAssoc(v) => &v.object,
+            Self::Opaque(v) => &v.object,
         }
     }
 }
@@ -162,6 +222,50 @@ impl DxfObjectDatabase {
     /// Handle of the root named object dictionary.
     pub fn root_handle(&self) -> &str {
         &self.root_handle
+    }
+
+    /// Updates the root named object dictionary handle when a loaded DXF uses a non-default
+    /// root handle (e.g. a `DICTIONARY` whose `330` owner is `"0"`).
+    /// When `remove_previous_if_empty` is `true`, removes the previous default root record if it
+    /// is still an empty unowned dictionary placeholder.
+    pub fn set_root_handle(&mut self, handle: &str, remove_previous_if_empty: bool) {
+        let norm = normalize_handle(handle);
+        if norm.is_empty() || is_null_handle(&norm) || norm == self.root_handle {
+            return;
+        }
+        if !matches!(
+            self.objects.get(&norm).map(|r| &r.payload),
+            Some(DxfDatabaseObjectPayload::Dictionary(_))
+        ) {
+            return;
+        }
+        let prev = std::mem::replace(&mut self.root_handle, norm);
+        if remove_previous_if_empty {
+            let can_remove = self.objects.get(&prev).is_some_and(|r| {
+                r.owner_handle.is_none()
+                    && match &r.payload {
+                        DxfDatabaseObjectPayload::Dictionary(d) => d.entries.is_empty(),
+                        _ => false,
+                    }
+            });
+            if can_remove {
+                self.objects.shift_remove(&prev);
+            }
+        }
+    }
+
+    /// Looks up a named entry directly inside the root named object dictionary, returning its target handle.
+    pub fn root_entry_handle(&self, name: &str) -> Option<&str> {
+        let rec = self.objects.get(&self.root_handle)?;
+        let entries = match &rec.payload {
+            DxfDatabaseObjectPayload::Dictionary(d) => &d.entries,
+            DxfDatabaseObjectPayload::DictionaryWithDefault(d) => &d.dictionary.entries,
+            _ => return None,
+        };
+        entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+            .map(|e| e.target_handle.as_str())
     }
 
     /// Returns a reference to the root named object dictionary.
@@ -260,6 +364,42 @@ impl DxfObjectDatabase {
             },
         );
         Ok(handle)
+    }
+
+    /// Inserts or replaces a database record loaded from a DXF stream without requiring
+    /// its owner handle to already be registered (since DXF `OBJECTS` records may appear
+    /// before their owning dictionary).
+    pub(crate) fn upsert_loaded(&mut self, mut record: DxfDatabaseRecord) -> String {
+        let handle = normalize_handle(&record.handle);
+        let handle = if handle.is_empty() || is_null_handle(&handle) {
+            self.allocate_handle()
+        } else {
+            if let Ok(num) = u64::from_str_radix(&handle, 16) {
+                if num >= self.next_handle {
+                    self.next_handle = num.saturating_add(1);
+                }
+            }
+            handle
+        };
+        record.handle = handle.clone();
+        record.owner_handle = record
+            .owner_handle
+            .take()
+            .map(|h| normalize_handle(&h))
+            .filter(|h| !h.is_empty() && !is_null_handle(h));
+        record.extension_dictionary = record
+            .extension_dictionary
+            .take()
+            .map(|h| normalize_handle(&h))
+            .filter(|h| !h.is_empty() && !is_null_handle(h));
+        record.persistent_reactors = record
+            .persistent_reactors
+            .into_iter()
+            .map(|h| normalize_handle(&h))
+            .filter(|h| !h.is_empty() && !is_null_handle(h))
+            .collect();
+        self.objects.insert(handle.clone(), record);
+        handle
     }
 
     /// Adds a named entry to a registered dictionary, updating the target's owner handle.
@@ -635,9 +775,9 @@ impl DxfObjectDatabase {
             rec.owner_handle = if old_h == &source_key {
                 Some(dest_key.clone())
             } else {
-                rec.owner_handle.as_deref().map(&resolve_handle)
+                rec.owner_handle.as_deref().map(resolve_handle)
             };
-            rec.extension_dictionary = rec.extension_dictionary.as_deref().map(&resolve_handle);
+            rec.extension_dictionary = rec.extension_dictionary.as_deref().map(resolve_handle);
             rec.persistent_reactors = rec
                 .persistent_reactors
                 .iter()

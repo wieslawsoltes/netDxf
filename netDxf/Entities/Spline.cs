@@ -50,6 +50,7 @@ namespace netDxf.Entities
         private readonly short degree;
         private bool isClosedPeriodic;
         private bool hasExplicitPeriodicControlPoints;
+        internal bool HasPlanarNormal { get; set; }
 
         private SplineKnotParameterization knotParameterization = SplineKnotParameterization.FitChord;
         private double knotTolerance = 0.0000001;
@@ -261,6 +262,8 @@ namespace netDxf.Entities
                 }
 
                 this.controlPoints = new Vector3[0];
+                this.weights = new double[0];
+                this.knots = new double[0];
             }
             else
             {
@@ -354,13 +357,14 @@ namespace netDxf.Entities
         {
             if (source == null) throw new ArgumentNullException(nameof(source));
             this.controlPoints = (Vector3[]) source.controlPoints.Clone();
-            this.weights = source.weights == null ? null : (double[]) source.weights.Clone();
-            this.knots = source.knots == null ? null : (double[]) source.knots.Clone();
+            this.weights = source.weights == null ? new double[0] : (double[]) source.weights.Clone();
+            this.knots = source.knots == null ? new double[0] : (double[]) source.knots.Clone();
             this.fitPoints = (Vector3[]) source.fitPoints.Clone();
             this.degree = source.degree;
             this.creationMethod = source.creationMethod;
             this.isClosedPeriodic = source.isClosedPeriodic;
             this.hasExplicitPeriodicControlPoints = source.hasExplicitPeriodicControlPoints;
+            this.HasPlanarNormal = source.HasPlanarNormal;
             this.knotParameterization = source.knotParameterization;
             this.knotTolerance = source.knotTolerance;
             this.ctrlPointTolerance = source.ctrlPointTolerance;
@@ -505,7 +509,11 @@ namespace netDxf.Entities
         {
             get
             {
-                return this.controlPoints[0].Equals(this.controlPoints[this.controlPoints.Length - 1]);
+                if (this.controlPoints.Length > 0)
+                {
+                    return this.controlPoints[0].Equals(this.controlPoints[this.controlPoints.Length - 1]);
+                }
+                return this.fitPoints.Length > 1 && this.fitPoints[0].Equals(this.fitPoints[this.fitPoints.Length - 1]);
             }
         }
 
@@ -581,7 +589,7 @@ namespace netDxf.Entities
             // U'[i] = a + b - U[m-i], where [a,b] is the active knot domain.
             // Prepare all values before changing any caller-visible arrays.
             double[] reversedKnots = null;
-            if (this.knots != null)
+            if (this.knots != null && this.knots.Length > this.degree)
             {
                 double a = this.knots[this.degree];
                 double b = this.knots[this.knots.Length - this.degree - 1];
@@ -607,7 +615,7 @@ namespace netDxf.Entities
             Array.Reverse(this.fitPoints);
             Array.Reverse(this.controlPoints);
             if (this.weights != null) Array.Reverse(this.weights);
-            if (this.isClosedPeriodic && !this.hasExplicitPeriodicControlPoints)
+            if (this.isClosedPeriodic && !this.hasExplicitPeriodicControlPoints && this.controlPoints.Length >= this.degree)
             {
                 // Serialized/evaluated periodic controls prepend the last p
                 // stored controls. Rotate the reversed stored polygon by p so
@@ -833,7 +841,7 @@ namespace netDxf.Entities
 
         #region private methods
 
-        private static double[] CreateKnotVector(int numControlPoints, int degree, bool isPeriodic)
+        internal static double[] CreateKnotVector(int numControlPoints, int degree, bool isPeriodic)
         {
             // create knot vector
             int numKnots;

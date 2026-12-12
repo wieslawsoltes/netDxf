@@ -74,6 +74,48 @@ impl Transparency {
         result
     }
 
+    /// Decodes a packed DXF group `440` transparency value honoring the high type byte:
+    /// - `0x00` / `0x03` => `ByLayer`
+    /// - `0x01` => `ByBlock`
+    /// - `0x02` => explicit alpha byte (`0` = 90% transparent, `255` = 0% opaque)
+    pub fn from_dxf_alpha_value(value: i32) -> Self {
+        let bytes = value.to_le_bytes();
+        let mut result = match bytes[3] {
+            0 | 3 => Self::BY_LAYER,
+            1 => Self::BY_BLOCK,
+            2 => {
+                let pct = (100.0 - (bytes[0] as f64 / 255.0) * 100.0).round() as i16;
+                Self {
+                    value: pct.clamp(0, 90),
+                    stored_alpha_value: None,
+                }
+            }
+            _ => {
+                let pct = (100.0 - (bytes[0] as f64 / 255.0) * 100.0) as i16;
+                Self::from_cad_index(pct)
+            }
+        };
+        result.stored_alpha_value = Some(value);
+        result
+    }
+
+    /// Returns the effective opacity in `[0.0, 1.0]` (`1.0` = fully opaque), properly
+    /// honoring packed `0x0200_0000` alpha mode when `stored_alpha_value` is present.
+    #[inline]
+    pub fn effective_opacity(self) -> f64 {
+        if let Some(packed) = self.stored_alpha_value {
+            let bytes = packed.to_le_bytes();
+            if bytes[3] == 2 {
+                return (bytes[0] as f64 / 255.0).clamp(0.0, 1.0);
+            }
+        }
+        if self.is_by_layer() || self.is_by_block() {
+            1.0
+        } else {
+            ((100 - self.value) as f64 / 100.0).clamp(0.0, 1.0)
+        }
+    }
+
     pub fn from_layer_state_alpha_value(value: i32) -> Self {
         if value == 0 {
             Self { value: 0, stored_alpha_value: Some(0) }

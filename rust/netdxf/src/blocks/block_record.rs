@@ -11,6 +11,7 @@ pub struct BlockRecord {
     pub allow_exploding: bool,
     pub scale_uniformly: bool,
     pub layout_handle: Option<String>,
+    pub preview_icon: Vec<u8>,
 }
 
 impl BlockRecord {
@@ -22,6 +23,7 @@ impl BlockRecord {
             allow_exploding: true,
             scale_uniformly: false,
             layout_handle: None,
+            preview_icon: Vec::new(),
         }
     }
 
