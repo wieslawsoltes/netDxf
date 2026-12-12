@@ -770,8 +770,8 @@ namespace netDxf.IO
                 }
             }
 
-            if (Vector3.Equals(Vector3.Zero, ucsXDir) ||
-                Vector3.Equals(Vector3.Zero, ucsYDir) ||
+            if (Vector3.Equals(Vector3.Zero, ucsXDir, 0.0) ||
+                Vector3.Equals(Vector3.Zero, ucsYDir, 0.0) ||
                 !Vector3.ArePerpendicular(ucsXDir, ucsYDir))
             {
                 ucsXDir = Vector3.UnitX;
@@ -1944,10 +1944,6 @@ namespace netDxf.IO
                         break;
                     case 142:
                         dimtsz = this.chunk.ReadDouble();
-                        if (dimtsz < 0.0)
-                        {
-                            dimtsz = defaultDim.TickSize;
-                        }
                         this.chunk.Next();
                         break;
                     case 145:
@@ -2993,8 +2989,8 @@ namespace netDxf.IO
                 return null;
             }
 
-            if (Vector3.Equals(Vector3.Zero, xDir) ||
-                Vector3.Equals(Vector3.Zero, yDir) ||
+            if (Vector3.Equals(Vector3.Zero, xDir, 0.0) ||
+                Vector3.Equals(Vector3.Zero, yDir, 0.0) ||
                 !Vector3.ArePerpendicular(xDir, yDir))
             {
                 xDir = Vector3.UnitX;

@@ -92,8 +92,8 @@ namespace netDxf.Tables
         internal UCS(string name, Vector3 origin, Vector3 xDirection, Vector3 yDirection, bool checkName)
             : base(name, DxfObjectCode.Ucs, checkName)
         {
-            if (Vector3.Equals(Vector3.Zero, xDirection) ||
-                Vector3.Equals(Vector3.Zero, yDirection) ||
+            if (Vector3.Equals(Vector3.Zero, xDirection, 0.0) ||
+                Vector3.Equals(Vector3.Zero, yDirection, 0.0) ||
                 !Vector3.ArePerpendicular(xDirection, yDirection))
             {
                 throw new ArgumentException("X-axis direction and Y-axis direction must be non-zero and perpendicular.");
@@ -242,8 +242,8 @@ namespace netDxf.Tables
         /// <param name="yDirection">Y-axis direction in WCS.</param>
         public void SetAxis(Vector3 xDirection, Vector3 yDirection)
         {
-            if (Vector3.Equals(Vector3.Zero, xDirection) ||
-                Vector3.Equals(Vector3.Zero, yDirection) ||
+            if (Vector3.Equals(Vector3.Zero, xDirection, 0.0) ||
+                Vector3.Equals(Vector3.Zero, yDirection, 0.0) ||
                 !Vector3.ArePerpendicular(xDirection, yDirection))
             {
                 throw new ArgumentException("X-axis direction and Y-axis direction must be non-zero and perpendicular.");

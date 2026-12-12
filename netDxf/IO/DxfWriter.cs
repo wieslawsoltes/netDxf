@@ -2240,7 +2240,7 @@ namespace netDxf.IO
             this.chunk.Write(230, leader.Normal.Z);
 
             Vector3 xDir = MathHelper.Transform(leader.Direction, leader.Normal, 0.0);
-            if (Vector3.Equals(Vector3.Zero, xDir))
+            if (Vector3.Equals(Vector3.Zero, xDir, 0.0))
             {
                 xDir = MathHelper.Transform(Vector2.UnitX, leader.Normal, 0.0);
             }

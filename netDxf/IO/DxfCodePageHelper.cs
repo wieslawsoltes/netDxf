@@ -187,23 +187,21 @@ namespace netDxf.IO
         public static bool TryResolveCodePage(string name, out int codePage)
         {
             codePage = 0;
-            if (string.IsNullOrWhiteSpace(name))
+            if (string.IsNullOrEmpty(name))
             {
                 return false;
             }
 
-            string trimmed = name.Trim();
-            if (NamedCodePages.TryGetValue(trimmed, out codePage))
+            if (NamedCodePages.TryGetValue(name, out codePage))
             {
                 return true;
             }
 
             int prefixLength =
-                trimmed.StartsWith("ANSI_", StringComparison.OrdinalIgnoreCase) ? 5 :
-                trimmed.StartsWith("DOS_", StringComparison.OrdinalIgnoreCase) ? 4 :
-                trimmed.StartsWith("DOS", StringComparison.OrdinalIgnoreCase) ? 3 : -1;
-            if (prefixLength > 0 && prefixLength < trimmed.Length &&
-                int.TryParse(trimmed.Substring(prefixLength), NumberStyles.None, CultureInfo.InvariantCulture, out codePage) &&
+                name.StartsWith("ANSI_", StringComparison.OrdinalIgnoreCase) ? 5 :
+                name.StartsWith("DOS", StringComparison.OrdinalIgnoreCase) ? 3 : -1;
+            if (prefixLength > 0 && prefixLength < name.Length &&
+                int.TryParse(name.Substring(prefixLength), NumberStyles.None, CultureInfo.InvariantCulture, out codePage) &&
                 codePage > 0)
             {
                 return true;
