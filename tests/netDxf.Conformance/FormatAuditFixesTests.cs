@@ -1761,10 +1761,16 @@ internal static partial class Program
         doc.Entities.Add(new Polyline3D(new[] { Vector3.Zero }) { SmoothType = PolylineSmoothType.Cubic });
         doc.Entities.Add(new Wipeout(0, 0, 10, 10));
         var meshLayer = new Layer("MESH_LAYER");
+        var faceLayer = new Layer("FACE_LAYER");
         doc.Layers.Add(meshLayer);
+        doc.Layers.Add(faceLayer);
         var polyface = new PolyfaceMesh(
             new[] { Vector3.Zero, Vector3.UnitX, Vector3.UnitY },
-            new[] { new PolyfaceMeshFace(new short[] { 1, 2, 3 }) })
+            new[]
+            {
+                new PolyfaceMeshFace(new short[] { 1, 2, 3 }),
+                new PolyfaceMeshFace(new short[] { 1, 2, 3 }) { Layer = faceLayer }
+            })
         { Layer = meshLayer };
         doc.Entities.Add(polyface);
 
@@ -1779,9 +1785,11 @@ internal static partial class Program
             Check(wipeoutRec.Tags.Any(t => t.Code == 90 && (int)t.Value == 0), "WIPEOUT emits (90, 0)");
             Check(wipeoutRec.Tags.Any(t => t.Code == 70 && (short)t.Value == 7), "WIPEOUT emits (70, 7)");
 
-            var faceVertexRec = raw.Sections.Single(s => s.Name == "ENTITIES").Records.Single(r =>
-                r.Name == "VERTEX" && r.Tags.Any(t => t.Code == 100 && (string)t.Value == "AcDbFaceRecord"));
-            Check(faceVertexRec.Tags.Any(t => t.Code == 8 && (string)t.Value == "MESH_LAYER"), "Polyface face VERTEX emits required group 8");
+            var faceVertexRecs = raw.Sections.Single(s => s.Name == "ENTITIES").Records.Where(r =>
+                r.Name == "VERTEX" && r.Tags.Any(t => t.Code == 100 && (string)t.Value == "AcDbFaceRecord")).ToList();
+            Check(faceVertexRecs.Count == 2, "Expected two polyface face VERTEX records");
+            Check(!faceVertexRecs[0].Tags.Any(t => t.Code == 8), "Default polyface face VERTEX omits redundant group 8");
+            Check(faceVertexRecs[1].Tags.Any(t => t.Code == 8 && (string)t.Value == "FACE_LAYER"), "Explicit face layer emits group 8");
 
             var stateXRecord = raw.Sections.Single(s => s.Name == "OBJECTS").Records.Single(r =>
                 r.Name == "XRECORD" && r.Tags.Any(t => t.Code == 6 && (string)t.Value == "MISSING_LTYPE"));

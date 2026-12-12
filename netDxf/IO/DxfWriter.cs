@@ -2787,8 +2787,11 @@ namespace netDxf.IO
                 }
                 else
                 {
-                    // each face in a polyface mesh must emit required group 8 (face layer or owning mesh layer)
-                    this.chunk.Write(8, v.Layer != null ? this.EncodeNonAsciiCharacters(v.Layer.Name) : layerName);
+                    // each face in a polyface mesh can have its own layer
+                    if (v.Layer != null)
+                    {
+                        this.chunk.Write(8, this.EncodeNonAsciiCharacters(v.Layer.Name));
+                    }
 
                     // each face in a polyface mesh can have its own color
                     if (v.Color != null)
