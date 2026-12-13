@@ -342,7 +342,16 @@ public sealed partial class CadSceneBuilder
                 var hDirRaw = table["HorizontalDirection"].Vector();
                 var xDir = hDirRaw.Length > 1e-9 ? hDirRaw / hDirRaw.Length : basis.X;
                 var yRaw = Vec3.Cross(basis.Z, xDir);
-                var yDir = yRaw.Length > 1e-9 ? yRaw / yRaw.Length : basis.Y;
+                Vec3 yDir;
+                if (yRaw.Length > 1e-9)
+                {
+                    yDir = yRaw / yRaw.Length;
+                }
+                else
+                {
+                    xDir = basis.X;
+                    yDir = basis.Y;
+                }
                 var cellBasis = new Affine3(xDir, yDir, basis.Z, Vec3.Zero);
 
                 var rowOffsets = new double[nRows + 1];
@@ -416,7 +425,7 @@ public sealed partial class CadSceneBuilder
                                         if (v > 1) tagRowSpan = v;
                                         break;
                                     }
-                                    case 179:
+                                    case 174:
                                     case 284:
                                     {
                                         var t = valField.Text.Trim();

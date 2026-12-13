@@ -214,12 +214,19 @@ internal static class PerspectiveItemProjection
             var clipBuilder = ImmutableArray.CreateBuilder<RenderClip>(source.Clips.Length + 1);
             foreach (var srcClip in source.Clips)
             {
+                var hasPolygon = !srcClip.Contours.IsDefaultOrEmpty
+                    && srcClip.Contours.Any(c => !c.Points.IsDefaultOrEmpty && c.Points.Length >= 3);
                 var projected = Polygons(srcClip.Contours);
-                if (projected.IsEmpty) continue;
+                if (projected.IsEmpty)
+                {
+                    if (!srcClip.Inverted && hasPolygon) return null;
+                    continue;
+                }
                 var cb = Bounds2.Empty;
                 foreach (var c in projected)
                     foreach (var p in c.Points) cb = cb.Include(p);
                 if (!cb.IsEmpty) clipBuilder.Add(new(projected, cb, srcClip.Inverted));
+                else if (!srcClip.Inverted && hasPolygon) return null;
             }
             clipBuilder.Add(view.Clip);
             clips = clipBuilder.ToImmutable();

@@ -329,26 +329,41 @@ impl PerspectiveItemProjection {
                     Vec::new()
                 };
                 if all_corners_in_front && foot.len() >= 3 {
-                    let mut fb = Bounds2::EMPTY;
-                    for &p in &foot {
-                        fb = fb.include(p);
+                    let discard = if img.clip_polygon.len() >= 3 {
+                        let clipped_poly = clip_polygon(&img.clip_polygon);
+                        if !img.clip_outside && clipped_poly.len() < 3 {
+                            true
+                        } else {
+                            img.clip_polygon = clipped_poly;
+                            false
+                        }
+                    } else {
+                        if !img.clip_polygon.is_empty() {
+                            img.clip_polygon.clear();
+                        }
+                        false
+                    };
+                    if discard {
+                        projected_image = None;
+                    } else {
+                        let mut fb = Bounds2::EMPTY;
+                        for &p in &foot {
+                            fb = fb.include(p);
+                        }
+                        bounds = bounds.union(fb);
+                        for c in &mut img.corners {
+                            *c = divide(matrix.point(*c));
+                        }
+                        image_clip = Some(RenderClip {
+                            bounds: fb,
+                            polygon: foot.clone(),
+                            contours: vec![RenderContour {
+                                points: foot,
+                                closed: true,
+                            }],
+                            inverted: false,
+                        });
                     }
-                    bounds = bounds.union(fb);
-                    for c in &mut img.corners {
-                        *c = divide(matrix.point(*c));
-                    }
-                    if !img.clip_polygon.is_empty() {
-                        img.clip_polygon = clip_polygon(&img.clip_polygon);
-                    }
-                    image_clip = Some(RenderClip {
-                        bounds: fb,
-                        polygon: foot.clone(),
-                        contours: vec![RenderContour {
-                            points: foot,
-                            closed: true,
-                        }],
-                        inverted: false,
-                    });
                 } else {
                     projected_image = None;
                 }
@@ -415,6 +430,8 @@ impl PerspectiveItemProjection {
                     contours: projected_contours,
                     inverted: clip.inverted,
                 });
+            } else if !clip.inverted && clip.has_polygon_geometry() {
+                return None;
             }
         }
         if view.clip_contours.is_empty() {

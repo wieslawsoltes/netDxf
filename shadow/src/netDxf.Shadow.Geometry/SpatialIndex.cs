@@ -47,7 +47,7 @@ public sealed class SpatialIndex
             var before = ItemBounds(index);
             if (before == box) continue;
             changed = true;
-            rebuild |= before.IsEmpty != box.IsEmpty;
+            rebuild |= IsValidBounds(before) != IsValidBounds(box);
             if (bounds[index] == box) items.Remove(index); else items[index] = box;
             for (var node = leaves[index]; node >= 0 && affected.Add(node); node = parents[node]) { }
         }

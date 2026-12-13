@@ -21,15 +21,15 @@ pub struct RenderClip {
 
 impl RenderClip {
     pub fn contours(&self) -> Vec<RenderContour> {
-        if !self.contours.is_empty() {
+        if self.contours.iter().any(|c| c.points.len() >= 3) {
             self.contours.clone()
-        } else if self.polygon.is_empty() {
-            Vec::new()
-        } else {
+        } else if self.polygon.len() >= 3 {
             vec![RenderContour {
                 points: self.polygon.clone(),
                 closed: true,
             }]
+        } else {
+            Vec::new()
         }
     }
 

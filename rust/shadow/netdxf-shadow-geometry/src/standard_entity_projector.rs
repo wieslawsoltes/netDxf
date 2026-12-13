@@ -3027,7 +3027,7 @@ impl IEntityProjector for StandardEntityProjector {
                         max_chars * t.height * 0.62 * t.width_factor
                     });
                     let box_h = line_count * t.height * t.line_spacing.factor.max(0.5) * 1.35;
-                    let margin = t.height * (src.background_border_factor - 1.0).max(0.15) * 0.5;
+                    let margin = t.height * (src.background_border_factor - 1.0).max(0.0) * 0.5;
                     let align = t.alignment.to_ascii_lowercase();
                     let x0 = if align.contains("center") {
                         -box_w * 0.5 - margin

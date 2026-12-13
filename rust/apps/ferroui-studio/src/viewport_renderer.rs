@@ -1911,9 +1911,15 @@ fn sub_tile_local_bounds(
     bounds: (f64, f64, f64, f64),
     zoom: f64,
     dpi_scale: f64,
+    world_matrix: &Matrix,
 ) -> Vec<(f64, f64, f64, f64)> {
     let (x0, y0, x1, y1) = bounds;
-    let max_logical = max_logical_path_extent(dpi_scale);
+    let scale = if dpi_scale.is_finite() && dpi_scale >= 1.0 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    let max_logical = max_logical_path_extent(scale);
     let span_x = (x1 - x0) * zoom;
     let span_y = (y1 - y0) * zoom;
     if !span_x.is_finite() || !span_y.is_finite() || (span_x <= max_logical && span_y <= max_logical)
@@ -1925,21 +1931,58 @@ fn sub_tile_local_bounds(
     let rows = ((y1 - y0) / step).ceil().clamp(1.0, 16.0) as usize;
     let dx = (x1 - x0) / (cols as f64);
     let dy = (y1 - y0) / (rows as f64);
+    let can_snap = world_matrix.m12.abs() < 1e-12
+        && world_matrix.m21.abs() < 1e-12
+        && world_matrix.m11.is_finite()
+        && world_matrix.m22.is_finite()
+        && world_matrix.m31.is_finite()
+        && world_matrix.m32.is_finite()
+        && world_matrix.m11.abs() > 1e-12
+        && world_matrix.m22.abs() > 1e-12;
+
+    let mut xs = Vec::with_capacity(cols + 1);
+    xs.push(x0);
+    for cx in 1..cols {
+        let mut lx = x0 + (cx as f64) * dx;
+        if can_snap {
+            lx = (((lx * world_matrix.m11 + world_matrix.m31) * scale).round() / scale
+                - world_matrix.m31)
+                / world_matrix.m11;
+            let prev = *xs.last().unwrap_or(&x0);
+            lx = lx.clamp(prev, x1);
+        }
+        xs.push(lx);
+    }
+    xs.push(x1);
+
+    let mut ys = Vec::with_capacity(rows + 1);
+    ys.push(y0);
+    for ry in 1..rows {
+        let mut ly = y0 + (ry as f64) * dy;
+        if can_snap {
+            ly = (((ly * world_matrix.m22 + world_matrix.m32) * scale).round() / scale
+                - world_matrix.m32)
+                / world_matrix.m22;
+            let prev = *ys.last().unwrap_or(&y0);
+            ly = ly.clamp(prev, y1);
+        }
+        ys.push(ly);
+    }
+    ys.push(y1);
+
     let mut out = Vec::with_capacity(cols * rows);
     for ry in 0..rows {
-        let ty0 = y0 + (ry as f64) * dy;
-        let ty1 = if ry + 1 == rows {
-            y1
-        } else {
-            y0 + ((ry + 1) as f64) * dy
-        };
+        let ty0 = ys[ry];
+        let ty1 = ys[ry + 1];
+        if ty1 <= ty0 {
+            continue;
+        }
         for cx in 0..cols {
-            let tx0 = x0 + (cx as f64) * dx;
-            let tx1 = if cx + 1 == cols {
-                x1
-            } else {
-                x0 + ((cx + 1) as f64) * dx
-            };
+            let tx0 = xs[cx];
+            let tx1 = xs[cx + 1];
+            if tx1 <= tx0 {
+                continue;
+            }
             out.push((tx0, ty0, tx1, ty1));
         }
     }
@@ -2200,6 +2243,7 @@ fn draw_static_clip_group_inner(
     visible_world: Bounds2,
     local_clip_rect: (f64, f64, f64, f64),
     local_inv_clip: (f64, f64, f64, f64),
+    world_matrix: Matrix,
     world_matrix_inv: Matrix,
     check_highlights: bool,
     group_active_dots: &mut Vec<StaticDot>,
@@ -2227,6 +2271,7 @@ fn draw_static_clip_group_inner(
         vp,
         visible_world,
         local_inv_clip,
+        world_matrix,
         bg_argb,
         dpi_scale,
         &mut counters.visible_items_est,
@@ -2481,7 +2526,6 @@ fn draw_static_clip_group_inner(
         context.pop(pushed_inv);
     }
 
-    counters.visible_items_est += group.item_count;
     pop_cached_clips(state, context, clip_mark);
 }
 
@@ -2500,6 +2544,7 @@ fn draw_static_clip_group(
     visible_world: Bounds2,
     local_clip_rect: (f64, f64, f64, f64),
     local_inv_clip: (f64, f64, f64, f64),
+    world_matrix: Matrix,
     world_matrix_inv: Matrix,
     check_highlights: bool,
     group_active_dots: &mut Vec<StaticDot>,
@@ -2509,17 +2554,21 @@ fn draw_static_clip_group(
         return;
     }
     if clip_chain_needs_viewport_tiling(&group.clips, vp, local_inv_clip, dpi_scale) {
-        for tile_bounds in sub_tile_local_bounds(local_inv_clip, vp.zoom, dpi_scale) {
+        let pad = 16.0 / vp.zoom.max(1e-9);
+        let mut drew_any_tile = false;
+        for tile_bounds in sub_tile_local_bounds(local_inv_clip, vp.zoom, dpi_scale, &world_matrix)
+        {
             let (tx0, ty0, tx1, ty1) = tile_bounds;
-            let tile_world = Bounds2::new(
-                tx0 + cache.origin.x,
-                ty0 + cache.origin.y,
-                tx1 + cache.origin.x,
-                ty1 + cache.origin.y,
+            let tile_visible_world = Bounds2::new(
+                tx0 + cache.origin.x - pad,
+                ty0 + cache.origin.y - pad,
+                tx1 + cache.origin.x + pad,
+                ty1 + cache.origin.y + pad,
             );
-            if !bounds_intersects(group.world_bounds, tile_world) {
+            if !bounds_intersects(group.world_bounds, tile_visible_world) {
                 continue;
             }
+            drew_any_tile = true;
             let tok = context.push_clip(Rect::new(tx0, ty0, tx1 - tx0, ty1 - ty0));
             draw_static_clip_group_inner(
                 state,
@@ -2532,15 +2581,19 @@ fn draw_static_clip_group(
                 h,
                 bg_argb,
                 dpi_scale,
-                tile_world,
+                tile_visible_world,
                 tile_bounds,
                 tile_bounds,
+                world_matrix,
                 world_matrix_inv,
                 check_highlights,
                 group_active_dots,
                 counters,
             );
             context.pop(tok);
+        }
+        if drew_any_tile {
+            counters.visible_items_est += group.item_count;
         }
     } else {
         draw_static_clip_group_inner(
@@ -2557,11 +2610,13 @@ fn draw_static_clip_group(
             visible_world,
             local_clip_rect,
             local_inv_clip,
+            world_matrix,
             world_matrix_inv,
             check_highlights,
             group_active_dots,
             counters,
         );
+        counters.visible_items_est += group.item_count;
     }
 }
 
@@ -2607,6 +2662,7 @@ fn draw_static_scene_passes(
             vp,
             visible_world,
             local_inv_clip,
+            world_matrix,
             bg_argb,
             scale,
             &mut counters.visible_items_est,
@@ -2779,6 +2835,7 @@ fn draw_static_scene_passes(
                 visible_world,
                 local_clip_rect,
                 local_inv_clip,
+                world_matrix,
                 world_matrix_inv,
                 check_highlights,
                 &mut group_active_dots,
@@ -2899,6 +2956,7 @@ fn draw_static_scene_passes(
                 visible_world,
                 local_clip_rect,
                 local_inv_clip,
+                world_matrix,
                 world_matrix_inv,
                 check_highlights,
                 &mut group_active_dots,
@@ -2997,54 +3055,120 @@ fn draw_highlight_overlays(
 
     let world_matrix = world_local_to_screen_matrix(vp, cache.origin);
     let world_matrix_inv = world_local_to_screen_matrix_inv(world_matrix);
+    let tile_pad = 16.0 / vp.zoom.max(1e-9);
 
     for (clip_grp, (hi_buckets, hi_dots)) in &grouped_hi {
-        let pushed_clip_scope = if let Some(g_idx) = *clip_grp
-            && let Some(group) = cache.clip_groups.get(g_idx)
+        let group_opt = clip_grp.and_then(|g_idx| cache.clip_groups.get(g_idx));
+        let tiles: Vec<Option<(f64, f64, f64, f64)>> = if let Some(group) = group_opt
+            && clip_chain_needs_viewport_tiling(&group.clips, vp, local_inv_clip, scale)
         {
-            let tok_world = context.push_transform(world_matrix);
-            let clip_mark = push_cached_clip_chain(
-                state,
-                context,
-                &group.clips,
-                vp,
-                visible_world,
-                local_inv_clip,
-                scale,
-            );
-            let tok_inv = context.push_transform(world_matrix_inv);
-            Some((tok_world, clip_mark, tok_inv))
+            sub_tile_local_bounds(local_inv_clip, vp.zoom, scale, &world_matrix)
+                .into_iter()
+                .map(Some)
+                .collect()
         } else {
-            None
+            vec![None]
         };
-        for (&(argb, w_key), figures) in hi_buckets {
-            if write_figures_into_geom(&state.scratch_overlay_geom, figures) {
-                let pen = state.pen(argb, f64::from(w_key) * 0.1);
-                let base: &Ref<Geometry> = state.scratch_overlay_geom.upcast_ref();
-                context.draw_geometry(None, Some(&pen), base);
-                counters.stroke_batches += 1;
+        let multi_tile = tiles.len() > 1;
+        let prebuilt_geoms: Vec<(Rc<dyn IPen>, Ref<StreamGeometry>)> = if multi_tile {
+            let mut geoms = Vec::with_capacity(hi_buckets.len());
+            for (&(argb, w_key), figures) in hi_buckets {
+                let geom = StreamGeometry::new();
+                let mut has_any = false;
+                {
+                    let mut gctx = geom.open();
+                    for (pts, closed) in figures {
+                        if pts.len() < 2 {
+                            continue;
+                        }
+                        gctx.begin_figure(pts[0], false);
+                        gctx.lines_to(&pts[1..], true);
+                        gctx.end_figure(*closed);
+                        has_any = true;
+                    }
+                }
+                if has_any {
+                    geoms.push((state.pen(argb, f64::from(w_key) * 0.1), geom));
+                }
             }
-        }
-        let mut last_dot_argb: Option<u32> = None;
-        let mut last_dot_brush: Option<Rc<dyn IBrush>> = None;
-        for &(dx, dy, dr, d_argb) in hi_dots {
-            if last_dot_argb != Some(d_argb) {
-                last_dot_brush = Some(state.brush(d_argb));
-                last_dot_argb = Some(d_argb);
-            }
-            if let Some(ref brush) = last_dot_brush {
-                context.draw_ellipse(
-                    Some(brush),
-                    None,
-                    Rect::new(dx - dr, dy - dr, dr * 2.0, dr * 2.0),
+            geoms
+        } else {
+            Vec::new()
+        };
+
+        for tile_opt in tiles {
+            let pushed_clip_scope = if let Some(group) = group_opt {
+                let (tile_visible, tile_inv_clip, tile_rect) = if let Some(tb) = tile_opt {
+                    let (tx0, ty0, tx1, ty1) = tb;
+                    let tile_world = Bounds2::new(
+                        tx0 + cache.origin.x - tile_pad,
+                        ty0 + cache.origin.y - tile_pad,
+                        tx1 + cache.origin.x + tile_pad,
+                        ty1 + cache.origin.y + tile_pad,
+                    );
+                    if !bounds_intersects(group.world_bounds, tile_world) {
+                        continue;
+                    }
+                    (tile_world, tb, Some(Rect::new(tx0, ty0, tx1 - tx0, ty1 - ty0)))
+                } else {
+                    (visible_world, local_inv_clip, None)
+                };
+                let tok_world = context.push_transform(world_matrix);
+                let tok_tile = tile_rect.map(|r| context.push_clip(r));
+                let clip_mark = push_cached_clip_chain(
+                    state,
+                    context,
+                    &group.clips,
+                    vp,
+                    tile_visible,
+                    tile_inv_clip,
+                    scale,
                 );
-                counters.dot_instances += 1;
+                let tok_inv = context.push_transform(world_matrix_inv);
+                Some((tok_world, tok_tile, clip_mark, tok_inv))
+            } else {
+                None
+            };
+            if multi_tile {
+                for (pen, geom) in &prebuilt_geoms {
+                    let base: &Ref<Geometry> = geom.upcast_ref();
+                    context.draw_geometry(None, Some(pen), base);
+                    counters.stroke_batches += 1;
+                }
+            } else {
+                for (&(argb, w_key), figures) in hi_buckets {
+                    if write_figures_into_geom(&state.scratch_overlay_geom, figures) {
+                        let pen = state.pen(argb, f64::from(w_key) * 0.1);
+                        let base: &Ref<Geometry> = state.scratch_overlay_geom.upcast_ref();
+                        context.draw_geometry(None, Some(&pen), base);
+                        counters.stroke_batches += 1;
+                    }
+                }
             }
-        }
-        if let Some((tok_world, clip_mark, tok_inv)) = pushed_clip_scope {
-            context.pop(tok_inv);
-            pop_cached_clips(state, context, clip_mark);
-            context.pop(tok_world);
+            let mut last_dot_argb: Option<u32> = None;
+            let mut last_dot_brush: Option<Rc<dyn IBrush>> = None;
+            for &(dx, dy, dr, d_argb) in hi_dots {
+                if last_dot_argb != Some(d_argb) {
+                    last_dot_brush = Some(state.brush(d_argb));
+                    last_dot_argb = Some(d_argb);
+                }
+                if let Some(ref brush) = last_dot_brush {
+                    context.draw_ellipse(
+                        Some(brush),
+                        None,
+                        Rect::new(dx - dr, dy - dr, dr * 2.0, dr * 2.0),
+                    );
+                    counters.dot_instances += 1;
+                }
+            }
+            if let Some((tok_world, tok_tile, clip_mark, tok_inv)) = pushed_clip_scope {
+                context.pop(tok_inv);
+                pop_cached_clips(state, context, clip_mark);
+                if let Some(tok) = tok_tile {
+                    context.pop(tok);
+                }
+                context.pop(tok_world);
+            }
         }
     }
 
@@ -3095,43 +3219,77 @@ fn draw_highlight_overlays(
             if !has_hi_rules && !has_hi_text {
                 continue;
             }
-            let tok_world = context.push_transform(world_matrix);
-            let clip_mark = push_cached_clip_chain(
-                state,
-                context,
+            let tiles: Vec<Option<(f64, f64, f64, f64)>> = if clip_chain_needs_viewport_tiling(
                 &group.clips,
                 vp,
-                visible_world,
                 local_inv_clip,
                 scale,
-            );
-            if has_hi_rules {
-                draw_highlighted_text_rules_only(
+            ) {
+                sub_tile_local_bounds(local_inv_clip, vp.zoom, scale, &world_matrix)
+                    .into_iter()
+                    .map(Some)
+                    .collect()
+            } else {
+                vec![None]
+            };
+            for tile_opt in tiles {
+                let (tile_visible, tile_inv_clip, tile_rect) = if let Some(tb) = tile_opt {
+                    let (tx0, ty0, tx1, ty1) = tb;
+                    let tile_world = Bounds2::new(
+                        tx0 + cache.origin.x - tile_pad,
+                        ty0 + cache.origin.y - tile_pad,
+                        tx1 + cache.origin.x + tile_pad,
+                        ty1 + cache.origin.y + tile_pad,
+                    );
+                    if !bounds_intersects(group.world_bounds, tile_world) {
+                        continue;
+                    }
+                    (tile_world, tb, Some(Rect::new(tx0, ty0, tx1 - tx0, ty1 - ty0)))
+                } else {
+                    (visible_world, local_inv_clip, None)
+                };
+                let tok_world = context.push_transform(world_matrix);
+                let tok_tile = tile_rect.map(|r| context.push_clip(r));
+                let clip_mark = push_cached_clip_chain(
                     state,
                     context,
-                    &group.text_rules,
-                    frame,
+                    &group.clips,
                     vp,
-                    visible_world,
+                    tile_visible,
+                    tile_inv_clip,
+                    scale,
                 );
+                if has_hi_rules {
+                    draw_highlighted_text_rules_only(
+                        state,
+                        context,
+                        &group.text_rules,
+                        frame,
+                        vp,
+                        tile_visible,
+                    );
+                }
+                if has_hi_text {
+                    let pushed_inv = context.push_transform(world_matrix_inv);
+                    counters.text_runs += draw_highlighted_text_only(
+                        state,
+                        context,
+                        &group.upright_texts,
+                        &group.affine_texts,
+                        cache.origin,
+                        cache.text_unit_scale,
+                        frame,
+                        vp,
+                        tile_visible,
+                    );
+                    context.pop(pushed_inv);
+                }
+                pop_cached_clips(state, context, clip_mark);
+                if let Some(tok) = tok_tile {
+                    context.pop(tok);
+                }
+                context.pop(tok_world);
             }
-            if has_hi_text {
-                let pushed_inv = context.push_transform(world_matrix_inv);
-                counters.text_runs += draw_highlighted_text_only(
-                    state,
-                    context,
-                    &group.upright_texts,
-                    &group.affine_texts,
-                    cache.origin,
-                    cache.text_unit_scale,
-                    frame,
-                    vp,
-                    visible_world,
-                );
-                context.pop(pushed_inv);
-            }
-            pop_cached_clips(state, context, clip_mark);
-            context.pop(tok_world);
         }
     }
 }
@@ -4982,7 +5140,8 @@ fn draw_clipped_local_region(
     if contours.is_empty() {
         return false;
     }
-    let tiles = sub_tile_local_bounds(local_clip_bounds, vp.zoom, dpi_scale);
+    let world_matrix = world_local_to_screen_matrix(vp, origin);
+    let tiles = sub_tile_local_bounds(local_clip_bounds, vp.zoom, dpi_scale, &world_matrix);
     let multi_tile = tiles.len() > 1;
     let brush = override_brush.unwrap_or_else(|| state.brush(fill_argb));
     let mut any_drawn = false;
@@ -5077,6 +5236,7 @@ fn draw_static_images(
     vp: Viewport,
     visible_world: Bounds2,
     local_inv_clip_bounds: (f64, f64, f64, f64),
+    world_matrix: Matrix,
     bg_argb: u32,
     dpi_scale: f64,
     visible_items_est: &mut usize,
@@ -5094,7 +5254,7 @@ fn draw_static_images(
             local_inv_clip_bounds,
             dpi_scale,
         ) {
-            sub_tile_local_bounds(local_inv_clip_bounds, vp.zoom, dpi_scale)
+            sub_tile_local_bounds(local_inv_clip_bounds, vp.zoom, dpi_scale, &world_matrix)
         } else {
             vec![local_inv_clip_bounds]
         };
@@ -5933,13 +6093,68 @@ mod tests {
     #[test]
     fn sub_tile_local_bounds_splits_5k_retina_viewport_within_atlas_limit() {
         // 2560x1440 logical at 2x Retina -> max_logical = 1800 -> must tile along X
-        let tiles = sub_tile_local_bounds((0.0, 0.0, 2560.0, 1440.0), 1.0, 2.0);
+        let mat = Matrix::new(1.0, 0.0, 0.0, -1.0, 0.0, 1440.0);
+        let tiles = sub_tile_local_bounds((0.0, 0.0, 2560.0, 1440.0), 1.0, 2.0, &mat);
         assert!(tiles.len() >= 2);
         let max_logical = max_logical_path_extent(2.0);
         for (x0, y0, x1, y1) in tiles {
             assert!((x1 - x0) <= max_logical + 1e-6);
             assert!((y1 - y0) <= max_logical + 1e-6);
         }
+    }
+
+    #[test]
+    fn sub_tile_local_bounds_snaps_interior_cuts_to_integer_device_pixels() {
+        let vp = Viewport {
+            center: Vec3::xy(123.456, -78.901),
+            zoom: 1.37,
+            width: 3000.0,
+            height: 2200.0,
+            rotation: 0.0,
+        };
+        let origin = Vec3::xy(100.0, -50.0);
+        let dpi_scale = 2.0;
+        let world_matrix = world_local_to_screen_matrix(vp, origin);
+        let bounds = local_inverted_clip_bounds(vp, origin, vp.width, vp.height);
+        let (bx0, by0, bx1, by1) = bounds;
+
+        let tiles = sub_tile_local_bounds(bounds, vp.zoom, dpi_scale, &world_matrix);
+        assert!(tiles.len() >= 4, "expected 2D sub-tiling on 3000x2200@2x");
+
+        let max_logical = max_logical_path_extent(dpi_scale);
+        let mut saw_interior_x = false;
+        let mut saw_interior_y = false;
+        for &(tx0, ty0, tx1, ty1) in &tiles {
+            assert!(tx1 > tx0 && ty1 > ty0, "must skip empty tiles");
+            assert!((tx1 - tx0) * vp.zoom <= max_logical + 1.0);
+            assert!((ty1 - ty0) * vp.zoom <= max_logical + 1.0);
+            for lx in [tx0, tx1] {
+                if (lx - bx0).abs() > 1e-9 && (lx - bx1).abs() > 1e-9 {
+                    saw_interior_x = true;
+                    let phys_x = (lx * world_matrix.m11 + world_matrix.m31) * dpi_scale;
+                    assert!(
+                        (phys_x - phys_x.round()).abs() < 1e-6,
+                        "interior X cut {lx} mapped to non-integer physical pixel {phys_x}"
+                    );
+                }
+            }
+            for ly in [ty0, ty1] {
+                if (ly - by0).abs() > 1e-9 && (ly - by1).abs() > 1e-9 {
+                    saw_interior_y = true;
+                    let phys_y = (ly * world_matrix.m22 + world_matrix.m32) * dpi_scale;
+                    assert!(
+                        (phys_y - phys_y.round()).abs() < 1e-6,
+                        "interior Y cut {ly} mapped to non-integer physical pixel {phys_y}"
+                    );
+                }
+            }
+        }
+        assert!(saw_interior_x && saw_interior_y);
+
+        // Rotated transform falls back gracefully to unrounded cuts
+        let rot = Matrix::new(0.8, 0.6, -0.6, 0.8, 12.3, 45.6);
+        let rot_tiles = sub_tile_local_bounds((0.0, 0.0, 3000.0, 2200.0), 1.0, 2.0, &rot);
+        assert!(rot_tiles.len() >= 4);
     }
 
     #[test]

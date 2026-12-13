@@ -126,13 +126,25 @@ function showStartupError(error) {
 }
 
 async function probeWebGpuAvailable() {
-  if (!globalThis.navigator?.gpu) {
-    return false;
-  }
+  let timerId;
   try {
-    return Boolean(await globalThis.navigator.gpu.requestAdapter());
+    const gpu = globalThis.navigator?.gpu;
+    if (typeof gpu?.requestAdapter !== "function") {
+      return false;
+    }
+    const adapterPromise = Promise.resolve()
+      .then(() => gpu.requestAdapter())
+      .catch(() => null);
+    const timeout = new Promise((resolve) => {
+      timerId = setTimeout(() => resolve(null), 2000);
+    });
+    return Boolean(await Promise.race([adapterPromise, timeout]));
   } catch {
     return false;
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
   }
 }
 
@@ -157,7 +169,6 @@ try {
               .then(({ instance, module }) => receiveInstance(instance, module))
               .catch((err) => {
                 showStartupError(err);
-                throw err;
               });
             return {};
           },

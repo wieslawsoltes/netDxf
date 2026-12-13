@@ -42,16 +42,16 @@ internal static class RenderGeometryCompiler
                         && (regions[0].IsBackgroundMask || text.HasBackgroundMask)
                         && regions[0].Contours.Length == 1
                         && regions[0].Contours[0].Closed
-                        && regions[0].Contours[0].Points.Length == 4;
+                        && (regions[0].Contours[0].Points.Length == 4 || regions[0].Contours[0].Points.Length == 5);
                     var hasFrame = text.HasTextFrame
                         && contours.Length == 1
                         && contours[0].Closed
-                        && contours[0].Points.Length == 4;
+                        && (contours[0].Points.Length == 4 || contours[0].Points.Length == 5);
                     if (hasMask || hasFrame)
                     {
                         var scale = text.BackgroundBorderOffsetFactor;
-                        var margin = double.IsFinite(scale) && scale > 1.0
-                            ? Math.Max(text.Height * (scale - 1.0), 1e-3)
+                        var margin = double.IsFinite(scale) && scale >= 1.0
+                            ? text.Height * (scale - 1.0) * 0.5
                             : Math.Max(text.Height * 0.25, 1e-3);
                         var x0 = layoutBox.MinX - margin;
                         var x1 = layoutBox.MaxX + margin;

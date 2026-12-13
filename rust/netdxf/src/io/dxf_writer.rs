@@ -5407,8 +5407,16 @@ impl DxfWriter {
                     }
                 }
             }
-            _ => {
+            Some(
+                crate::io::dxf_group_code::DxfTagValueType::String
+                | crate::io::dxf_group_code::DxfTagValueType::Handle,
+            ) => {
                 w.write_str(code, value)?;
+            }
+            None => {
+                if !w.is_binary() {
+                    w.write_str(code, value)?;
+                }
             }
         }
         Ok(())
@@ -6958,17 +6966,28 @@ impl DxfWriter {
                                 }
                             }
                             Some(crate::io::DxfTagValueType::BinaryData) => {
-                                let bytes =
-                                    crate::io::decode_hex(tag.value.trim()).unwrap_or_default();
-                                if bytes.is_empty() {
-                                    w.write_bytes(tag.code, &[])?;
-                                } else {
-                                    for chunk in bytes.chunks(127) {
-                                        w.write_bytes(tag.code, chunk)?;
+                                match crate::io::decode_hex(tag.value.trim()) {
+                                    Some(bytes) if bytes.is_empty() => {
+                                        w.write_bytes(tag.code, &[])?;
                                     }
+                                    Some(bytes) => {
+                                        for chunk in bytes.chunks(127) {
+                                            w.write_bytes(tag.code, chunk)?;
+                                        }
+                                    }
+                                    None if w.is_binary() => w.write_bytes(tag.code, &[])?,
+                                    None => w.write_str(tag.code, &tag.value)?,
                                 }
                             }
-                            _ => w.write_str(tag.code, &tag.value)?,
+                            Some(
+                                crate::io::DxfTagValueType::String
+                                | crate::io::DxfTagValueType::Handle,
+                            ) => w.write_str(tag.code, &tag.value)?,
+                            None => {
+                                if !w.is_binary() {
+                                    w.write_str(tag.code, &tag.value)?;
+                                }
+                            }
                         }
                     }
                     Self::write_xdata(&xr.object, w)?;

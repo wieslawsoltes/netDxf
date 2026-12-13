@@ -107,11 +107,12 @@ impl RenderGeometryCompiler {
                 && (regions[0].is_background_mask || base_t.has_background_mask)
                 && regions[0].contours.len() == 1
                 && regions[0].contours[0].closed
-                && regions[0].contours[0].points.len() == 4;
+                && (regions[0].contours[0].points.len() == 4
+                    || regions[0].contours[0].points.len() == 5);
             let has_frame = base_t.has_text_frame
                 && contours.len() == 1
                 && contours[0].closed
-                && contours[0].points.len() == 4;
+                && (contours[0].points.len() == 4 || contours[0].points.len() == 5);
             if has_mask || has_frame {
                 let x_len_sq = base_t.x_axis.length() * base_t.x_axis.length();
                 let y_len_sq = base_t.y_axis.length() * base_t.y_axis.length();
@@ -147,8 +148,8 @@ impl RenderGeometryCompiler {
                     }
                     if min_lx.is_finite() && max_lx > min_lx && max_ly > min_ly {
                         let scale = base_t.background_border_factor;
-                        let margin = if scale.is_finite() && scale > 1.0 {
-                            (base_t.height * (scale - 1.0)).max(1e-3)
+                        let margin = if scale.is_finite() && scale >= 1.0 {
+                            base_t.height * (scale - 1.0) * 0.5
                         } else {
                             (base_t.height * 0.25).max(1e-3)
                         };

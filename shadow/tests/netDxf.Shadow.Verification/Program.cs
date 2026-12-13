@@ -624,5 +624,65 @@ internal static class Program
         var smallW = itemSmall.Regions[0].Contours[0].Points.Max(p => p.X) - itemSmall.Regions[0].Contours[0].Points.Min(p => p.X);
         var wideW = itemWide.Regions[0].Contours[0].Points.Max(p => p.X) - itemWide.Regions[0].Contours[0].Points.Min(p => p.X);
         Require(wideW > smallW + 4.0, $"Authored MText ScaleFactor=3.0 must produce a wider mask than 1.5 (small={smallW:F2}, wide={wideW:F2}).");
+
+        // 6. SpatialIndex.Refit rebuilds BVH when non-finite NaN bounds refit to valid finite bounds
+        var refitSource = new SpatialIndex([
+            new Bounds2(double.NaN, 0, 10, 10),
+            new Bounds2(0, 0, 10, 10)
+        ]);
+        Require(refitSource.Query(new Bounds2(20, 20, 30, 30)).IsEmpty, "Initial NaN entry must not appear in SpatialIndex.");
+        var refitted = refitSource.Refit([new KeyValuePair<int, Bounds2>(0, new Bounds2(20, 20, 30, 30))]);
+        var refitHits = refitted.Query(new Bounds2(22, 22, 25, 25));
+        Require(refitHits.Length == 1 && refitHits[0] == 0,
+            "SpatialIndex.Refit from NaN bounds to finite bounds must rebuild BVH and return the refitted item.");
+        var keptHits = refitted.Query(new Bounds2(2, 2, 5, 5));
+        Require(keptHits.Length == 1 && keptHits[0] == 1,
+            "SpatialIndex.Refit must retain existing finite items after BVH rebuild.");
+
+        // 7. Table with HorizontalDirection || Normal falls back to orthonormal (basis.X, basis.Y) in both projection and block-cell expansion
+        var tblDoc = new DxfDocument();
+        var cellBlk = new Block("TBL_CELL_BLK");
+        cellBlk.Entities.Add(new Line(new Vector2(0, 0), new Vector2(10, 0)));
+        tblDoc.Blocks.Add(cellBlk);
+        var tblBaseSnap = new ShadowSession(tblDoc).Current;
+        var cellBlkId = tblBaseSnap.Objects.Values
+            .First(o => o.Kind == ShadowObjectKind.Block && string.Equals(tblBaseSnap.Read(o.Id)["Name"].Text, "TBL_CELL_BLK", StringComparison.OrdinalIgnoreCase)).Id;
+        var tblId = new ObjectId("H:TBL_SINGULAR");
+        var cellStruct = new ShadowValue.Structure("TableCell", ImmutableDictionary<string, ShadowValue>.Empty
+            .Add("Row", ShadowValue.From(0.0))
+            .Add("Column", ShadowValue.From(0.0))
+            .Add("CellType", ShadowValue.From(2.0))
+            .Add("Block", new ShadowValue.Reference(cellBlkId))
+            .Add("AutoFit", ShadowValue.From(false))
+            .Add("BlockScale", ShadowValue.From(1.0)));
+        var tblObj = new ShadowObject(tblId, "netDxf.Entities.Table", ShadowObjectKind.Entity,
+            ImmutableDictionary<string, ShadowValue>.Empty
+                .Add("Normal", ShadowValue.From(Vec3.UnitZ, false))
+                .Add("HorizontalDirection", ShadowValue.From(Vec3.UnitZ, false))
+                .Add("Position", ShadowValue.From(Vec3.Zero, false))
+                .Add("RowHeights", new ShadowValue.Sequence([ShadowValue.From(10.0)]))
+                .Add("ColumnWidths", new ShadowValue.Sequence([ShadowValue.From(20.0)]))
+                .Add("Cells", new ShadowValue.Sequence([cellStruct]))
+                .Add("IsVisible", ShadowValue.From(true)),
+            ImmutableHashSet<string>.Empty);
+        var modelBlockId = tblBaseSnap.Layout("Model")["AssociatedBlock"].Id
+            ?? throw new InvalidOperationException("Model layout has no AssociatedBlock.");
+        var modelBlockObj = tblBaseSnap.Objects[modelBlockId];
+        var existingEntities = modelBlockObj["Entities"] is ShadowValue.Sequence seq ? seq.Items : ImmutableArray<ShadowValue>.Empty;
+        var updatedModelBlock = modelBlockObj with
+        {
+            Properties = modelBlockObj.Properties.SetItem("Entities", new ShadowValue.Sequence(existingEntities.Add(new ShadowValue.Reference(tblId))))
+        };
+        var tblSnap = tblBaseSnap with
+        {
+            Objects = tblBaseSnap.Objects.SetItem(tblId, tblObj).SetItem(modelBlockId, updatedModelBlock)
+        };
+        var tblRender = new RenderCompiler().Compile(tblSnap);
+        var tblItem = tblRender.Items.First(i => i.Entity == tblId);
+        Require(tblItem.Bounds.Width > 19.0 && tblItem.Bounds.Height > 9.0,
+            $"Table with HorizontalDirection || Normal must use orthonormal fallback basis (got {tblItem.Bounds.Width:F2}x{tblItem.Bounds.Height:F2}).");
+        var cellItem = tblRender.Items.First(i => i.InsertPath.Contains(tblId));
+        Require(cellItem.Bounds.Width > 9.0,
+            $"Expanded Table block cell with HorizontalDirection || Normal must preserve horizontal span (got {cellItem.Bounds.Width:F2}).");
     }
 }

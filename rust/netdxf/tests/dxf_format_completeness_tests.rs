@@ -4788,4 +4788,42 @@ fn round7_deferred_styles_spline_fit_clone_and_subclasses() {
     assert!(bad_sp.trim(0.2, 0.8).is_none());
     assert!(!bad_sp.elevate_degree());
     assert!(bad_sp.evaluate_derivatives(0.5, 1).is_none());
+
+    // Round-7 second-pass: XRECORD unknown group code skipped in binary + non-hex 310 preserved in ASCII
+    let mut xr_bin_doc = DxfDocument::with_version(DxfVersion::AutoCad2018);
+    let xr_root = xr_bin_doc.object_database.root_handle().to_string();
+    let mut xr_raw = netdxf::objects::XRecord::new();
+    xr_raw.entries.push(DxfTag::new(500, "UNKNOWN_GROUP_CODE"));
+    xr_raw.entries.push(DxfTag::new(310, "NOT_HEX_RAW"));
+    xr_raw.entries.push(DxfTag::new(1, "KEEP_STR"));
+    let xr_h = xr_bin_doc
+        .object_database
+        .register(
+            DxfDatabaseObjectPayload::XRecord(xr_raw),
+            Some(&xr_root),
+            Some("9100"),
+        )
+        .expect("reg xr");
+    xr_bin_doc
+        .object_database
+        .add_dictionary_entry(&xr_root, "MY_RAW_XR", &xr_h, true)
+        .expect("dict xr");
+    // Binary DXF must skip unknown code 500 and reload cleanly without InvalidBinary
+    let xr_bin_bytes = xr_bin_doc.save_to_bytes(true).expect("save binary xr");
+    let xr_bin_rt = DxfDocument::load_from_bytes(&xr_bin_bytes).expect("reload binary xr");
+    if let DxfDatabaseObjectPayload::XRecord(rx) = &xr_bin_rt.object_database.get(&xr_h).unwrap().payload {
+        assert!(!rx.entries.iter().any(|t| t.code == 500));
+        assert!(rx.entries.iter().any(|t| t.code == 1 && t.value == "KEEP_STR"));
+    } else {
+        panic!("expected binary XRecord");
+    }
+    // ASCII DXF must preserve raw non-hex 310 string verbatim
+    let xr_asc_bytes = xr_bin_doc.save_to_bytes(false).expect("save ascii xr");
+    let xr_asc_rt = DxfDocument::load_from_bytes(&xr_asc_bytes).expect("reload ascii xr");
+    if let DxfDatabaseObjectPayload::XRecord(rx) = &xr_asc_rt.object_database.get(&xr_h).unwrap().payload {
+        assert!(rx.entries.iter().any(|t| t.code == 310 && t.value == "NOT_HEX_RAW"));
+        assert!(rx.entries.iter().any(|t| t.code == 500 && t.value == "UNKNOWN_GROUP_CODE"));
+    } else {
+        panic!("expected ascii XRecord");
+    }
 }

@@ -1116,7 +1116,16 @@ public sealed partial class StandardEntityProjector
         var hDirRaw = entity["HorizontalDirection"].Vector();
         var xDir = hDirRaw.Length > 1e-9 ? hDirRaw / hDirRaw.Length : basis.X;
         var yRaw = Vec3.Cross(basis.Z, xDir);
-        var yDir = yRaw.Length > 1e-9 ? yRaw / yRaw.Length : basis.Y;
+        Vec3 yDir;
+        if (yRaw.Length > 1e-9)
+        {
+            yDir = yRaw / yRaw.Length;
+        }
+        else
+        {
+            xDir = basis.X;
+            yDir = basis.Y;
+        }
 
         var rowOffsets = new double[nRows + 1];
         for (var r = 0; r < nRows; r++) rowOffsets[r + 1] = rowOffsets[r] + rowHeights[r];
@@ -1529,7 +1538,7 @@ public sealed partial class StandardEntityProjector
         var boxW = t.Width > 1e-6 ? t.Width : maxChars * t.Height * 0.62;
         var spacing = t.LineSpacing?.Factor ?? 1.0;
         var boxH = lineCount * t.Height * Math.Max(0.5, spacing) * 1.35;
-        var margin = t.Height * Math.Max(0.15, borderFactor - 1.0) * 0.5;
+        var margin = t.Height * Math.Max(0.0, borderFactor - 1.0) * 0.5;
         var align = t.Alignment ?? string.Empty;
         var x0 = align.Contains("Center", StringComparison.OrdinalIgnoreCase) ? -boxW * 0.5 - margin
             : align.Contains("Right", StringComparison.OrdinalIgnoreCase) ? -boxW - margin : -margin;

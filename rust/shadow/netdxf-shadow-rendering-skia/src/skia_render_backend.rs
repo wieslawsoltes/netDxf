@@ -1957,6 +1957,36 @@ fn div255(v: u32) -> u8 {
 }
 
 #[inline]
+fn blend_src_over_rgba(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 {
+        return;
+    }
+    let da = dst[3];
+    if sa == 255 || da == 0 {
+        dst[0] = sr;
+        dst[1] = sg;
+        dst[2] = sb;
+        dst[3] = sa;
+        return;
+    }
+    let aa = u32::from(sa);
+    let inv = 255 - aa;
+    if da == 255 {
+        dst[0] = div255(u32::from(sr) * aa + u32::from(dst[0]) * inv);
+        dst[1] = div255(u32::from(sg) * aa + u32::from(dst[1]) * inv);
+        dst[2] = div255(u32::from(sb) * aa + u32::from(dst[2]) * inv);
+        dst[3] = 255;
+    } else {
+        let d_w = u32::from(div255(u32::from(da) * inv));
+        let out_a = (aa + d_w).min(255);
+        dst[0] = ((u32::from(sr) * aa + u32::from(dst[0]) * d_w + out_a / 2) / out_a).min(255) as u8;
+        dst[1] = ((u32::from(sg) * aa + u32::from(dst[1]) * d_w + out_a / 2) / out_a).min(255) as u8;
+        dst[2] = ((u32::from(sb) * aa + u32::from(dst[2]) * d_w + out_a / 2) / out_a).min(255) as u8;
+        dst[3] = out_a as u8;
+    }
+}
+
+#[inline]
 fn effective_clip_bounds(
     w: usize,
     h: usize,
@@ -2129,11 +2159,6 @@ fn draw_disc_rgba(
             }
         }
     } else {
-        let a = u32::from(rgba[3]);
-        let inv = 255 - a;
-        let ra = u32::from(rgba[0]) * a;
-        let ga = u32::from(rgba[1]) * a;
-        let ba = u32::from(rgba[2]) * a;
         for py in y_lo..=y_hi {
             let oy = py - icy;
             let oy2 = f64::from(oy * oy);
@@ -2145,10 +2170,13 @@ fn draw_disc_rgba(
                     && (!has_poly || passes_poly_clips(f64::from(px) + 0.5, fy, clip_polygons))
                 {
                     let idx = (row + px as usize) * 4;
-                    pixels[idx] = div255(ra + u32::from(pixels[idx]) * inv);
-                    pixels[idx + 1] = div255(ga + u32::from(pixels[idx + 1]) * inv);
-                    pixels[idx + 2] = div255(ba + u32::from(pixels[idx + 2]) * inv);
-                    pixels[idx + 3] = 255;
+                    blend_src_over_rgba(
+                        &mut pixels[idx..idx + 4],
+                        rgba[0],
+                        rgba[1],
+                        rgba[2],
+                        rgba[3],
+                    );
                 }
             }
         }
@@ -2234,7 +2262,7 @@ fn build_aet_edges(
                 (y1, y0, x1, (x0 - x1) / (y0 - y1), -1)
             };
             let ys = (ymin - 0.5).ceil() as i32;
-            let ye = (ymax - 0.5).floor() as i32;
+            let ye = ((ymax - 0.5).ceil() as i32).saturating_sub(1);
             if ys > ye || ye < cy0 || ys > cy1 {
                 continue;
             }
@@ -2282,11 +2310,6 @@ fn fill_contours_aet_rgba(
     let mut next_edge = 0usize;
 
     let opaque = rgba[3] == 255;
-    let a = u32::from(rgba[3]);
-    let inv = 255 - a;
-    let ra = u32::from(rgba[0]) * a;
-    let ga = u32::from(rgba[1]) * a;
-    let ba = u32::from(rgba[2]) * a;
 
     for py in y_first..=y_last {
         while next_edge < edges.len() && edges[next_edge].y_start <= py {
@@ -2315,10 +2338,7 @@ fn fill_contours_aet_rgba(
                     }
                 } else {
                     for chunk in pixels[start..end].chunks_exact_mut(4) {
-                        chunk[0] = div255(ra + u32::from(chunk[0]) * inv);
-                        chunk[1] = div255(ga + u32::from(chunk[1]) * inv);
-                        chunk[2] = div255(ba + u32::from(chunk[2]) * inv);
-                        chunk[3] = 255;
+                        blend_src_over_rgba(chunk, rgba[0], rgba[1], rgba[2], rgba[3]);
                     }
                 }
             } else {
@@ -2330,10 +2350,13 @@ fn fill_contours_aet_rgba(
                     if opaque {
                         pixels[idx..idx + 4].copy_from_slice(&rgba);
                     } else {
-                        pixels[idx] = div255(ra + u32::from(pixels[idx]) * inv);
-                        pixels[idx + 1] = div255(ga + u32::from(pixels[idx + 1]) * inv);
-                        pixels[idx + 2] = div255(ba + u32::from(pixels[idx + 2]) * inv);
-                        pixels[idx + 3] = 255;
+                        blend_src_over_rgba(
+                            &mut pixels[idx..idx + 4],
+                            rgba[0],
+                            rgba[1],
+                            rgba[2],
+                            rgba[3],
+                        );
                     }
                 }
             }
@@ -2344,7 +2367,7 @@ fn fill_contours_aet_rgba(
                 let mut merged: Option<(i32, i32)> = None;
                 for pair in active.chunks_exact(2) {
                     let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
-                    let x1 = ((pair[1].0 - 0.5).floor() as i32).min(cx1);
+                    let x1 = ((pair[1].0 - 0.5).ceil() as i32).saturating_sub(1).min(cx1);
                     if x0 <= x1 {
                         match merged {
                             Some((m0, m1)) if x0 <= m1 + 1 => {
@@ -2371,7 +2394,7 @@ fn fill_contours_aet_rgba(
                     winding += pair[0].3;
                     if winding != 0 {
                         let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
-                        let x1 = ((pair[1].0 - 0.5).floor() as i32).min(cx1);
+                        let x1 = ((pair[1].0 - 0.5).ceil() as i32).saturating_sub(1).min(cx1);
                         if x0 <= x1 {
                             match merged {
                                 Some((m0, m1)) if x0 <= m1 + 1 => {
@@ -2486,33 +2509,13 @@ fn fill_contours_gradient_rgba(
                     if !has_poly || passes_poly_clips(f64::from(px) + 0.5, fy, clip_polygons) {
                         let rgba = lut[(t.clamp(0.0, 1.0) * 255.0).round() as usize];
                         let idx = (row + px as usize) * 4;
-                        if rgba[3] == 255 {
-                            pixels[idx..idx + 4].copy_from_slice(&rgba);
-                        } else if rgba[3] > 0 {
-                            let da = pixels[idx + 3];
-                            if da == 0 {
-                                pixels[idx..idx + 4].copy_from_slice(&rgba);
-                            } else if da == 255 {
-                                let aa = u32::from(rgba[3]);
-                                let inv = 255 - aa;
-                                pixels[idx] =
-                                    div255(u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * inv);
-                                pixels[idx + 1] =
-                                    div255(u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * inv);
-                                pixels[idx + 2] =
-                                    div255(u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * inv);
-                                pixels[idx + 3] = 255;
-                            } else {
-                                let aa = u32::from(rgba[3]);
-                                let inv = 255 - aa;
-                                let d_w = u32::from(div255(u32::from(da) * inv));
-                                let out_a = (aa + d_w).min(255);
-                                pixels[idx] = ((u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * d_w + out_a / 2) / out_a).min(255) as u8;
-                                pixels[idx + 1] = ((u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * d_w + out_a / 2) / out_a).min(255) as u8;
-                                pixels[idx + 2] = ((u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * d_w + out_a / 2) / out_a).min(255) as u8;
-                                pixels[idx + 3] = out_a as u8;
-                            }
-                        }
+                        blend_src_over_rgba(
+                            &mut pixels[idx..idx + 4],
+                            rgba[0],
+                            rgba[1],
+                            rgba[2],
+                            rgba[3],
+                        );
                     }
                     t += dt_dx_lin;
                 }
@@ -2524,33 +2527,13 @@ fn fill_contours_gradient_rgba(
                         let t = (dx.hypot(dy) * inv_rad).clamp(0.0, 1.0);
                         let rgba = lut[(t * 255.0).round() as usize];
                         let idx = (row + px as usize) * 4;
-                        if rgba[3] == 255 {
-                            pixels[idx..idx + 4].copy_from_slice(&rgba);
-                        } else if rgba[3] > 0 {
-                            let da = pixels[idx + 3];
-                            if da == 0 {
-                                pixels[idx..idx + 4].copy_from_slice(&rgba);
-                            } else if da == 255 {
-                                let aa = u32::from(rgba[3]);
-                                let inv = 255 - aa;
-                                pixels[idx] =
-                                    div255(u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * inv);
-                                pixels[idx + 1] =
-                                    div255(u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * inv);
-                                pixels[idx + 2] =
-                                    div255(u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * inv);
-                                pixels[idx + 3] = 255;
-                            } else {
-                                let aa = u32::from(rgba[3]);
-                                let inv = 255 - aa;
-                                let d_w = u32::from(div255(u32::from(da) * inv));
-                                let out_a = (aa + d_w).min(255);
-                                pixels[idx] = ((u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * d_w + out_a / 2) / out_a).min(255) as u8;
-                                pixels[idx + 1] = ((u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * d_w + out_a / 2) / out_a).min(255) as u8;
-                                pixels[idx + 2] = ((u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * d_w + out_a / 2) / out_a).min(255) as u8;
-                                pixels[idx + 3] = out_a as u8;
-                            }
-                        }
+                        blend_src_over_rgba(
+                            &mut pixels[idx..idx + 4],
+                            rgba[0],
+                            rgba[1],
+                            rgba[2],
+                            rgba[3],
+                        );
                     }
                     local = local + dlocal_dx;
                 }
@@ -2562,7 +2545,7 @@ fn fill_contours_gradient_rgba(
                 let mut merged: Option<(i32, i32)> = None;
                 for pair in active.chunks_exact(2) {
                     let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
-                    let x1 = ((pair[1].0 - 0.5).floor() as i32).min(cx1);
+                    let x1 = ((pair[1].0 - 0.5).ceil() as i32).saturating_sub(1).min(cx1);
                     if x0 <= x1 {
                         match merged {
                             Some((m0, m1)) if x0 <= m1 + 1 => {
@@ -2589,7 +2572,7 @@ fn fill_contours_gradient_rgba(
                     winding += pair[0].3;
                     if winding != 0 {
                         let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
-                        let x1 = ((pair[1].0 - 0.5).floor() as i32).min(cx1);
+                        let x1 = ((pair[1].0 - 0.5).ceil() as i32).saturating_sub(1).min(cx1);
                         if x0 <= x1 {
                             match merged {
                                 Some((m0, m1)) if x0 <= m1 + 1 => {
@@ -2769,22 +2752,7 @@ fn blit_cad_image_affine_rgba(
                                 sb = adj(sb, bg_px[2]);
                             }
                             let d_idx = (dst_row + px as usize) * 4;
-                            if sa == 255 {
-                                dst[d_idx] = sr;
-                                dst[d_idx + 1] = sg;
-                                dst[d_idx + 2] = sb;
-                                dst[d_idx + 3] = 255;
-                            } else {
-                                let aa = u32::from(sa);
-                                let inv = 255 - aa;
-                                dst[d_idx] =
-                                    div255(u32::from(sr) * aa + u32::from(dst[d_idx]) * inv);
-                                dst[d_idx + 1] =
-                                    div255(u32::from(sg) * aa + u32::from(dst[d_idx + 1]) * inv);
-                                dst[d_idx + 2] =
-                                    div255(u32::from(sb) * aa + u32::from(dst[d_idx + 2]) * inv);
-                                dst[d_idx + 3] = 255;
-                            }
+                            blend_src_over_rgba(&mut dst[d_idx..d_idx + 4], sr, sg, sb, sa);
                         }
                     }
                 }
@@ -2860,18 +2828,13 @@ fn blit_image_rgba(
                 } else {
                     div255(u32::from(raw_sa) * u32::from(img_alpha))
                 };
-                if sa == 255 {
-                    pixels[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
-                } else if sa > 0 {
-                    let aa = u32::from(sa);
-                    let inv = 255 - aa;
-                    pixels[d_idx] = div255(u32::from(src[s_idx]) * aa + u32::from(pixels[d_idx]) * inv);
-                    pixels[d_idx + 1] =
-                        div255(u32::from(src[s_idx + 1]) * aa + u32::from(pixels[d_idx + 1]) * inv);
-                    pixels[d_idx + 2] =
-                        div255(u32::from(src[s_idx + 2]) * aa + u32::from(pixels[d_idx + 2]) * inv);
-                    pixels[d_idx + 3] = 255;
-                }
+                blend_src_over_rgba(
+                    &mut pixels[d_idx..d_idx + 4],
+                    src[s_idx],
+                    src[s_idx + 1],
+                    src[s_idx + 2],
+                    sa,
+                );
             }
         }
     }
@@ -2953,11 +2916,6 @@ fn draw_line_clipped_rgba(
             }
         }
     } else {
-        let a = u32::from(rgba[3]);
-        let inv = 255 - a;
-        let ra = u32::from(rgba[0]) * a;
-        let ga = u32::from(rgba[1]) * a;
-        let ba = u32::from(rgba[2]) * a;
         loop {
             let y_lo = (iy0 - radius).max(cy0);
             let y_hi = (iy0 + radius).min(cy1);
@@ -2971,10 +2929,13 @@ fn draw_line_clipped_rgba(
                         continue;
                     }
                     let idx = (row + px as usize) * 4;
-                    pixels[idx] = div255(ra + u32::from(pixels[idx]) * inv);
-                    pixels[idx + 1] = div255(ga + u32::from(pixels[idx + 1]) * inv);
-                    pixels[idx + 2] = div255(ba + u32::from(pixels[idx + 2]) * inv);
-                    pixels[idx + 3] = 255;
+                    blend_src_over_rgba(
+                        &mut pixels[idx..idx + 4],
+                        rgba[0],
+                        rgba[1],
+                        rgba[2],
+                        rgba[3],
+                    );
                 }
             }
             if ix0 == ix1 && iy0 == iy1 {

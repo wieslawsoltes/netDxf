@@ -945,7 +945,7 @@ fn nonzero_translucent_overlap_has_no_double_blended_interior_seam() {
         key: "nz-overlap".to_string(),
         entity: ObjectId::new("nz1"),
         paint: RenderPaint {
-            argb: 0x80FF_0000,
+            argb: 0xFFFF_0000,
             lineweight: 1.0,
             ..RenderPaint::default()
         },
@@ -1011,4 +1011,145 @@ fn nonzero_translucent_overlap_has_no_double_blended_interior_seam() {
             "Skia translucent NonZero fill must have uniform pixels across interior seams (x={px})"
         );
     }
+}
+
+#[test]
+fn aet_half_open_scanline_has_no_dropout_at_half_integer_vertex_y() {
+    let vp = Viewport {
+        width: 100.0,
+        height: 100.0,
+        center: Vec3::xy(50.0, 50.0),
+        zoom: 1.0,
+        rotation: 0.0,
+    };
+    // Screen-space triangle with left vertex at exact scanline center y = 20.5:
+    // (80, 10) -> (10, 20.5) -> (80, 50)
+    let mut item = RenderItem {
+        key: "half-y-tri".to_string(),
+        entity: ObjectId::new("hy1"),
+        paint: RenderPaint {
+            argb: 0xFF22_C55E,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        ..RenderItem::default()
+    };
+    item.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(80.0, 90.0),
+                Vec3::xy(10.0, 79.5),
+                Vec3::xy(80.0, 50.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: Some(0xFF22_C55E),
+        gradient: None,
+        is_background_mask: false,
+    });
+    let scene = RenderScene {
+        document_id: "half-y-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
+    };
+    let frame = RenderFrame {
+        viewport: vp,
+        background_argb: 0xFF20_272F,
+        background: 0xFF20_272F,
+        selection_color: 0xFF38_BDF8,
+        device_pixel_ratio: 1.0,
+        scene: None,
+        selection: Vec::new(),
+        visible_items: Vec::new(),
+    };
+    let p_img = ProGpuRenderBackend::new().render(&scene, &frame).expect("progpu");
+    let s_img = SkiaRenderBackend::new().render(&scene, &frame).expect("skia");
+
+    // Verify scanline py = 20 (center y = 20.5) has no horizontal dropout streak across interior
+    let py = 20u32;
+    for px in 10u32..=79u32 {
+        let idx = ((py * p_img.width + px) * 4) as usize;
+        assert_eq!(
+            &p_img.bytes[idx..idx + 4],
+            &[0x22, 0xC5, 0x5E, 0xFF],
+            "ProGPU horizontal dropout at ({px}, {py}) on vertex scanline y=20.5"
+        );
+        assert_eq!(
+            &s_img.bytes[idx..idx + 4],
+            &[0x22, 0xC5, 0x5E, 0xFF],
+            "Skia software horizontal dropout at ({px}, {py}) on vertex scanline y=20.5"
+        );
+    }
+}
+
+#[test]
+fn translucent_solid_fill_on_transparent_background_uses_straight_src_over_alpha() {
+    let vp = Viewport {
+        width: 100.0,
+        height: 100.0,
+        center: Vec3::xy(50.0, 50.0),
+        zoom: 1.0,
+        rotation: 0.0,
+    };
+    let mut item = RenderItem {
+        key: "trans-fill".to_string(),
+        entity: ObjectId::new("tf1"),
+        paint: RenderPaint {
+            argb: 0xFFFF_0000,
+            lineweight: 1.0,
+            ..RenderPaint::default()
+        },
+        bounds: Bounds2::new(20.0, 20.0, 80.0, 80.0),
+        ..RenderItem::default()
+    };
+    item.regions.push(RenderRegion {
+        contours: vec![RenderContour {
+            points: vec![
+                Vec3::xy(20.0, 20.0),
+                Vec3::xy(80.0, 20.0),
+                Vec3::xy(80.0, 80.0),
+                Vec3::xy(20.0, 80.0),
+            ],
+            closed: true,
+        }],
+        fill_rule: CadFillRule::EvenOdd,
+        argb: Some(0x80FF_0000),
+        gradient: None,
+        is_background_mask: false,
+    });
+    let scene = RenderScene {
+        document_id: "trans-doc".to_string(),
+        revision: 1,
+        layout: "Model".to_string(),
+        items: vec![item],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+        scene_generation: 0,
+    };
+    let frame = RenderFrame {
+        viewport: vp,
+        background_argb: 0x0000_0000,
+        background: 0x0000_0000,
+        selection_color: 0xFF38_BDF8,
+        device_pixel_ratio: 1.0,
+        scene: None,
+        selection: Vec::new(),
+        visible_items: Vec::new(),
+    };
+    let p_img = ProGpuRenderBackend::new().render(&scene, &frame).expect("progpu");
+    let s_img = SkiaRenderBackend::new().render(&scene, &frame).expect("skia");
+
+    let center_idx = ((50 * p_img.width + 50) * 4) as usize;
+    assert_eq!(&p_img.bytes[center_idx..center_idx + 4], &[255, 0, 0, 128]);
+    assert_eq!(&s_img.bytes[center_idx..center_idx + 4], &[255, 0, 0, 128]);
+
+    let bg_idx = ((5 * p_img.width + 5) * 4) as usize;
+    assert_eq!(&p_img.bytes[bg_idx..bg_idx + 4], &[0, 0, 0, 0]);
+    assert_eq!(&s_img.bytes[bg_idx..bg_idx + 4], &[0, 0, 0, 0]);
 }

@@ -1377,3 +1377,246 @@ fn review_fixes_clips_cache_projection_svg_hit_testing_and_geometry_safety() {
     let ole_geom = StandardEntityProjector.project(&ole_snap, &ole_id).expect("ole fallback geom");
     assert_eq!(ole_geom.contours.len(), 3, "Ole2Frame fallback must emit border + 2 diagonal cross contours");
 }
+
+#[test]
+fn second_pass_perspective_clip_svg_and_mtext_margin_fixes() {
+    use netdxf::entities::{
+        EntityObject, MText, MTextBackgroundFill, MTextBackgroundFillFlags,
+    };
+    use netdxf::{AciColor, DxfDocument, Vector3};
+    use netdxf_shadow::{Affine3, Bounds2, ObjectId, Vec3};
+    use netdxf_shadow_geometry::{CadImage, CadSceneBuilder, SceneOptions};
+    use netdxf_shadow_netdxf::{ShadowCaptureOptions, ShadowSession};
+    use netdxf_shadow_rendering::{
+        PaperViewportProjection, PerspectiveCamera, PerspectiveItemProjection, PerspectiveOptions,
+        RenderClip, RenderCompileOptions, RenderCompiler, RenderContour, RenderFrame, RenderItem,
+        RenderPaint, RenderScene, SvgRenderBackend, Viewport,
+    };
+
+    let persp_proj = PaperViewportProjection {
+        viewport_entity: Some(ObjectId::new("E:VP:P2")),
+        transform: Affine3::IDENTITY,
+        model_to_paper: Affine3::IDENTITY,
+        paper_to_model: Affine3::IDENTITY,
+        scale: 1.0,
+        perspective: Some(PerspectiveCamera {
+            eye: Vec3::new(0.0, 0.0, 10.0),
+            target: Vec3::ZERO,
+            up: Vec3::UNIT_Y,
+            options: PerspectiveOptions::default(),
+        }),
+        principal_point: Some(Vec3::ZERO),
+        clip: RenderClip {
+            bounds: Bounds2::new(-100.0, -100.0, 100.0, 100.0),
+            polygon: vec![
+                Vec3::xy(-100.0, -100.0),
+                Vec3::xy(100.0, -100.0),
+                Vec3::xy(100.0, 100.0),
+                Vec3::xy(-100.0, 100.0),
+            ],
+            contours: Vec::new(),
+            inverted: false,
+        },
+        clip_contours: Vec::new(),
+    };
+
+    // 1. Perspective frustum-clipped raster image: non-inverted clip outside frustum discards image
+    let out_of_frustum_poly = vec![
+        Vec3::xy(200.0, 200.0),
+        Vec3::xy(250.0, 200.0),
+        Vec3::xy(250.0, 250.0),
+        Vec3::xy(200.0, 250.0),
+    ];
+    let clipped_img_item = RenderItem {
+        key: "img-clipped".into(),
+        entity: ObjectId::new("E:img-clip"),
+        cad_image: Some(CadImage {
+            file_name: "a.png".into(),
+            corners: vec![
+                Vec3::xy(-10.0, -10.0),
+                Vec3::xy(10.0, -10.0),
+                Vec3::xy(10.0, 10.0),
+                Vec3::xy(-10.0, 10.0),
+            ],
+            clip_polygon: out_of_frustum_poly.clone(),
+            clip_outside: false,
+            visible: true,
+            ..Default::default()
+        }),
+        bounds: Bounds2::new(-10.0, -10.0, 10.0, 10.0),
+        ..Default::default()
+    };
+    assert!(
+        PerspectiveItemProjection::project(
+            &clipped_img_item,
+            &persp_proj,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            false
+        )
+        .is_none(),
+        "raster image whose non-inverted clip_polygon falls completely outside frustum must be discarded"
+    );
+
+    // Inverted image clip outside frustum still preserves the visible image
+    let mut inv_img_item = clipped_img_item.clone();
+    inv_img_item.cad_image.as_mut().unwrap().clip_outside = true;
+    let inv_img_proj = PerspectiveItemProjection::project(
+        &inv_img_item,
+        &persp_proj,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        false,
+    )
+    .expect("inverted image clip outside frustum must keep visible image");
+    assert!(inv_img_proj.cad_image.is_some());
+
+    // 2. Perspective non-inverted XCLIP outside frustum discards the item immediately
+    let xclipped_line = RenderItem {
+        key: "xclip-line".into(),
+        entity: ObjectId::new("E:xl1"),
+        contours: vec![RenderContour {
+            points: vec![Vec3::xy(-10.0, 0.0), Vec3::xy(10.0, 0.0)],
+            closed: false,
+        }],
+        clips: vec![RenderClip {
+            bounds: Bounds2::new(200.0, 200.0, 250.0, 250.0),
+            polygon: out_of_frustum_poly.clone(),
+            contours: Vec::new(),
+            inverted: false,
+        }],
+        bounds: Bounds2::new(-10.0, 0.0, 10.0, 0.0),
+        ..Default::default()
+    };
+    assert!(
+        PerspectiveItemProjection::project(
+            &xclipped_line,
+            &persp_proj,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            false
+        )
+        .is_none(),
+        "item with non-inverted XCLIP completely outside frustum must be discarded"
+    );
+
+    let mut inv_xclipped_line = xclipped_line.clone();
+    inv_xclipped_line.clips[0].inverted = true;
+    assert!(
+        PerspectiveItemProjection::project(
+            &inv_xclipped_line,
+            &persp_proj,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            false
+        )
+        .is_some(),
+        "item with inverted XCLIP outside frustum must remain visible"
+    );
+
+    // 3. Degenerate RenderClip.contours (<3 pts) falls back to valid RenderClip.polygon in SvgRenderBackend without panicking
+    let fallback_clip = RenderClip {
+        bounds: Bounds2::new(0.0, 0.0, 50.0, 50.0),
+        polygon: vec![
+            Vec3::xy(0.0, 0.0),
+            Vec3::xy(50.0, 0.0),
+            Vec3::xy(50.0, 50.0),
+            Vec3::xy(0.0, 50.0),
+        ],
+        contours: vec![RenderContour {
+            points: vec![Vec3::xy(0.0, 0.0), Vec3::xy(10.0, 0.0)],
+            closed: false,
+        }],
+        inverted: false,
+    };
+    assert!(fallback_clip.has_polygon_geometry());
+    let resolved_contours = fallback_clip.contours();
+    assert_eq!(resolved_contours.len(), 1);
+    assert_eq!(resolved_contours[0].points.len(), 4);
+
+    let svg_scene = RenderScene {
+        document_id: "degen-clip".into(),
+        revision: 1,
+        layout: "Model".into(),
+        items: vec![RenderItem {
+            key: "dc1".into(),
+            entity: ObjectId::new("E:dc1"),
+            paint: RenderPaint {
+                argb: 0xFFFF_FFFF,
+                lineweight: 0.25,
+                ..Default::default()
+            },
+            contours: vec![RenderContour {
+                points: vec![Vec3::xy(0.0, 25.0), Vec3::xy(50.0, 25.0)],
+                closed: false,
+            }],
+            clips: vec![fallback_clip],
+            bounds: Bounds2::new(0.0, 25.0, 50.0, 25.0),
+            ..Default::default()
+        }],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 50.0, 50.0),
+        scene_generation: 0,
+    };
+    let svg_frame = RenderFrame {
+        viewport: Viewport {
+            width: 100.0,
+            height: 100.0,
+            center: Vec3::xy(25.0, 25.0),
+            zoom: 1.0,
+            rotation: 0.0,
+        },
+        ..Default::default()
+    };
+    let svg = SvgRenderBackend.render_svg_string(&svg_scene, &svg_frame);
+    assert!(
+        svg.contains("<clipPath ") && svg.contains("<polygon points="),
+        "SvgRenderBackend must fall back to RenderClip.polygon when RenderClip.contours are degenerate"
+    );
+
+    // 4. MText ScaleFactor = 1.0 produces tight border and increases monotonically with 1.2 and 3.0
+    let mut doc = DxfDocument::new();
+    for (handle, y, scale_factor) in [("MT10", 0.0, 1.0), ("MT12", 20.0, 1.2), ("MT30", 40.0, 3.0)] {
+        let mut mt = MText::new("MASK", Vector3::new(0.0, y, 0.0), 4.0);
+        mt.common.object.handle = Some(handle.into());
+        mt.background_fill = Some(MTextBackgroundFill {
+            flags: MTextBackgroundFillFlags::USE_DRAWING_WINDOW_COLOR,
+            scale_factor,
+            color: Some(AciColor::from_cad_index(1)),
+            color_name: None,
+            transparency: None,
+        });
+        doc.add_entity(EntityObject::MText(Box::new(mt)));
+    }
+    let snap = ShadowSession::capture(&doc, "mt-scale", ShadowCaptureOptions::default());
+    let cad_scene = CadSceneBuilder::new().build(&snap, &SceneOptions::default());
+    let rscene = RenderCompiler::new().compile(&cad_scene, &RenderCompileOptions::default());
+    let mask_width = |handle: &str| -> f64 {
+        let item = rscene
+            .items
+            .iter()
+            .find(|i| i.entity.as_str() == format!("H:{handle}"))
+            .expect("mtext item");
+        let pts = &item.regions[0].contours[0].points;
+        let min_x = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let max_x = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        max_x - min_x
+    };
+    let w10 = mask_width("MT10");
+    let w12 = mask_width("MT12");
+    let w30 = mask_width("MT30");
+    assert!(
+        w10 < w12 && w12 < w30,
+        "MText mask width must increase monotonically from ScaleFactor=1.0 ({w10:.3}) < 1.2 ({w12:.3}) < 3.0 ({w30:.3})"
+    );
+    assert!(
+        ((w12 - w10) - 0.8).abs() < 1e-6,
+        "height=4.0, ScaleFactor 1.0->1.2 should add 2 * (4 * 0.2 * 0.5) = 0.8 width, got {:.6}",
+        w12 - w10
+    );
+    assert!(
+        ((w30 - w10) - 8.0).abs() < 1e-6,
+        "height=4.0, ScaleFactor 1.0->3.0 should add 2 * (4 * 2.0 * 0.5) = 8.0 width, got {:.6}",
+        w30 - w10
+    );
+}

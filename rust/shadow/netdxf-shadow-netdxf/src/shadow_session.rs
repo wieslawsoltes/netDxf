@@ -3224,7 +3224,7 @@ impl ShadowSession {
                                         alignment = Some(a);
                                     }
                                 }
-                                179 | 284 => {
+                                174 | 284 => {
                                     auto_fit = Some(s == "1" || s.eq_ignore_ascii_case("true"));
                                 }
                                 283 => {

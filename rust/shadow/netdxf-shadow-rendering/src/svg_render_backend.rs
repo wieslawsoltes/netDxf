@@ -142,12 +142,15 @@ impl SvgRenderBackend {
             viewport: &Viewport,
             clip: &RenderClip,
             prefix: &str,
-        ) -> String {
+        ) -> Option<String> {
             let contours: Vec<RenderContour> = clip
                 .contours()
                 .into_iter()
                 .filter(|c| c.points.len() >= 3)
                 .collect();
+            if contours.is_empty() {
+                return None;
+            }
             let use_evenodd_path = clip.inverted || contours.len() > 1;
             let total_pts: usize = contours.iter().map(|c| c.points.len()).sum();
             let mut key = String::with_capacity(total_pts * 16 + 48);
@@ -184,26 +187,28 @@ impl SvgRenderBackend {
                     let _ = write!(key, "{:.2},{:.2}", s.x, s.y);
                 }
             }
+            let payload = key.get(2..)?;
+            if payload.is_empty() {
+                return None;
+            }
             if let Some(existing_id) = clip_cache.get(&key) {
-                return existing_id.clone();
+                return Some(existing_id.clone());
             }
             let next_num = clip_cache.len() + 1;
             let id = format!("{prefix}{next_num}");
             if use_evenodd_path {
-                let d = &key[2..];
                 let _ = writeln!(
                     defs,
-                    "    <clipPath id=\"{id}\"><path d=\"{d}\" clip-rule=\"evenodd\"/></clipPath>"
+                    "    <clipPath id=\"{id}\"><path d=\"{payload}\" clip-rule=\"evenodd\"/></clipPath>"
                 );
             } else {
-                let pts = &key[2..];
                 let _ = writeln!(
                     defs,
-                    "    <clipPath id=\"{id}\"><polygon points=\"{pts}\"/></clipPath>"
+                    "    <clipPath id=\"{id}\"><polygon points=\"{payload}\"/></clipPath>"
                 );
             }
             clip_cache.insert(key, id.clone());
-            id
+            Some(id)
         }
 
         for item in &scene.items {
@@ -243,9 +248,12 @@ impl SvgRenderBackend {
             }
             let mut open_clip_groups = 0usize;
             for clip in &active_clips {
-                let cid = ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, clip, "vpclip");
-                let _ = writeln!(body, "  <g clip-path=\"url(#{cid})\">");
-                open_clip_groups += 1;
+                if let Some(cid) =
+                    ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, clip, "vpclip")
+                {
+                    let _ = writeln!(body, "  <g clip-path=\"url(#{cid})\">");
+                    open_clip_groups += 1;
+                }
             }
             let _ = writeln!(body, "  <g data-layer=\"{layer_escaped}\">");
 
@@ -257,8 +265,14 @@ impl SvgRenderBackend {
                         .image_clip
                         .as_ref()
                         .filter(|c| c.has_polygon_geometry())
-                        .map(|c| {
-                            ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, c, "vpimgclip")
+                        .and_then(|c| {
+                            ensure_svg_clip(
+                                &mut defs,
+                                &mut clip_cache,
+                                &frame.viewport,
+                                c,
+                                "vpimgclip",
+                            )
                         });
                     if let Some(ref ocid) = outer_img_clip {
                         let _ = writeln!(body, "  <g clip-path=\"url(#{ocid})\">");
@@ -600,7 +614,7 @@ impl SvgRenderBackend {
                 .text_clip
                 .as_ref()
                 .filter(|c| c.has_polygon_geometry())
-                .map(|c| {
+                .and_then(|c| {
                     ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, c, "vptxtclip")
                 });
             if let Some(ref tcid) = outer_text_clip {
