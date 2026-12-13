@@ -1,8 +1,8 @@
 use crate::{
-    PaperViewportProjection, RenderContour, RenderItem, RenderRegion, RenderStrokeGroup,
-    StrokePattern, ViewportClipping,
+    PaperViewportProjection, RenderClip, RenderContour, RenderItem, RenderRegion,
+    RenderStrokeGroup, StrokePattern, ViewportClipping,
 };
-use netdxf_shadow::{Affine3, Bounds2};
+use netdxf_shadow::{Affine3, Bounds2, Vec3};
 use netdxf_shadow_geometry::CadFillRule;
 
 /// Transports sampled model-space [`RenderItem`]s into an immutable paper-space viewport view
@@ -101,19 +101,112 @@ impl PaperItemProjection {
             include_contours(&mut bounds, &sg.contours);
         }
 
-        let mut projected_image = source.cad_image.clone();
-        if let Some(ref mut img) = projected_image {
-            for corner in &mut img.corners {
-                *corner = matrix.point(*corner);
-                bounds = bounds.include(*corner);
+        let mut projected_text = None;
+        let mut text_clip = None;
+        if let Some(ref orig_ct) = source.cad_text {
+            let mut candidate = orig_ct.clone();
+            candidate.origin = matrix.point(orig_ct.origin);
+            candidate.x_axis = matrix.direction(orig_ct.x_axis);
+            candidate.y_axis = matrix.direction(orig_ct.y_axis);
+            let local_box = source
+                .text_layout
+                .as_ref()
+                .map(|l| l.bounds)
+                .filter(|b| !b.is_empty())
+                .unwrap_or_else(|| {
+                    let h = orig_ct.height.max(1e-3);
+                    let w = if orig_ct.width > 1e-6 {
+                        orig_ct.width
+                    } else {
+                        let chars = orig_ct.content.chars().count().max(1) as f64;
+                        chars * h * 0.6 * orig_ct.width_factor.max(0.1)
+                    };
+                    Bounds2::new(0.0, -h * 0.25, w, h)
+                });
+            let footprint = [
+                candidate.origin
+                    + candidate.x_axis * local_box.min_x
+                    + candidate.y_axis * local_box.min_y,
+                candidate.origin
+                    + candidate.x_axis * local_box.max_x
+                    + candidate.y_axis * local_box.min_y,
+                candidate.origin
+                    + candidate.x_axis * local_box.max_x
+                    + candidate.y_axis * local_box.max_y,
+                candidate.origin
+                    + candidate.x_axis * local_box.min_x
+                    + candidate.y_axis * local_box.max_y,
+            ];
+            let clipped = ViewportClipping::clip_polygon(&footprint, back, front);
+            if clipped.len() >= 3 {
+                let mut tb = Bounds2::EMPTY;
+                for &pt in &clipped {
+                    tb = tb.include(pt);
+                    bounds = bounds.include(pt);
+                }
+                if clipped.as_slice() != footprint.as_slice() {
+                    text_clip = Some(RenderClip {
+                        bounds: tb,
+                        polygon: clipped.clone(),
+                        contours: vec![RenderContour {
+                            points: clipped,
+                            closed: true,
+                        }],
+                        inverted: false,
+                    });
+                }
+                projected_text = Some(candidate);
             }
-            for pt in &mut img.clip_polygon {
-                *pt = matrix.point(*pt);
+        } else if source.text.is_some() && !source.bounds.is_empty() {
+            let b = source.bounds;
+            let footprint = [
+                matrix.point(Vec3::xy(b.min_x, b.min_y)),
+                matrix.point(Vec3::xy(b.max_x, b.min_y)),
+                matrix.point(Vec3::xy(b.max_x, b.max_y)),
+                matrix.point(Vec3::xy(b.min_x, b.max_y)),
+            ];
+            let clipped = ViewportClipping::clip_polygon(&footprint, back, front);
+            for &pt in &clipped {
+                bounds = bounds.include(pt);
+            }
+        }
+
+        let mut projected_image = None;
+        let mut image_clip = None;
+        if let Some(ref orig_img) = source.cad_image {
+            if orig_img.visible && orig_img.corners.len() >= 3 {
+                let mut candidate = orig_img.clone();
+                for corner in &mut candidate.corners {
+                    *corner = matrix.point(*corner);
+                }
+                for pt in &mut candidate.clip_polygon {
+                    *pt = matrix.point(*pt);
+                }
+                let clipped = ViewportClipping::clip_polygon(&candidate.corners, back, front);
+                if clipped.len() >= 3 {
+                    let mut ib = Bounds2::EMPTY;
+                    for &pt in &clipped {
+                        ib = ib.include(pt);
+                        bounds = bounds.include(pt);
+                    }
+                    if clipped != candidate.corners {
+                        image_clip = Some(RenderClip {
+                            bounds: ib,
+                            polygon: clipped.clone(),
+                            contours: vec![RenderContour {
+                                points: clipped,
+                                closed: true,
+                            }],
+                            inverted: false,
+                        });
+                    }
+                    projected_image = Some(candidate);
+                }
             }
         }
 
         bounds = Self::intersection(bounds, view.clip.bounds);
-        if bounds.is_empty() && source.text.is_none() && source.image.is_none() && projected_image.is_none() {
+        if bounds.is_empty() {
             return None;
         }
 
@@ -132,26 +225,16 @@ impl PaperItemProjection {
         out.regions = regions;
         out.stroke_groups = stroke_groups;
         out.filled = false;
-        out.cad_image = projected_image;
-        if let Some(ct) = &mut out.cad_text {
-            let p0 = matrix.point(ct.origin);
-            let px = matrix.point(ct.origin + ct.x_axis) - p0;
-            let py = matrix.point(ct.origin + ct.y_axis) - p0;
-            ct.origin = p0;
-            ct.x_axis = px;
-            ct.y_axis = py;
-            if bounds.is_empty() && !view.clip.bounds.is_empty() {
-                if p0.x >= view.clip.bounds.min_x - ct.height * view.scale * 4.0
-                    && p0.x <= view.clip.bounds.max_x + ct.height * view.scale * 4.0
-                    && p0.y >= view.clip.bounds.min_y - ct.height * view.scale * 4.0
-                    && p0.y <= view.clip.bounds.max_y + ct.height * view.scale * 4.0
-                {
-                    bounds = Bounds2::EMPTY.include(p0);
-                } else {
-                    return None;
-                }
-            }
+        out.cad_text = projected_text;
+        if out.cad_text.is_none() && source.cad_text.is_some() {
+            out.text = None;
         }
+        out.text_clip = text_clip;
+        out.cad_image = projected_image;
+        if out.cad_image.is_none() && source.cad_image.is_some() {
+            out.image = None;
+        }
+        out.image_clip = image_clip;
         // Chain transformed source clips (e.g. XCLIP boundaries) with the viewport boundary clip(s)
         let vp_clip_count = if view.clip_contours.is_empty() {
             1
@@ -160,20 +243,32 @@ impl PaperItemProjection {
         };
         let mut chained_clips = Vec::with_capacity(source.clips.len() + vp_clip_count);
         for clip in &source.clips {
-            if clip.polygon.len() >= 3 {
-                let mut cb = Bounds2::EMPTY;
-                let poly: Vec<_> = clip
-                    .polygon
-                    .iter()
-                    .map(|&p| {
-                        let tp = matrix.point(p);
-                        cb = cb.include(tp);
-                        tp
-                    })
-                    .collect();
-                chained_clips.push(crate::RenderClip {
+            let src_contours = clip.contours();
+            let mut projected_contours = Vec::with_capacity(src_contours.len());
+            let mut cb = Bounds2::EMPTY;
+            for c in src_contours {
+                if c.points.len() >= 3 {
+                    let poly: Vec<_> = c
+                        .points
+                        .iter()
+                        .map(|&p| {
+                            let tp = matrix.point(p);
+                            cb = cb.include(tp);
+                            tp
+                        })
+                        .collect();
+                    projected_contours.push(RenderContour {
+                        points: poly,
+                        closed: true,
+                    });
+                }
+            }
+            if !projected_contours.is_empty() && !cb.is_empty() {
+                let first_poly = projected_contours[0].points.clone();
+                chained_clips.push(RenderClip {
                     bounds: cb,
-                    polygon: poly,
+                    polygon: first_poly,
+                    contours: projected_contours,
                     inverted: clip.inverted,
                 });
             }

@@ -40,11 +40,7 @@ impl SvgRenderBackend {
     }
 
     pub fn attribute(name: &str, value: &str) -> String {
-        let escaped = value
-            .replace('&', "&amp;")
-            .replace('"', "&quot;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+        let escaped = escape_xml_text(value, true);
         format!("{name}=\"{escaped}\"")
     }
 
@@ -61,10 +57,7 @@ impl SvgRenderBackend {
     }
 
     pub fn text(x: f64, y: f64, content: &str, font_size: f64, argb: u32) -> String {
-        let escaped = content
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+        let escaped = escape_xml_text(content, false);
         format!(
             "<text x=\"{x:.2}\" y=\"{y:.2}\" font-size=\"{font_size:.2}\" fill=\"{}\">{escaped}</text>",
             Self::color(argb)
@@ -149,26 +142,44 @@ impl SvgRenderBackend {
             viewport: &Viewport,
             clip: &RenderClip,
             prefix: &str,
-        ) -> String {
-            let mut key = String::with_capacity(clip.polygon.len() * 16 + 32);
-            if clip.inverted {
-                let _ = write!(
-                    key,
-                    "I|M0,0 L{:.2},0 L{:.2},{:.2} L0,{:.2} Z ",
-                    viewport.width, viewport.width, viewport.height, viewport.height
-                );
-                for (i, &p) in clip.polygon.iter().enumerate() {
-                    let s = viewport.world_to_screen(p);
-                    if i == 0 {
-                        let _ = write!(key, "M{:.2},{:.2}", s.x, s.y);
-                    } else {
-                        let _ = write!(key, " L{:.2},{:.2}", s.x, s.y);
-                    }
+        ) -> Option<String> {
+            let contours: Vec<RenderContour> = clip
+                .contours()
+                .into_iter()
+                .filter(|c| c.points.len() >= 3)
+                .collect();
+            if contours.is_empty() {
+                return None;
+            }
+            let use_evenodd_path = clip.inverted || contours.len() > 1;
+            let total_pts: usize = contours.iter().map(|c| c.points.len()).sum();
+            let mut key = String::with_capacity(total_pts * 16 + 48);
+            if use_evenodd_path {
+                key.push_str(if clip.inverted { "I|" } else { "M|" });
+                if clip.inverted {
+                    let _ = write!(
+                        key,
+                        "M0,0 L{:.2},0 L{:.2},{:.2} L0,{:.2} Z ",
+                        viewport.width, viewport.width, viewport.height, viewport.height
+                    );
                 }
-                key.push_str(" Z");
-            } else {
+                for (ci, c) in contours.iter().enumerate() {
+                    if ci > 0 {
+                        key.push(' ');
+                    }
+                    for (i, &p) in c.points.iter().enumerate() {
+                        let s = viewport.world_to_screen(p);
+                        if i == 0 {
+                            let _ = write!(key, "M{:.2},{:.2}", s.x, s.y);
+                        } else {
+                            let _ = write!(key, " L{:.2},{:.2}", s.x, s.y);
+                        }
+                    }
+                    key.push_str(" Z");
+                }
+            } else if let Some(first) = contours.first() {
                 key.push_str("N|");
-                for (i, &p) in clip.polygon.iter().enumerate() {
+                for (i, &p) in first.points.iter().enumerate() {
                     let s = viewport.world_to_screen(p);
                     if i > 0 {
                         key.push(' ');
@@ -176,26 +187,28 @@ impl SvgRenderBackend {
                     let _ = write!(key, "{:.2},{:.2}", s.x, s.y);
                 }
             }
+            let payload = key.get(2..)?;
+            if payload.is_empty() {
+                return None;
+            }
             if let Some(existing_id) = clip_cache.get(&key) {
-                return existing_id.clone();
+                return Some(existing_id.clone());
             }
             let next_num = clip_cache.len() + 1;
             let id = format!("{prefix}{next_num}");
-            if clip.inverted {
-                let d = &key[2..];
+            if use_evenodd_path {
                 let _ = writeln!(
                     defs,
-                    "    <clipPath id=\"{id}\"><path d=\"{d}\" clip-rule=\"evenodd\"/></clipPath>"
+                    "    <clipPath id=\"{id}\"><path d=\"{payload}\" clip-rule=\"evenodd\"/></clipPath>"
                 );
             } else {
-                let pts = &key[2..];
                 let _ = writeln!(
                     defs,
-                    "    <clipPath id=\"{id}\"><polygon points=\"{pts}\"/></clipPath>"
+                    "    <clipPath id=\"{id}\"><polygon points=\"{payload}\"/></clipPath>"
                 );
             }
             clip_cache.insert(key, id.clone());
-            id
+            Some(id)
         }
 
         for item in &scene.items {
@@ -220,29 +233,27 @@ impl SvgRenderBackend {
             };
             let sw = (item.paint.lineweight * 96.0 / 25.4).max(1.0);
 
-            let layer_escaped = item
-                .layer
-                .replace('&', "&amp;")
-                .replace('"', "&quot;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;");
+            let layer_escaped = escape_xml_text(&item.layer, true);
             let mut active_clips: Vec<&RenderClip> = item
                 .clips
                 .iter()
-                .filter(|c| c.polygon.len() >= 3)
+                .filter(|c| c.has_polygon_geometry())
                 .collect();
             if active_clips.is_empty() {
                 if let Some(ref c) = item.clip {
-                    if c.polygon.len() >= 3 {
+                    if c.has_polygon_geometry() {
                         active_clips.push(c);
                     }
                 }
             }
             let mut open_clip_groups = 0usize;
             for clip in &active_clips {
-                let cid = ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, clip, "vpclip");
-                let _ = writeln!(body, "  <g clip-path=\"url(#{cid})\">");
-                open_clip_groups += 1;
+                if let Some(cid) =
+                    ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, clip, "vpclip")
+                {
+                    let _ = writeln!(body, "  <g clip-path=\"url(#{cid})\">");
+                    open_clip_groups += 1;
+                }
             }
             let _ = writeln!(body, "  <g data-layer=\"{layer_escaped}\">");
 
@@ -253,9 +264,15 @@ impl SvgRenderBackend {
                     let outer_img_clip = item
                         .image_clip
                         .as_ref()
-                        .filter(|c| c.polygon.len() >= 3)
-                        .map(|c| {
-                            ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, c, "vpimgclip")
+                        .filter(|c| c.has_polygon_geometry())
+                        .and_then(|c| {
+                            ensure_svg_clip(
+                                &mut defs,
+                                &mut clip_cache,
+                                &frame.viewport,
+                                c,
+                                "vpimgclip",
+                            )
                         });
                     if let Some(ref ocid) = outer_img_clip {
                         let _ = writeln!(body, "  <g clip-path=\"url(#{ocid})\">");
@@ -476,12 +493,13 @@ impl SvgRenderBackend {
                 .pattern
                 .as_ref()
                 .filter(|p| {
-                    !p.dashes.is_empty()
+                    p.dashes.len() >= 2
+                        && p.dashes.len() % 2 == 0
                         && !item.filled
-                        && p.dashes[0] > 0.0
-                        && p.dashes.iter().all(|&d| d.abs() > 1e-6)
-                        && (p.dashes.iter().all(|&d| d > 0.0)
-                            || p.dashes.windows(2).all(|w| (w[0] > 0.0) != (w[1] > 0.0)))
+                        && p.phase.is_finite()
+                        && p.dashes.iter().enumerate().all(|(i, &d)| {
+                            d.is_finite() && if i % 2 == 0 { d > 1e-6 } else { d < -1e-6 }
+                        })
                 })
                 .map(|p| {
                     let zoom = frame.viewport.zoom.abs().max(1e-6);
@@ -493,6 +511,9 @@ impl SvgRenderBackend {
                         let _ = write!(attr, "{:.2}", (d.abs() * zoom).max(0.5));
                     }
                     attr.push('"');
+                    if p.phase.abs() > 1e-9 {
+                        let _ = write!(attr, " stroke-dashoffset=\"{:.2}\"", -p.phase * zoom);
+                    }
                     attr
                 });
             let (draw_contours, dash_attr) = if let Some(attr) = simple_dash_attr {
@@ -592,8 +613,8 @@ impl SvgRenderBackend {
             let outer_text_clip = item
                 .text_clip
                 .as_ref()
-                .filter(|c| c.polygon.len() >= 3)
-                .map(|c| {
+                .filter(|c| c.has_polygon_geometry())
+                .and_then(|c| {
                     ensure_svg_clip(&mut defs, &mut clip_cache, &frame.viewport, c, "vptxtclip")
                 });
             if let Some(ref tcid) = outer_text_clip {
@@ -620,21 +641,13 @@ impl SvgRenderBackend {
                     } else {
                         run.style.argb.unwrap_or(effective_argb) & 0x00FF_FFFF
                     };
-                    let escaped = run
-                        .text
-                        .replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
+                    let escaped = escape_xml_text(&run.text, false);
                     let fam = if run.style.font_family.is_empty() {
                         "sans-serif"
                     } else {
                         run.style.font_family.as_str()
                     };
-                    let fam_esc = fam
-                        .replace('&', "&amp;")
-                        .replace('"', "&quot;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
+                    let fam_esc = escape_xml_text(fam, true);
                     let weight_attr = if run.style.bold { " font-weight=\"bold\"" } else { "" };
                     let style_attr = if run.style.italic { " font-style=\"italic\"" } else { "" };
                     let wf = if run.style.width_factor.is_finite() && run.style.width_factor > 0.05 {
@@ -692,10 +705,7 @@ impl SvgRenderBackend {
                     };
                     let s = frame.viewport.world_to_screen(origin);
                     let font_size = (frame.viewport.zoom * 2.5).clamp(2.0, 48.0);
-                    let escaped = text
-                        .replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;");
+                    let escaped = escape_xml_text(text, false);
                     let _ = writeln!(
                         body,
                         "  <text x=\"{:.2}\" y=\"{:.2}\" fill=\"#{rgb:06x}\" font-size=\"{font_size:.1}\"{opacity_attr}>{escaped}</text>",
@@ -763,6 +773,27 @@ impl IRenderBackend for ResolvedSvgRenderBackend {
     }
 }
 
+fn escape_xml_text(input: &str, escape_quotes: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let code = ch as u32;
+        if (code < 0x20 && code != 0x09 && code != 0x0A && code != 0x0D)
+            || code == 0xFFFE
+            || code == 0xFFFF
+        {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' if escape_quotes => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
@@ -801,6 +832,7 @@ mod tests {
                 Vec3::xy(100.0, 100.0),
                 Vec3::xy(0.0, 100.0),
             ],
+            contours: Vec::new(),
             inverted: false,
         };
         let mut items = Vec::new();
@@ -825,6 +857,7 @@ mod tests {
             items,
             diagnostics: Vec::new(),
             bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+            scene_generation: 0,
         };
         let frame = RenderFrame {
             viewport: Viewport { width: 200.0, height: 200.0, center: Vec3::xy(50.0, 50.0), zoom: 1.0, rotation: 0.0 },

@@ -7,7 +7,7 @@ internal sealed class SnapshotAuxIndex
 {
     private static readonly ConditionalWeakTable<ShadowSnapshot, SnapshotAuxIndex> Cache = new();
 
-    public Dictionary<ObjectId, List<(ObjectId FilterId, ObjectId? OwnerDictId)>> SpatialFiltersByInsert { get; } = new();
+    public Dictionary<ObjectId, List<(ObjectId FilterId, ImmutableArray<ObjectId> IntermediateOwnerIds)>> SpatialFiltersByInsert { get; } = new();
     public ObjectId? WipeoutVariablesId { get; private set; }
     public List<ObjectId> SortentsTableIds { get; } = [];
 
@@ -23,12 +23,15 @@ internal sealed class SnapshotAuxIndex
                 || typeName.Equals("SPATIAL_FILTER", StringComparison.OrdinalIgnoreCase))
             {
                 var sf = snapshot.Read(obj.Id);
-                var owner = sf["Owner"];
-                if (owner.Id is { } ownerId)
+                var cur = sf["Owner"];
+                var intermediates = ImmutableArray.CreateBuilder<ObjectId>();
+                for (var hop = 0; hop < 4 && cur.Id is { } curId; hop++)
                 {
-                    AddSpatialFilter(index, ownerId, obj.Id, null);
-                    if (owner.Exists && owner["Owner"].Id is { } grandOwnerId && grandOwnerId != ownerId)
-                        AddSpatialFilter(index, grandOwnerId, obj.Id, ownerId);
+                    if (curId == obj.Id || intermediates.Contains(curId)) break;
+                    AddSpatialFilter(index, curId, obj.Id, intermediates.ToImmutable());
+                    intermediates.Add(curId);
+                    if (!cur.Exists) break;
+                    cur = cur["Owner"];
                 }
             }
             else if (index.WipeoutVariablesId is null
@@ -46,14 +49,14 @@ internal sealed class SnapshotAuxIndex
         return index;
     }
 
-    private static void AddSpatialFilter(SnapshotAuxIndex index, ObjectId insertId, ObjectId filterId, ObjectId? ownerDictId)
+    private static void AddSpatialFilter(SnapshotAuxIndex index, ObjectId insertId, ObjectId filterId, ImmutableArray<ObjectId> intermediateOwnerIds)
     {
         if (!index.SpatialFiltersByInsert.TryGetValue(insertId, out var list))
         {
             list = [];
             index.SpatialFiltersByInsert[insertId] = list;
         }
-        list.Add((filterId, ownerDictId));
+        list.Add((filterId, intermediateOwnerIds));
     }
 }
 
@@ -339,7 +342,16 @@ public sealed partial class CadSceneBuilder
                 var hDirRaw = table["HorizontalDirection"].Vector();
                 var xDir = hDirRaw.Length > 1e-9 ? hDirRaw / hDirRaw.Length : basis.X;
                 var yRaw = Vec3.Cross(basis.Z, xDir);
-                var yDir = yRaw.Length > 1e-9 ? yRaw / yRaw.Length : basis.Y;
+                Vec3 yDir;
+                if (yRaw.Length > 1e-9)
+                {
+                    yDir = yRaw / yRaw.Length;
+                }
+                else
+                {
+                    xDir = basis.X;
+                    yDir = basis.Y;
+                }
                 var cellBasis = new Affine3(xDir, yDir, basis.Z, Vec3.Zero);
 
                 var rowOffsets = new double[nRows + 1];
@@ -360,15 +372,74 @@ public sealed partial class CadSceneBuilder
                 }
 
                 var covered = new bool[nRows, nCols];
-                var docBlocks = snapshot.Document["Blocks"].Items.ToArray();
+                var observedDoc = table.Resolve(snapshot.Root);
+                var docBlocks = observedDoc.Exists ? observedDoc["Blocks"].Items.ToArray() : [];
 
                 for (var r = 0; r < nRows; r++)
                 {
                     for (var c = 0; c < nCols; c++)
                     {
                         if (covered[r, c] || !cellMap.TryGetValue((r, c), out var cell)) continue;
-                        var rs = Math.Clamp((int)Math.Round(cell["RowSpan"].Number(1)), 1, nRows - r);
-                        var cs = Math.Clamp((int)Math.Round(cell["ColumnSpan"].Number(1)), 1, nCols - c);
+                        string? tagBlockHandle = null;
+                        double? tagBlockScale = null;
+                        double? tagBlockRotation = null;
+                        int? tagColSpan = null;
+                        int? tagRowSpan = null;
+                        bool? tagAutoFit = null;
+                        var tagsField = cell["Tags"];
+                        if (tagsField.Exists)
+                        {
+                            foreach (var tag in tagsField.Items)
+                            {
+                                var code = (int)Math.Round(tag["Code"].Number(-1));
+                                var valField = tag["Value"];
+                                switch (code)
+                                {
+                                    case 340:
+                                    {
+                                        var h = valField.Text.Trim();
+                                        if (!string.IsNullOrEmpty(h) && h != "0") tagBlockHandle = h;
+                                        break;
+                                    }
+                                    case 144:
+                                    {
+                                        var v = valField.Number(double.NaN);
+                                        if (double.IsFinite(v) && v > 1e-9) tagBlockScale = v;
+                                        break;
+                                    }
+                                    case 145:
+                                    {
+                                        var v = valField.Number(double.NaN);
+                                        if (double.IsFinite(v)) tagBlockRotation = v;
+                                        break;
+                                    }
+                                    case 175:
+                                    {
+                                        var v = (int)Math.Round(valField.Number(0));
+                                        if (v > 1) tagColSpan = v;
+                                        break;
+                                    }
+                                    case 176:
+                                    {
+                                        var v = (int)Math.Round(valField.Number(0));
+                                        if (v > 1) tagRowSpan = v;
+                                        break;
+                                    }
+                                    case 174:
+                                    case 284:
+                                    {
+                                        var t = valField.Text.Trim();
+                                        tagAutoFit = t != "0" && !t.Equals("false", StringComparison.OrdinalIgnoreCase);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+
+                        var rawRs = cell["RowSpan"].Exists ? (int)Math.Round(cell["RowSpan"].Number(1)) : (tagRowSpan ?? 1);
+                        var rawCs = cell["ColumnSpan"].Exists ? (int)Math.Round(cell["ColumnSpan"].Number(1)) : (tagColSpan ?? 1);
+                        var rs = Math.Clamp(rawRs, 1, nRows - r);
+                        var cs = Math.Clamp(rawCs, 1, nCols - c);
                         for (var dr = 0; dr < rs; dr++)
                             for (var dc = 0; dc < cs; dc++)
                                 if (dr > 0 || dc > 0) covered[r + dr, c + dc] = true;
@@ -376,17 +447,22 @@ public sealed partial class CadSceneBuilder
                         var cellType = (int)Math.Round(cell["CellType"].Exists ? cell["CellType"].Number(1) : cell["StoredType"].Number(1));
                         var blockName = cell["BlockName"].Text;
                         var blockRef = cell["Block"];
-                        if (cellType != 2 && string.IsNullOrWhiteSpace(blockName) && blockRef.Id is null) continue;
+                        if (cellType != 2 && string.IsNullOrWhiteSpace(blockName) && blockRef.Id is null && tagBlockHandle is null) continue;
 
-                        ShadowReader targetBlock = blockRef.Id is not null ? blockRef : default;
-                        if (targetBlock.Id is null && !string.IsNullOrWhiteSpace(blockName))
+                        ShadowReader targetBlock = blockRef.Id is { } refId ? table.Resolve(refId) : default;
+                        if (targetBlock.Id is null && (!string.IsNullOrWhiteSpace(blockName) || tagBlockHandle is not null))
                         {
                             foreach (var blk in docBlocks)
                             {
                                 var candidate = blk["Value"].Exists ? blk["Value"] : blk;
-                                if (string.Equals(candidate["Name"].Text, blockName, StringComparison.OrdinalIgnoreCase))
+                                var matchesName = !string.IsNullOrWhiteSpace(blockName)
+                                    && string.Equals(candidate["Name"].Text, blockName, StringComparison.OrdinalIgnoreCase);
+                                var matchesHandle = tagBlockHandle is not null
+                                    && (string.Equals(candidate["Handle"].Text.Trim(), tagBlockHandle, StringComparison.OrdinalIgnoreCase)
+                                        || string.Equals(candidate["Record"]["Handle"].Text.Trim(), tagBlockHandle, StringComparison.OrdinalIgnoreCase));
+                                if (matchesName || matchesHandle)
                                 {
-                                    targetBlock = candidate;
+                                    targetBlock = candidate.Id is { } cid ? table.Resolve(cid) : candidate;
                                     break;
                                 }
                             }
@@ -425,8 +501,12 @@ public sealed partial class CadSceneBuilder
                             var pad = Math.Min(cw, rh) * 0.08;
                             var availW = Math.Max(1e-6, cw - 2.0 * pad);
                             var availH = Math.Max(1e-6, rh - 2.0 * pad);
-                            var explicitScale = cell["BlockScale"].Number(0);
-                            var autoFit = cell["AutoFit"].Boolean(explicitScale <= 1e-9);
+                            var explicitScale = cell["BlockScale"].Exists
+                                ? cell["BlockScale"].Number(0)
+                                : (tagBlockScale ?? 0.0);
+                            var autoFit = cell["AutoFit"].Exists
+                                ? cell["AutoFit"].Boolean(explicitScale <= 1e-9)
+                                : (tagAutoFit ?? (explicitScale <= 1e-9));
                             double fitScale;
                             if (!autoFit && explicitScale > 1e-9 && double.IsFinite(explicitScale))
                             {
@@ -447,7 +527,9 @@ public sealed partial class CadSceneBuilder
                                 ? new Vec3(0.5 * (blkBounds.MinX + blkBounds.MaxX), 0.5 * (blkBounds.MinY + blkBounds.MaxY))
                                 : targetBlock["Origin"].Vector();
                             var cellCenter = pos + xDir * (0.5 * (x0 + x1)) - yDir * (0.5 * (y0 + y1));
-                            var blkRot = cell["BlockRotation"].Number(0);
+                            var blkRot = cell["BlockRotation"].Exists
+                                ? cell["BlockRotation"].Number(0)
+                                : (tagBlockRotation ?? 0.0);
                             var cellTransform = tableMatrix
                                 * Affine3.Move(cellCenter)
                                 * cellBasis
@@ -642,9 +724,9 @@ public sealed partial class CadSceneBuilder
     private static (ImmutableArray<Vec3> Polygon, bool Inverted, bool DisplayBoundary) ReadInsertSpatialFilterClip(ShadowReader insert, SnapshotAuxIndex auxIndex, ObjectId insertId)
     {
         if (!auxIndex.SpatialFiltersByInsert.TryGetValue(insertId, out var candidates)) return ([], false, false);
-        foreach (var (filterId, ownerDictId) in candidates)
+        foreach (var (filterId, intermediateOwnerIds) in candidates)
         {
-            if (ownerDictId is { } dictId) _ = insert.Resolve(dictId).Object;
+            foreach (var dictId in intermediateOwnerIds) _ = insert.Resolve(dictId).Object;
             var sf = insert.Resolve(filterId);
             if (!sf["IsClippingEnabled"].Boolean(sf["Enabled"].Boolean(true))) continue;
             var inverted = sf["IsInverted"].Boolean(sf["Inverted"].Boolean(false));

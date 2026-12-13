@@ -135,6 +135,46 @@ impl DxfDatabaseObjectPayload {
             Self::Opaque(v) => &v.object,
         }
     }
+
+    /// Returns a mutable reference to the underlying [`crate::dxf_object::DxfObject`] metadata.
+    pub fn dxf_object_mut(&mut self) -> &mut crate::dxf_object::DxfObject {
+        match self {
+            Self::Dictionary(v) => &mut v.object,
+            Self::DictionaryWithDefault(v) => &mut v.dictionary.object,
+            Self::DictionaryVariable(v) => &mut v.object,
+            Self::XRecord(v) => &mut v.object,
+            Self::IdBuffer(v) => &mut v.object,
+            Self::Placeholder(v) => &mut v.object,
+            Self::SortentsTable(v) => &mut v.object,
+            Self::SpatialFilter(v) => &mut v.object,
+            Self::SpatialIndex(v) => &mut v.object,
+            Self::LayerIndex(v) => &mut v.object,
+            Self::LayerFilter(v) => &mut v.object,
+            Self::ObjectPtr(v) => &mut v.object,
+            Self::CellStyleMap(v) => &mut v.object,
+            Self::TableContent(v) => &mut v.object,
+            Self::TableGeometry(v) => &mut v.object,
+            Self::FieldList(v) => &mut v.object,
+            Self::Scale(v) => &mut v.object,
+            Self::Material(v) => &mut v.object,
+            Self::VisualStyle(v) => &mut v.object,
+            Self::LightList(v) => &mut v.object,
+            Self::PlotSettings(v) => &mut v.object,
+            Self::SectionSettings(v) => &mut v.object,
+            Self::SectionManager(v) => &mut v.object,
+            Self::DataTable(v) => &mut v.object,
+            Self::VbaProject(v) => &mut v.object,
+            Self::WipeoutVariables(v) => &mut v.object,
+            Self::TableStyle(v) => &mut v.table.object,
+            Self::MLeaderStyle(v) => &mut v.table.object,
+            Self::GeoData(v) => &mut v.object,
+            Self::Sun(v) => &mut v.object,
+            Self::SunStudy(v) => &mut v.object,
+            Self::Field(v) => &mut v.object,
+            Self::DimAssoc(v) => &mut v.object,
+            Self::Opaque(v) => &mut v.object,
+        }
+    }
 }
 
 /// A registered object entry inside [`DxfObjectDatabase`].
@@ -784,15 +824,21 @@ impl DxfObjectDatabase {
                 .map(|r| resolve_handle(r))
                 .collect();
 
+            {
+                let obj = rec.payload.dxf_object_mut();
+                obj.handle = Some(new_h.clone());
+                obj.owner_handle = rec.owner_handle.clone();
+                obj.extension_dictionary_handle = rec.extension_dictionary.clone();
+                obj.persistent_reactors = rec.persistent_reactors.clone();
+            }
+
             match &mut rec.payload {
                 DxfDatabaseObjectPayload::Dictionary(d) => {
-                    d.object.handle = Some(new_h.clone());
                     for entry in &mut d.entries {
                         entry.target_handle = resolve_handle(&entry.target_handle);
                     }
                 }
                 DxfDatabaseObjectPayload::DictionaryWithDefault(dwd) => {
-                    dwd.dictionary.object.handle = Some(new_h.clone());
                     for entry in &mut dwd.dictionary.entries {
                         entry.target_handle = resolve_handle(&entry.target_handle);
                     }
@@ -805,6 +851,88 @@ impl DxfObjectDatabase {
                         if is_reference_tag(tag) && !is_null_handle(tag.value.as_str()) {
                             let remapped = resolve_handle(tag.value.as_str());
                             *tag = EntityDxfTag::new(tag.code, remapped);
+                        }
+                    }
+                }
+                DxfDatabaseObjectPayload::TableContent(tc) => {
+                    if let Some(style_h) = tc.table_style_handle.as_mut() {
+                        if !is_null_handle(style_h) {
+                            *style_h = resolve_handle(style_h);
+                        }
+                    }
+                }
+                DxfDatabaseObjectPayload::FieldList(fl) => {
+                    for fh in &mut fl.field_handles {
+                        if !is_null_handle(fh) {
+                            *fh = resolve_handle(fh);
+                        }
+                    }
+                }
+                DxfDatabaseObjectPayload::IdBuffer(buf) => {
+                    for h in &mut buf.object_handles {
+                        if !is_null_handle(h) {
+                            *h = resolve_handle(h);
+                        }
+                    }
+                }
+                DxfDatabaseObjectPayload::Field(field) => {
+                    for ch in &mut field.child_handles {
+                        if !is_null_handle(ch) {
+                            *ch = resolve_handle(ch);
+                        }
+                    }
+                    for oid in &mut field.object_ids {
+                        if !is_null_handle(oid) {
+                            *oid = resolve_handle(oid);
+                        }
+                    }
+                }
+                DxfDatabaseObjectPayload::Opaque(opaque) => {
+                    let mut replaced_handle = false;
+                    let mut replaced_owner = false;
+                    let mut in_group_102 = false;
+                    let mut saw_subclass = false;
+                    for tag in &mut opaque.tags {
+                        if tag.code == 102 {
+                            let s = tag.value.as_str();
+                            if s.starts_with('{') {
+                                in_group_102 = true;
+                            } else if s == "}" {
+                                in_group_102 = false;
+                            }
+                            continue;
+                        }
+                        if tag.code == 100 {
+                            saw_subclass = true;
+                            continue;
+                        }
+                        if tag.code == 5 && !replaced_handle && !saw_subclass {
+                            tag.value = crate::io::CodeValue::String(new_h.clone());
+                            replaced_handle = true;
+                        } else if tag.code == 330
+                            && !replaced_owner
+                            && !in_group_102
+                            && !saw_subclass
+                        {
+                            if let Some(ref own) = rec.owner_handle {
+                                tag.value = crate::io::CodeValue::String(own.clone());
+                            }
+                            replaced_owner = true;
+                        } else if matches!(
+                            DxfGroupCode::get_handle_kind(tag.code),
+                            DxfHandleKind::SoftPointer
+                                | DxfHandleKind::HardPointer
+                                | DxfHandleKind::SoftOwner
+                                | DxfHandleKind::HardOwner
+                                | DxfHandleKind::XData
+                        ) {
+                            let s = tag.value.as_str();
+                            if !s.is_empty() && !is_null_handle(s) {
+                                let norm = normalize_handle(s);
+                                if remap.contains_key(&norm) || external_map.contains_key(&norm) {
+                                    tag.value = crate::io::CodeValue::String(resolve_handle(s));
+                                }
+                            }
                         }
                     }
                 }

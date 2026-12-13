@@ -414,7 +414,7 @@ namespace netDxf.Objects
                 BaseUcsHandle = this.baseUcsHandle,
                 Viewport = (Viewport) this.viewport?.Clone()
             };
-            copy.tabOrder = this.tabOrder;
+            copy.tabOrder = !copy.isPaperSpace ? (short) 0 : (this.tabOrder > 0 ? this.tabOrder : (short) 1);
 
             foreach (XData data in this.XData.Values)
             {

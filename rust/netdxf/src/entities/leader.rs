@@ -81,7 +81,18 @@ impl Leader {
 
     pub fn transform_by(&mut self, transformation: Matrix3, translation: Vector3) {
         let old_normal = self.common.normal;
-        let new_normal = Vector3::normalize_finite_direction(transformation * old_normal)
+        let basis = MathHelper::arbitrary_axis(old_normal);
+        let tu = transformation * Vector3::new(basis.m11, basis.m21, basis.m31);
+        let tv = transformation * Vector3::new(basis.m12, basis.m22, basis.m32);
+        let cross = Vector3::cross_product(tu, tv);
+        let mapped_normal = transformation * old_normal;
+        let oriented_cross = if Vector3::dot_product(cross, mapped_normal) < 0.0 {
+            -cross
+        } else {
+            cross
+        };
+        let new_normal = Vector3::normalize_finite_direction(oriented_cross)
+            .or_else(|| Vector3::normalize_finite_direction(mapped_normal))
             .unwrap_or(Vector3::UNIT_Z);
         let mut elev_sum = 0.0;
         let count = self.vertexes.len();
@@ -111,7 +122,11 @@ impl Leader {
         };
         if let Some(h) = Vector3::normalize_finite_direction(transformation * base_h) {
             self.horizontal_direction = h;
-            self.direction = Vector2::new(h.x, h.y);
+            let (dir_ocs, _) = MathHelper::transform_wcs_to_ocs(h, new_normal);
+            let len = dir_ocs.modulus();
+            if len.is_finite() && len > f64::EPSILON {
+                self.direction = dir_ocs / len;
+            }
         }
         if self.offset != Vector2::ZERO {
             let off_wcs =

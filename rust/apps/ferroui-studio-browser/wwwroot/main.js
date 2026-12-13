@@ -114,10 +114,45 @@ async function initBrotliDecoder() {
   return brotli;
 }
 
+function showStartupError(error) {
+  document.documentElement.dataset.shadowError = String(error);
+  const splash = document.querySelector(".ferroui-splash");
+  if (splash) {
+    splash.dataset.failed = "true";
+    splash.setAttribute("role", "alert");
+    splash.textContent = `netDxf Shadow Studio could not start.\n${error}`;
+  }
+  console.error(error);
+}
+
+async function probeWebGpuAvailable() {
+  let timerId;
+  try {
+    const gpu = globalThis.navigator?.gpu;
+    if (typeof gpu?.requestAdapter !== "function") {
+      return false;
+    }
+    const adapterPromise = Promise.resolve()
+      .then(() => gpu.requestAdapter())
+      .catch(() => null);
+    const timeout = new Promise((resolve) => {
+      timerId = setTimeout(() => resolve(null), 2000);
+    });
+    return Boolean(await Promise.race([adapterPromise, timeout]));
+  } catch {
+    return false;
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId);
+    }
+  }
+}
+
 try {
   const isBrotli = useBrotliWasm();
-  // Fetch fonts (and start Brotli decoder + `.wasm.br` fetch when enabled) in parallel with module script load.
+  // Fetch fonts, probe WebGPU adapter availability, and start Brotli decoder + `.wasm.br` fetch in parallel.
   const fontsPromise = fetchFontAssets();
+  const webGpuPromise = probeWebGpuAvailable();
   const brResponsePromise = isBrotli ? fetch(WASM_BR_URL, { credentials: "same-origin" }) : null;
   const brotliModulePromise = isBrotli ? initBrotliDecoder() : null;
 
@@ -133,22 +168,21 @@ try {
               .then((wasmResponse) => WebAssembly.instantiateStreaming(wasmResponse, imports))
               .then(({ instance, module }) => receiveInstance(instance, module))
               .catch((err) => {
-                document.documentElement.dataset.shadowError = String(err);
-                console.error("Brotli WASM instantiation failed:", err);
-                throw err;
+                showStartupError(err);
               });
             return {};
           },
         }
       : undefined;
 
-    const [runtime, fonts] = await Promise.all([
+    const [runtime, fonts, hasWebGpu] = await Promise.all([
       loaded.createRuntime(runtimeOptions),
       fontsPromise,
+      webGpuPromise,
     ]);
     FerroExports.attach(runtime);
     if (typeof runtime.setWebGpuAvailable === "function") {
-      runtime.setWebGpuAvailable(Boolean(globalThis.navigator?.gpu));
+      runtime.setWebGpuAvailable(hasWebGpu);
     }
     for (const [assetPath, bytes] of fonts) {
       runtime.registerFontAsset(assetPath, bytes);
@@ -158,12 +192,5 @@ try {
     document.documentElement.dataset.shadowReady = "true";
   }
 } catch (error) {
-  document.documentElement.dataset.shadowError = String(error);
-  const splash = document.querySelector(".ferroui-splash");
-  if (splash) {
-    splash.dataset.failed = "true";
-    splash.setAttribute("role", "alert");
-    splash.textContent = `netDxf Shadow Studio could not start.\n${error}`;
-  }
-  console.error(error);
+  showStartupError(error);
 }

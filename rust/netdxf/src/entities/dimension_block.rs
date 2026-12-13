@@ -638,7 +638,7 @@ impl DimensionBlock {
         if style.suppress_angular_leading_zeros && formatted.starts_with("0.") {
             formatted.remove(0);
         }
-        if style.decimal_separator != '.' {
+        if style.decimal_separator != '.' && style.decimal_separator != '\0' {
             formatted = formatted.replace('.', &style.decimal_separator.to_string());
         }
         let base = format!("{formatted}°");
@@ -665,7 +665,7 @@ impl DimensionBlock {
         let formatted = match style.dim_length_units {
             LinearUnitType::Scientific => {
                 let mut s = format!("{value:.prec$E}");
-                if style.decimal_separator != '.' {
+                if style.decimal_separator != '.' && style.decimal_separator != '\0' {
                     s = s.replace('.', &style.decimal_separator.to_string());
                 }
                 s
@@ -684,7 +684,7 @@ impl DimensionBlock {
                         inch_str.pop();
                     }
                 }
-                if style.decimal_separator != '.' {
+                if style.decimal_separator != '.' && style.decimal_separator != '\0' {
                     inch_str = inch_str.replace('.', &style.decimal_separator.to_string());
                 }
                 if feet == 0 && style.suppress_zero_feet {
@@ -755,7 +755,7 @@ impl DimensionBlock {
                 if style.suppress_linear_leading_zeros && s.starts_with("0.") {
                     s.remove(0);
                 }
-                if style.decimal_separator != '.' {
+                if style.decimal_separator != '.' && style.decimal_separator != '\0' {
                     s = s.replace('.', &style.decimal_separator.to_string());
                 }
                 s

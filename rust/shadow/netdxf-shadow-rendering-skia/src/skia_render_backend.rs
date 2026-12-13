@@ -45,7 +45,7 @@ enum RetainedSkiaDrawStep {
 
 #[cfg(feature = "skia-native")]
 struct RetainedSkiaWorldScene {
-    key: (String, i64, String, usize),
+    key: (String, i64, String, u64, usize),
     origin: Vec3,
     steps: Vec<RetainedSkiaDrawStep>,
     batches: Vec<RetainedSkiaWorldBatch>,
@@ -169,7 +169,8 @@ impl SkiaRenderBackend {
     #[cfg(feature = "skia-native")]
     fn ensure_retained_world_scene(&self, scene: &RenderScene) -> bool {
         let b = scene.bounds;
-        if scene.items.len() < 32
+        if scene.scene_generation == 0
+            || scene.items.len() < 32
             || b.is_empty()
             || !b.min_x.is_finite()
             || !b.max_x.is_finite()
@@ -187,6 +188,7 @@ impl SkiaRenderBackend {
             scene.document_id.clone(),
             scene.revision,
             scene.layout.clone(),
+            scene.scene_generation,
             scene.items.len(),
         );
         if let Ok(guard) = self.retained_world_scene.lock() {
@@ -502,15 +504,8 @@ impl SkiaRenderBackend {
             if let Some(ref grad) = region.gradient {
                 let grad_argb = resolve_argb_alpha(region.argb, base_argb);
                 let alpha = ((grad_argb >> 24) & 0xFF) as u8;
-                let plan = GradientPlan::from_cad_gradient(
-                    grad,
-                    if alpha == 0 { 255 } else { alpha },
-                );
-                let colors: Vec<Color> = plan
-                    .colors
-                    .iter()
-                    .map(|&c| Color::new(resolve_argb_alpha(None, c)))
-                    .collect();
+                let plan = GradientPlan::from_cad_gradient(grad, alpha);
+                let colors: Vec<Color> = plan.colors.iter().map(|&c| Color::new(c)).collect();
                 let pos: Vec<f32> = plan.positions.iter().map(|&p| p as f32).collect();
                 let origin = frame.viewport.world_to_screen(grad.frame.translation);
                 let scale = frame.viewport.zoom;
@@ -585,6 +580,7 @@ impl SkiaRenderBackend {
             false
         };
 
+        let dot_r = (sw * 0.75).max(1.0);
         let mut item_builder = PathBuilder::new_with_fill_type(PathFillType::EvenOdd);
         let mut has_path = false;
         if use_pattern {
@@ -596,7 +592,7 @@ impl SkiaRenderBackend {
                                 && Vec3::distance(styled.points[0], styled.points[1]) <= 1e-9)
                         {
                             let s = frame.viewport.world_to_screen(styled.points[0]);
-                            canvas.draw_circle((s.x as f32, s.y as f32), 1.2, dot_paint);
+                            canvas.draw_circle((s.x as f32, s.y as f32), dot_r, dot_paint);
                         } else if styled.points.len() >= 2 {
                             add_skia_contour(&mut item_builder, &styled, frame);
                             has_path = true;
@@ -613,7 +609,7 @@ impl SkiaRenderBackend {
                     || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
                 {
                     let s = frame.viewport.world_to_screen(c.points[0]);
-                    canvas.draw_circle((s.x as f32, s.y as f32), 1.2, dot_paint);
+                    canvas.draw_circle((s.x as f32, s.y as f32), dot_r, dot_paint);
                     continue;
                 }
                 add_skia_contour(&mut item_builder, c, frame);
@@ -636,13 +632,22 @@ impl SkiaRenderBackend {
                 resolve_argb_alpha(group.argb, item.paint.argb)
             };
             stroke_paint.set_color(Color::new(g_argb));
+            dot_paint.set_color(Color::new(g_argb));
             let mut gb = PathBuilder::new();
             let mut g_any = false;
             for c in &group.contours {
-                if c.points.len() >= 2 {
-                    add_skia_contour(&mut gb, c, frame);
-                    g_any = true;
+                if c.points.is_empty() {
+                    continue;
                 }
+                if c.points.len() == 1
+                    || (c.points.len() == 2 && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
+                {
+                    let s = frame.viewport.world_to_screen(c.points[0]);
+                    canvas.draw_circle((s.x as f32, s.y as f32), dot_r, dot_paint);
+                    continue;
+                }
+                add_skia_contour(&mut gb, c, frame);
+                g_any = true;
             }
             if g_any {
                 canvas.draw_path(&gb.detach(), stroke_paint);
@@ -652,6 +657,8 @@ impl SkiaRenderBackend {
         // Background mask regions rendered AFTER strokes and BEFORE text
         if has_bg_masks {
             fill_paint.set_shader(None);
+            let mask_argb = resolve_background_mask_argb(frame.background_argb);
+            fill_paint.set_color(Color::new(mask_argb));
             for region in &item.regions {
                 if region.contours.is_empty() {
                     continue;
@@ -659,11 +666,6 @@ impl SkiaRenderBackend {
                 if !(region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB)) {
                     continue;
                 }
-                let mask_argb = match region.argb {
-                    Some(c) if c != BACKGROUND_MASK_ARGB => resolve_argb_alpha(Some(c), base_argb),
-                    _ => resolve_argb_alpha(None, frame.background_argb),
-                };
-                fill_paint.set_color(Color::new(mask_argb));
                 let mut builder = PathBuilder::new_with_fill_type(match region.fill_rule {
                     CadFillRule::EvenOdd => PathFillType::EvenOdd,
                     CadFillRule::NonZero => PathFillType::Winding,
@@ -826,11 +828,25 @@ impl SkiaRenderBackend {
                     }
                 }
             } else if let Some(ref text) = item.text {
-                text_paint.set_color(Color::new(base_argb));
-                font.set_size(12.0);
-                let origin = item.source_to_world.point(Vec3::ZERO);
-                let s = frame.viewport.world_to_screen(origin);
-                canvas.draw_str(text, (s.x as f32, s.y as f32), font, text_paint);
+                if !text.trim().is_empty() {
+                    let world_base = if !item.bounds.is_empty() {
+                        Vec3::xy(item.bounds.min_x, item.bounds.min_y)
+                    } else {
+                        item.source_to_world.point(Vec3::ZERO)
+                    };
+                    let font_px = if !item.bounds.is_empty() && item.bounds.height() > 0.05 {
+                        item.bounds.height() * frame.viewport.zoom
+                    } else {
+                        (2.5 * frame.viewport.zoom).max(10.0)
+                    };
+                    if font_px.is_finite() && font_px >= 1.2 {
+                        text_paint.set_color(Color::new(base_argb));
+                        *font = skia_safe::Font::default();
+                        font.set_size(font_px.clamp(1.5, 256.0) as f32);
+                        let s = frame.viewport.world_to_screen(world_base);
+                        canvas.draw_str(text, (s.x as f32, s.y as f32), font, text_paint);
+                    }
+                }
             }
             if text_clipped {
                 canvas.restore();
@@ -863,7 +879,7 @@ impl SkiaRenderBackend {
         {
             let mut surface = surfaces::wrap_pixels(&info, &mut pixels, row_bytes, None)?;
             let canvas = surface.canvas();
-            canvas.clear(Color::new(resolve_argb_alpha(None, frame.background_argb)));
+            canvas.clear(Color::new(frame.background_argb));
 
             let sel_set: HashSet<&str> = if frame.selection.is_empty() {
                 HashSet::new()
@@ -1043,6 +1059,7 @@ impl SkiaRenderBackend {
                             pending_stroke_key = Some(batch_key);
                         }
                         dot_paint.set_color(Color::new(base_argb));
+                        let dot_r = (sw * 0.75).max(1.0);
                         let use_pattern = item.paint.pattern.as_ref().is_some_and(|pat| {
                             !pat.dashes.is_empty()
                                 && pat
@@ -1067,7 +1084,7 @@ impl SkiaRenderBackend {
                                                 frame.viewport.world_to_screen(styled.points[0]);
                                             canvas.draw_circle(
                                                 (s.x as f32, s.y as f32),
-                                                1.2,
+                                                dot_r,
                                                 &dot_paint,
                                             );
                                         } else if styled.points.len() >= 2 {
@@ -1090,7 +1107,7 @@ impl SkiaRenderBackend {
                                         && Vec3::distance(c.points[0], c.points[1]) <= 1e-9)
                                 {
                                     let s = frame.viewport.world_to_screen(c.points[0]);
-                                    canvas.draw_circle((s.x as f32, s.y as f32), 1.2, &dot_paint);
+                                    canvas.draw_circle((s.x as f32, s.y as f32), dot_r, &dot_paint);
                                     continue;
                                 }
                                 add_skia_contour(&mut pending_stroke_builder, c, frame);
@@ -1392,6 +1409,7 @@ impl SkiaRenderBackend {
 
             // Background mask regions rendered AFTER strokes and BEFORE text
             if has_bg_masks {
+                let mask_rgba = unpack_argb_to_rgba(resolve_background_mask_argb(frame.background_argb));
                 for region in &item.regions {
                     if region.contours.is_empty() {
                         continue;
@@ -1399,12 +1417,6 @@ impl SkiaRenderBackend {
                     if !(region.is_background_mask || region.argb == Some(BACKGROUND_MASK_ARGB)) {
                         continue;
                     }
-                    let mask_argb = match region.argb {
-                        Some(c) if c != BACKGROUND_MASK_ARGB => {
-                            resolve_argb_alpha(Some(c), base_argb)
-                        }
-                        _ => frame.background_argb,
-                    };
                     fill_contours_aet_rgba(
                         &mut pixels,
                         w,
@@ -1412,7 +1424,7 @@ impl SkiaRenderBackend {
                         &region.contours,
                         region.fill_rule,
                         frame,
-                        unpack_argb_to_rgba(mask_argb),
+                        mask_rgba,
                         clip_rect,
                         &clip_polys,
                     );
@@ -1651,26 +1663,37 @@ fn is_retained_batchable_stroke(item: &RenderItem) -> bool {
 
 #[cfg(feature = "skia-native")]
 fn apply_skia_clip(canvas: &skia_safe::Canvas, clip: &RenderClip, frame: &RenderFrame) -> bool {
-    use skia_safe::{ClipOp, PathBuilder, Rect};
+    use skia_safe::{ClipOp, PathBuilder, PathFillType, Rect};
     let clip_op = if clip.inverted {
         ClipOp::Difference
     } else {
         ClipOp::Intersect
     };
-    if clip.polygon.len() >= 3 {
-        let mut cb = PathBuilder::new();
-        for (i, &p) in clip.polygon.iter().enumerate() {
-            let s = frame.viewport.world_to_screen(p);
-            if i == 0 {
-                cb.move_to((s.x as f32, s.y as f32));
-            } else {
-                cb.line_to((s.x as f32, s.y as f32));
+    if clip.has_polygon_geometry() {
+        let mut cb = PathBuilder::new_with_fill_type(PathFillType::EvenOdd);
+        let mut added = false;
+        for contour in clip.contours() {
+            if contour.points.len() < 3 {
+                continue;
             }
+            for (i, &p) in contour.points.iter().enumerate() {
+                let s = frame.viewport.world_to_screen(p);
+                if i == 0 {
+                    cb.move_to((s.x as f32, s.y as f32));
+                } else {
+                    cb.line_to((s.x as f32, s.y as f32));
+                }
+            }
+            cb.close();
+            added = true;
         }
-        cb.close();
-        canvas.save();
-        canvas.clip_path(&cb.detach(), Some(clip_op), true);
-        true
+        if added {
+            canvas.save();
+            canvas.clip_path(&cb.detach(), Some(clip_op), true);
+            true
+        } else {
+            false
+        }
     } else if !clip.bounds.is_empty() {
         let c0 = frame
             .viewport
@@ -1720,17 +1743,41 @@ fn fill_rgba_fast(buf: &mut [u8], px: [u8; 4]) {
     }
 }
 
+type ScreenClipPoly = (Vec<Vec<(f64, f64)>>, bool);
+
 fn combine_clip_screen_rect(
     acc: Option<(f64, f64, f64, f64)>,
     clip: &RenderClip,
     vp: Viewport,
 ) -> Option<(f64, f64, f64, f64)> {
-    if clip.inverted || clip.bounds.is_empty() {
+    if clip.inverted {
         return acc;
     }
-    let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
-    let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
-    let r = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
+    let r = if !clip.bounds.is_empty() {
+        let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
+        let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
+        (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y))
+    } else if clip.has_polygon_geometry() {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for c in clip.contours() {
+            for &p in &c.points {
+                let s = vp.world_to_screen(p);
+                min_x = min_x.min(s.x);
+                min_y = min_y.min(s.y);
+                max_x = max_x.max(s.x);
+                max_y = max_y.max(s.y);
+            }
+        }
+        if !min_x.is_finite() || !min_y.is_finite() {
+            return acc;
+        }
+        (min_x, min_y, max_x, max_y)
+    } else {
+        return acc;
+    };
     Some(match acc {
         Some((ax0, ay0, ax1, ay1)) => (ax0.max(r.0), ay0.max(r.1), ax1.min(r.2), ay1.min(r.3)),
         None => r,
@@ -1738,25 +1785,33 @@ fn combine_clip_screen_rect(
 }
 
 fn append_clip_screen_polygon(
-    out: &mut Vec<(Vec<(f64, f64)>, bool)>,
+    out: &mut Vec<ScreenClipPoly>,
     clip: &RenderClip,
     vp: Viewport,
 ) {
-    if clip.polygon.len() >= 3 {
-        let poly: Vec<(f64, f64)> = clip
-            .polygon
-            .iter()
-            .map(|&p| {
-                let s = vp.world_to_screen(p);
-                (s.x, s.y)
+    if clip.has_polygon_geometry() {
+        let rings: Vec<Vec<(f64, f64)>> = clip
+            .contours()
+            .into_iter()
+            .filter(|c| c.points.len() >= 3)
+            .map(|c| {
+                c.points
+                    .iter()
+                    .map(|&p| {
+                        let s = vp.world_to_screen(p);
+                        (s.x, s.y)
+                    })
+                    .collect()
             })
             .collect();
-        out.push((poly, clip.inverted));
+        if !rings.is_empty() {
+            out.push((rings, clip.inverted));
+        }
     } else if clip.inverted && !clip.bounds.is_empty() {
         let c0 = vp.world_to_screen(Vec3::xy(clip.bounds.min_x, clip.bounds.min_y));
         let c1 = vp.world_to_screen(Vec3::xy(clip.bounds.max_x, clip.bounds.max_y));
         let (x0, y0, x1, y1) = (c0.x.min(c1.x), c0.y.min(c1.y), c0.x.max(c1.x), c0.y.max(c1.y));
-        out.push((vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)], true));
+        out.push((vec![vec![(x0, y0), (x1, y0), (x1, y1), (x0, y1)]], true));
     }
 }
 
@@ -1775,7 +1830,7 @@ fn item_clip_screen_rect(item: &RenderItem, vp: Viewport) -> Option<(f64, f64, f
     acc
 }
 
-fn item_clip_screen_polygons(item: &RenderItem, vp: Viewport) -> Vec<(Vec<(f64, f64)>, bool)> {
+fn item_clip_screen_polygons(item: &RenderItem, vp: Viewport) -> Vec<ScreenClipPoly> {
     let mut out = Vec::new();
     let slice = if !item.clips.is_empty() {
         item.clips.as_slice()
@@ -1806,12 +1861,14 @@ fn point_in_poly_2d(px: f64, py: f64, poly: &[(f64, f64)]) -> bool {
 }
 
 #[inline]
-fn passes_poly_clips(x: f64, y: f64, clip_polys: &[(Vec<(f64, f64)>, bool)]) -> bool {
-    for (poly, inverted) in clip_polys {
-        if poly.len() < 3 {
-            continue;
+fn passes_poly_clips(x: f64, y: f64, clip_polys: &[ScreenClipPoly]) -> bool {
+    for (rings, inverted) in clip_polys {
+        let mut inside = false;
+        for poly in rings {
+            if poly.len() >= 3 && point_in_poly_2d(x, y, poly) {
+                inside = !inside;
+            }
         }
-        let inside = point_in_poly_2d(x, y, poly);
         if *inverted {
             if inside {
                 return false;
@@ -1824,16 +1881,34 @@ fn passes_poly_clips(x: f64, y: f64, clip_polys: &[(Vec<(f64, f64)>, bool)]) -> 
 }
 
 #[inline]
+fn normalize_cad_argb(argb: u32) -> u32 {
+    if (argb & 0xFF00_0000) == 0 && (argb & 0x00FF_FFFF) != 0 {
+        argb | 0xFF00_0000
+    } else {
+        argb
+    }
+}
+
+#[inline]
+fn resolve_background_mask_argb(background_argb: u32) -> u32 {
+    if background_argb == 0 {
+        0
+    } else {
+        (background_argb & 0x00FF_FFFF) | 0xFF00_0000
+    }
+}
+
+#[inline]
 fn resolve_argb_alpha(local: Option<u32>, inherited: u32) -> u32 {
-    let ia = (inherited >> 24) & 0xFF;
-    let ia_eff = if ia == 0 { 255 } else { ia };
+    let inh = normalize_cad_argb(inherited);
+    let ia = (inh >> 24) & 0xFF;
     let Some(c) = local else {
-        return (inherited & 0x00FF_FFFF) | (ia_eff << 24);
+        return inh;
     };
-    let la = (c >> 24) & 0xFF;
-    let la_eff = if la == 0 { 255 } else { la };
-    let a = ((la_eff * ia_eff + 127) / 255).min(255);
-    (c & 0x00FF_FFFF) | (a << 24)
+    let loc = normalize_cad_argb(c);
+    let la = (loc >> 24) & 0xFF;
+    let a = ((la * ia + 127) / 255).min(255);
+    (loc & 0x00FF_FFFF) | (a << 24)
 }
 
 #[cfg(feature = "skia-native")]
@@ -1873,12 +1948,42 @@ fn unpack_argb_to_rgba(argb: u32) -> [u8; 4] {
     let r = ((argb >> 16) & 0xFF) as u8;
     let g = ((argb >> 8) & 0xFF) as u8;
     let b = (argb & 0xFF) as u8;
-    [r, g, b, if a == 0 { 255 } else { a }]
+    [r, g, b, a]
 }
 
 #[inline]
 fn div255(v: u32) -> u8 {
     ((v + 1 + (v >> 8)) >> 8) as u8
+}
+
+#[inline]
+fn blend_src_over_rgba(dst: &mut [u8], sr: u8, sg: u8, sb: u8, sa: u8) {
+    if sa == 0 {
+        return;
+    }
+    let da = dst[3];
+    if sa == 255 || da == 0 {
+        dst[0] = sr;
+        dst[1] = sg;
+        dst[2] = sb;
+        dst[3] = sa;
+        return;
+    }
+    let aa = u32::from(sa);
+    let inv = 255 - aa;
+    if da == 255 {
+        dst[0] = div255(u32::from(sr) * aa + u32::from(dst[0]) * inv);
+        dst[1] = div255(u32::from(sg) * aa + u32::from(dst[1]) * inv);
+        dst[2] = div255(u32::from(sb) * aa + u32::from(dst[2]) * inv);
+        dst[3] = 255;
+    } else {
+        let d_w = u32::from(div255(u32::from(da) * inv));
+        let out_a = (aa + d_w).min(255);
+        dst[0] = ((u32::from(sr) * aa + u32::from(dst[0]) * d_w + out_a / 2) / out_a).min(255) as u8;
+        dst[1] = ((u32::from(sg) * aa + u32::from(dst[1]) * d_w + out_a / 2) / out_a).min(255) as u8;
+        dst[2] = ((u32::from(sb) * aa + u32::from(dst[2]) * d_w + out_a / 2) / out_a).min(255) as u8;
+        dst[3] = out_a as u8;
+    }
 }
 
 #[inline]
@@ -1958,7 +2063,7 @@ fn stroke_contour_rgba(
     rgba: [u8; 4],
     radius: i32,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     if c.points.is_empty() {
         return;
@@ -2017,7 +2122,7 @@ fn draw_disc_rgba(
     radius: f64,
     rgba: [u8; 4],
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     if !(cx.is_finite() && cy.is_finite() && radius.is_finite()) || rgba[3] == 0 {
         return;
@@ -2054,11 +2159,6 @@ fn draw_disc_rgba(
             }
         }
     } else {
-        let a = u32::from(rgba[3]);
-        let inv = 255 - a;
-        let ra = u32::from(rgba[0]) * a;
-        let ga = u32::from(rgba[1]) * a;
-        let ba = u32::from(rgba[2]) * a;
         for py in y_lo..=y_hi {
             let oy = py - icy;
             let oy2 = f64::from(oy * oy);
@@ -2070,10 +2170,13 @@ fn draw_disc_rgba(
                     && (!has_poly || passes_poly_clips(f64::from(px) + 0.5, fy, clip_polygons))
                 {
                     let idx = (row + px as usize) * 4;
-                    pixels[idx] = div255(ra + u32::from(pixels[idx]) * inv);
-                    pixels[idx + 1] = div255(ga + u32::from(pixels[idx + 1]) * inv);
-                    pixels[idx + 2] = div255(ba + u32::from(pixels[idx + 2]) * inv);
-                    pixels[idx + 3] = 255;
+                    blend_src_over_rgba(
+                        &mut pixels[idx..idx + 4],
+                        rgba[0],
+                        rgba[1],
+                        rgba[2],
+                        rgba[3],
+                    );
                 }
             }
         }
@@ -2090,7 +2193,7 @@ fn draw_closed_world_outline_rgba(
     rgba: [u8; 4],
     radius: i32,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     if world_pts.len() < 3 {
         return;
@@ -2159,7 +2262,7 @@ fn build_aet_edges(
                 (y1, y0, x1, (x0 - x1) / (y0 - y1), -1)
             };
             let ys = (ymin - 0.5).ceil() as i32;
-            let ye = (ymax - 0.5).floor() as i32;
+            let ye = ((ymax - 0.5).ceil() as i32).saturating_sub(1);
             if ys > ye || ye < cy0 || ys > cy1 {
                 continue;
             }
@@ -2189,7 +2292,7 @@ fn fill_contours_aet_rgba(
     frame: &RenderFrame,
     rgba: [u8; 4],
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
         return;
@@ -2207,11 +2310,6 @@ fn fill_contours_aet_rgba(
     let mut next_edge = 0usize;
 
     let opaque = rgba[3] == 255;
-    let a = u32::from(rgba[3]);
-    let inv = 255 - a;
-    let ra = u32::from(rgba[0]) * a;
-    let ga = u32::from(rgba[1]) * a;
-    let ba = u32::from(rgba[2]) * a;
 
     for py in y_first..=y_last {
         while next_edge < edges.len() && edges[next_edge].y_start <= py {
@@ -2240,10 +2338,7 @@ fn fill_contours_aet_rgba(
                     }
                 } else {
                     for chunk in pixels[start..end].chunks_exact_mut(4) {
-                        chunk[0] = div255(ra + u32::from(chunk[0]) * inv);
-                        chunk[1] = div255(ga + u32::from(chunk[1]) * inv);
-                        chunk[2] = div255(ba + u32::from(chunk[2]) * inv);
-                        chunk[3] = 255;
+                        blend_src_over_rgba(chunk, rgba[0], rgba[1], rgba[2], rgba[3]);
                     }
                 }
             } else {
@@ -2255,10 +2350,13 @@ fn fill_contours_aet_rgba(
                     if opaque {
                         pixels[idx..idx + 4].copy_from_slice(&rgba);
                     } else {
-                        pixels[idx] = div255(ra + u32::from(pixels[idx]) * inv);
-                        pixels[idx + 1] = div255(ga + u32::from(pixels[idx + 1]) * inv);
-                        pixels[idx + 2] = div255(ba + u32::from(pixels[idx + 2]) * inv);
-                        pixels[idx + 3] = 255;
+                        blend_src_over_rgba(
+                            &mut pixels[idx..idx + 4],
+                            rgba[0],
+                            rgba[1],
+                            rgba[2],
+                            rgba[3],
+                        );
                     }
                 }
             }
@@ -2266,25 +2364,55 @@ fn fill_contours_aet_rgba(
 
         match fill_rule {
             CadFillRule::EvenOdd => {
+                let mut merged: Option<(i32, i32)> = None;
                 for pair in active.chunks_exact(2) {
-                    let x0 = (pair[0].0.floor() as i32).max(cx0);
-                    let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                    let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
+                    let x1 = ((pair[1].0 - 0.5).ceil() as i32).saturating_sub(1).min(cx1);
                     if x0 <= x1 {
-                        paint_span(x0, x1);
+                        match merged {
+                            Some((m0, m1)) if x0 <= m1 + 1 => {
+                                merged = Some((m0, m1.max(x1)));
+                            }
+                            Some((m0, m1)) => {
+                                paint_span(m0, m1);
+                                merged = Some((x0, x1));
+                            }
+                            None => {
+                                merged = Some((x0, x1));
+                            }
+                        }
                     }
+                }
+                if let Some((m0, m1)) = merged {
+                    paint_span(m0, m1);
                 }
             }
             CadFillRule::NonZero => {
                 let mut winding = 0i32;
+                let mut merged: Option<(i32, i32)> = None;
                 for pair in active.windows(2) {
                     winding += pair[0].3;
                     if winding != 0 {
-                        let x0 = (pair[0].0.floor() as i32).max(cx0);
-                        let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                        let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
+                        let x1 = ((pair[1].0 - 0.5).ceil() as i32).saturating_sub(1).min(cx1);
                         if x0 <= x1 {
-                            paint_span(x0, x1);
+                            match merged {
+                                Some((m0, m1)) if x0 <= m1 + 1 => {
+                                    merged = Some((m0, m1.max(x1)));
+                                }
+                                Some((m0, m1)) => {
+                                    paint_span(m0, m1);
+                                    merged = Some((x0, x1));
+                                }
+                                None => {
+                                    merged = Some((x0, x1));
+                                }
+                            }
                         }
                     }
+                }
+                if let Some((m0, m1)) = merged {
+                    paint_span(m0, m1);
                 }
             }
         }
@@ -2305,7 +2433,7 @@ fn fill_contours_gradient_rgba(
     alpha: u8,
     frame: &RenderFrame,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     let Some((cx0, cy0, cx1, cy1)) = effective_clip_bounds(w, h, clip_rect) else {
         return;
@@ -2315,8 +2443,10 @@ fn fill_contours_gradient_rgba(
         return;
     }
     let has_poly = !clip_polygons.is_empty();
-    let eff_alpha = if alpha == 0 { 255 } else { alpha };
-    let plan = GradientPlan::from_cad_gradient(gradient, eff_alpha);
+    if alpha == 0 {
+        return;
+    }
+    let plan = GradientPlan::from_cad_gradient(gradient, alpha);
     let inv_frame = gradient.frame.try_inverse(1e-9).unwrap_or_default();
     let mut lut = [[0u8; 4]; 256];
     for (i, slot) in lut.iter_mut().enumerate() {
@@ -2379,19 +2509,13 @@ fn fill_contours_gradient_rgba(
                     if !has_poly || passes_poly_clips(f64::from(px) + 0.5, fy, clip_polygons) {
                         let rgba = lut[(t.clamp(0.0, 1.0) * 255.0).round() as usize];
                         let idx = (row + px as usize) * 4;
-                        if rgba[3] == 255 {
-                            pixels[idx..idx + 4].copy_from_slice(&rgba);
-                        } else if rgba[3] > 0 {
-                            let aa = u32::from(rgba[3]);
-                            let inv = 255 - aa;
-                            pixels[idx] =
-                                div255(u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * inv);
-                            pixels[idx + 1] =
-                                div255(u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * inv);
-                            pixels[idx + 2] =
-                                div255(u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * inv);
-                            pixels[idx + 3] = 255;
-                        }
+                        blend_src_over_rgba(
+                            &mut pixels[idx..idx + 4],
+                            rgba[0],
+                            rgba[1],
+                            rgba[2],
+                            rgba[3],
+                        );
                     }
                     t += dt_dx_lin;
                 }
@@ -2403,19 +2527,13 @@ fn fill_contours_gradient_rgba(
                         let t = (dx.hypot(dy) * inv_rad).clamp(0.0, 1.0);
                         let rgba = lut[(t * 255.0).round() as usize];
                         let idx = (row + px as usize) * 4;
-                        if rgba[3] == 255 {
-                            pixels[idx..idx + 4].copy_from_slice(&rgba);
-                        } else if rgba[3] > 0 {
-                            let aa = u32::from(rgba[3]);
-                            let inv = 255 - aa;
-                            pixels[idx] =
-                                div255(u32::from(rgba[0]) * aa + u32::from(pixels[idx]) * inv);
-                            pixels[idx + 1] =
-                                div255(u32::from(rgba[1]) * aa + u32::from(pixels[idx + 1]) * inv);
-                            pixels[idx + 2] =
-                                div255(u32::from(rgba[2]) * aa + u32::from(pixels[idx + 2]) * inv);
-                            pixels[idx + 3] = 255;
-                        }
+                        blend_src_over_rgba(
+                            &mut pixels[idx..idx + 4],
+                            rgba[0],
+                            rgba[1],
+                            rgba[2],
+                            rgba[3],
+                        );
                     }
                     local = local + dlocal_dx;
                 }
@@ -2424,25 +2542,55 @@ fn fill_contours_gradient_rgba(
 
         match fill_rule {
             CadFillRule::EvenOdd => {
+                let mut merged: Option<(i32, i32)> = None;
                 for pair in active.chunks_exact(2) {
-                    let x0 = (pair[0].0.floor() as i32).max(cx0);
-                    let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                    let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
+                    let x1 = ((pair[1].0 - 0.5).ceil() as i32).saturating_sub(1).min(cx1);
                     if x0 <= x1 {
-                        paint_span(x0, x1);
+                        match merged {
+                            Some((m0, m1)) if x0 <= m1 + 1 => {
+                                merged = Some((m0, m1.max(x1)));
+                            }
+                            Some((m0, m1)) => {
+                                paint_span(m0, m1);
+                                merged = Some((x0, x1));
+                            }
+                            None => {
+                                merged = Some((x0, x1));
+                            }
+                        }
                     }
+                }
+                if let Some((m0, m1)) = merged {
+                    paint_span(m0, m1);
                 }
             }
             CadFillRule::NonZero => {
                 let mut winding = 0i32;
+                let mut merged: Option<(i32, i32)> = None;
                 for pair in active.windows(2) {
                     winding += pair[0].3;
                     if winding != 0 {
-                        let x0 = (pair[0].0.floor() as i32).max(cx0);
-                        let x1 = (pair[1].0.ceil() as i32).min(cx1);
+                        let x0 = ((pair[0].0 - 0.5).ceil() as i32).max(cx0);
+                        let x1 = ((pair[1].0 - 0.5).ceil() as i32).saturating_sub(1).min(cx1);
                         if x0 <= x1 {
-                            paint_span(x0, x1);
+                            match merged {
+                                Some((m0, m1)) if x0 <= m1 + 1 => {
+                                    merged = Some((m0, m1.max(x1)));
+                                }
+                                Some((m0, m1)) => {
+                                    paint_span(m0, m1);
+                                    merged = Some((x0, x1));
+                                }
+                                None => {
+                                    merged = Some((x0, x1));
+                                }
+                            }
                         }
                     }
+                }
+                if let Some((m0, m1)) = merged {
+                    paint_span(m0, m1);
                 }
             }
         }
@@ -2499,7 +2647,7 @@ fn blit_cad_image_affine_rgba(
     bg_px: [u8; 4],
     img_alpha: u8,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     if img_alpha == 0 {
         return;
@@ -2604,22 +2752,7 @@ fn blit_cad_image_affine_rgba(
                                 sb = adj(sb, bg_px[2]);
                             }
                             let d_idx = (dst_row + px as usize) * 4;
-                            if sa == 255 {
-                                dst[d_idx] = sr;
-                                dst[d_idx + 1] = sg;
-                                dst[d_idx + 2] = sb;
-                                dst[d_idx + 3] = 255;
-                            } else {
-                                let aa = u32::from(sa);
-                                let inv = 255 - aa;
-                                dst[d_idx] =
-                                    div255(u32::from(sr) * aa + u32::from(dst[d_idx]) * inv);
-                                dst[d_idx + 1] =
-                                    div255(u32::from(sg) * aa + u32::from(dst[d_idx + 1]) * inv);
-                                dst[d_idx + 2] =
-                                    div255(u32::from(sb) * aa + u32::from(dst[d_idx + 2]) * inv);
-                                dst[d_idx + 3] = 255;
-                            }
+                            blend_src_over_rgba(&mut dst[d_idx..d_idx + 4], sr, sg, sb, sa);
                         }
                     }
                 }
@@ -2642,7 +2775,7 @@ fn blit_image_rgba(
     frame: &RenderFrame,
     img_alpha: u8,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     if img_alpha == 0
         || iw == 0
@@ -2695,18 +2828,13 @@ fn blit_image_rgba(
                 } else {
                     div255(u32::from(raw_sa) * u32::from(img_alpha))
                 };
-                if sa == 255 {
-                    pixels[d_idx..d_idx + 4].copy_from_slice(&src[s_idx..s_idx + 4]);
-                } else if sa > 0 {
-                    let aa = u32::from(sa);
-                    let inv = 255 - aa;
-                    pixels[d_idx] = div255(u32::from(src[s_idx]) * aa + u32::from(pixels[d_idx]) * inv);
-                    pixels[d_idx + 1] =
-                        div255(u32::from(src[s_idx + 1]) * aa + u32::from(pixels[d_idx + 1]) * inv);
-                    pixels[d_idx + 2] =
-                        div255(u32::from(src[s_idx + 2]) * aa + u32::from(pixels[d_idx + 2]) * inv);
-                    pixels[d_idx + 3] = 255;
-                }
+                blend_src_over_rgba(
+                    &mut pixels[d_idx..d_idx + 4],
+                    src[s_idx],
+                    src[s_idx + 1],
+                    src[s_idx + 2],
+                    sa,
+                );
             }
         }
     }
@@ -2724,7 +2852,7 @@ fn draw_line_clipped_rgba(
     rgba: [u8; 4],
     radius: i32,
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) || rgba[3] == 0 {
         return;
@@ -2788,11 +2916,6 @@ fn draw_line_clipped_rgba(
             }
         }
     } else {
-        let a = u32::from(rgba[3]);
-        let inv = 255 - a;
-        let ra = u32::from(rgba[0]) * a;
-        let ga = u32::from(rgba[1]) * a;
-        let ba = u32::from(rgba[2]) * a;
         loop {
             let y_lo = (iy0 - radius).max(cy0);
             let y_hi = (iy0 + radius).min(cy1);
@@ -2806,10 +2929,13 @@ fn draw_line_clipped_rgba(
                         continue;
                     }
                     let idx = (row + px as usize) * 4;
-                    pixels[idx] = div255(ra + u32::from(pixels[idx]) * inv);
-                    pixels[idx + 1] = div255(ga + u32::from(pixels[idx + 1]) * inv);
-                    pixels[idx + 2] = div255(ba + u32::from(pixels[idx + 2]) * inv);
-                    pixels[idx + 3] = 255;
+                    blend_src_over_rgba(
+                        &mut pixels[idx..idx + 4],
+                        rgba[0],
+                        rgba[1],
+                        rgba[2],
+                        rgba[3],
+                    );
                 }
             }
             if ix0 == ix1 && iy0 == iy1 {
@@ -2847,7 +2973,7 @@ fn draw_vector_text_rgba(
     oblique_degrees: f64,
     rgba: [u8; 4],
     clip_rect: Option<(f64, f64, f64, f64)>,
-    clip_polygons: &[(Vec<(f64, f64)>, bool)],
+    clip_polygons: &[ScreenClipPoly],
 ) {
     if text.is_empty() || font_px < 1.5 || rgba[3] == 0 {
         return;
@@ -2970,10 +3096,12 @@ impl IRenderBackend for SkiaRenderBackend {
     }
 
     fn render(&self, scene: &RenderScene, frame: &RenderFrame) -> Result<RenderImage, String> {
+        let width = (frame.viewport.width.max(1.0) as u32).min(4096);
+        let height = (frame.viewport.height.max(1.0) as u32).min(4096);
         let bytes = self.rasterize_rgba8(scene, frame);
         Ok(RenderImage {
-            width: frame.viewport.width.max(1.0) as u32,
-            height: frame.viewport.height.max(1.0) as u32,
+            width,
+            height,
             format: "image/x-rgba8".into(),
             bytes,
         })

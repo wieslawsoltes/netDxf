@@ -165,12 +165,13 @@ namespace netDxf.Entities
             get { return this.uvector; }
             set
             {
-                if (Vector2.Equals(Vector2.Zero, value))
+                if (Vector2.Equals(Vector2.Zero, value, 0.0))
                 {
                     throw new ArgumentException("The U vector can not be the zero vector.", nameof(value));
                 }
 
-                this.AssignImageAxis(ref this.uvector, Vector2.Normalize(value));
+                double unusedScale, unusedFactor;
+                this.AssignImageAxis(ref this.uvector, ImageAxis(value, out unusedScale, out unusedFactor));
             }
         }
 
@@ -182,12 +183,13 @@ namespace netDxf.Entities
             get { return this.vvector; }
             set
             {
-                if (Vector2.Equals(Vector2.Zero, value))
+                if (Vector2.Equals(Vector2.Zero, value, 0.0))
                 {
                     throw new ArgumentException("The V vector can not be the zero vector.", nameof(value));
                 }
 
-                this.AssignImageAxis(ref this.vvector, Vector2.Normalize(value));
+                double unusedScale, unusedFactor;
+                this.AssignImageAxis(ref this.vvector, ImageAxis(value, out unusedScale, out unusedFactor));
             }
         }
 

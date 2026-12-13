@@ -96,7 +96,9 @@ namespace netDxf.IO
                 }
                 Metadata(block); BlockRecordMetadata(block.Record); Metadata(block.End);
                 if (block.Record.Layout != null || block.Record.Units != DrawingUnits.Unitless
-                    || !block.Record.AllowExploding || block.Record.ScaleUniformly || block.Description.Length != 0
+                    || !block.Record.AllowExploding || block.Record.ScaleUniformly
+                    || (block.Record.PreviewIcon != null && block.Record.PreviewIcon.Length > 0)
+                    || block.Description.Length != 0
                     || block.XrefFile.Length != 0 || ((int)block.Flags & ~3) != 0)
                     throw new NotSupportedException("The block contains settings or attributes outside the R12 block profile.");
                 if (((block.Flags & BlockTypeFlags.AnonymousBlock) != 0) != (name[0] == '*'))

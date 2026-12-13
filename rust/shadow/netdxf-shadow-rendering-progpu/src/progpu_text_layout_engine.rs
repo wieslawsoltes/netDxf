@@ -31,8 +31,26 @@ impl ProGpuTextCacheStatistics {
     }
 }
 
-type StyleBucketKey = (u64, u8);
+type StyleBucketKey = (u64, u64, u64, u8);
 type RunCacheMap = HashMap<StyleBucketKey, HashMap<String, HashMap<String, TextRunMetrics>>>;
+
+#[inline]
+fn normalize_width_factor(width_factor: f64) -> f64 {
+    if width_factor.is_finite() && width_factor > 0.05 {
+        width_factor
+    } else {
+        1.0
+    }
+}
+
+#[inline]
+fn normalize_tracking(tracking: f64) -> f64 {
+    if tracking.is_finite() && tracking > 0.1 {
+        tracking
+    } else {
+        1.0
+    }
+}
 
 /// ProGPU text measurement and layout engine with bounded thread-safe zero-alloc-hit glyph cache.
 #[derive(Debug, Default)]
@@ -115,9 +133,19 @@ impl ProGpuTextLayoutEngine {
 }
 
 impl ITextLayoutEngine for ProGpuTextLayoutEngine {
+    fn engine_id(&self) -> &'static str {
+        "progpu"
+    }
+
+    fn revision(&self) -> i64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
     fn measure_run(&self, text: &str, style: &RichTextStyle) -> TextRunMetrics {
         let flags = ((style.bold as u8) << 1) | (style.italic as u8);
-        let bucket_key = (style.height.to_bits(), flags);
+        let wf = normalize_width_factor(style.width_factor);
+        let tr = normalize_tracking(style.tracking);
+        let bucket_key = (style.height.to_bits(), wf.to_bits(), tr.to_bits(), flags);
         if let Ok(guard) = self.cache.read() {
             if let Some(by_font) = guard.get(&bucket_key) {
                 if let Some(by_text) = by_font.get(style.font.as_str()) {
@@ -151,8 +179,10 @@ impl ITextLayoutEngine for ProGpuTextLayoutEngine {
 
 fn measure_run_impl(text: &str, style: &RichTextStyle) -> TextRunMetrics {
     let width_scale = if style.bold { 0.64 } else { 0.58 };
+    let wf = normalize_width_factor(style.width_factor);
+    let tr = normalize_tracking(style.tracking);
     TextRunMetrics {
-        width: text.chars().count() as f64 * style.height * width_scale,
+        width: text.chars().count() as f64 * style.height * width_scale * wf * tr,
         ascent: style.height * 0.82,
         descent: style.height * 0.18,
     }

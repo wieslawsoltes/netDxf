@@ -400,7 +400,7 @@ fn skia_render_backend_regions_dashes_text_images_and_ferro_studio_commands() {
                 argb: 0xFF00_FF00,
                 lineweight: 1.5,
                 pattern: Some(StrokePattern {
-                    dashes: vec![4.0, 2.0],
+                    dashes: vec![4.0, -2.0],
                     phase: 0.0,
                 }),
                 gradient: None,
@@ -431,6 +431,7 @@ fn skia_render_backend_regions_dashes_text_images_and_ferro_studio_commands() {
         }],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(0.0, 0.0, 20.0, 20.0),
+        scene_generation: 0,
     };
 
     let frame = RenderFrame {

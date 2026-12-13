@@ -232,6 +232,7 @@ impl LinetypeRenderCompiler {
                             is_mtext: false,
                             multiline: false,
                             line_spacing: CadLineSpacing::default(),
+                            ..CadText::default()
                         };
                         let doc = RichText::parse_with_mode(
                             &cad_text.content,

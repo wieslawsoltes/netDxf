@@ -232,6 +232,9 @@ impl CadTextProjection {
                     factor: line_spacing_factor,
                     exact: line_spacing_exact,
                 },
+                has_background_mask: has_background,
+                has_text_frame,
+                background_border_factor: bg_border_factor,
             },
             normal,
             rotation,
@@ -347,6 +350,9 @@ impl CadTextProjection {
                     is_mtext: true,
                     multiline: true,
                     line_spacing: CadLineSpacing { factor, exact },
+                    has_background_mask: has_background,
+                    has_text_frame,
+                    background_border_factor: bg_border_factor,
                 },
                 normal,
                 rotation,
@@ -420,6 +426,9 @@ impl CadTextProjection {
                 is_mtext: true,
                 multiline: true,
                 line_spacing: CadLineSpacing { factor, exact },
+                has_background_mask: false,
+                has_text_frame: false,
+                background_border_factor: 0.0,
             },
             normal,
             rotation,
@@ -472,9 +481,18 @@ pub fn strip_mtext_formatting(input: &str) -> String {
             '\\' if i + 1 < chars.len() => {
                 let next = chars[i + 1];
                 match next {
-                    'P' | 'p' => {
+                    'P' => {
                         out.push('\n');
                         i += 2;
+                    }
+                    'p' => {
+                        i += 2;
+                        while i < chars.len() && chars[i] != ';' {
+                            i += 1;
+                        }
+                        if i < chars.len() && chars[i] == ';' {
+                            i += 1;
+                        }
                     }
                     '~' => {
                         out.push(' ');

@@ -98,17 +98,22 @@ impl RenderGeometryCompiler {
             }
         }
 
-        // Refine MText background mask and text frame bounds from compiled RichTextLayout.layout_bounds
+        // Refine MText background mask and text frame bounds from compiled RichTextLayout.layout_bounds.
+        // Strictly gate on explicit background-mask / text-frame tags so arbitrary 4-vertex
+        // contours or regions (e.g. tables, leaders, tolerances) are never clobbered.
         if !geometry.texts.is_empty() && geometry.texts.iter().all(|t| t.multiline) {
+            let base_t = &geometry.texts[0];
             let has_mask = regions.len() == 1
+                && (regions[0].is_background_mask || base_t.has_background_mask)
                 && regions[0].contours.len() == 1
                 && regions[0].contours[0].closed
-                && regions[0].contours[0].points.len() == 4;
-            let has_frame = contours.len() == 1
+                && (regions[0].contours[0].points.len() == 4
+                    || regions[0].contours[0].points.len() == 5);
+            let has_frame = base_t.has_text_frame
+                && contours.len() == 1
                 && contours[0].closed
-                && contours[0].points.len() == 4;
+                && (contours[0].points.len() == 4 || contours[0].points.len() == 5);
             if has_mask || has_frame {
-                let base_t = &geometry.texts[0];
                 let x_len_sq = base_t.x_axis.length() * base_t.x_axis.length();
                 let y_len_sq = base_t.y_axis.length() * base_t.y_axis.length();
                 if x_len_sq > 1e-12 && y_len_sq > 1e-12 {
@@ -142,7 +147,12 @@ impl RenderGeometryCompiler {
                         }
                     }
                     if min_lx.is_finite() && max_lx > min_lx && max_ly > min_ly {
-                        let margin = (base_t.height * 0.25).max(1e-3);
+                        let scale = base_t.background_border_factor;
+                        let margin = if scale.is_finite() && scale >= 1.0 {
+                            base_t.height * (scale - 1.0) * 0.5
+                        } else {
+                            (base_t.height * 0.25).max(1e-3)
+                        };
                         let x0 = min_lx - margin;
                         let x1 = max_lx + margin;
                         let y0 = min_ly - margin;

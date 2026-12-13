@@ -47,7 +47,7 @@ public sealed class SpatialIndex
             var before = ItemBounds(index);
             if (before == box) continue;
             changed = true;
-            rebuild |= before.IsEmpty != box.IsEmpty;
+            rebuild |= IsValidBounds(before) != IsValidBounds(box);
             if (bounds[index] == box) items.Remove(index); else items[index] = box;
             for (var node = leaves[index]; node >= 0 && affected.Add(node); node = parents[node]) { }
         }
@@ -69,6 +69,13 @@ public sealed class SpatialIndex
     private Bounds2 ItemBounds(int index) => itemOverrides.TryGetValue(index, out var box) ? box : bounds[index];
     private Bounds2 NodeBounds(int index) => nodeOverrides.TryGetValue(index, out var box) ? box : nodes[index].Bounds;
 
+    private static bool IsValidBounds(Bounds2 box) =>
+        !box.IsEmpty
+        && double.IsFinite(box.MinX)
+        && double.IsFinite(box.MinY)
+        && double.IsFinite(box.MaxX)
+        && double.IsFinite(box.MaxY);
+
     public SpatialIndex(IEnumerable<Bounds2> source, int leafSize = 8)
     {
         if (leafSize < 1) throw new ArgumentOutOfRangeException(nameof(leafSize));
@@ -76,7 +83,7 @@ public sealed class SpatialIndex
         bounds = source.ToImmutableArray();
         var parentStorage = new List<int>();
         var leafStorage = Enumerable.Repeat(-1, bounds.Length).ToArray();
-        var indices = Enumerable.Range(0, bounds.Length).Where(i => !bounds[i].IsEmpty).ToArray();
+        var indices = Enumerable.Range(0, bounds.Length).Where(i => IsValidBounds(bounds[i])).ToArray();
         var storage = new List<Node>();
         if (indices.Length > 0) Build(0, indices.Length, -1);
         nodes = storage.ToImmutableArray();
@@ -135,7 +142,7 @@ public sealed class SpatialIndex
 
     public ImmutableArray<int> Query(Bounds2 rectangle)
     {
-        if (nodes.IsEmpty || rectangle.IsEmpty) return [];
+        if (nodes.IsEmpty || !IsValidBounds(rectangle)) return [];
         var result = ImmutableArray.CreateBuilder<int>();
         Span<int> smallStack = stackalloc int[64];
         var top = 0;
@@ -166,7 +173,7 @@ public sealed class SpatialIndex
     public void Query(Bounds2 rectangle, List<int> results)
     {
         results.Clear();
-        if (nodes.IsEmpty || rectangle.IsEmpty) return;
+        if (nodes.IsEmpty || !IsValidBounds(rectangle)) return;
         Span<int> smallStack = stackalloc int[64];
         var top = 0;
         Stack<int>? overflow = null;

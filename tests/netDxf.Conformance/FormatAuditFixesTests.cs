@@ -63,6 +63,7 @@ internal static partial class Program
         Run("audit-fixes/round6-mline-wire-consistency-and-transform-guards", AuditRound6MLineWireConsistencyAndTransformGuards);
         Run("audit-fixes/round6-dimension-elevation-and-unattached-block-nre-guards", AuditRound6DimensionElevationAndUnattachedBlockNreGuards);
         Run("audit-fixes/round6-reader-subclass-isolation-truecolor-and-resilience", AuditRound6ReaderSubclassIsolationTrueColorAndResilience);
+        Run("audit-fixes/round7-review-fixes", AuditRound7ReviewFixes);
     }
 
     private static void AuditBinaryR12HeaderProbe()
@@ -1765,11 +1766,15 @@ internal static partial class Program
         // 4. WriteWipeout emits (90, 0) and (70, (short)7).
         var doc = new DxfDocument(DxfVersion.AutoCad2018);
         var layerState = new LayerState("ABSENT_STATE");
-        layerState.Properties.Add("MISSING_LAYER", new LayerStateProperties("MISSING_LAYER"));
         doc.Layers.StateManager.Add(layerState);
-        // Remove the auto-created layer and assign an absent linetype so WriteLayerStateProperties exercises 8/6 fallback.
-        doc.Layers.Remove("MISSING_LAYER");
-        layerState.Properties["MISSING_LAYER"].LinetypeName = "MISSING_LTYPE";
+        // Add a LayerStateProperties whose Name ("MISSING_LAYER") is genuinely absent from doc.Layers
+        // (keyed under existing layer "0" so Properties_BeforeAddItem accepts it), then assign an absent
+        // linetype so WriteLayerStateProperties exercises BOTH group 8 and group 6 fallback paths.
+        var missingLayerProps = new LayerStateProperties("MISSING_LAYER");
+        layerState.Properties.Add("0", missingLayerProps);
+        missingLayerProps.LinetypeName = "MISSING_LTYPE";
+        Check(!doc.Layers.Contains("MISSING_LAYER"), "MISSING_LAYER must be absent from doc.Layers");
+        Check(layerState.Properties.Values.Any(p => p.Name == "MISSING_LAYER"), "MISSING_LAYER entry must be present in LayerState");
 
         doc.Entities.Add(new Polyline2D(new[] { new Polyline2DVertex(0, 0) }) { SmoothType = PolylineSmoothType.Quadratic });
         doc.Entities.Add(new Polyline3D(new[] { Vector3.Zero }) { SmoothType = PolylineSmoothType.Cubic });
@@ -1807,7 +1812,7 @@ internal static partial class Program
 
             var stateXRecord = raw.Sections.Single(s => s.Name == "OBJECTS").Records.Single(r =>
                 r.Name == "XRECORD" && r.Tags.Any(t => t.Code == 6 && (string)t.Value == "MISSING_LTYPE"));
-            Check(stateXRecord.Tags.Any(t => t.Code == 330 || (t.Code == 8 && (string)t.Value == "MISSING_LAYER")), "LayerState properties emitted layer reference safely");
+            Check(stateXRecord.Tags.Any(t => t.Code == 8 && (string)t.Value == "MISSING_LAYER"), "LayerState properties emitted group 8 fallback for absent layer");
 
             stream.Position = 0;
             var reloaded = DxfDocument.Load(stream) ?? throw new InvalidOperationException("Round-4 writer reload failed");
@@ -2569,15 +2574,18 @@ internal static partial class Program
 
     private static string? FindTestSupportFolder()
     {
-        string? dir = Directory.GetCurrentDirectory();
-        for (int i = 0; i < 8 && !string.IsNullOrEmpty(dir); i++)
+        foreach (string? root in new[] { Directory.GetCurrentDirectory(), AppContext.BaseDirectory })
         {
-            string candidate = Path.Combine(dir, "TestDxfDocument", "Support");
-            if (File.Exists(Path.Combine(candidate, "ltypeshp.shx")))
+            string? dir = root;
+            for (int i = 0; i < 10 && !string.IsNullOrEmpty(dir); i++)
             {
-                return candidate;
+                string candidate = Path.Combine(dir, "TestDxfDocument", "Support");
+                if (File.Exists(Path.Combine(candidate, "ltypeshp.shx")))
+                {
+                    return candidate;
+                }
+                dir = Directory.GetParent(dir)?.FullName;
             }
-            dir = Directory.GetParent(dir)?.FullName;
         }
         return null;
     }
@@ -2953,7 +2961,8 @@ internal static partial class Program
         //    AttributeDefinition, Attribute (plus pre-AcDbEntity 102), Dimension subtypes (incl. AcDbRotatedDimension),
         //    Block (plus 102 and ENDBLK 102/100), plus Vertex 420-before-62, LayerState 92-before-62,
         //    $TDINDWG == TimeSpan.MaxValue.TotalDays, and empty/missing block name 2.
-        string? supportFolder = FindTestSupportFolder();
+        string supportFolder = FindTestSupportFolder()
+            ?? throw new InvalidOperationException("TestDxfDocument/Support/ltypeshp.shx not found relative to current directory or AppContext.BaseDirectory.");
         var tags = new List<DxfTag>
         {
             new(0, "SECTION"), new(2, "HEADER"),
@@ -3142,17 +3151,10 @@ internal static partial class Program
             new(420, 0x123456), new(62, (short)1),
             new(100, "AcDbFaceRecord"), new(70, (short)128), new(71, (short)1), new(72, (short)2), new(73, (short)3),
             new(0, "SEQEND"), new(5, "C6"), new(100, "AcDbEntity"), new(8, "0"),
+            new(0, "SHAPE"), new(5, "E9"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbShape"), new(10, 7.0), new(20, 8.0), new(30, 0.0), new(40, 2.0), new(2, "TRACK1"), new(50, 15.0),
+            new(100, "AcDbCustomShape"), new(2, "BAD_SHAPE"), new(10, 999.0), new(40, 99.0), new(50, 90.0),
         };
-        if (supportFolder != null)
-        {
-            tags.AddRange(new DxfTag[]
-            {
-                // SHAPE with derived 100
-                new(0, "SHAPE"), new(5, "E9"), new(100, "AcDbEntity"), new(8, "0"),
-                new(100, "AcDbShape"), new(10, 7.0), new(20, 8.0), new(30, 0.0), new(40, 2.0), new(2, "TRACK1"), new(50, 15.0),
-                new(100, "AcDbCustomShape"), new(2, "BAD_SHAPE"), new(10, 999.0), new(40, 99.0), new(50, 90.0),
-            });
-        }
         tags.AddRange(new DxfTag[]
         {
             new(0, "ENDSEC"),
@@ -3172,7 +3174,7 @@ internal static partial class Program
         foreach (bool binary in new[] { false, true })
         {
             using var ms = new MemoryStream(RawFixtureBytes(tags, binary), false);
-            var support = supportFolder != null ? new[] { supportFolder } : Array.Empty<string>();
+            var support = new[] { supportFolder };
             var doc = DxfDocument.Load(ms, support) ?? throw new InvalidOperationException($"Round-6 resilience fixture failed (binary={binary})");
 
             Equal(TimeSpan.Zero, doc.DrawingVariables.TdinDwg, $"$TDINDWG == TimeSpan.MaxValue.TotalDays clamped to Zero (binary={binary})");
@@ -3256,14 +3258,11 @@ internal static partial class Program
             Check(lsProps.Color.UseTrueColor && (AciColor.ToTrueColor(lsProps.Color) & 0xFFFFFF) == 0x445566,
                 $"LayerState TrueColor 92 not overwritten by later ACI 62 (binary={binary})");
 
-            if (supportFolder != null)
-            {
-                var shape = doc.Entities.Shapes.Single();
-                Equal("TRACK1", shape.Name, $"Shape Name not clobbered by derived 100 (binary={binary})");
-                Equal(new Vector3(7, 8, 0), shape.Position, $"Shape Position not clobbered (binary={binary})");
-                Near(2.0, shape.Size, $"Shape Size not clobbered (binary={binary})");
-                Near(15.0, shape.Rotation, $"Shape Rotation not clobbered (binary={binary})");
-            }
+            var shape = doc.Entities.Shapes.Single();
+            Equal("TRACK1", shape.Name, $"Shape Name not clobbered by derived 100 (binary={binary})");
+            Equal(new Vector3(7, 8, 0), shape.Position, $"Shape Position not clobbered (binary={binary})");
+            Near(2.0, shape.Size, $"Shape Size not clobbered (binary={binary})");
+            Near(15.0, shape.Rotation, $"Shape Rotation not clobbered (binary={binary})");
         }
 
         // 2. Missing tag 2 in ATTDEF throws FormatException (not ArgumentNullException)
@@ -3297,6 +3296,357 @@ internal static partial class Program
                 caughtFormat = true;
             }
             Check(caughtFormat, $"Missing tag 2 in ATTDEF threw FormatException (binary={binary})");
+        }
+    }
+
+    private static void AuditRound7ReviewFixes()
+    {
+        // 1. TextCodeValueWriter with default rejectNonFiniteDoubles=false must not append ".0" to NaN/Infinity.
+        var textWriterType = typeof(DxfDocument).Assembly.GetType("netDxf.IO.TextCodeValueWriter", true)!;
+        var writeDoubleMethod = textWriterType.GetMethod("WriteDouble", System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)!;
+        using (var sw = new StringWriter())
+        {
+            object codeWriter = Activator.CreateInstance(textWriterType, sw)!;
+            writeDoubleMethod.Invoke(codeWriter, new object[] { double.NaN });
+            writeDoubleMethod.Invoke(codeWriter, new object[] { double.PositiveInfinity });
+            writeDoubleMethod.Invoke(codeWriter, new object[] { double.NegativeInfinity });
+            writeDoubleMethod.Invoke(codeWriter, new object[] { 42.0 });
+            string[] lines = sw.ToString().Split(new[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
+            Equal(4, lines.Length, "TextCodeValueWriter emitted 4 lines");
+            Equal("NaN", lines[0], "TextCodeValueWriter emits NaN without .0");
+            Equal("Infinity", lines[1], "TextCodeValueWriter emits Infinity without .0");
+            Equal("-Infinity", lines[2], "TextCodeValueWriter emits -Infinity without .0");
+            Equal("42.0", lines[3], "TextCodeValueWriter appends .0 to integer finite double");
+        }
+
+        // 2. MathHelper.Epsilon = 100.0 must not break Image, Ray, XLine, Spline, Wipeout, Leader,
+        //    ArcLengthDimension, Text, AttributeDefinition, Attribute, or Dimension readers/writers/transforms.
+        var epsTags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            new(0, "BLOCK"), new(5, "B10"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbBlockBegin"), new(2, "EPS_BLK"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ATTDEF"), new(5, "B11"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbText"), new(39, 1.5),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(40, 2.5), new(1, "DV"),
+            new(41, 1.75), new(72, (short)3), new(11, -10.0), new(21, 10.0), new(31, 0.0),
+            new(100, "AcDbAttributeDefinition"), new(3, "DP"), new(2, "ETAG"), new(70, (short)0),
+            new(0, "ENDBLK"), new(5, "B12"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            // IMAGE 1: non-closed 4-vertex polygonal boundary (first/last distance 5 < 100 must NOT strip vertex 3)
+            new(0, "IMAGE"), new(5, "E10"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbRasterImage"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(12, 0.0), new(22, 1.0), new(32, 0.0),
+            new(13, 10.0), new(23, 10.0), new(340, "1D1"),
+            new(70, (short)7), new(280, (short)1), new(281, (short)50), new(282, (short)50), new(283, (short)0),
+            new(71, (short)2), new(91, 4),
+            new(14, 0.0), new(24, 0.0), new(14, 5.0), new(24, 0.0), new(14, 5.0), new(24, 5.0), new(14, 0.0), new(24, 5.0),
+            // IMAGE 2: closed 5-vertex polygonal boundary (last == first must be stripped to 4 vertices)
+            new(0, "IMAGE"), new(5, "E11"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbRasterImage"),
+            new(10, 20.0), new(20, 0.0), new(30, 0.0),
+            new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(12, 0.0), new(22, 1.0), new(32, 0.0),
+            new(13, 10.0), new(23, 10.0), new(340, "1D1"),
+            new(70, (short)7), new(280, (short)1), new(281, (short)50), new(282, (short)50), new(283, (short)0),
+            new(71, (short)2), new(91, 5),
+            new(14, 0.0), new(24, 0.0), new(14, 5.0), new(24, 0.0), new(14, 5.0), new(24, 5.0), new(14, 0.0), new(24, 5.0), new(14, 0.0), new(24, 0.0),
+            // RAY & XLINE with unit directions
+            new(0, "RAY"), new(5, "E12"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbRay"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(11, 1.0), new(21, 0.0), new(31, 0.0),
+            new(0, "XLINE"), new(5, "E13"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbXline"),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(11, 0.0), new(21, 1.0), new(31, 0.0),
+            // Planar SPLINE with non-Z normal (0, 1, 0)
+            new(0, "SPLINE"), new(5, "E14"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbSpline"),
+            new(210, 0.0), new(220, 1.0), new(230, 0.0),
+            new(70, (short)8), new(71, (short)3), new(72, (short)8), new(73, (short)4), new(74, (short)0),
+            new(40, 0.0), new(40, 0.0), new(40, 0.0), new(40, 0.0), new(40, 1.0), new(40, 1.0), new(40, 1.0), new(40, 1.0),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(10, 1.0), new(20, 0.0), new(30, 1.0),
+            new(10, 2.0), new(20, 0.0), new(30, 0.0),
+            new(10, 3.0), new(20, 0.0), new(30, 1.0),
+            // ARC_DIMENSION with radius 10 (< 100) and non-zero parameters 41/42
+            new(0, "ARC_DIMENSION"), new(5, "E15"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbDimension"), new(3, "Standard"), new(70, (short)37),
+            new(10, 8.0), new(20, 8.0), new(30, 0.0), new(11, 8.0), new(21, 8.0), new(31, 0.0),
+            new(100, "AcDbArcDimension"),
+            new(13, 10.0), new(23, 0.0), new(33, 0.0),
+            new(14, 0.0), new(24, 10.0), new(34, 0.0),
+            new(15, 0.0), new(25, 0.0), new(35, 0.0),
+            new(41, 0.25), new(42, 1.25),
+            // Aligned TEXT with omitted rotation and non-zero thickness
+            new(0, "TEXT"), new(5, "E16"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbText"),
+            new(39, 2.0), new(10, 0.0), new(20, 0.0), new(30, 0.0), new(40, 2.5), new(1, "ALN"),
+            new(72, (short)3), new(11, -10.0), new(21, 10.0), new(31, 0.0),
+            // INSERT + Aligned ATTRIB with omitted rotation, widthFactor 1.75, thickness 1.5
+            new(0, "INSERT"), new(5, "E17"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbBlockReference"), new(2, "EPS_BLK"), new(66, (short)1), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ATTRIB"), new(5, "E18"), new(100, "AcDbEntity"), new(8, "0"),
+            new(100, "AcDbText"), new(39, 1.5),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(40, 2.5), new(1, "AV"),
+            new(41, 1.75), new(72, (short)3), new(11, -10.0), new(21, 10.0), new(31, 0.0),
+            new(100, "AcDbAttribute"), new(2, "ETAG"), new(70, (short)0),
+            new(0, "SEQEND"), new(5, "E19"), new(100, "AcDbEntity"), new(8, "0"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            new(0, "DICTIONARY"), new(5, "1"), new(330, "0"), new(100, "AcDbDictionary"),
+            new(3, "ACAD_IMAGE_DICT"), new(350, "2"),
+            new(0, "DICTIONARY"), new(5, "2"), new(330, "1"), new(100, "AcDbDictionary"),
+            new(3, "EPS_IMG"), new(350, "1D1"),
+            new(0, "IMAGEDEF"), new(5, "1D1"), new(330, "2"), new(100, "AcDbRasterImageDef"),
+            new(1, "eps.png"), new(10, 100.0), new(20, 100.0), new(11, 1.0), new(21, 1.0), new(280, (short)1), new(281, (short)0),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+
+        var writeDoc = new DxfDocument(DxfVersion.AutoCad2018);
+        writeDoc.Entities.Add(new Wipeout(0, 0, 10, 10));
+        writeDoc.Entities.Add(new LinearDimension(Vector2.Zero, new Vector2(10, 0), 5.0, 0.0)
+        {
+            HorizontalDirection = 15.0,
+            ObliqueAngle = 20.0
+        });
+        writeDoc.Entities.Add(new AlignedDimension(Vector2.Zero, new Vector2(10, 0), 5.0)
+        {
+            ObliqueAngle = 25.0
+        });
+        var prebuiltLeader = new Leader(new[] { new Vector2(0.0, 0.0), new Vector2(10.0, 0.0) });
+
+        double savedEpsilon = MathHelper.Epsilon;
+        try
+        {
+            MathHelper.Epsilon = 100.0;
+
+            using var loadStream = new MemoryStream(RawFixtureBytes(epsTags, false), false);
+            var epsDoc = DxfDocument.Load(loadStream) ?? throw new InvalidOperationException("Epsilon=100 load failed");
+
+            var imgs = epsDoc.Entities.Images.OrderBy(im => im.Position.X).ToList();
+            Equal(2, imgs.Count, "Both IMAGE entities loaded under Epsilon=100");
+            Equal(4, imgs[0].ClippingBoundary.Vertexes.Count, "Non-closed polygonal boundary kept all 4 vertices under Epsilon=100");
+            Equal(4, imgs[1].ClippingBoundary.Vertexes.Count, "Closed polygonal boundary stripped closing vertex to 4 under Epsilon=100");
+
+            Equal(1, epsDoc.Entities.Rays.Count(), "RAY loaded under Epsilon=100");
+            Equal(1, epsDoc.Entities.XLines.Count(), "XLINE loaded under Epsilon=100");
+
+            var spline = epsDoc.Entities.Splines.Single();
+            Near(0.0, spline.Normal.X, "SPLINE Normal.X under Epsilon=100");
+            Near(1.0, spline.Normal.Y, "SPLINE Normal.Y under Epsilon=100");
+            Near(0.0, spline.Normal.Z, "SPLINE Normal.Z under Epsilon=100");
+
+            var arcDim = epsDoc.Entities.Dimensions.OfType<ArcLengthDimension>().Single();
+            Near(10.0, arcDim.Radius, "ARC_DIMENSION loaded with radius 10 under Epsilon=100");
+
+            var txt = epsDoc.Entities.Texts.Single();
+            Near(135.0, txt.Rotation, "Aligned TEXT computed rotation 135 under Epsilon=100");
+
+            var attDef = epsDoc.Blocks["EPS_BLK"].AttributeDefinitions["ETAG"];
+            Near(135.0, attDef.Rotation, "Aligned ATTDEF computed rotation 135 under Epsilon=100");
+            Near(1.75, attDef.WidthFactor, "ATTDEF preserved WidthFactor 1.75 under Epsilon=100");
+
+            var att = epsDoc.Entities.Inserts.Single().Attributes.Single();
+            Near(135.0, att.Rotation, "Aligned ATTRIB computed rotation 135 under Epsilon=100");
+            Near(1.75, att.WidthFactor, "ATTRIB preserved WidthFactor 1.75 under Epsilon=100");
+
+            using var saveStream = new MemoryStream();
+            Check(epsDoc.Save(saveStream, false), "Save of loaded doc under Epsilon=100 succeeded");
+            saveStream.Position = 0;
+            var raw = DxfRawDocument.Load(saveStream);
+            var entRecs = raw.Sections.Single(s => s.Name == "ENTITIES").Records;
+            var blkRecs = raw.Sections.Single(s => s.Name == "BLOCKS").Records;
+
+            var splineRec = entRecs.Single(r => r.Name == "SPLINE");
+            Check(splineRec.Tags.Any(t => t.Code == 220 && Math.Abs(Convert.ToDouble(t.Value) - 1.0) < 1e-9), "SPLINE emitted non-Z normal 220 under Epsilon=100");
+
+            var arcDimRec = entRecs.Single(r => r.Name == "ARC_DIMENSION");
+            Check(arcDimRec.Tags.Any(t => t.Code == 41 && Math.Abs(Convert.ToDouble(t.Value) - 0.25) < 1e-9), "ARC_DIMENSION emitted group 41 under Epsilon=100");
+            Check(arcDimRec.Tags.Any(t => t.Code == 42 && Math.Abs(Convert.ToDouble(t.Value) - 1.25) < 1e-9), "ARC_DIMENSION emitted group 42 under Epsilon=100");
+
+            var textRec = entRecs.Single(r => r.Name == "TEXT");
+            Check(textRec.Tags.Any(t => t.Code == 39 && Math.Abs(Convert.ToDouble(t.Value) - 2.0) < 1e-9), "TEXT emitted group 39 thickness under Epsilon=100");
+
+            var attDefRec = blkRecs.Single(r => r.Name == "ATTDEF");
+            Check(attDefRec.Tags.Any(t => t.Code == 39 && Math.Abs(Convert.ToDouble(t.Value) - 1.5) < 1e-9), "ATTDEF emitted group 39 thickness under Epsilon=100");
+
+            var attribRec = entRecs.Single(r => r.Name == "ATTRIB");
+            Check(attribRec.Tags.Any(t => t.Code == 39 && Math.Abs(Convert.ToDouble(t.Value) - 1.5) < 1e-9), "ATTRIB emitted group 39 thickness under Epsilon=100");
+
+            using var writeStream = new MemoryStream();
+            Check(writeDoc.Save(writeStream, false), "Save of prebuilt doc under Epsilon=100 succeeded");
+            writeStream.Position = 0;
+            var writeRaw = DxfRawDocument.Load(writeStream);
+            var writeEntRecs = writeRaw.Sections.Single(s => s.Name == "ENTITIES").Records;
+
+            var wipeoutRec = writeEntRecs.Single(r => r.Name == "WIPEOUT");
+            Near(10.0, Convert.ToDouble(wipeoutRec.Tags.Single(t => t.Code == 11).Value), "WIPEOUT U-axis not clamped to 1.0 under Epsilon=100");
+
+            var dimRecs = writeEntRecs.Where(r => r.Name == "DIMENSION").ToList();
+            Check(dimRecs.Any(r => r.Tags.Any(t => t.Code == 51 && Math.Abs(Convert.ToDouble(t.Value) - 15.0) < 1e-9)), "DIMENSION emitted group 51 under Epsilon=100");
+            Check(dimRecs.Any(r => r.Tags.Any(t => t.Code == 52 && Math.Abs(Convert.ToDouble(t.Value) - 20.0) < 1e-9)), "LinearDimension emitted group 52 under Epsilon=100");
+            Check(dimRecs.Any(r => r.Tags.Any(t => t.Code == 52 && Math.Abs(Convert.ToDouble(t.Value) - 25.0) < 1e-9)), "AlignedDimension emitted group 52 under Epsilon=100");
+
+            prebuiltLeader.TransformBy(Matrix3.RotationZ(MathHelper.HalfPI), Vector3.Zero);
+            Near(0.0, prebuiltLeader.Direction.X, "Leader.TransformBy rotated Direction.X under Epsilon=100");
+            Near(1.0, prebuiltLeader.Direction.Y, "Leader.TransformBy rotated Direction.Y under Epsilon=100");
+        }
+        finally
+        {
+            MathHelper.Epsilon = savedEpsilon;
+        }
+
+        // 3. Model layout omitting group 71 stays TabOrder == 0, and Layout.Clone preserves TabOrder invariants.
+        var modelOmit71Tags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "BLOCK_RECORD"), new(5, "10"), new(100, "AcDbSymbolTable"), new(70, (short)2),
+            new(0, "BLOCK_RECORD"), new(5, "11"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"), new(2, "*Model_Space"), new(340, "20"),
+            new(0, "BLOCK_RECORD"), new(5, "12"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"), new(2, "*Paper_Space"), new(340, "21"),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            new(0, "BLOCK"), new(5, "30"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"), new(2, "*Model_Space"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "31"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "BLOCK"), new(5, "32"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"), new(2, "*Paper_Space"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "33"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            new(0, "DICTIONARY"), new(5, "1"), new(330, "0"), new(100, "AcDbDictionary"),
+            new(3, "ACAD_LAYOUT"), new(350, "2"),
+            new(0, "DICTIONARY"), new(5, "2"), new(330, "1"), new(100, "AcDbDictionary"),
+            new(3, "Model"), new(350, "20"),
+            new(3, "SheetA"), new(350, "21"),
+            // Model layout omits group 71 completely
+            new(0, "LAYOUT"), new(5, "20"), new(330, "2"),
+            new(100, "AcDbPlotSettings"), new(1, ""), new(2, "none_device"), new(4, "ISO_A4"),
+            new(100, "AcDbLayout"), new(1, "Model"), new(70, (short)1), new(330, "11"),
+            // Paper space layout omits group 71 completely (must receive positive tab order)
+            new(0, "LAYOUT"), new(5, "21"), new(330, "2"),
+            new(100, "AcDbPlotSettings"), new(1, ""), new(2, "none_device"), new(4, "ISO_A4"),
+            new(100, "AcDbLayout"), new(1, "SheetA"), new(70, (short)0), new(330, "12"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using (var ms = new MemoryStream(RawFixtureBytes(modelOmit71Tags, false), false))
+        {
+            var layoutDoc = DxfDocument.Load(ms) ?? throw new InvalidOperationException("Omitted-71 layout fixture failed");
+            Equal((short)0, layoutDoc.Layouts["Model"].TabOrder, "Model layout omitting group 71 keeps TabOrder == 0");
+            Check(layoutDoc.Layouts["SheetA"].TabOrder > 0, "PaperSpace layout omitting group 71 gets positive TabOrder");
+        }
+        var freshLayout = new Layout("FreshSheet");
+        var clonedFresh = (Layout)freshLayout.Clone("ClonedFreshSheet");
+        Equal((short)1, clonedFresh.TabOrder, "Layout.Clone of unattached paper-space layout gets TabOrder == 1");
+        freshLayout.TabOrder = 4;
+        var clonedOrdered = (Layout)freshLayout.Clone("ClonedOrderedSheet");
+        Equal((short)4, clonedOrdered.TabOrder, "Layout.Clone preserves explicit positive TabOrder");
+
+        // 4. ReadObjects fallback dictionary path calls UpdateObjectCollectionHandles when Layouts was eagerly created.
+        var fallbackDictTags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "TABLES"),
+            new(0, "TABLE"), new(2, "BLOCK_RECORD"), new(5, "1"), new(100, "AcDbSymbolTable"), new(70, (short)1),
+            new(0, "BLOCK_RECORD"), new(5, "11"), new(100, "AcDbSymbolTableRecord"), new(100, "AcDbBlockTableRecord"), new(2, "*Model_Space"),
+            new(0, "ENDTAB"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "BLOCKS"),
+            new(0, "BLOCK"), new(5, "12"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockBegin"), new(2, "*Model_Space"), new(70, (short)0), new(10, 0.0), new(20, 0.0), new(30, 0.0),
+            new(0, "ENDBLK"), new(5, "13"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbBlockEnd"),
+            new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "OBJECTS"),
+            // MLINESTYLE and Model LAYOUT before any DICTIONARY force eager CreateObjectCollection
+            new(0, "MLINESTYLE"), new(5, "50"), new(100, "AcDbMlineStyle"), new(2, "EARLY_MLS"),
+            new(70, (short)0), new(62, (short)256), new(51, 90.0), new(52, 90.0), new(71, (short)2),
+            new(49, 0.5), new(62, (short)256), new(6, "BYLAYER"),
+            new(49, -0.5), new(62, (short)256), new(6, "BYLAYER"),
+            new(0, "LAYOUT"), new(5, "60"), new(330, "CAFE"),
+            new(100, "AcDbPlotSettings"), new(1, ""), new(2, "none_device"), new(4, "ISO_A4"),
+            new(100, "AcDbLayout"), new(1, "Model"), new(70, (short)1), new(71, (short)0), new(330, "11"),
+            // First DICTIONARY has non-zero owner 330="999" -> triggers post-loop fallback dictionary path
+            new(0, "DICTIONARY"), new(5, "100"), new(330, "999"), new(100, "AcDbDictionary"),
+            new(3, "ACAD_LAYOUT"), new(350, "CAFE"),
+            new(3, "ACAD_GROUP"), new(350, "BEEF"),
+            new(3, "ACAD_MLINESTYLE"), new(350, "C0DE"),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using (var ms = new MemoryStream(RawFixtureBytes(fallbackDictTags, false), false))
+        {
+            var fbDoc = DxfDocument.Load(ms) ?? throw new InvalidOperationException("Fallback dictionary fixture failed");
+            Equal("CAFE", fbDoc.Layouts.Handle, "Fallback dictionary updated eagerly-created Layouts handle");
+            Equal("BEEF", fbDoc.Groups.Handle, "Fallback dictionary updated eagerly-created Groups handle");
+            Equal("C0DE", fbDoc.MlineStyles.Handle, "Fallback dictionary updated eagerly-created MlineStyles handle");
+        }
+
+        // 5. DxfR12Codec rejects non-empty BlockRecord.PreviewIcon.
+        var previewBlock = new Block("R12_PREVIEW_BLK");
+        previewBlock.Record.PreviewIcon = new byte[] { 0x01, 0x02, 0x03 };
+        Throws<NotSupportedException>(() => DxfR12Codec.Create(new EntityObject[] { new Insert(previewBlock) }));
+
+        // 6. MLineVertex.Clone handles null slot in Distances, and MLine.TransformBy resizes AreaFillParameters to Style.Elements.Count.
+        var mlineTags = new List<DxfTag>
+        {
+            new(0, "SECTION"), new(2, "HEADER"), new(9, "$ACADVER"), new(1, "AC1032"), new(0, "ENDSEC"),
+            new(0, "SECTION"), new(2, "ENTITIES"),
+            new(0, "MLINE"), new(5, "F1"), new(100, "AcDbEntity"), new(8, "0"), new(100, "AcDbMline"),
+            new(2, "Standard"), new(40, 1.0), new(70, (short)0), new(71, (short)1), new(72, (short)2), new(73, (short)2),
+            new(10, 0.0), new(20, 0.0), new(30, 0.0), new(210, 0.0), new(220, 0.0), new(230, 1.0),
+            new(11, 0.0), new(21, 0.0), new(31, 0.0), new(12, 1.0), new(22, 0.0), new(32, 0.0), new(13, 0.0), new(23, 1.0), new(33, 0.0),
+            new(74, (short)2), new(41, 0.5), new(41, 0.0), new(75, (short)1), new(42, 0.5),
+            new(74, (short)2), new(41, -0.5), new(41, 0.0), new(75, (short)0),
+            new(11, 10.0), new(21, 0.0), new(31, 0.0), new(12, 1.0), new(22, 0.0), new(32, 0.0), new(13, 0.0), new(23, 1.0), new(33, 0.0),
+            new(74, (short)2), new(41, 0.5), new(41, 0.0), new(75, (short)1), new(42, 0.25),
+            new(74, (short)2), new(41, -0.5), new(41, 0.0), new(75, (short)0),
+            new(0, "ENDSEC"), new(0, "EOF")
+        };
+        using (var ms = new MemoryStream(RawFixtureBytes(mlineTags, false), false))
+        {
+            var mDoc = DxfDocument.Load(ms) ?? throw new InvalidOperationException("MLine fill fixture failed");
+            var mline = mDoc.Entities.MLines.Single();
+            // Grow style elements (2 -> 3) then TransformBy
+            mline.Style.Elements.Add(new MLineStyleElement(0.25));
+            mline.TransformBy(Matrix3.Scale(2.0), Vector3.Zero);
+            Equal(3, mline.Vertexes[0].AreaFillParameters.Length, "MLine.TransformBy grew AreaFillParameters to match Style.Elements.Count");
+            Near(1.0, mline.Vertexes[0].AreaFillParameters[0][0], "MLine.TransformBy scaled existing AreaFillParameters");
+            Equal(0, mline.Vertexes[0].AreaFillParameters[2].Count, "MLine.TransformBy initialized added AreaFillParameters slot");
+
+            // Shrink style elements (3 -> 2) then TransformBy
+            mline.Style.Elements.RemoveAt(2);
+            mline.TransformBy(Matrix3.Scale(1.0), Vector3.Zero);
+            Equal(2, mline.Vertexes[0].AreaFillParameters.Length, "MLine.TransformBy shrank AreaFillParameters to match Style.Elements.Count");
+
+            // Null slot in Distances must not throw during MLineVertex.Clone
+            mline.Vertexes[0].Distances[0] = null!;
+            var clonedVertex = (MLineVertex)mline.Vertexes[0].Clone();
+            Check(clonedVertex.Distances[0] != null && clonedVertex.Distances[0].Count == 0, "MLineVertex.Clone tolerated null Distances slot");
+        }
+
+        // 7. Viewport.Brightness and Viewport.Contrast reject NaN and Infinity.
+        var vp = new Viewport();
+        foreach (double bad in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
+        {
+            Throws<ArgumentOutOfRangeException>(() => vp.Brightness = bad);
+            Throws<ArgumentOutOfRangeException>(() => vp.Contrast = bad);
+        }
+        vp.Brightness = null;
+        vp.Contrast = null;
+        vp.Brightness = 50.0;
+        vp.Contrast = 75.0;
+        Equal(50.0, vp.Brightness!.Value, "Viewport.Brightness accepted finite value");
+        Equal(75.0, vp.Contrast!.Value, "Viewport.Contrast accepted finite value");
+
+        // 8. $TDINDWG at and just below TimeSpan.MaxValue.TotalDays falls back to TimeSpan.Zero cleanly.
+        double nearMaxDays = BitConverter.Int64BitsToDouble(BitConverter.DoubleToInt64Bits(TimeSpan.MaxValue.TotalDays) - 1);
+        foreach (double tdVal in new[] { TimeSpan.MaxValue.TotalDays, nearMaxDays })
+        {
+            var tdTags = new List<DxfTag>
+            {
+                new(0, "SECTION"), new(2, "HEADER"),
+                new(9, "$ACADVER"), new(1, "AC1032"),
+                new(9, "$TDINDWG"), new(40, tdVal),
+                new(0, "ENDSEC"), new(0, "EOF")
+            };
+            using var ms = new MemoryStream(RawFixtureBytes(tdTags, false), false);
+            var tdDoc = DxfDocument.Load(ms) ?? throw new InvalidOperationException("$TDINDWG edge fixture failed");
+            Check(tdDoc.DrawingVariables.TdinDwg >= TimeSpan.Zero, "$TDINDWG upper-bound value loaded without overflow");
         }
     }
 }

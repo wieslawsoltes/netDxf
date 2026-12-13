@@ -1,8 +1,8 @@
 use crate::{
-    PaperItemProjection, PaperSpaceOptions, PaperViewportProjection, PerspectiveCamera,
-    PerspectiveFieldOfView, PerspectiveItemProjection, PerspectiveOptions, RenderClip, RenderItem,
-    RenderScene, StrokePattern, ViewportLayerOverride, ViewportLayerProfile,
-    ViewportOverrideCatalog,
+    next_render_scene_generation, PaperItemProjection, PaperSpaceOptions, PaperViewportProjection,
+    PerspectiveCamera, PerspectiveFieldOfView, PerspectiveItemProjection, PerspectiveOptions,
+    RenderClip, RenderContour, RenderItem, RenderScene, StrokePattern, ViewportLayerOverride,
+    ViewportLayerProfile, ViewportOverrideCatalog,
 };
 use netdxf_shadow::{Affine3, Bounds2, ObjectId, ShadowSnapshot, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,6 +299,7 @@ impl PaperSpaceCompiler {
             let existing = std::mem::take(&mut paper_scene.items);
             projected_items.extend(existing);
             paper_scene.items = projected_items;
+            paper_scene.scene_generation = next_render_scene_generation();
         }
     }
 
@@ -374,7 +375,7 @@ impl PaperSpaceCompiler {
                 continue;
             }
             let mut view_height = r.field("ViewHeight").number(height).max(1e-9);
-            let is_perspective = (status & 1) != 0;
+            let is_perspective = options.perspective && (status & 1) != 0;
             let raw_dir = r.field("ViewDirection").vector(Vec3::UNIT_Z);
             let raw_dir_len = raw_dir.length();
             let view_dir = if raw_dir_len > 1e-12 {
@@ -387,22 +388,19 @@ impl PaperSpaceCompiler {
             } else {
                 view_height.max(1.0)
             };
-            if is_perspective {
-                match options.perspective_fov {
-                    PerspectiveFieldOfView::ViewHeight
-                    | PerspectiveFieldOfView::TargetPlaneHeight => {
-                        // Honor authored ViewHeight directly without lens-length override.
-                    }
-                    PerspectiveFieldOfView::LensLength
-                    | PerspectiveFieldOfView::Vertical
-                    | PerspectiveFieldOfView::Horizontal => {
-                        let lens = r.field("LensLength").number(0.0);
-                        if lens > 1e-6 && lens.is_finite() {
-                            let lens_h = eye_dist * (24.0 / lens);
-                            if lens_h > 1e-9 && lens_h.is_finite() {
-                                view_height = lens_h;
-                            }
-                        }
+            let film_height = if options.film_height_millimeters.is_finite()
+                && options.film_height_millimeters > 0.0
+            {
+                options.film_height_millimeters
+            } else {
+                24.0
+            };
+            if is_perspective && options.perspective_fov == PerspectiveFieldOfView::LensLength {
+                let lens = r.field("LensLength").number(0.0);
+                if lens > 1e-6 && lens.is_finite() {
+                    let lens_h = eye_dist * (film_height / lens);
+                    if lens_h > 1e-9 && lens_h.is_finite() {
+                        view_height = lens_h;
                     }
                 }
             }
@@ -413,13 +411,15 @@ impl PaperSpaceCompiler {
             let cam_basis = Affine3::object_coordinates(view_dir) * Affine3::rotate_z(-twist_rad);
             let world_to_view = cam_basis.try_inverse(1e-10).unwrap_or(Affine3::IDENTITY)
                 * Affine3::move_by(-view_target);
-            // Keep Z unscaled (world units along view direction) so back/front clip planes and
-            // perspective homogeneous depth W = 1 - z / eye_dist operate in exact model depth.
-            let model_to_paper = Affine3::move_by(Vec3::new(
+            let principal_point = Vec3::new(
                 center.x - view_center.x * scale,
                 center.y - view_center.y * scale,
                 0.0,
-            )) * Affine3::scale(Vec3::new(scale, scale, 1.0))
+            );
+            // Keep Z unscaled (world units along view direction) so back/front clip planes and
+            // perspective homogeneous depth W = 1 - z / eye_dist operate in exact model depth.
+            let model_to_paper = Affine3::move_by(principal_point)
+                * Affine3::scale(Vec3::new(scale, scale, 1.0))
                 * world_to_view;
             let paper_to_model = model_to_paper.try_inverse(1e-10).unwrap_or(Affine3::IDENTITY);
 
@@ -435,6 +435,7 @@ impl PaperSpaceCompiler {
                         fov_degrees: fov_deg,
                         fov_mode: options.perspective_fov,
                         field_of_view: options.perspective_fov,
+                        film_height_millimeters: film_height,
                         near_plane: (eye_dist * 0.01).max(1e-4),
                         far_plane: (eye_dist * 1000.0).max(100_000.0),
                         ..Default::default()
@@ -458,7 +459,10 @@ impl PaperSpaceCompiler {
                 Vec3::xy(clip_bounds.max_x, clip_bounds.max_y),
                 Vec3::xy(clip_bounds.min_x, clip_bounds.max_y),
             ];
-            let mut clip_contours: Vec<RenderClip> = Vec::new();
+            let mut clip_boundary_contours: Vec<RenderContour> = vec![RenderContour {
+                points: clip_poly.clone(),
+                closed: true,
+            }];
 
             // Non-rectangular polygonal / multi-contour ClippingBoundary support strictly gated on
             // ViewportStatusFlags::NonRectangularClipping (65536) when Status is present.
@@ -472,19 +476,10 @@ impl PaperSpaceCompiler {
                 if let Some(clip_ent_id) = r.field("ClippingBoundary").id() {
                     let polys =
                         project_clipping_boundary_contours(snapshot, clip_ent_id, max_clip_pts);
-                    if !polys.is_empty() {
-                        let built = build_multi_contour_clips(polys);
-                        if !built.is_empty() {
-                            let mut union_b = Bounds2::EMPTY;
-                            for c in &built {
-                                union_b = union_b.union(c.bounds);
-                            }
-                            if !union_b.is_empty() {
-                                clip_bounds = union_b;
-                                clip_poly = built[0].polygon.clone();
-                                clip_contours = built;
-                            }
-                        }
+                    if let Some(multi) = build_multi_contour_clip(polys) {
+                        clip_bounds = multi.bounds;
+                        clip_poly = multi.polygon;
+                        clip_boundary_contours = multi.contours;
                     }
                 }
             }
@@ -522,11 +517,10 @@ impl PaperSpaceCompiler {
             let primary_clip = RenderClip {
                 bounds: clip_bounds,
                 polygon: clip_poly,
+                contours: clip_boundary_contours,
                 inverted: false,
             };
-            if clip_contours.is_empty() {
-                clip_contours.push(primary_clip.clone());
-            }
+            let clip_contours = vec![primary_clip.clone()];
 
             out.push((
                 stacking,
@@ -539,6 +533,7 @@ impl PaperSpaceCompiler {
                         paper_to_model,
                         scale,
                         perspective,
+                        principal_point: Some(principal_point),
                         clip: primary_clip,
                         clip_contours,
                     },
@@ -606,57 +601,39 @@ fn project_clipping_boundary_contours(
     result
 }
 
-fn build_multi_contour_clips(polys: Vec<Vec<Vec3>>) -> Vec<RenderClip> {
+fn build_multi_contour_clip(polys: Vec<Vec<Vec3>>) -> Option<RenderClip> {
     if polys.is_empty() {
-        return Vec::new();
+        return None;
     }
-    let areas: Vec<f64> = polys
-        .iter()
-        .map(|p| {
-            let mut s = 0.0;
-            for i in 0..p.len() {
-                let a = p[i];
-                let b = p[(i + 1) % p.len()];
-                s += a.x * b.y - b.x * a.y;
-            }
-            (0.5 * s).abs()
-        })
-        .collect();
-    let bounds: Vec<Bounds2> = polys
-        .iter()
-        .map(|p| {
-            let mut b = Bounds2::EMPTY;
-            for &pt in p {
-                b = b.include(pt);
-            }
-            b
-        })
-        .collect();
-
-    let mut out = Vec::with_capacity(polys.len());
-    for (i, poly) in polys.iter().enumerate() {
-        if bounds[i].is_empty() || poly.len() < 3 {
+    let mut union_b = Bounds2::EMPTY;
+    let mut contours: Vec<RenderContour> = Vec::with_capacity(polys.len());
+    for poly in polys {
+        if poly.len() < 3 {
             continue;
         }
-        let probe = poly[0];
-        let mut depth = 0usize;
-        for (j, other) in polys.iter().enumerate() {
-            if i == j || areas[j] <= areas[i] + 1e-9 || !bounds[j].contains(probe) {
-                continue;
-            }
-            if crate::RenderHitTesting::polygon_contains(other, probe) {
-                depth += 1;
-            }
+        let mut b = Bounds2::EMPTY;
+        for &pt in &poly {
+            b = b.include(pt);
         }
-        out.push(RenderClip {
-            bounds: bounds[i],
-            polygon: poly.clone(),
-            inverted: (depth & 1) != 0,
+        if b.is_empty() {
+            continue;
+        }
+        union_b = union_b.union(b);
+        contours.push(RenderContour {
+            points: poly,
+            closed: true,
         });
     }
-    // Ensure outer (non-inverted) contours precede inverted cutout holes.
-    out.sort_by_key(|c| c.inverted);
-    out
+    if contours.is_empty() || union_b.is_empty() {
+        return None;
+    }
+    let first_poly = contours[0].points.clone();
+    Some(RenderClip {
+        bounds: union_b,
+        polygon: first_poly,
+        contours,
+        inverted: false,
+    })
 }
 
 fn is_frozen(snapshot: &ShadowSnapshot, item: &RenderItem, frozen: &BTreeSet<String>) -> bool {
@@ -864,6 +841,7 @@ mod tests {
             items,
             diagnostics: Vec::new(),
             bounds: Bounds2::new(0.0, 25.0, 1995.0, 25.0),
+            scene_generation: 0,
         };
         assert_eq!(
             model_scene.query_bounds(Bounds2::new(0.0, 0.0, 50.0, 50.0)).len(),
@@ -877,6 +855,7 @@ mod tests {
             items: Vec::new(),
             diagnostics: Vec::new(),
             bounds: Bounds2::EMPTY,
+            scene_generation: 0,
         };
         PaperSpaceCompiler::new().compose(
             &snap,
@@ -931,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_contour_clip_classifies_outer_and_hole_contours() {
+    fn multi_contour_clip_preserves_disjoint_contours_and_even_odd_holes() {
         let outer = vec![
             Vec3::xy(0.0, 0.0),
             Vec3::xy(100.0, 0.0),
@@ -944,9 +923,17 @@ mod tests {
             Vec3::xy(70.0, 70.0),
             Vec3::xy(30.0, 70.0),
         ];
-        let clips = build_multi_contour_clips(vec![hole, outer]);
-        assert_eq!(clips.len(), 2);
-        assert!(!clips[0].inverted, "outer contour must come first and be non-inverted");
-        assert!(clips[1].inverted, "inner hole contour must be inverted");
+        let island = vec![
+            Vec3::xy(120.0, 0.0),
+            Vec3::xy(150.0, 0.0),
+            Vec3::xy(150.0, 50.0),
+            Vec3::xy(120.0, 50.0),
+        ];
+        let clip = build_multi_contour_clip(vec![hole, outer, island]).expect("multi contour clip");
+        assert!(!clip.inverted, "multi-contour viewport clip must be non-inverted even-odd");
+        assert_eq!(clip.contours.len(), 3);
+        assert!(crate::RenderHitTesting::contains_clip(&clip, Vec3::xy(10.0, 10.0)));
+        assert!(!crate::RenderHitTesting::contains_clip(&clip, Vec3::xy(50.0, 50.0)));
+        assert!(crate::RenderHitTesting::contains_clip(&clip, Vec3::xy(135.0, 25.0)));
     }
 }

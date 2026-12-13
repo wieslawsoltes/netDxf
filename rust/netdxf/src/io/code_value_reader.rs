@@ -159,6 +159,7 @@ pub trait ICodeValueReader {
     fn is_eof(&self) -> bool;
     fn set_code5_is_string(&mut self, value: bool);
     fn set_skip_comments(&mut self, value: bool);
+    fn set_raw_fallback(&mut self, _value: bool) {}
     /// Advances to the next `(code, value)` pair. Returns `Ok(false)` at clean EOF.
     fn next(&mut self) -> Result<bool>;
 }

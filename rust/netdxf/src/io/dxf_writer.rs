@@ -211,6 +211,144 @@ impl DxfWriter {
         max_h
     }
 
+    fn collect_used_handles(doc: &DxfDocument) -> std::collections::HashSet<String> {
+        use std::collections::HashSet;
+
+        fn observe(set: &mut HashSet<String>, h: Option<&str>) {
+            if let Some(s) = h {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    let stripped = trimmed.trim_start_matches('0');
+                    let norm = if stripped.is_empty() {
+                        "0".to_string()
+                    } else {
+                        stripped.to_ascii_uppercase()
+                    };
+                    set.insert(norm);
+                }
+            }
+        }
+        fn observe_entity(set: &mut HashSet<String>, e: &EntityObject) {
+            observe(set, e.common().object.handle.as_deref());
+            observe(set, e.common().object.extension_dictionary_handle.as_deref());
+            match e {
+                EntityObject::Insert(ins) => {
+                    for a in &ins.attributes {
+                        observe(set, a.object.handle.as_deref());
+                        observe(set, a.object.extension_dictionary_handle.as_deref());
+                    }
+                    observe(set, ins.attribute_sequence_end_handle.as_deref());
+                }
+                EntityObject::Polyline2D(pl) => {
+                    observe(set, pl.end_sequence_handle.as_deref());
+                }
+                EntityObject::Polyline3D(pl) => {
+                    observe(set, pl.end_sequence_handle.as_deref());
+                }
+                EntityObject::PolyfaceMesh(pf) => {
+                    observe(set, pf.end_sequence_handle.as_deref());
+                }
+                EntityObject::PolygonMesh(pm) => {
+                    observe(set, pm.end_sequence_handle.as_deref());
+                }
+                EntityObject::Image(img) => {
+                    observe(set, img.reactor_handle.as_deref());
+                }
+                _ => {}
+            }
+        }
+
+        let mut used: HashSet<String> = HashSet::new();
+        observe(&mut used, doc.layer_table_object.handle.as_deref());
+        observe(
+            &mut used,
+            doc.layer_table_object.extension_dictionary_handle.as_deref(),
+        );
+        macro_rules! scan_table {
+            ($table:expr) => {
+                for item in $table.iter() {
+                    observe(&mut used, item.table_data().object.handle.as_deref());
+                    observe(
+                        &mut used,
+                        item.table_data().object.extension_dictionary_handle.as_deref(),
+                    );
+                }
+            };
+        }
+        scan_table!(doc.application_registries);
+        scan_table!(doc.vports);
+        scan_table!(doc.linetypes);
+        scan_table!(doc.layers);
+        scan_table!(doc.text_styles);
+        scan_table!(doc.shape_styles);
+        scan_table!(doc.views);
+        scan_table!(doc.ucss);
+        scan_table!(doc.dimension_styles);
+        scan_table!(doc.mline_styles);
+        scan_table!(doc.mleader_styles);
+        scan_table!(doc.table_styles);
+        scan_table!(doc.groups);
+        scan_table!(doc.layouts);
+        scan_table!(doc.layer_states);
+        scan_table!(doc.image_definitions);
+        scan_table!(doc.underlay_dgn_definitions);
+        scan_table!(doc.underlay_dwf_definitions);
+        scan_table!(doc.underlay_pdf_definitions);
+        for blk in doc.blocks.iter() {
+            observe(&mut used, blk.record.object.handle.as_deref());
+            observe(
+                &mut used,
+                blk.record.object.extension_dictionary_handle.as_deref(),
+            );
+            observe(&mut used, blk.table.object.handle.as_deref());
+            observe(
+                &mut used,
+                blk.table.object.extension_dictionary_handle.as_deref(),
+            );
+            observe(&mut used, blk.end.object.handle.as_deref());
+            observe(
+                &mut used,
+                blk.end.object.extension_dictionary_handle.as_deref(),
+            );
+            for e in &blk.entities {
+                observe_entity(&mut used, e);
+            }
+            for ad in blk.attribute_definitions.values() {
+                observe(&mut used, ad.object.handle.as_deref());
+                observe(&mut used, ad.object.extension_dictionary_handle.as_deref());
+            }
+        }
+        for e in doc.entities.all() {
+            observe_entity(&mut used, e);
+        }
+        observe(&mut used, doc.raster_variables.object.handle.as_deref());
+        observe(
+            &mut used,
+            doc.raster_variables.object.extension_dictionary_handle.as_deref(),
+        );
+        if let Some(ref wv) = doc.wipeout_variables {
+            observe(&mut used, wv.object.handle.as_deref());
+            observe(&mut used, wv.object.extension_dictionary_handle.as_deref());
+        }
+        if let Some(ref geo) = doc.geo_data {
+            observe(&mut used, geo.object.handle.as_deref());
+            observe(&mut used, geo.object.extension_dictionary_handle.as_deref());
+        }
+        if let Some(ref sun) = doc.sun {
+            observe(&mut used, sun.object.handle.as_deref());
+            observe(&mut used, sun.object.extension_dictionary_handle.as_deref());
+        }
+        for ss in &doc.sun_studies {
+            observe(&mut used, ss.object.handle.as_deref());
+            observe(&mut used, ss.object.extension_dictionary_handle.as_deref());
+        }
+        for rec in doc.object_database.items() {
+            observe(&mut used, Some(&rec.handle));
+            observe(&mut used, rec.extension_dictionary.as_deref());
+        }
+        used
+    }
+
     fn collect_missing_app_ids(doc: &DxfDocument) -> Vec<String> {
         use std::collections::HashSet;
 
@@ -240,6 +378,11 @@ impl DxfWriter {
                 }
                 EntityObject::Leader(l) => {
                     if !l.style_overrides_list.is_empty() {
+                        register_app(seen, extra, "ACAD");
+                    }
+                }
+                EntityObject::Tolerance(t) => {
+                    if !t.style_overrides.is_empty() || t.text_height > 0.0 {
                         register_app(seen, extra, "ACAD");
                     }
                 }
@@ -471,27 +614,7 @@ impl DxfWriter {
 
     fn write_acds_data(doc: &DxfDocument, w: &mut dyn ICodeValueWriter) -> Result<()> {
         Self::begin_section(w, DxfObjectCode::ACDS_DATA_SECTION)?;
-        for tag in &doc.acds_data_tags {
-            match &tag.value {
-                CodeValue::String(s) => w.write_str(tag.code, s)?,
-                CodeValue::Double(d) => w.write_f64(tag.code, *d)?,
-                CodeValue::Int16(v) => w.write_i16(tag.code, *v)?,
-                CodeValue::Int32(v) => w.write_i32(tag.code, *v)?,
-                CodeValue::Int64(v) => w.write_i64(tag.code, *v)?,
-                CodeValue::Bool(b) => w.write_bool(tag.code, *b)?,
-                CodeValue::Byte(b) => w.write_byte(tag.code, *b)?,
-                CodeValue::Bytes(bytes) => {
-                    if bytes.is_empty() {
-                        w.write_bytes(tag.code, &[])?;
-                    } else {
-                        for chunk in bytes.chunks(127) {
-                            w.write_bytes(tag.code, chunk)?;
-                        }
-                    }
-                }
-                CodeValue::None => {}
-            }
-        }
+        Self::write_io_tags(&doc.acds_data_tags, w)?;
         Self::end_section(w)
     }
 
@@ -3276,6 +3399,14 @@ impl DxfWriter {
                         SplineKnotParameterization::FitUniform => SplineTypeFlags::FIT_UNIFORM,
                         SplineKnotParameterization::FitCustom => SplineTypeFlags::FIT_CUSTOM,
                     };
+                } else {
+                    out_flags.remove(
+                        SplineTypeFlags::FIT_POINT_CREATION_METHOD
+                            | SplineTypeFlags::FIT_CHORD
+                            | SplineTypeFlags::FIT_SQRT_CHORD
+                            | SplineTypeFlags::FIT_UNIFORM
+                            | SplineTypeFlags::FIT_CUSTOM,
+                    );
                 }
                 w.write_i16(70, out_flags.bits())?;
                 w.write_i16(71, s.degree)?;
@@ -4110,9 +4241,7 @@ impl DxfWriter {
                     if in_paper_space {
                         w.write_i16(67, 1)?;
                     }
-                    if let Some(ref flayer) = f.face_layer {
-                        w.write_str(8, flayer)?;
-                    }
+                    w.write_str(8, f.face_layer.as_deref().unwrap_or(&pf.common.layer))?;
                     if let Some(ref flt) = f.face_linetype {
                         if !flt.is_empty() && !flt.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) {
                             w.write_str(6, flt)?;
@@ -4137,7 +4266,7 @@ impl DxfWriter {
                         }
                     }
                     if let Some(tr) = f.face_transparency {
-                        if !tr.is_by_layer() {
+                        if !tr.is_by_layer() && version >= DxfVersion::AutoCad2004 {
                             w.write_i32(440, tr.to_alpha_value())?;
                         }
                     }
@@ -5239,9 +5368,15 @@ impl DxfWriter {
         value: &str,
         w: &mut dyn ICodeValueWriter,
     ) -> Result<()> {
+        if code == 999 && w.is_binary() {
+            return Ok(());
+        }
         match crate::io::dxf_group_code::DxfGroupCode::try_get_value_type(code) {
             Some(crate::io::dxf_group_code::DxfTagValueType::Double) => {
-                let v = value.trim().parse::<f64>().unwrap_or(0.0);
+                let v = match value.trim().parse::<f64>() {
+                    Ok(n) if n.is_finite() => n,
+                    _ => 0.0,
+                };
                 w.write_f64(code, v)?;
             }
             Some(crate::io::dxf_group_code::DxfTagValueType::Int16) => {
@@ -5272,8 +5407,16 @@ impl DxfWriter {
                     }
                 }
             }
-            _ => {
+            Some(
+                crate::io::dxf_group_code::DxfTagValueType::String
+                | crate::io::dxf_group_code::DxfTagValueType::Handle,
+            ) => {
                 w.write_str(code, value)?;
+            }
+            None => {
+                if !w.is_binary() {
+                    w.write_str(code, value)?;
+                }
             }
         }
         Ok(())
@@ -5707,21 +5850,53 @@ impl DxfWriter {
         };
 
         let root_h = doc.object_database.root_handle().to_string();
-        let group_dict_h = doc
-            .object_database
-            .root_entry_handle(DxfObjectCode::GROUP_DICTIONARY)
-            .unwrap_or("D")
-            .to_string();
-        let layout_dict_h = doc
-            .object_database
-            .root_entry_handle(DxfObjectCode::LAYOUT_DICTIONARY)
-            .unwrap_or("1A")
-            .to_string();
-        let mline_dict_h = doc
-            .object_database
-            .root_entry_handle(DxfObjectCode::MLINE_STYLE_DICTIONARY)
-            .unwrap_or("17")
-            .to_string();
+        let mut used_handles = Self::collect_used_handles(doc);
+        let observe_used = |set: &mut HashSet<String>, h: &str| {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() {
+                let stripped = trimmed.trim_start_matches('0');
+                let norm = if stripped.is_empty() {
+                    "0".to_string()
+                } else {
+                    stripped.to_ascii_uppercase()
+                };
+                set.insert(norm);
+            }
+        };
+        observe_used(&mut used_handles, &root_h);
+        if let Some((a, b)) = plot_style_handles {
+            observe_used(&mut used_handles, a);
+            observe_used(&mut used_handles, b);
+        }
+        if let Some((a, b)) = layer_table_xdict_handles {
+            observe_used(&mut used_handles, a);
+            observe_used(&mut used_handles, b);
+        }
+        let mut resolve_default_dict_handle =
+            |dict_key: &str, preferred: &str, handle_seed: &mut u64| -> String {
+                if let Some(existing) = doc.object_database.root_entry_handle(dict_key) {
+                    let h = existing.trim().to_string();
+                    if !h.is_empty() {
+                        observe_used(&mut used_handles, &h);
+                        return h;
+                    }
+                }
+                let pref_key = preferred.to_ascii_uppercase();
+                if !used_handles.contains(&pref_key) {
+                    used_handles.insert(pref_key);
+                    preferred.to_string()
+                } else {
+                    let h = Self::next_synth_handle(handle_seed);
+                    observe_used(&mut used_handles, &h);
+                    h
+                }
+            };
+        let group_dict_h =
+            resolve_default_dict_handle(DxfObjectCode::GROUP_DICTIONARY, "D", handle_seed);
+        let layout_dict_h =
+            resolve_default_dict_handle(DxfObjectCode::LAYOUT_DICTIONARY, "1A", handle_seed);
+        let mline_dict_h =
+            resolve_default_dict_handle(DxfObjectCode::MLINE_STYLE_DICTIONARY, "17", handle_seed);
 
         // Pre-resolve handles for optional standard subdictionaries/variables
         let image_vars_handle = doc
@@ -5857,8 +6032,52 @@ impl DxfWriter {
         if let Some(ref h) = table_dict_handle {
             emit_root_entry("ACAD_TABLESTYLE", h, w)?;
         }
+        let has_db_mleader_styles = doc
+            .object_database
+            .items()
+            .iter()
+            .any(|r| matches!(r.payload, DxfDatabaseObjectPayload::MLeaderStyle(_)));
+        let has_db_table_styles = doc
+            .object_database
+            .items()
+            .iter()
+            .any(|r| matches!(r.payload, DxfDatabaseObjectPayload::TableStyle(_)));
+        let has_db_wipeout_vars = doc
+            .object_database
+            .items()
+            .iter()
+            .any(|r| matches!(r.payload, DxfDatabaseObjectPayload::WipeoutVariables(_)));
         // Emit any additional custom root dictionary entries from object_database.root()
         for entry in &doc.object_database.root().entries {
+            let is_omitted_managed = (entry
+                .name
+                .eq_ignore_ascii_case(DxfObjectCode::IMAGE_DEF_DICTIONARY)
+                && image_dict_handle.is_none())
+                || (entry
+                    .name
+                    .eq_ignore_ascii_case(DxfObjectCode::UNDERLAY_PDF_DEFINITION_DICTIONARY)
+                    && pdf_dict_handle.is_none())
+                || (entry
+                    .name
+                    .eq_ignore_ascii_case(DxfObjectCode::UNDERLAY_DWF_DEFINITION_DICTIONARY)
+                    && dwf_dict_handle.is_none())
+                || (entry
+                    .name
+                    .eq_ignore_ascii_case(DxfObjectCode::UNDERLAY_DGN_DEFINITION_DICTIONARY)
+                    && dgn_dict_handle.is_none())
+                || (entry.name.eq_ignore_ascii_case("ACAD_MLEADERSTYLE")
+                    && mleader_dict_handle.is_none()
+                    && !has_db_mleader_styles)
+                || (entry.name.eq_ignore_ascii_case("ACAD_TABLESTYLE")
+                    && table_dict_handle.is_none()
+                    && !has_db_table_styles)
+                || (entry.name.eq_ignore_ascii_case("ACAD_WIPEOUT_VARS")
+                    && wipeout_vars_handle.is_none()
+                    && !has_db_wipeout_vars);
+            if is_omitted_managed {
+                mark_emitted(&mut emitted, &entry.target_handle);
+                continue;
+            }
             if root_keys.insert(entry.name.to_ascii_uppercase()) {
                 w.write_str(3, &entry.name)?;
                 w.write_str(if entry.hard_owner { 360 } else { 350 }, &entry.target_handle)?;
@@ -5994,7 +6213,9 @@ impl DxfWriter {
             }
             w.write_i16(281, cloning)?;
             let mut seen_keys: HashSet<String> = HashSet::new();
+            let mut canonical_handles: HashSet<String> = HashSet::new();
             for (name, h) in canonical {
+                canonical_handles.insert(h.trim().to_ascii_uppercase());
                 if seen_keys.insert(name.to_ascii_uppercase()) {
                     w.write_str(3, name)?;
                     w.write_str(350, h)?;
@@ -6002,7 +6223,11 @@ impl DxfWriter {
             }
             if let Some(entries) = existing_entries {
                 for entry in entries {
-                    if seen_keys.insert(entry.name.to_ascii_uppercase()) {
+                    let target_norm = entry.target_handle.trim().to_ascii_uppercase();
+                    if doc.object_database.is_registered(&entry.target_handle)
+                        && !canonical_handles.contains(&target_norm)
+                        && seen_keys.insert(entry.name.to_ascii_uppercase())
+                    {
                         w.write_str(3, &entry.name)?;
                         w.write_str(
                             if entry.hard_owner { 360 } else { 350 },
@@ -6304,329 +6529,80 @@ impl DxfWriter {
             .and_then(|s| s.handle());
         let ml_owner = mleader_dict_handle.as_deref().unwrap_or(&root_h);
         for ms in doc.mleader_styles.iter() {
-            w.write_str(0, "MLEADERSTYLE")?;
             if let Some(h) = ms.handle() {
-                w.write_str(5, h)?;
                 mark_emitted(&mut emitted, h);
             }
-            Self::write_object_reactors_and_xdict(&ms.table.object, &[], w)?;
-            w.write_str(
-                330,
+            Self::write_mleader_style_record(
+                doc,
+                ms,
+                ms.handle(),
                 ms.table.object.owner_handle.as_deref().unwrap_or(ml_owner),
+                &[],
+                None,
+                default_text_style_handle,
+                w,
             )?;
-            w.write_str(100, "AcDbMLeaderStyle")?;
-            w.write_i16(179, ms.text_top_attachment)?;
-            w.write_str(300, &ms.description)?;
-            w.write_i16(170, ms.content_type as i16)?;
-            w.write_i16(171, ms.leader_line_weight as i16)?;
-            w.write_i16(172, ms.draw_leader_order_type)?;
-            w.write_i16(173, ms.leader_line_type)?;
-            w.write_i32(90, ms.max_leader_segment_points)?;
-            w.write_f64(40, ms.first_segment_angle_constraint)?;
-            w.write_f64(41, ms.second_segment_angle_constraint)?;
-            w.write_i32(91, Self::encode_ac_cm_entity_color(ms.leader_line_color))?;
-            let lt_h = ms.leader_linetype_handle.as_deref().or_else(|| {
-                doc.linetypes
-                    .get(&ms.leader_linetype)
-                    .and_then(|l| l.handle())
-            });
-            if let Some(h) = lt_h {
-                if !h.is_empty() {
-                    w.write_str(340, h)?;
-                }
-            }
-            w.write_bool(290, ms.enable_landing)?;
-            w.write_f64(42, ms.landing_gap)?;
-            w.write_bool(291, ms.enable_dogleg)?;
-            w.write_f64(43, ms.dogleg_length)?;
-            if let Some(ref ah) = ms.arrow_head_handle {
-                if !ah.is_empty() {
-                    w.write_str(341, ah)?;
-                }
-            }
-            w.write_f64(44, ms.arrow_size)?;
-            if !ms.default_text.is_empty() {
-                w.write_str(302, &ms.default_text)?;
-            }
-            if let Some(ts_h) = ms
-                .text_style_handle
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    doc.text_styles
-                        .get(&ms.text_style)
-                        .and_then(|s| s.handle())
-                })
-                .or(default_text_style_handle)
-            {
-                w.write_str(342, ts_h)?;
-            }
-            w.write_i16(174, ms.text_left_attachment)?;
-            w.write_i16(178, ms.text_right_attachment)?;
-            w.write_i16(175, ms.text_angle_type)?;
-            w.write_i16(176, ms.text_alignment)?;
-            w.write_i32(92, Self::encode_ac_cm_entity_color(ms.text_color))?;
-            w.write_f64(45, ms.text_height)?;
-            w.write_bool(292, ms.enable_frame_text)?;
-            w.write_bool(297, ms.text_always_left_justify)?;
-            w.write_f64(46, ms.align_space)?;
-            if let Some(ref bh) = ms.block_content_handle {
-                if !bh.is_empty() {
-                    w.write_str(343, bh)?;
-                }
-            }
-            w.write_i32(93, Self::encode_ac_cm_entity_color(ms.block_color))?;
-            w.write_f64(47, ms.block_scale_x)?;
-            w.write_f64(48, ms.block_scale_y)?;
-            w.write_f64(49, ms.block_scale_z)?;
-            w.write_bool(293, ms.enable_block_scale)?;
-            w.write_f64(140, ms.block_rotation)?;
-            w.write_bool(294, ms.enable_block_rotation)?;
-            w.write_i16(177, ms.block_connection_type)?;
-            w.write_f64(142, ms.scale)?;
-            w.write_bool(295, ms.overwrite_property_value)?;
-            w.write_bool(296, ms.is_annotative)?;
-            w.write_f64(143, ms.break_size)?;
-            if let Some(v) = ms.text_attachment_direction {
-                w.write_i16(271, v)?;
-            }
-            if let Some(v) = ms.text_bottom_attachment_272 {
-                w.write_i16(272, v)?;
-            }
-            if let Some(v) = ms.text_top_attachment_273 {
-                w.write_i16(273, v)?;
-            }
-            Self::write_xdata(&ms.table.object, w)?;
         }
 
         // TableStyles
         let ts_owner = table_dict_handle.as_deref().unwrap_or(&root_h);
         for ts in doc.table_styles.iter() {
-            w.write_str(0, "TABLESTYLE")?;
             if let Some(h) = ts.handle() {
-                w.write_str(5, h)?;
                 mark_emitted(&mut emitted, h);
             }
-            Self::write_object_reactors_and_xdict(&ts.table.object, &[], w)?;
-            w.write_str(
-                330,
+            Self::write_table_style_record(
+                ts,
+                ts.handle(),
                 ts.table.object.owner_handle.as_deref().unwrap_or(ts_owner),
+                &[],
+                None,
+                w,
             )?;
-            w.write_str(100, "AcDbTableStyle")?;
-            let desc = if !ts.description.is_empty() {
-                ts.description.as_str()
-            } else {
-                ts.name()
-            };
-            w.write_str(3, desc)?;
-            w.write_i16(70, ts.flow_direction)?;
-            w.write_f64(40, ts.horizontal_cell_margin)?;
-            w.write_f64(41, ts.vertical_cell_margin)?;
-            w.write_i16(280, i16::from(ts.suppress_title))?;
-            w.write_i16(281, i16::from(ts.suppress_header))?;
-            if let Some(csm) = ts
-                .cell_style_map
-                .as_deref()
-                .or(ts.stored_cell_style_map.as_deref())
-            {
-                if !csm.is_empty() {
-                    w.write_str(360, csm)?;
-                }
-            }
-            for row in &ts.rows {
-                w.write_str(7, &row.text_style)?;
-                w.write_f64(140, row.text_height)?;
-                w.write_i16(170, row.alignment)?;
-                if let Some(c) = row.text_color {
-                    w.write_i16(62, c.index)?;
-                }
-                if let Some(c) = row.fill_color {
-                    w.write_i16(63, c.index)?;
-                }
-                w.write_i16(283, i16::from(row.fill_enabled))?;
-                w.write_i32(90, row.data_types.data_type)?;
-                w.write_i32(91, row.data_types.unit_type)?;
-                let borders = row.borders.values();
-                for (bi, border) in borders.iter().enumerate() {
-                    let i = bi as i16;
-                    w.write_i16(274 + i, border.lineweight)?;
-                    w.write_i16(284 + i, i16::from(border.visible))?;
-                    if let Some(c) = border.color {
-                        w.write_i16(64 + i, c.index)?;
-                    }
-                }
-            }
-            Self::write_xdata(&ts.table.object, w)?;
         }
 
         // GeoData
         if let Some(geo) = &doc.geo_data {
-            w.write_str(0, "GEODATA")?;
             if let Some(h) = geo.object.handle.as_deref() {
-                w.write_str(5, h)?;
                 mark_emitted(&mut emitted, h);
             }
-            Self::write_object_reactors_and_xdict(&geo.object, &[], w)?;
-            if let Some(ref owner_h) = geo.object.owner_handle {
-                if !owner_h.is_empty() {
-                    w.write_str(330, owner_h)?;
-                }
-            }
-            w.write_str(100, "AcDbGeoData")?;
-            w.write_i32(90, geo.version)?;
-            if let Some(hb) = &geo.host_block_handle { w.write_str(330, hb)?; }
-            w.write_i16(70, geo.design_coordinates_type)?;
-            w.write_f64(10, geo.design_point.x)?;
-            w.write_f64(20, geo.design_point.y)?;
-            w.write_f64(30, geo.design_point.z)?;
-            w.write_f64(11, geo.reference_point.x)?;
-            w.write_f64(21, geo.reference_point.y)?;
-            w.write_f64(31, geo.reference_point.z)?;
-            w.write_f64(40, geo.horizontal_unit_scale)?;
-            w.write_i32(91, geo.horizontal_units)?;
-            w.write_f64(41, geo.vertical_unit_scale)?;
-            w.write_i32(92, geo.vertical_units)?;
-            w.write_f64(210, geo.up_direction.x)?;
-            w.write_f64(220, geo.up_direction.y)?;
-            w.write_f64(230, geo.up_direction.z)?;
-            w.write_f64(12, geo.north_direction.x)?;
-            w.write_f64(22, geo.north_direction.y)?;
-            w.write_i32(95, geo.scale_estimation_method)?;
-            w.write_f64(141, geo.user_scale_factor)?;
-            w.write_bool(294, geo.sea_level_correction)?;
-            w.write_f64(46, geo.coordinate_projection_radius)?;
-            if !geo.coordinate_system_definition.is_empty() {
-                let chars: Vec<char> = geo.coordinate_system_definition.chars().collect();
-                let chunk_count = chars.len().div_ceil(255);
-                for (i, chunk) in chars.chunks(255).enumerate() {
-                    let s: String = chunk.iter().collect();
-                    let code = if i + 1 < chunk_count { 303 } else { 301 };
-                    w.write_str(code, &s)?;
-                }
-            }
-            if !geo.geo_rss_tag.is_empty() {
-                w.write_str(302, &geo.geo_rss_tag)?;
-            }
-            if !geo.observation_from_tag.is_empty() {
-                w.write_str(305, &geo.observation_from_tag)?;
-            }
-            if !geo.observation_to_tag.is_empty() {
-                w.write_str(306, &geo.observation_to_tag)?;
-            }
-            if !geo.observation_coverage_tag.is_empty() {
-                w.write_str(307, &geo.observation_coverage_tag)?;
-            }
-            if !geo.mesh_points.is_empty() {
-                w.write_i32(93, geo.mesh_points.len() as i32)?;
-                for pt in &geo.mesh_points {
-                    w.write_f64(13, pt.source_x)?;
-                    w.write_f64(23, pt.source_y)?;
-                    w.write_f64(14, pt.target_x)?;
-                    w.write_f64(24, pt.target_y)?;
-                }
-            }
-            if !geo.mesh_faces.is_empty() {
-                w.write_i32(96, geo.mesh_faces.len() as i32)?;
-                for face in &geo.mesh_faces {
-                    w.write_i32(97, face.index1)?;
-                    w.write_i32(98, face.index2)?;
-                    w.write_i32(99, face.index3)?;
-                }
-            }
-            Self::write_xdata(&geo.object, w)?;
+            Self::write_geo_data_record(
+                geo,
+                geo.object.handle.as_deref(),
+                geo.object.owner_handle.as_deref(),
+                &[],
+                None,
+                w,
+            )?;
         }
 
         // Sun
         if let Some(sun) = &doc.sun {
-            w.write_str(0, "SUN")?;
             if let Some(h) = sun.object.handle.as_deref() {
-                w.write_str(5, h)?;
                 mark_emitted(&mut emitted, h);
             }
-            Self::write_object_reactors_and_xdict(&sun.object, &[], w)?;
-            if let Some(ref owner_h) = sun.object.owner_handle {
-                if !owner_h.is_empty() {
-                    w.write_str(330, owner_h)?;
-                }
-            }
-            w.write_str(100, "AcDbSun")?;
-            w.write_i32(90, sun.version)?;
-            w.write_bool(290, sun.status)?;
-            w.write_i16(63, sun.color.index)?;
-            if sun.color.use_true_color {
-                w.write_i32(421, sun.color.to_true_color())?;
-            }
-            w.write_f64(40, sun.intensity)?;
-            w.write_bool(291, sun.shadows)?;
-            w.write_i32(91, sun.julian_day)?;
-            w.write_i32(92, sun.time_milliseconds)?;
-            w.write_bool(292, sun.daylight_savings)?;
-            w.write_i16(70, sun.shadow_type as i16)?;
-            w.write_i16(71, sun.shadow_map_size)?;
-            w.write_i16(280, sun.shadow_softness)?;
-            Self::write_xdata(&sun.object, w)?;
+            Self::write_sun_record(
+                sun,
+                sun.object.handle.as_deref(),
+                sun.object.owner_handle.as_deref(),
+                &[],
+                None,
+                w,
+            )?;
         }
 
         // SunStudies
         for ss in &doc.sun_studies {
-            w.write_str(0, "SUNSTUDY")?;
             if let Some(h) = ss.object.handle.as_deref() {
-                w.write_str(5, h)?;
                 mark_emitted(&mut emitted, h);
             }
-            Self::write_object_reactors_and_xdict(&ss.object, &[], w)?;
-            if let Some(ref owner_h) = ss.object.owner_handle {
-                if !owner_h.is_empty() {
-                    w.write_str(330, owner_h)?;
-                }
-            }
-            w.write_str(100, "AcDbSunStudy")?;
-            w.write_i32(90, ss.version)?;
-            w.write_str(1, &ss.name)?;
-            w.write_str(2, &ss.description)?;
-            w.write_i16(70, ss.output_type)?;
-            w.write_str(3, &ss.sheet_set_name)?;
-            w.write_bool(290, ss.use_subset)?;
-            w.write_str(4, &ss.sheet_subset_name)?;
-            w.write_bool(291, ss.select_dates_from_calendar)?;
-            for &(day, secs) in &ss.julian_dates {
-                w.write_i32(91, day)?;
-                w.write_i32(91, secs)?;
-            }
-            w.write_i32(93, ss.start_time_seconds)?;
-            w.write_i32(94, ss.end_time_seconds)?;
-            w.write_i32(95, ss.interval_seconds)?;
-            if !ss.raw_hour_flags.is_empty() {
-                w.write_i32(96, ss.raw_hour_flags.len() as i32)?;
-                for &hf in &ss.raw_hour_flags {
-                    w.write_i32(97, hf)?;
-                }
-            }
-            if let Some(ref ps_h) = ss.page_setup {
-                if !ps_h.is_empty() {
-                    w.write_str(340, ps_h)?;
-                }
-            }
-            if let Some(ref ts_h) = ss.text_style_handle {
-                if !ts_h.is_empty() {
-                    w.write_str(341, ts_h)?;
-                }
-            }
-            if let Some(ref vw_h) = ss.view_handle {
-                if !vw_h.is_empty() {
-                    w.write_str(342, vw_h)?;
-                }
-            }
-            if let Some(ref vs_h) = ss.visual_style_handle {
-                if !vs_h.is_empty() {
-                    w.write_str(343, vs_h)?;
-                }
-            }
-            w.write_bool(293, ss.lock_view_viewport)?;
-            w.write_i16(74, ss.shade_plot_type)?;
-            w.write_i16(75, ss.viewports_per_page as i16)?;
-            w.write_f64(40, ss.spacing_between_viewports)?;
-            Self::write_xdata(&ss.object, w)?;
+            Self::write_sun_study_record(
+                ss,
+                ss.object.handle.as_deref(),
+                ss.object.owner_handle.as_deref(),
+                &[],
+                None,
+                w,
+            )?;
         }
 
         // ACAD_LAYERSTATES (attached to LAYER table extension dictionary)
@@ -6949,6 +6925,9 @@ impl DxfWriter {
                     w.write_str(100, "AcDbXrecord")?;
                     w.write_i16(280, xr.cloning_flags)?;
                     for tag in &xr.entries {
+                        if tag.code == 999 && w.is_binary() {
+                            continue;
+                        }
                         match crate::io::DxfGroupCode::try_get_value_type(tag.code) {
                             Some(crate::io::DxfTagValueType::Double) => {
                                 match tag.value.trim().parse::<f64>() {
@@ -6979,24 +6958,36 @@ impl DxfWriter {
                                 }
                             }
                             Some(crate::io::DxfTagValueType::Boolean) => {
-                                let b = matches!(
-                                    tag.value.trim().to_ascii_lowercase().as_str(),
-                                    "1" | "true"
-                                );
-                                w.write_bool(tag.code, b)?;
-                            }
-                            Some(crate::io::DxfTagValueType::BinaryData) => {
-                                let bytes =
-                                    crate::io::decode_hex(tag.value.trim()).unwrap_or_default();
-                                if bytes.is_empty() {
-                                    w.write_bytes(tag.code, &[])?;
-                                } else {
-                                    for chunk in bytes.chunks(127) {
-                                        w.write_bytes(tag.code, chunk)?;
-                                    }
+                                match tag.value.trim().to_ascii_lowercase().as_str() {
+                                    "1" | "true" => w.write_bool(tag.code, true)?,
+                                    "0" | "false" => w.write_bool(tag.code, false)?,
+                                    _ if w.is_binary() => w.write_bool(tag.code, false)?,
+                                    _ => w.write_str(tag.code, &tag.value)?,
                                 }
                             }
-                            _ => w.write_str(tag.code, &tag.value)?,
+                            Some(crate::io::DxfTagValueType::BinaryData) => {
+                                match crate::io::decode_hex(tag.value.trim()) {
+                                    Some(bytes) if bytes.is_empty() => {
+                                        w.write_bytes(tag.code, &[])?;
+                                    }
+                                    Some(bytes) => {
+                                        for chunk in bytes.chunks(127) {
+                                            w.write_bytes(tag.code, chunk)?;
+                                        }
+                                    }
+                                    None if w.is_binary() => w.write_bytes(tag.code, &[])?,
+                                    None => w.write_str(tag.code, &tag.value)?,
+                                }
+                            }
+                            Some(
+                                crate::io::DxfTagValueType::String
+                                | crate::io::DxfTagValueType::Handle,
+                            ) => w.write_str(tag.code, &tag.value)?,
+                            None => {
+                                if !w.is_binary() {
+                                    w.write_str(tag.code, &tag.value)?;
+                                }
+                            }
                         }
                     }
                     Self::write_xdata(&xr.object, w)?;
@@ -7475,15 +7466,21 @@ impl DxfWriter {
                     if !tc.description.is_empty() {
                         w.write_str(300, &tc.description)?;
                     }
-                    Self::write_io_tags(&tc.extra_tags, w)?;
                     if let Some(ref sh) = tc.table_style_handle {
-                        let has_tc_sub = tc.extra_tags.iter().any(|t| {
-                            t.code == 100 && t.value.as_str().eq_ignore_ascii_case("AcDbTableContent")
-                        });
-                        if !has_tc_sub {
+                        if let Some(tc_idx) = tc.extra_tags.iter().position(|t| {
+                            t.code == 100
+                                && t.value.as_str().eq_ignore_ascii_case("AcDbTableContent")
+                        }) {
+                            Self::write_io_tags(&tc.extra_tags[..=tc_idx], w)?;
+                            w.write_str(340, sh)?;
+                            Self::write_io_tags(&tc.extra_tags[tc_idx + 1..], w)?;
+                        } else {
+                            Self::write_io_tags(&tc.extra_tags, w)?;
                             w.write_str(100, "AcDbTableContent")?;
+                            w.write_str(340, sh)?;
                         }
-                        w.write_str(340, sh)?;
+                    } else {
+                        Self::write_io_tags(&tc.extra_tags, w)?;
                     }
                     Self::write_xdata(&tc.object, w)?;
                 }
@@ -7615,6 +7612,63 @@ impl DxfWriter {
                     Self::write_io_tags(&vs.extra_tags, w)?;
                     Self::write_xdata(&vs.object, w)?;
                 }
+                DxfDatabaseObjectPayload::MLeaderStyle(ms) => {
+                    mark_emitted(&mut emitted, &rec.handle);
+                    Self::write_mleader_style_record(
+                        doc,
+                        ms,
+                        Some(rec.handle.as_str()),
+                        owner,
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        default_text_style_handle,
+                        w,
+                    )?;
+                }
+                DxfDatabaseObjectPayload::TableStyle(ts) => {
+                    mark_emitted(&mut emitted, &rec.handle);
+                    Self::write_table_style_record(
+                        ts,
+                        Some(rec.handle.as_str()),
+                        owner,
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
+                }
+                DxfDatabaseObjectPayload::GeoData(geo) => {
+                    mark_emitted(&mut emitted, &rec.handle);
+                    Self::write_geo_data_record(
+                        geo,
+                        Some(rec.handle.as_str()),
+                        rec.owner_handle.as_deref(),
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
+                }
+                DxfDatabaseObjectPayload::Sun(sun) => {
+                    mark_emitted(&mut emitted, &rec.handle);
+                    Self::write_sun_record(
+                        sun,
+                        Some(rec.handle.as_str()),
+                        rec.owner_handle.as_deref(),
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
+                }
+                DxfDatabaseObjectPayload::SunStudy(ss) => {
+                    mark_emitted(&mut emitted, &rec.handle);
+                    Self::write_sun_study_record(
+                        ss,
+                        Some(rec.handle.as_str()),
+                        rec.owner_handle.as_deref(),
+                        &rec.persistent_reactors,
+                        rec.extension_dictionary.as_deref(),
+                        w,
+                    )?;
+                }
                 DxfDatabaseObjectPayload::Opaque(opaque)
                     if !opaque.object.code_name.is_empty() =>
                 {
@@ -7669,11 +7723,448 @@ impl DxfWriter {
         Self::end_section(w)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn write_mleader_style_record(
+        doc: &DxfDocument,
+        ms: &crate::objects::DxfMLeaderStyle,
+        handle: Option<&str>,
+        owner: &str,
+        extra_reactors: &[String],
+        extra_xdict: Option<&str>,
+        default_text_style_handle: Option<&str>,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
+        w.write_str(0, "MLEADERSTYLE")?;
+        if let Some(h) = handle {
+            if !h.is_empty() {
+                w.write_str(5, h)?;
+            }
+        }
+        Self::write_object_reactors_and_xdict_opt(
+            &ms.table.object,
+            extra_reactors,
+            extra_xdict,
+            w,
+        )?;
+        w.write_str(330, owner)?;
+        w.write_str(100, "AcDbMLeaderStyle")?;
+        w.write_i16(179, ms.text_top_attachment)?;
+        w.write_str(300, &ms.description)?;
+        w.write_i16(170, ms.content_type as i16)?;
+        w.write_i16(171, ms.leader_line_weight as i16)?;
+        w.write_i16(172, ms.draw_leader_order_type)?;
+        w.write_i16(173, ms.leader_line_type)?;
+        w.write_i32(90, ms.max_leader_segment_points)?;
+        w.write_f64(40, ms.first_segment_angle_constraint)?;
+        w.write_f64(41, ms.second_segment_angle_constraint)?;
+        w.write_i32(91, Self::encode_ac_cm_entity_color(ms.leader_line_color))?;
+        let lt_h = ms.leader_linetype_handle.as_deref().or_else(|| {
+            doc.linetypes
+                .get(&ms.leader_linetype)
+                .and_then(|l| l.handle())
+        });
+        if let Some(h) = lt_h {
+            if !h.is_empty() {
+                w.write_str(340, h)?;
+            }
+        }
+        w.write_bool(290, ms.enable_landing)?;
+        w.write_f64(42, ms.landing_gap)?;
+        w.write_bool(291, ms.enable_dogleg)?;
+        w.write_f64(43, ms.dogleg_length)?;
+        if let Some(ref ah) = ms.arrow_head_handle {
+            if !ah.is_empty() {
+                w.write_str(341, ah)?;
+            }
+        }
+        w.write_f64(44, ms.arrow_size)?;
+        if !ms.default_text.is_empty() {
+            w.write_str(302, &ms.default_text)?;
+        }
+        if let Some(ts_h) = ms
+            .text_style_handle
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                doc.text_styles
+                    .get(&ms.text_style)
+                    .and_then(|s| s.handle())
+            })
+            .or(default_text_style_handle)
+        {
+            w.write_str(342, ts_h)?;
+        }
+        w.write_i16(174, ms.text_left_attachment)?;
+        w.write_i16(178, ms.text_right_attachment)?;
+        w.write_i16(175, ms.text_angle_type)?;
+        w.write_i16(176, ms.text_alignment)?;
+        w.write_i32(92, Self::encode_ac_cm_entity_color(ms.text_color))?;
+        w.write_f64(45, ms.text_height)?;
+        w.write_bool(292, ms.enable_frame_text)?;
+        w.write_bool(297, ms.text_always_left_justify)?;
+        w.write_f64(46, ms.align_space)?;
+        if let Some(ref bh) = ms.block_content_handle {
+            if !bh.is_empty() {
+                w.write_str(343, bh)?;
+            }
+        }
+        w.write_i32(93, Self::encode_ac_cm_entity_color(ms.block_color))?;
+        w.write_f64(47, ms.block_scale_x)?;
+        w.write_f64(48, ms.block_scale_y)?;
+        w.write_f64(49, ms.block_scale_z)?;
+        w.write_bool(293, ms.enable_block_scale)?;
+        w.write_f64(140, ms.block_rotation)?;
+        w.write_bool(294, ms.enable_block_rotation)?;
+        w.write_i16(177, ms.block_connection_type)?;
+        w.write_f64(142, ms.scale)?;
+        w.write_bool(295, ms.overwrite_property_value)?;
+        w.write_bool(296, ms.is_annotative)?;
+        w.write_f64(143, ms.break_size)?;
+        if let Some(v) = ms.text_attachment_direction {
+            w.write_i16(271, v)?;
+        }
+        if let Some(v) = ms.text_bottom_attachment_272 {
+            w.write_i16(272, v)?;
+        }
+        if let Some(v) = ms.text_top_attachment_273 {
+            w.write_i16(273, v)?;
+        }
+        Self::write_xdata(&ms.table.object, w)
+    }
+
+    fn write_table_style_record(
+        ts: &crate::objects::DxfTableStyle,
+        handle: Option<&str>,
+        owner: &str,
+        extra_reactors: &[String],
+        extra_xdict: Option<&str>,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
+        w.write_str(0, "TABLESTYLE")?;
+        if let Some(h) = handle {
+            if !h.is_empty() {
+                w.write_str(5, h)?;
+            }
+        }
+        Self::write_object_reactors_and_xdict_opt(
+            &ts.table.object,
+            extra_reactors,
+            extra_xdict,
+            w,
+        )?;
+        w.write_str(330, owner)?;
+        w.write_str(100, "AcDbTableStyle")?;
+        let desc = if !ts.description.is_empty() {
+            ts.description.as_str()
+        } else {
+            ts.name()
+        };
+        w.write_str(3, desc)?;
+        w.write_i16(70, ts.flow_direction)?;
+        w.write_f64(40, ts.horizontal_cell_margin)?;
+        w.write_f64(41, ts.vertical_cell_margin)?;
+        w.write_i16(280, i16::from(ts.suppress_title))?;
+        w.write_i16(281, i16::from(ts.suppress_header))?;
+        if let Some(csm) = ts
+            .cell_style_map
+            .as_deref()
+            .or(ts.stored_cell_style_map.as_deref())
+        {
+            if !csm.is_empty() {
+                w.write_str(360, csm)?;
+            }
+        }
+        for row in &ts.rows {
+            w.write_str(7, &row.text_style)?;
+            w.write_f64(140, row.text_height)?;
+            w.write_i16(170, row.alignment)?;
+            if let Some(c) = row.text_color {
+                w.write_i16(62, c.index)?;
+            }
+            if let Some(c) = row.fill_color {
+                w.write_i16(63, c.index)?;
+            }
+            w.write_i16(283, i16::from(row.fill_enabled))?;
+            w.write_i32(90, row.data_types.data_type)?;
+            w.write_i32(91, row.data_types.unit_type)?;
+            let borders = row.borders.values();
+            for (bi, border) in borders.iter().enumerate() {
+                let i = bi as i16;
+                w.write_i16(274 + i, border.lineweight)?;
+                w.write_i16(284 + i, i16::from(border.visible))?;
+                if let Some(c) = border.color {
+                    w.write_i16(64 + i, c.index)?;
+                }
+            }
+        }
+        Self::write_xdata(&ts.table.object, w)
+    }
+
+    fn write_geo_data_record(
+        geo: &crate::objects::DxfGeoData,
+        handle: Option<&str>,
+        owner: Option<&str>,
+        extra_reactors: &[String],
+        extra_xdict: Option<&str>,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
+        w.write_str(0, "GEODATA")?;
+        if let Some(h) = handle {
+            if !h.is_empty() {
+                w.write_str(5, h)?;
+            }
+        }
+        Self::write_object_reactors_and_xdict_opt(
+            &geo.object,
+            extra_reactors,
+            extra_xdict,
+            w,
+        )?;
+        if let Some(owner_h) = owner {
+            if !owner_h.is_empty() {
+                w.write_str(330, owner_h)?;
+            }
+        }
+        w.write_str(100, "AcDbGeoData")?;
+        w.write_i32(90, geo.version)?;
+        if let Some(hb) = &geo.host_block_handle {
+            w.write_str(330, hb)?;
+        }
+        w.write_i16(70, geo.design_coordinates_type)?;
+        w.write_f64(10, geo.design_point.x)?;
+        w.write_f64(20, geo.design_point.y)?;
+        w.write_f64(30, geo.design_point.z)?;
+        w.write_f64(11, geo.reference_point.x)?;
+        w.write_f64(21, geo.reference_point.y)?;
+        w.write_f64(31, geo.reference_point.z)?;
+        w.write_f64(40, geo.horizontal_unit_scale)?;
+        w.write_i32(91, geo.horizontal_units)?;
+        w.write_f64(41, geo.vertical_unit_scale)?;
+        w.write_i32(92, geo.vertical_units)?;
+        w.write_f64(210, geo.up_direction.x)?;
+        w.write_f64(220, geo.up_direction.y)?;
+        w.write_f64(230, geo.up_direction.z)?;
+        w.write_f64(12, geo.north_direction.x)?;
+        w.write_f64(22, geo.north_direction.y)?;
+        w.write_i32(95, geo.scale_estimation_method)?;
+        w.write_f64(141, geo.user_scale_factor)?;
+        w.write_bool(294, geo.sea_level_correction)?;
+        w.write_f64(46, geo.coordinate_projection_radius)?;
+        if !geo.coordinate_system_definition.is_empty() {
+            let chars: Vec<char> = geo.coordinate_system_definition.chars().collect();
+            let chunk_count = chars.len().div_ceil(255);
+            for (i, chunk) in chars.chunks(255).enumerate() {
+                let s: String = chunk.iter().collect();
+                let code = if i + 1 < chunk_count { 303 } else { 301 };
+                w.write_str(code, &s)?;
+            }
+        }
+        if !geo.geo_rss_tag.is_empty() {
+            w.write_str(302, &geo.geo_rss_tag)?;
+        }
+        if !geo.observation_from_tag.is_empty() {
+            w.write_str(305, &geo.observation_from_tag)?;
+        }
+        if !geo.observation_to_tag.is_empty() {
+            w.write_str(306, &geo.observation_to_tag)?;
+        }
+        if !geo.observation_coverage_tag.is_empty() {
+            w.write_str(307, &geo.observation_coverage_tag)?;
+        }
+        if !geo.mesh_points.is_empty() {
+            w.write_i32(93, geo.mesh_points.len() as i32)?;
+            for pt in &geo.mesh_points {
+                w.write_f64(13, pt.source_x)?;
+                w.write_f64(23, pt.source_y)?;
+                w.write_f64(14, pt.target_x)?;
+                w.write_f64(24, pt.target_y)?;
+            }
+        }
+        if !geo.mesh_faces.is_empty() {
+            w.write_i32(96, geo.mesh_faces.len() as i32)?;
+            for face in &geo.mesh_faces {
+                w.write_i32(97, face.index1)?;
+                w.write_i32(98, face.index2)?;
+                w.write_i32(99, face.index3)?;
+            }
+        }
+        Self::write_xdata(&geo.object, w)
+    }
+
+    fn write_sun_record(
+        sun: &crate::objects::DxfSun,
+        handle: Option<&str>,
+        owner: Option<&str>,
+        extra_reactors: &[String],
+        extra_xdict: Option<&str>,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
+        w.write_str(0, "SUN")?;
+        if let Some(h) = handle {
+            if !h.is_empty() {
+                w.write_str(5, h)?;
+            }
+        }
+        Self::write_object_reactors_and_xdict_opt(
+            &sun.object,
+            extra_reactors,
+            extra_xdict,
+            w,
+        )?;
+        if let Some(owner_h) = owner {
+            if !owner_h.is_empty() {
+                w.write_str(330, owner_h)?;
+            }
+        }
+        w.write_str(100, "AcDbSun")?;
+        w.write_i32(90, sun.version)?;
+        w.write_bool(290, sun.status)?;
+        w.write_i16(63, sun.color.index)?;
+        if sun.color.use_true_color {
+            w.write_i32(421, sun.color.to_true_color())?;
+        }
+        w.write_f64(40, sun.intensity)?;
+        w.write_bool(291, sun.shadows)?;
+        w.write_i32(91, sun.julian_day)?;
+        w.write_i32(92, sun.time_milliseconds)?;
+        w.write_bool(292, sun.daylight_savings)?;
+        w.write_i16(70, sun.shadow_type as i16)?;
+        w.write_i16(71, sun.shadow_map_size)?;
+        w.write_i16(280, sun.shadow_softness)?;
+        Self::write_xdata(&sun.object, w)
+    }
+
+    fn write_sun_study_record(
+        ss: &crate::objects::DxfStoredSunStudy,
+        handle: Option<&str>,
+        owner: Option<&str>,
+        extra_reactors: &[String],
+        extra_xdict: Option<&str>,
+        w: &mut dyn ICodeValueWriter,
+    ) -> Result<()> {
+        w.write_str(0, "SUNSTUDY")?;
+        if let Some(h) = handle {
+            if !h.is_empty() {
+                w.write_str(5, h)?;
+            }
+        }
+        Self::write_object_reactors_and_xdict_opt(
+            &ss.object,
+            extra_reactors,
+            extra_xdict,
+            w,
+        )?;
+        if let Some(owner_h) = owner {
+            if !owner_h.is_empty() {
+                w.write_str(330, owner_h)?;
+            }
+        }
+        w.write_str(100, "AcDbSunStudy")?;
+        w.write_i32(90, ss.version)?;
+        w.write_str(1, &ss.name)?;
+        w.write_str(2, &ss.description)?;
+        w.write_i16(70, ss.output_type)?;
+        w.write_str(3, &ss.sheet_set_name)?;
+        w.write_bool(290, ss.use_subset)?;
+        w.write_str(4, &ss.sheet_subset_name)?;
+        w.write_bool(291, ss.select_dates_from_calendar)?;
+        for &(day, secs) in &ss.julian_dates {
+            w.write_i32(91, day)?;
+            w.write_i32(91, secs)?;
+        }
+        w.write_i32(93, ss.start_time_seconds)?;
+        w.write_i32(94, ss.end_time_seconds)?;
+        w.write_i32(95, ss.interval_seconds)?;
+        if !ss.raw_hour_flags.is_empty() {
+            w.write_i32(96, ss.raw_hour_flags.len() as i32)?;
+            for &hf in &ss.raw_hour_flags {
+                w.write_i32(97, hf)?;
+            }
+        }
+        if let Some(ref ps_h) = ss.page_setup {
+            if !ps_h.is_empty() {
+                w.write_str(340, ps_h)?;
+            }
+        }
+        if let Some(ref ts_h) = ss.text_style_handle {
+            if !ts_h.is_empty() {
+                w.write_str(341, ts_h)?;
+            }
+        }
+        if let Some(ref vw_h) = ss.view_handle {
+            if !vw_h.is_empty() {
+                w.write_str(342, vw_h)?;
+            }
+        }
+        if let Some(ref vs_h) = ss.visual_style_handle {
+            if !vs_h.is_empty() {
+                w.write_str(343, vs_h)?;
+            }
+        }
+        w.write_bool(293, ss.lock_view_viewport)?;
+        w.write_i16(74, ss.shade_plot_type)?;
+        w.write_i16(75, ss.viewports_per_page as i16)?;
+        w.write_f64(40, ss.spacing_between_viewports)?;
+        Self::write_xdata(&ss.object, w)
+    }
+
     fn write_io_tags(
         tags: &[crate::io::dxf_tag::DxfTag],
         w: &mut dyn ICodeValueWriter,
     ) -> Result<()> {
         for tag in tags {
+            if matches!(tag.value, CodeValue::None) {
+                continue;
+            }
+            if w.is_binary() {
+                if tag.code == 999 {
+                    continue;
+                }
+                match crate::io::DxfGroupCode::try_get_value_type(tag.code) {
+                    Some(crate::io::DxfTagValueType::Double) => {
+                        let v = tag.value.as_f64();
+                        w.write_f64(tag.code, if v.is_finite() { v } else { 0.0 })?;
+                    }
+                    Some(crate::io::DxfTagValueType::Int16) => {
+                        w.write_i16(tag.code, tag.value.as_i16())?;
+                    }
+                    Some(crate::io::DxfTagValueType::Int32) => {
+                        w.write_i32(tag.code, tag.value.as_i32())?;
+                    }
+                    Some(crate::io::DxfTagValueType::Int64) => {
+                        w.write_i64(tag.code, tag.value.as_i64())?;
+                    }
+                    Some(crate::io::DxfTagValueType::Boolean) => {
+                        w.write_bool(tag.code, tag.value.as_bool())?;
+                    }
+                    Some(crate::io::DxfTagValueType::BinaryData) => {
+                        let owned;
+                        let bytes: &[u8] = match &tag.value {
+                            CodeValue::Bytes(b) => b.as_slice(),
+                            CodeValue::String(s) => {
+                                owned = crate::io::decode_hex(s.trim()).unwrap_or_default();
+                                owned.as_slice()
+                            }
+                            _ => &[],
+                        };
+                        if bytes.is_empty() {
+                            w.write_bytes(tag.code, &[])?;
+                        } else {
+                            for chunk in bytes.chunks(127) {
+                                w.write_bytes(tag.code, chunk)?;
+                            }
+                        }
+                    }
+                    Some(
+                        crate::io::DxfTagValueType::String | crate::io::DxfTagValueType::Handle,
+                    ) => match &tag.value {
+                        CodeValue::String(s) => w.write_str(tag.code, s)?,
+                        other => w.write_str(tag.code, &other.to_string_value())?,
+                    },
+                    None => {}
+                }
+                continue;
+            }
             match &tag.value {
                 CodeValue::String(s) => {
                     if crate::io::DxfGroupCode::try_get_value_type(tag.code)
@@ -7691,7 +8182,9 @@ impl DxfWriter {
                         w.write_str(tag.code, s)?;
                     }
                 }
-                CodeValue::Double(d) => w.write_f64(tag.code, *d)?,
+                CodeValue::Double(d) => {
+                    w.write_f64(tag.code, if d.is_finite() { *d } else { 0.0 })?;
+                }
                 CodeValue::Int16(v) => w.write_i16(tag.code, *v)?,
                 CodeValue::Int32(v) => w.write_i32(tag.code, *v)?,
                 CodeValue::Int64(v) => w.write_i64(tag.code, *v)?,

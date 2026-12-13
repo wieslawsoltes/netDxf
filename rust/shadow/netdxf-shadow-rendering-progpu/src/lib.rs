@@ -19,6 +19,6 @@ pub use progpu_render_backend::{
     clip_polygon_to_rect, clip_polygon_to_rect_into, IProGpuImageResolver,
     IVersionedProGpuImageResolver, ProGpuBatchStatistics, ProGpuDotInstance, ProGpuFillBatch,
     ProGpuRenderBackend, ProGpuSceneBatch, ProGpuStrokeBatch, ProGpuTextRuleBatch,
-    ProGpuTextRunBatch, PROGPU_MAX_PATH_RASTER_EXTENT,
+    ProGpuTextRunBatch, ScreenClipPolygon, PROGPU_MAX_PATH_RASTER_EXTENT,
 };
 pub use progpu_text_layout_engine::{ProGpuTextCacheStatistics, ProGpuTextLayoutEngine};

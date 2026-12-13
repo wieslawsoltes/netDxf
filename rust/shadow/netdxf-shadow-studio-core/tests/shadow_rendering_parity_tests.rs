@@ -406,6 +406,7 @@ fn round2_extended_cad_entities_gradients_stacked_fractions_and_hit_testing() {
             }],
             ..RenderItem::default()
         }],
+        scene_generation: 0,
     };
     let mut gframe = RenderFrame::default();
     gframe.viewport.width = 200.0;
@@ -803,6 +804,7 @@ fn round4_complex_linetype_svg_image_entities_and_paper_overrides() {
         items: vec![img_item],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(0.0, 0.0, 40.0, 30.0),
+        scene_generation: 0,
     };
     let mut vp = Viewport {
         width: 200.0,
@@ -928,6 +930,7 @@ fn round4_complex_linetype_svg_image_entities_and_paper_overrides() {
         items: vec![model_item],
         diagnostics: Vec::new(),
         bounds: Bounds2::new(-10.0, 0.0, 10.0, 0.0),
+        scene_generation: 0,
     };
     let mut paper_scene = RenderScene {
         document_id: "vp-persp".to_string(),
@@ -936,6 +939,7 @@ fn round4_complex_linetype_svg_image_entities_and_paper_overrides() {
         items: Vec::new(),
         diagnostics: Vec::new(),
         bounds: Bounds2::EMPTY,
+        scene_generation: 0,
     };
     let mut ov_map = BTreeMap::new();
     ov_map.insert(
@@ -962,4 +966,657 @@ fn round4_complex_linetype_svg_image_entities_and_paper_overrides() {
     assert_eq!(paper_scene.items.len(), 1);
     assert_eq!(paper_scene.items[0].projection.as_deref(), Some("Perspective"));
     assert_eq!(paper_scene.items[0].paint.argb, 0xFF00_FF00);
+}
+
+#[test]
+fn review_fixes_clips_cache_projection_svg_hit_testing_and_geometry_safety() {
+    use netdxf_shadow::{Affine3, Bounds2, ObjectId, ShadowObject, ShadowObjectKind, ShadowSnapshot, ShadowValue, Vec3};
+    use netdxf_shadow_geometry::{
+        CadContour, CadFillRule, CadGeometry, CadHatchIslandStyle, CadImage, CadOccurrence,
+        CadPatternLine, CadScene, CadStyle, CadText, Curve3, HatchIslandOptions,
+        HatchIslandResolver, HatchPatternGenerator, HatchPatternOptions, IEntityProjector,
+        LineCurve, SpatialIndex, StandardEntityProjector,
+    };
+    use netdxf_shadow_rendering::{
+        ITextLayoutEngine, PaperItemProjection, PaperSpaceCompiler, PaperSpaceOptions,
+        PaperViewportProjection, PerspectiveCamera, PerspectiveFieldOfView,
+        PerspectiveItemProjection, PerspectiveOptions, RenderClip, RenderCompileOptions,
+        RenderCompiler, RenderContour, RenderFrame, RenderHitTesting, RenderItem, RenderPaint,
+        RenderRegion, RenderScene, RichText, RichTextLayoutResult, RichTextParseOptions,
+        RichTextStyle, StrokePattern, SvgRenderBackend, TextRunMetrics, Viewport,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::Arc;
+
+    // 1. Multi-contour clip: SVG emits single evenodd path and hit-testing honors disjoint island + hole
+    let outer = vec![
+        Vec3::xy(0.0, 0.0),
+        Vec3::xy(100.0, 0.0),
+        Vec3::xy(100.0, 100.0),
+        Vec3::xy(0.0, 100.0),
+    ];
+    let hole = vec![
+        Vec3::xy(30.0, 30.0),
+        Vec3::xy(70.0, 30.0),
+        Vec3::xy(70.0, 70.0),
+        Vec3::xy(30.0, 70.0),
+    ];
+    let island = vec![
+        Vec3::xy(120.0, 0.0),
+        Vec3::xy(150.0, 0.0),
+        Vec3::xy(150.0, 50.0),
+        Vec3::xy(120.0, 50.0),
+    ];
+    let multi_clip = RenderClip {
+        bounds: Bounds2::new(0.0, 0.0, 150.0, 100.0),
+        polygon: outer.clone(),
+        contours: vec![
+            RenderContour { points: outer, closed: true },
+            RenderContour { points: hole, closed: true },
+            RenderContour { points: island, closed: true },
+        ],
+        inverted: false,
+    };
+    assert!(RenderHitTesting::contains_clip(&multi_clip, Vec3::xy(10.0, 10.0)));
+    assert!(!RenderHitTesting::contains_clip(&multi_clip, Vec3::xy(50.0, 50.0)));
+    assert!(RenderHitTesting::contains_clip(&multi_clip, Vec3::xy(135.0, 25.0)));
+
+    let clip_scene = RenderScene {
+        document_id: "mc".into(),
+        revision: 1,
+        layout: "Model".into(),
+        items: vec![RenderItem {
+            key: "mc1".into(),
+            entity: ObjectId::new("E:mc1"),
+            paint: RenderPaint { argb: 0xFFFF_0000, lineweight: 0.25, ..Default::default() },
+            contours: vec![RenderContour {
+                points: vec![Vec3::xy(0.0, 25.0), Vec3::xy(150.0, 25.0)],
+                closed: false,
+            }],
+            clips: vec![multi_clip],
+            bounds: Bounds2::new(0.0, 25.0, 150.0, 25.0),
+            ..Default::default()
+        }],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 150.0, 100.0),
+        scene_generation: 0,
+    };
+    let clip_frame = RenderFrame {
+        viewport: Viewport { width: 200.0, height: 200.0, center: Vec3::xy(75.0, 50.0), zoom: 1.0, rotation: 0.0 },
+        ..Default::default()
+    };
+    let clip_svg = SvgRenderBackend.render_svg_string(&clip_scene, &clip_frame);
+    assert_eq!(clip_svg.matches("<clipPath ").count(), 1);
+    assert!(clip_svg.contains("clip-rule=\"evenodd\""));
+
+    // 2. RenderCompiler cache: engine_id/revision invalidation, non-caching of truncated items, monotonic generation
+    struct CustomTextEngine {
+        id: &'static str,
+        rev: i64,
+        scale: f64,
+    }
+    impl ITextLayoutEngine for CustomTextEngine {
+        fn engine_id(&self) -> &'static str { self.id }
+        fn revision(&self) -> i64 { self.rev }
+        fn measure_run(&self, text: &str, style: &RichTextStyle) -> TextRunMetrics {
+            TextRunMetrics {
+                width: text.chars().count() as f64 * style.height * self.scale,
+                ascent: style.height * 0.8,
+                descent: style.height * 0.2,
+            }
+        }
+    }
+    let multi_text_occ = CadOccurrence {
+        key: "occ-mt".into(),
+        entity: ObjectId::new("E:mt"),
+        insert_path: Vec::new(),
+        transform: Affine3::IDENTITY,
+        style: CadStyle { layer: "0".into(), argb: 0xFFFF_FFFF, lineweight: 0.25, visible: true, ..Default::default() },
+        geometry: CadGeometry {
+            texts: vec![
+                CadText { content: "FIRST".into(), origin: Vec3::ZERO, x_axis: Vec3::UNIT_X, y_axis: Vec3::UNIT_Y, height: 10.0, width_factor: 1.0, ..Default::default() },
+                CadText { content: "SECOND".into(), origin: Vec3::xy(0.0, 20.0), x_axis: Vec3::UNIT_X, y_axis: Vec3::UNIT_Y, height: 10.0, width_factor: 1.0, ..Default::default() },
+            ],
+            ..Default::default()
+        },
+        bounds: Bounds2::new(0.0, 0.0, 50.0, 30.0),
+        components: Vec::new(),
+        clip_polygons: Vec::new(),
+        clip_inversions: Vec::new(),
+    };
+    let cad_scene = CadScene {
+        document_id: "cache-test".into(),
+        revision: 1,
+        layout: "Model".into(),
+        occurrences: vec![multi_text_occ],
+        bounds: Bounds2::new(0.0, 0.0, 50.0, 30.0),
+    };
+    let mut rc = RenderCompiler::new();
+    let e1 = CustomTextEngine { id: "engine-a", rev: 1, scale: 0.5 };
+    let e2 = CustomTextEngine { id: "engine-b", rev: 1, scale: 1.0 };
+    // First compile with maximum_items=1 truncates the second sibling text; must NOT be cached
+    let trunc_opts = RenderCompileOptions { maximum_items: 1, ..Default::default() };
+    let s_trunc = rc.compile_with_text_engine(&cad_scene, &trunc_opts, &e1);
+    assert_eq!(s_trunc.items.len(), 1);
+    // Next compile with full budget must return BOTH items (not stale truncated 1-item entry)
+    let full_opts = RenderCompileOptions::default();
+    let s_full1 = rc.compile_with_text_engine(&cad_scene, &full_opts, &e1);
+    assert_eq!(s_full1.items.len(), 2);
+    let w1 = s_full1.items[0].text_layout.as_ref().unwrap().bounds.width();
+    // Switching text engine id must invalidate cache and re-measure wider bounds
+    let s_full2 = rc.compile_with_text_engine(&cad_scene, &full_opts, &e2);
+    let w2 = s_full2.items[0].text_layout.as_ref().unwrap().bounds.width();
+    assert!(w2 > w1 * 1.5, "engine_id change must invalidate cached text layout");
+    assert!(s_full2.scene_generation > s_full1.scene_generation && s_full1.scene_generation > s_trunc.scene_generation);
+
+    // 3. PaperSpaceCompiler respects options.perspective=false, ViewHeight default, and film_height_millimeters
+    let root_id = ObjectId::new("O:Document");
+    let vp_id = ObjectId::new("E:VP:P");
+    let mut doc_obj = ShadowObject::new(root_id.clone(), "netDxf.DxfDocument");
+    doc_obj.kind = ShadowObjectKind::DOCUMENT;
+    let mut vp_obj = ShadowObject::new(vp_id.clone(), "netDxf.Entities.Viewport");
+    vp_obj.kind = ShadowObjectKind::ENTITY;
+    vp_obj.properties.insert("Stacking".into(), ShadowValue::from_f64(2.0));
+    vp_obj.properties.insert("Id".into(), ShadowValue::from_f64(2.0));
+    vp_obj.properties.insert("Status".into(), ShadowValue::from_f64(1.0));
+    vp_obj.properties.insert("Center".into(), ShadowValue::from_vec3(Vec3::xy(50.0, 50.0), false));
+    vp_obj.properties.insert("Width".into(), ShadowValue::from_f64(100.0));
+    vp_obj.properties.insert("Height".into(), ShadowValue::from_f64(100.0));
+    vp_obj.properties.insert("ViewHeight".into(), ShadowValue::from_f64(100.0));
+    vp_obj.properties.insert("LensLength".into(), ShadowValue::from_f64(50.0));
+    vp_obj.properties.insert("ViewDirection".into(), ShadowValue::from_vec3(Vec3::new(0.0, 0.0, 100.0), false));
+    let mut objs = BTreeMap::new();
+    objs.insert(root_id.clone(), Arc::new(doc_obj));
+    objs.insert(vp_id.clone(), Arc::new(vp_obj));
+    let mut eids = BTreeSet::new();
+    eids.insert(vp_id);
+    let vp_snap = ShadowSnapshot::new("p-opt", 1, root_id, objs, eids, Vec::new());
+
+    let ortho_vps = PaperSpaceCompiler::new().read_layout_viewports_with_options(
+        &vp_snap, "", 4, &PaperSpaceOptions::default(),
+    );
+    assert!(ortho_vps[0].projection.perspective.is_none(), "options.perspective=false must disable perspective");
+    let def_persp_vps = PaperSpaceCompiler::new().read_layout_viewports_with_options(
+        &vp_snap, "", 4, &PaperSpaceOptions { perspective: true, ..Default::default() },
+    );
+    assert!((def_persp_vps[0].projection.scale - 1.0).abs() < 1e-6, "default perspective_fov must honor ViewHeight");
+    let film36_vps = PaperSpaceCompiler::new().read_layout_viewports_with_options(
+        &vp_snap, "", 4, &PaperSpaceOptions {
+            perspective: true,
+            perspective_fov: PerspectiveFieldOfView::LensLength,
+            film_height_millimeters: 36.0,
+            ..Default::default()
+        },
+    );
+    // eye_dist=100, film=36, lens=50 -> view_height=72 -> scale=100/72
+    assert!((film36_vps[0].projection.scale - (100.0 / 72.0)).abs() < 1e-6);
+
+    // 4. PerspectiveItemProjection rejects behind-eye image corners & honors principal_point
+    let persp_proj = PaperViewportProjection {
+        viewport_entity: Some(ObjectId::new("E:VP:1")),
+        transform: Affine3::IDENTITY,
+        model_to_paper: Affine3::IDENTITY,
+        paper_to_model: Affine3::IDENTITY,
+        scale: 1.0,
+        perspective: Some(PerspectiveCamera {
+            eye: Vec3::new(0.0, 0.0, 10.0),
+            target: Vec3::ZERO,
+            up: Vec3::UNIT_Y,
+            options: PerspectiveOptions::default(),
+        }),
+        principal_point: Some(Vec3::xy(20.0, 10.0)),
+        clip: RenderClip {
+            bounds: Bounds2::new(-100.0, -100.0, 100.0, 100.0),
+            polygon: vec![Vec3::xy(-100.0, -100.0), Vec3::xy(100.0, -100.0), Vec3::xy(100.0, 100.0), Vec3::xy(-100.0, 100.0)],
+            contours: Vec::new(),
+            inverted: false,
+        },
+        clip_contours: Vec::new(),
+    };
+    let behind_eye_img = RenderItem {
+        key: "img-behind".into(),
+        entity: ObjectId::new("E:img"),
+        cad_image: Some(CadImage {
+            file_name: "a.png".into(),
+            corners: vec![
+                Vec3::new(-5.0, -5.0, 0.0),
+                Vec3::new(5.0, -5.0, 0.0),
+                Vec3::new(5.0, 5.0, 12.0), // behind eye at z=10
+                Vec3::new(-5.0, 5.0, 12.0),
+            ],
+            visible: true,
+            ..Default::default()
+        }),
+        bounds: Bounds2::new(-5.0, -5.0, 5.0, 5.0),
+        ..Default::default()
+    };
+    assert!(
+        PerspectiveItemProjection::project(&behind_eye_img, &persp_proj, f64::NEG_INFINITY, f64::INFINITY, false).is_none(),
+        "image with corners behind the eye must be rejected instead of exploding"
+    );
+
+    // 5. PaperItemProjection computes non-point text bounds & emits text_clip on depth clipping
+    let ortho_proj = PaperViewportProjection {
+        viewport_entity: Some(ObjectId::new("E:VP:2")),
+        transform: Affine3::IDENTITY,
+        model_to_paper: Affine3::IDENTITY,
+        paper_to_model: Affine3::IDENTITY,
+        scale: 1.0,
+        perspective: None,
+        principal_point: None,
+        clip: RenderClip {
+            bounds: Bounds2::new(0.0, 0.0, 100.0, 100.0),
+            polygon: vec![Vec3::xy(0.0, 0.0), Vec3::xy(100.0, 0.0), Vec3::xy(100.0, 100.0), Vec3::xy(0.0, 100.0)],
+            contours: Vec::new(),
+            inverted: false,
+        },
+        clip_contours: Vec::new(),
+    };
+    let tilted_text_item = RenderItem {
+        key: "txt-depth".into(),
+        entity: ObjectId::new("E:t1"),
+        text: Some("HELLO".into()),
+        cad_text: Some(CadText {
+            content: "HELLO".into(),
+            origin: Vec3::new(10.0, 10.0, 0.0),
+            x_axis: Vec3::new(1.0, 0.0, 1.0), // rises in Z across text width
+            y_axis: Vec3::UNIT_Y,
+            height: 5.0,
+            width_factor: 1.0,
+            ..Default::default()
+        }),
+        text_layout: Some(RichTextLayoutResult {
+            bounds: Bounds2::new(0.0, 0.0, 20.0, 5.0),
+            ..Default::default()
+        }),
+        bounds: Bounds2::new(10.0, 10.0, 30.0, 15.0),
+        ..Default::default()
+    };
+    let proj_txt = PaperItemProjection::project(&tilted_text_item, &ortho_proj, -1.0, 10.0)
+        .expect("partially depth-clipped text must project");
+    assert!(proj_txt.bounds.width() > 5.0, "text bounds must not collapse to a single point");
+    assert!(proj_txt.text_clip.is_some(), "depth-clipped text must emit text_clip");
+
+    // 6. SVG dash pattern fallback & phase + XML 1.0 illegal control char stripping
+    let dash_scene = RenderScene {
+        document_id: "dash".into(),
+        revision: 1,
+        layout: "Model".into(),
+        items: vec![
+            RenderItem {
+                key: "odd-dash".into(),
+                entity: ObjectId::new("E:d1"),
+                paint: RenderPaint {
+                    argb: 0xFFFF_FFFF,
+                    lineweight: 0.25,
+                    pattern: Some(StrokePattern { dashes: vec![5.0, 5.0], phase: 0.0 }), // all-positive!
+                    gradient: None,
+                },
+                contours: vec![RenderContour { points: vec![Vec3::xy(0.0, 0.0), Vec3::xy(20.0, 0.0)], closed: false }],
+                bounds: Bounds2::new(0.0, 0.0, 20.0, 0.0),
+                ..Default::default()
+            },
+            RenderItem {
+                key: "phase-dash".into(),
+                entity: ObjectId::new("E:d2"),
+                paint: RenderPaint {
+                    argb: 0xFFFF_FFFF,
+                    lineweight: 0.25,
+                    pattern: Some(StrokePattern { dashes: vec![4.0, -2.0], phase: 1.5 }),
+                    gradient: None,
+                },
+                contours: vec![RenderContour { points: vec![Vec3::xy(0.0, 5.0), Vec3::xy(20.0, 5.0)], closed: false }],
+                bounds: Bounds2::new(0.0, 5.0, 20.0, 5.0),
+                ..Default::default()
+            },
+            RenderItem {
+                key: "ctrl-text".into(),
+                entity: ObjectId::new("E:t2"),
+                text: Some("A\u{0000}\u{0007}B".into()),
+                bounds: Bounds2::new(0.0, 10.0, 10.0, 15.0),
+                ..Default::default()
+            },
+        ],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 20.0, 15.0),
+        scene_generation: 0,
+    };
+    let dash_svg = SvgRenderBackend.render_svg_string(&dash_scene, &clip_frame);
+    assert!(dash_svg.contains("stroke-dashoffset=\"-1.50\""), "SVG must emit stroke-dashoffset for pattern phase");
+    assert!(dash_svg.contains(">AB</text>"), "SVG must strip XML 1.0 illegal control characters");
+
+    // 7. RenderHitTesting: NonZero fill rule + inverted bounds-only clip
+    let cw_outer = vec![Vec3::xy(0.0, 0.0), Vec3::xy(20.0, 0.0), Vec3::xy(20.0, 20.0), Vec3::xy(0.0, 20.0)];
+    let cw_inner = vec![Vec3::xy(5.0, 5.0), Vec3::xy(15.0, 5.0), Vec3::xy(15.0, 15.0), Vec3::xy(5.0, 15.0)];
+    let nonzero_item = RenderItem {
+        key: "nz".into(),
+        entity: ObjectId::new("E:nz"),
+        regions: vec![RenderRegion {
+            contours: vec![
+                RenderContour { points: cw_outer, closed: true },
+                RenderContour { points: cw_inner, closed: true },
+            ],
+            fill_rule: CadFillRule::NonZero,
+            argb: Some(0xFFFF_0000),
+            gradient: None,
+            is_background_mask: false,
+        }],
+        bounds: Bounds2::new(0.0, 0.0, 20.0, 20.0),
+        ..Default::default()
+    };
+    assert!(RenderHitTesting::contains(&nonzero_item, Vec3::xy(10.0, 10.0), 0.1), "NonZero same-winding inner square must be hit");
+    let inv_bounds_clip = RenderClip {
+        bounds: Bounds2::new(0.0, 0.0, 10.0, 10.0),
+        polygon: Vec::new(),
+        contours: Vec::new(),
+        inverted: true,
+    };
+    assert!(!RenderHitTesting::contains_clip(&inv_bounds_clip, Vec3::xy(5.0, 5.0)));
+    assert!(RenderHitTesting::contains_clip(&inv_bounds_clip, Vec3::xy(15.0, 5.0)));
+
+    // 8. RichText \HNaN / %%000 & strip_mtext_formatting \p...;
+    let parsed = RichText::parse_with_mode(
+        r"\HNaN;\Hinf;%%000OK",
+        RichTextStyle { height: 5.0, ..Default::default() },
+        &RichTextParseOptions::default(),
+        true,
+    );
+    assert!(parsed.inlines.iter().all(|inl| inl.style.height.is_finite()));
+    let txt_out: String = parsed.inlines.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(txt_out, "OK");
+    assert_eq!(netdxf_shadow_geometry::cad_text_projection::strip_mtext_formatting(r"\pxqc;CENTER\PLINE2"), "CENTER\nLINE2");
+
+    // 9. HatchPatternGenerator negative delta.y stagger & huge bounds overflow safety
+    let pat = CadPatternLine { origin: Vec3::ZERO, angle: 0.0, delta: Vec3::xy(2.0, -5.0), dashes: vec![3.0, -3.0] };
+    let huge_segs = HatchPatternGenerator::generate_line_rows(
+        Bounds2::new(0.0, 0.0, 1e30, 1e30),
+        &pat,
+        &HatchPatternOptions::default(),
+    );
+    assert!(huge_segs.is_empty());
+
+    // 10. SpatialIndex NaN guard & HatchIslandResolver NaN vertices
+    let idx = SpatialIndex::from_bounds([
+        (Bounds2::new(f64::NAN, 0.0, 10.0, 10.0), 0),
+        (Bounds2::new(0.0, 0.0, 10.0, 10.0), 1),
+    ]);
+    assert_eq!(idx.len(), 1);
+    assert_eq!(idx.query(Bounds2::new(1.0, 1.0, 2.0, 2.0)), vec![1]);
+    let nan_contour = CadContour::new(
+        vec![
+            Curve3::Line(LineCurve { a: Vec3::xy(f64::NAN, 0.0), b: Vec3::xy(10.0, 0.0) }),
+            Curve3::Line(LineCurve { a: Vec3::xy(10.0, 0.0), b: Vec3::xy(10.0, 10.0) }),
+            Curve3::Line(LineCurve { a: Vec3::xy(10.0, 10.0), b: Vec3::xy(0.0, 10.0) }),
+        ],
+        true,
+    );
+    let ok_contour = CadContour::new(
+        vec![
+            Curve3::Line(LineCurve { a: Vec3::xy(0.0, 0.0), b: Vec3::xy(20.0, 0.0) }),
+            Curve3::Line(LineCurve { a: Vec3::xy(20.0, 0.0), b: Vec3::xy(20.0, 20.0) }),
+            Curve3::Line(LineCurve { a: Vec3::xy(20.0, 20.0), b: Vec3::xy(0.0, 20.0) }),
+            Curve3::Line(LineCurve { a: Vec3::xy(0.0, 20.0), b: Vec3::xy(0.0, 0.0) }),
+        ],
+        true,
+    );
+    let _ = HatchIslandResolver::select_contours(&[nan_contour, ok_contour], CadHatchIslandStyle::Outer, &HatchIslandOptions::default());
+
+    // 11. Ole2Frame fallback contour parity (border + 2 diagonal cross lines = 3 contours)
+    let ole_id = ObjectId::new("E:OLE1");
+    let mut ole_obj = ShadowObject::new(ole_id.clone(), "netDxf.Entities.Ole2Frame");
+    ole_obj.kind = ShadowObjectKind::ENTITY;
+    ole_obj.properties.insert("UpperLeftCorner".into(), ShadowValue::from_vec3(Vec3::xy(0.0, 10.0), false));
+    ole_obj.properties.insert("LowerRightCorner".into(), ShadowValue::from_vec3(Vec3::xy(20.0, 0.0), false));
+    let mut ole_objs = BTreeMap::new();
+    let ole_root = ObjectId::new("O:Doc");
+    ole_objs.insert(ole_root.clone(), Arc::new(ShadowObject::new(ole_root.clone(), "netDxf.DxfDocument")));
+    ole_objs.insert(ole_id.clone(), Arc::new(ole_obj));
+    let mut ole_eids = BTreeSet::new();
+    ole_eids.insert(ole_id.clone());
+    let ole_snap = ShadowSnapshot::new("ole", 1, ole_root, ole_objs, ole_eids, Vec::new());
+    let ole_geom = StandardEntityProjector.project(&ole_snap, &ole_id).expect("ole fallback geom");
+    assert_eq!(ole_geom.contours.len(), 3, "Ole2Frame fallback must emit border + 2 diagonal cross contours");
+}
+
+#[test]
+fn second_pass_perspective_clip_svg_and_mtext_margin_fixes() {
+    use netdxf::entities::{
+        EntityObject, MText, MTextBackgroundFill, MTextBackgroundFillFlags,
+    };
+    use netdxf::{AciColor, DxfDocument, Vector3};
+    use netdxf_shadow::{Affine3, Bounds2, ObjectId, Vec3};
+    use netdxf_shadow_geometry::{CadImage, CadSceneBuilder, SceneOptions};
+    use netdxf_shadow_netdxf::{ShadowCaptureOptions, ShadowSession};
+    use netdxf_shadow_rendering::{
+        PaperViewportProjection, PerspectiveCamera, PerspectiveItemProjection, PerspectiveOptions,
+        RenderClip, RenderCompileOptions, RenderCompiler, RenderContour, RenderFrame, RenderItem,
+        RenderPaint, RenderScene, SvgRenderBackend, Viewport,
+    };
+
+    let persp_proj = PaperViewportProjection {
+        viewport_entity: Some(ObjectId::new("E:VP:P2")),
+        transform: Affine3::IDENTITY,
+        model_to_paper: Affine3::IDENTITY,
+        paper_to_model: Affine3::IDENTITY,
+        scale: 1.0,
+        perspective: Some(PerspectiveCamera {
+            eye: Vec3::new(0.0, 0.0, 10.0),
+            target: Vec3::ZERO,
+            up: Vec3::UNIT_Y,
+            options: PerspectiveOptions::default(),
+        }),
+        principal_point: Some(Vec3::ZERO),
+        clip: RenderClip {
+            bounds: Bounds2::new(-100.0, -100.0, 100.0, 100.0),
+            polygon: vec![
+                Vec3::xy(-100.0, -100.0),
+                Vec3::xy(100.0, -100.0),
+                Vec3::xy(100.0, 100.0),
+                Vec3::xy(-100.0, 100.0),
+            ],
+            contours: Vec::new(),
+            inverted: false,
+        },
+        clip_contours: Vec::new(),
+    };
+
+    // 1. Perspective frustum-clipped raster image: non-inverted clip outside frustum discards image
+    let out_of_frustum_poly = vec![
+        Vec3::xy(200.0, 200.0),
+        Vec3::xy(250.0, 200.0),
+        Vec3::xy(250.0, 250.0),
+        Vec3::xy(200.0, 250.0),
+    ];
+    let clipped_img_item = RenderItem {
+        key: "img-clipped".into(),
+        entity: ObjectId::new("E:img-clip"),
+        cad_image: Some(CadImage {
+            file_name: "a.png".into(),
+            corners: vec![
+                Vec3::xy(-10.0, -10.0),
+                Vec3::xy(10.0, -10.0),
+                Vec3::xy(10.0, 10.0),
+                Vec3::xy(-10.0, 10.0),
+            ],
+            clip_polygon: out_of_frustum_poly.clone(),
+            clip_outside: false,
+            visible: true,
+            ..Default::default()
+        }),
+        bounds: Bounds2::new(-10.0, -10.0, 10.0, 10.0),
+        ..Default::default()
+    };
+    assert!(
+        PerspectiveItemProjection::project(
+            &clipped_img_item,
+            &persp_proj,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            false
+        )
+        .is_none(),
+        "raster image whose non-inverted clip_polygon falls completely outside frustum must be discarded"
+    );
+
+    // Inverted image clip outside frustum still preserves the visible image
+    let mut inv_img_item = clipped_img_item.clone();
+    inv_img_item.cad_image.as_mut().unwrap().clip_outside = true;
+    let inv_img_proj = PerspectiveItemProjection::project(
+        &inv_img_item,
+        &persp_proj,
+        f64::NEG_INFINITY,
+        f64::INFINITY,
+        false,
+    )
+    .expect("inverted image clip outside frustum must keep visible image");
+    assert!(inv_img_proj.cad_image.is_some());
+
+    // 2. Perspective non-inverted XCLIP outside frustum discards the item immediately
+    let xclipped_line = RenderItem {
+        key: "xclip-line".into(),
+        entity: ObjectId::new("E:xl1"),
+        contours: vec![RenderContour {
+            points: vec![Vec3::xy(-10.0, 0.0), Vec3::xy(10.0, 0.0)],
+            closed: false,
+        }],
+        clips: vec![RenderClip {
+            bounds: Bounds2::new(200.0, 200.0, 250.0, 250.0),
+            polygon: out_of_frustum_poly.clone(),
+            contours: Vec::new(),
+            inverted: false,
+        }],
+        bounds: Bounds2::new(-10.0, 0.0, 10.0, 0.0),
+        ..Default::default()
+    };
+    assert!(
+        PerspectiveItemProjection::project(
+            &xclipped_line,
+            &persp_proj,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            false
+        )
+        .is_none(),
+        "item with non-inverted XCLIP completely outside frustum must be discarded"
+    );
+
+    let mut inv_xclipped_line = xclipped_line.clone();
+    inv_xclipped_line.clips[0].inverted = true;
+    assert!(
+        PerspectiveItemProjection::project(
+            &inv_xclipped_line,
+            &persp_proj,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            false
+        )
+        .is_some(),
+        "item with inverted XCLIP outside frustum must remain visible"
+    );
+
+    // 3. Degenerate RenderClip.contours (<3 pts) falls back to valid RenderClip.polygon in SvgRenderBackend without panicking
+    let fallback_clip = RenderClip {
+        bounds: Bounds2::new(0.0, 0.0, 50.0, 50.0),
+        polygon: vec![
+            Vec3::xy(0.0, 0.0),
+            Vec3::xy(50.0, 0.0),
+            Vec3::xy(50.0, 50.0),
+            Vec3::xy(0.0, 50.0),
+        ],
+        contours: vec![RenderContour {
+            points: vec![Vec3::xy(0.0, 0.0), Vec3::xy(10.0, 0.0)],
+            closed: false,
+        }],
+        inverted: false,
+    };
+    assert!(fallback_clip.has_polygon_geometry());
+    let resolved_contours = fallback_clip.contours();
+    assert_eq!(resolved_contours.len(), 1);
+    assert_eq!(resolved_contours[0].points.len(), 4);
+
+    let svg_scene = RenderScene {
+        document_id: "degen-clip".into(),
+        revision: 1,
+        layout: "Model".into(),
+        items: vec![RenderItem {
+            key: "dc1".into(),
+            entity: ObjectId::new("E:dc1"),
+            paint: RenderPaint {
+                argb: 0xFFFF_FFFF,
+                lineweight: 0.25,
+                ..Default::default()
+            },
+            contours: vec![RenderContour {
+                points: vec![Vec3::xy(0.0, 25.0), Vec3::xy(50.0, 25.0)],
+                closed: false,
+            }],
+            clips: vec![fallback_clip],
+            bounds: Bounds2::new(0.0, 25.0, 50.0, 25.0),
+            ..Default::default()
+        }],
+        diagnostics: Vec::new(),
+        bounds: Bounds2::new(0.0, 0.0, 50.0, 50.0),
+        scene_generation: 0,
+    };
+    let svg_frame = RenderFrame {
+        viewport: Viewport {
+            width: 100.0,
+            height: 100.0,
+            center: Vec3::xy(25.0, 25.0),
+            zoom: 1.0,
+            rotation: 0.0,
+        },
+        ..Default::default()
+    };
+    let svg = SvgRenderBackend.render_svg_string(&svg_scene, &svg_frame);
+    assert!(
+        svg.contains("<clipPath ") && svg.contains("<polygon points="),
+        "SvgRenderBackend must fall back to RenderClip.polygon when RenderClip.contours are degenerate"
+    );
+
+    // 4. MText ScaleFactor = 1.0 produces tight border and increases monotonically with 1.2 and 3.0
+    let mut doc = DxfDocument::new();
+    for (handle, y, scale_factor) in [("MT10", 0.0, 1.0), ("MT12", 20.0, 1.2), ("MT30", 40.0, 3.0)] {
+        let mut mt = MText::new("MASK", Vector3::new(0.0, y, 0.0), 4.0);
+        mt.common.object.handle = Some(handle.into());
+        mt.background_fill = Some(MTextBackgroundFill {
+            flags: MTextBackgroundFillFlags::USE_DRAWING_WINDOW_COLOR,
+            scale_factor,
+            color: Some(AciColor::from_cad_index(1)),
+            color_name: None,
+            transparency: None,
+        });
+        doc.add_entity(EntityObject::MText(Box::new(mt)));
+    }
+    let snap = ShadowSession::capture(&doc, "mt-scale", ShadowCaptureOptions::default());
+    let cad_scene = CadSceneBuilder::new().build(&snap, &SceneOptions::default());
+    let rscene = RenderCompiler::new().compile(&cad_scene, &RenderCompileOptions::default());
+    let mask_width = |handle: &str| -> f64 {
+        let item = rscene
+            .items
+            .iter()
+            .find(|i| i.entity.as_str() == format!("H:{handle}"))
+            .expect("mtext item");
+        let pts = &item.regions[0].contours[0].points;
+        let min_x = pts.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+        let max_x = pts.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+        max_x - min_x
+    };
+    let w10 = mask_width("MT10");
+    let w12 = mask_width("MT12");
+    let w30 = mask_width("MT30");
+    assert!(
+        w10 < w12 && w12 < w30,
+        "MText mask width must increase monotonically from ScaleFactor=1.0 ({w10:.3}) < 1.2 ({w12:.3}) < 3.0 ({w30:.3})"
+    );
+    assert!(
+        ((w12 - w10) - 0.8).abs() < 1e-6,
+        "height=4.0, ScaleFactor 1.0->1.2 should add 2 * (4 * 0.2 * 0.5) = 0.8 width, got {:.6}",
+        w12 - w10
+    );
+    assert!(
+        ((w30 - w10) - 8.0).abs() < 1e-6,
+        "height=4.0, ScaleFactor 1.0->3.0 should add 2 * (4 * 2.0 * 0.5) = 8.0 width, got {:.6}",
+        w30 - w10
+    );
 }

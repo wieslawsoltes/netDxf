@@ -355,7 +355,7 @@ namespace netDxf.IO
             string text = value == 0.0
                 ? (BitConverter.DoubleToInt64Bits(value) < 0 ? "-0.0" : "0.0")
                 : value.ToString("G17", CultureInfo.InvariantCulture);
-            if (text.IndexOf('.') < 0 && text.IndexOf('E') < 0) text += ".0";
+            if (text.IndexOf('.') < 0 && text.IndexOf('E') < 0 && !double.IsNaN(value) && !double.IsInfinity(value)) text += ".0";
             this.writer.WriteLine(text);
         }
 

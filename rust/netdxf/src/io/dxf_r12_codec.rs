@@ -1050,6 +1050,9 @@ impl DxfR12Codec {
                 Self::write_r12_xdata(&pl.common.object, w)?;
                 for v in &pl.spline_control_vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
+                    if pl.common.is_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
                     w.write_str(8, &pl.common.layer)?;
                     w.write_f64(10, v.position.x)?;
                     w.write_f64(20, v.position.y)?;
@@ -1067,6 +1070,9 @@ impl DxfR12Codec {
                 }
                 for (idx, v) in pl.vertexes.iter().enumerate() {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
+                    if pl.common.is_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
                     w.write_str(8, &pl.common.layer)?;
                     w.write_f64(10, v.position.x)?;
                     w.write_f64(20, v.position.y)?;
@@ -1093,6 +1099,9 @@ impl DxfR12Codec {
                     }
                 }
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
+                if pl.common.is_paper_space {
+                    w.write_i16(67, 1)?;
+                }
                 w.write_str(8, &pl.common.layer)?;
             }
             EntityObject::Polyline3D(pl) => {
@@ -1166,6 +1175,9 @@ impl DxfR12Codec {
                 Self::write_r12_xdata(&pf.common.object, w)?;
                 for v in &pf.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
+                    if pf.common.is_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
                     w.write_str(8, &pf.common.layer)?;
                     w.write_f64(10, v.x)?;
                     w.write_f64(20, v.y)?;
@@ -1174,9 +1186,10 @@ impl DxfR12Codec {
                 }
                 for face in &pf.faces {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
-                    if let Some(ref layer) = face.face_layer {
-                        w.write_str(8, layer)?;
+                    if pf.common.is_paper_space {
+                        w.write_i16(67, 1)?;
                     }
+                    w.write_str(8, face.face_layer.as_deref().unwrap_or(&pf.common.layer))?;
                     if let Some(ref lt) = face.face_linetype {
                         if !lt.is_empty() && !lt.eq_ignore_ascii_case(Linetype::BY_LAYER_NAME) {
                             w.write_str(6, lt)?;
@@ -1185,16 +1198,6 @@ impl DxfR12Codec {
                     if let Some(col) = face.face_color {
                         if !col.is_by_layer() {
                             w.write_i16(62, col.index)?;
-                        }
-                    }
-                    if let Some(lw) = face.face_lineweight {
-                        if lw != Lineweight::ByLayer {
-                            w.write_i16(370, lw.as_i16())?;
-                        }
-                    }
-                    if let Some(tr) = face.face_transparency {
-                        if !tr.is_by_layer() {
-                            w.write_i32(440, tr.to_alpha_value())?;
                         }
                     }
                     w.write_f64(10, 0.0)?;
@@ -1206,6 +1209,9 @@ impl DxfR12Codec {
                     }
                 }
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
+                if pf.common.is_paper_space {
+                    w.write_i16(67, 1)?;
+                }
                 w.write_str(8, &pf.common.layer)?;
             }
             EntityObject::PolygonMesh(pm) => {
@@ -1240,6 +1246,9 @@ impl DxfR12Codec {
                 };
                 for v in &pm.vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
+                    if pm.common.is_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
                     w.write_str(8, &pm.common.layer)?;
                     w.write_f64(10, v.x)?;
                     w.write_f64(20, v.y)?;
@@ -1248,6 +1257,9 @@ impl DxfR12Codec {
                 }
                 for v in &pm.spline_fit_vertexes {
                     w.write_str(0, DxfObjectCode::VERTEX)?;
+                    if pm.common.is_paper_space {
+                        w.write_i16(67, 1)?;
+                    }
                     w.write_str(8, &pm.common.layer)?;
                     w.write_f64(10, v.x)?;
                     w.write_f64(20, v.y)?;
@@ -1260,6 +1272,9 @@ impl DxfR12Codec {
                     )?;
                 }
                 w.write_str(0, DxfObjectCode::END_SEQUENCE)?;
+                if pm.common.is_paper_space {
+                    w.write_i16(67, 1)?;
+                }
                 w.write_str(8, &pm.common.layer)?;
             }
             EntityObject::Insert(ins) => {
@@ -2283,9 +2298,7 @@ impl DxfR12Codec {
                 blk.entities.push(ent);
                 continue;
             }
-            if !reader.next()? {
-                break;
-            }
+            while reader.next()? && reader.code() != 0 {}
         }
         doc.blocks.insert(blk);
         Ok(())
@@ -2964,7 +2977,14 @@ impl DxfR12Codec {
                     while !reader.is_eof() && reader.code() == 0 {
                         let sub = reader.value().as_str().to_ascii_uppercase();
                         if sub == DxfObjectCode::END_SEQUENCE {
-                            while reader.next()? && reader.code() != 0 {}
+                            while reader.next()? && reader.code() != 0 {
+                                if reader.code() == 5 {
+                                    let h = reader.value().as_str().trim().to_string();
+                                    if !h.is_empty() {
+                                        ins.attribute_sequence_end_handle = Some(h);
+                                    }
+                                }
+                            }
                             break;
                         } else if sub == DxfObjectCode::ATTRIBUTE {
                             ins.attributes.push(Self::read_r12_attrib(reader)?);
@@ -3030,7 +3050,6 @@ impl DxfR12Codec {
                 let mut verts_2d_tangents: Vec<Option<f64>> = Vec::new();
                 let mut verts_2d_flags: Vec<i16> = Vec::new();
                 let mut verts_3d = Vec::new();
-                let mut control_verts_3d = Vec::new();
                 let mut fitted_verts_3d = Vec::new();
                 let mut faces = Vec::new();
                 let mut seqend_handle: Option<String> = None;
@@ -3114,7 +3133,8 @@ impl DxfR12Codec {
                                 let indices: Vec<i16> = fi.into_iter().filter(|&i| i != 0).collect();
                                 if !indices.is_empty() {
                                     let mut face = PolyfaceMeshFace::new(indices);
-                                    face.face_layer = vlayer;
+                                    face.face_layer = vlayer
+                                        .filter(|l| !l.eq_ignore_ascii_case(&common.layer));
                                     face.face_linetype = vlinetype;
                                     face.face_color = vcolor;
                                     face.face_color_name = vcolor_name;
@@ -3127,16 +3147,11 @@ impl DxfR12Codec {
                             }
                         } else if is_polygon_mesh || is_3d {
                             let pt = Vector3::new(vx, vy, vz);
-                            if is_spline_fit {
-                                if (vflags & VertexTypeFlags::SPLINE_CONTROL_FRAME.bits()) != 0 {
-                                    control_verts_3d.push(pt);
-                                } else if (vflags & VertexTypeFlags::SPLINE_VERTEX_CREATED.bits())
-                                    != 0
-                                {
-                                    fitted_verts_3d.push(pt);
-                                } else {
-                                    verts_3d.push(pt);
-                                }
+                            if is_spline_fit
+                                && (vflags & VertexTypeFlags::SPLINE_VERTEX_CREATED.bits()) != 0
+                                && (vflags & VertexTypeFlags::SPLINE_CONTROL_FRAME.bits()) == 0
+                            {
+                                fitted_verts_3d.push(pt);
                             } else {
                                 verts_3d.push(pt);
                             }
@@ -3165,18 +3180,8 @@ impl DxfR12Codec {
                     pf.end_sequence_handle = seqend_handle;
                     Ok(Some(pf.into()))
                 } else if is_polygon_mesh {
-                    let (primary_verts, fitted_verts) = if is_spline_fit {
-                        if !control_verts_3d.is_empty() {
-                            (control_verts_3d, fitted_verts_3d)
-                        } else if !verts_3d.is_empty() {
-                            (verts_3d, fitted_verts_3d)
-                        } else {
-                            (fitted_verts_3d, Vec::new())
-                        }
-                    } else {
-                        (verts_3d, Vec::new())
-                    };
-                    let mut pm = PolygonMesh::new(m_count, n_count, primary_verts);
+                    let fitted_verts = if is_spline_fit { fitted_verts_3d } else { Vec::new() };
+                    let mut pm = PolygonMesh::new(m_count, n_count, verts_3d);
                     common.entity_type = EntityType::PolygonMesh;
                     pm.common = common;
                     pm.spline_fit_vertexes = fitted_verts;
@@ -3194,18 +3199,8 @@ impl DxfR12Codec {
                     pm.end_sequence_handle = seqend_handle;
                     Ok(Some(pm.into()))
                 } else if is_3d {
-                    let (primary_verts, fitted_verts) = if is_spline_fit {
-                        if !control_verts_3d.is_empty() {
-                            (control_verts_3d, fitted_verts_3d)
-                        } else if !verts_3d.is_empty() {
-                            (verts_3d, fitted_verts_3d)
-                        } else {
-                            (fitted_verts_3d, Vec::new())
-                        }
-                    } else {
-                        (verts_3d, Vec::new())
-                    };
-                    let mut pl = Polyline3D::new(primary_verts, is_closed);
+                    let fitted_verts = if is_spline_fit { fitted_verts_3d } else { Vec::new() };
+                    let mut pl = Polyline3D::new(verts_3d, is_closed);
                     common.entity_type = EntityType::Polyline3D;
                     pl.common = common;
                     pl.spline_fit_vertexes = fitted_verts;

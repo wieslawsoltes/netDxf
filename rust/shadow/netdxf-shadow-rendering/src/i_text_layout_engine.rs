@@ -12,6 +12,10 @@ use std::collections::BTreeMap;
 pub trait ITextLayoutEngine: Send + Sync {
     fn measure_run(&self, text: &str, style: &RichTextStyle) -> TextRunMetrics;
 
+    fn engine_id(&self) -> &'static str {
+        "approximate"
+    }
+
     fn revision(&self) -> i64 {
         0
     }

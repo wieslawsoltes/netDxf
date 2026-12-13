@@ -775,18 +775,19 @@ namespace netDxf.Entities
                         }
                     }
                 }
+                List<double>[] oldFill = this.Vertexes[i].AreaFillParameters;
                 List<double>[] newFill = null;
-                if (this.Vertexes[i].AreaFillParameters != null)
+                if (oldFill != null)
                 {
-                    newFill = new List<double>[this.Vertexes[i].AreaFillParameters.Length];
-                    for (int j = 0; j < newFill.Length; j++)
+                    newFill = new List<double>[this.style.Elements.Count];
+                    for (int j = 0; j < this.style.Elements.Count; j++)
                     {
                         newFill[j] = new List<double>();
-                        if (this.Vertexes[i].AreaFillParameters[j] != null)
+                        if (j < oldFill.Length && oldFill[j] != null)
                         {
-                            for (int k = 0; k < this.Vertexes[i].AreaFillParameters[j].Count; k++)
+                            for (int k = 0; k < oldFill[j].Count; k++)
                             {
-                                newFill[j].Add(this.Vertexes[i].AreaFillParameters[j][k] * newScale);
+                                newFill[j].Add(oldFill[j][k] * newScale);
                             }
                         }
                     }

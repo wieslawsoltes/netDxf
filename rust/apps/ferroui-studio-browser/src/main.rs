@@ -132,7 +132,9 @@ impl ApplicationImpl for BrowserStudioApp {
 fn query_param<'a>(href: &'a str, key: &str) -> Option<&'a str> {
     let query = href.split_once('?')?.1.split('#').next()?;
     for pair in query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k.eq_ignore_ascii_case(key) && !v.is_empty() {
             return Some(v);
         }
@@ -178,7 +180,10 @@ fn parse_browser_options(href: &str) -> BrowserPlatformOptions {
             .filter_map(BrowserRenderingMode::parse)
             .collect();
         if !modes.is_empty() {
-            options.rendering_mode = options.renderer.rendering_modes(&modes);
+            let filtered = options.renderer.rendering_modes(&modes);
+            if !filtered.is_empty() {
+                options.rendering_mode = filtered;
+            }
         }
     }
     if let Some(flag) = query_param(href, "PreferFileDialogPolyfill") {

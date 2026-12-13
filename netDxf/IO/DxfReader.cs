@@ -665,7 +665,14 @@ namespace netDxf.IO
                         }
                         else
                         {
-                            this.doc.DrawingVariables.TdinDwg = DrawingTime.EditingTime(elapsed);
+                            try
+                            {
+                                this.doc.DrawingVariables.TdinDwg = DrawingTime.EditingTime(elapsed);
+                            }
+                            catch (Exception ex) when (ex is OverflowException || ex is ArgumentOutOfRangeException)
+                            {
+                                this.doc.DrawingVariables.TdinDwg = TimeSpan.Zero;
+                            }
                         }
                         this.ReadNextHeaderTag();
                         break;
@@ -1157,6 +1164,10 @@ namespace netDxf.IO
                 if (this.doc.Layouts == null)
                 {
                     this.CreateObjectCollection(firstDictionary);
+                }
+                else
+                {
+                    this.UpdateObjectCollectionHandles(firstDictionary);
                 }
             }
 
@@ -3526,7 +3537,7 @@ namespace netDxf.IO
                     if (!hasRotation && hasSecondAlignmentPoint)
                     {
                         Vector2 alignDelta = new Vector2(secondAlignmentPoint.X - firstAlignmentPoint.X, secondAlignmentPoint.Y - firstAlignmentPoint.Y);
-                        if (!Vector2.Equals(Vector2.Zero, alignDelta))
+                        if (!Vector2.Equals(Vector2.Zero, alignDelta, 0.0))
                         {
                             rotation = Vector2.Angle(alignDelta) * MathHelper.RadToDeg;
                         }
@@ -3539,7 +3550,7 @@ namespace netDxf.IO
             }
 
             height = this.ResolveTextHeight(height, style);
-            double resolvedWidthFactor = MathHelper.IsZero(widthFactor) ? style.WidthFactor : widthFactor;
+            double resolvedWidthFactor = widthFactor <= 0.0 ? style.WidthFactor : widthFactor;
             if (resolvedWidthFactor < 0.01) resolvedWidthFactor = 0.01;
             else if (resolvedWidthFactor > 100.0) resolvedWidthFactor = 100.0;
 
@@ -3876,7 +3887,7 @@ namespace netDxf.IO
                     if (!hasRotation && hasSecondAlignmentPoint)
                     {
                         Vector2 alignDelta = new Vector2(secondAlignmentPoint.X - firstAlignmentPoint.X, secondAlignmentPoint.Y - firstAlignmentPoint.Y);
-                        if (!Vector2.Equals(Vector2.Zero, alignDelta))
+                        if (!Vector2.Equals(Vector2.Zero, alignDelta, 0.0))
                         {
                             rotation = Vector2.Angle(alignDelta) * MathHelper.RadToDeg;
                         }
@@ -3892,7 +3903,7 @@ namespace netDxf.IO
                 throw new FormatException("The attribute tag cannot be null or empty.");
 
             height = this.ResolveTextHeight(height, style);
-            double resolvedWidthFactor = MathHelper.IsZero(widthFactor) ? style.WidthFactor : widthFactor;
+            double resolvedWidthFactor = widthFactor <= 0.0 ? style.WidthFactor : widthFactor;
             if (resolvedWidthFactor < 0.01) resolvedWidthFactor = 0.01;
             else if (resolvedWidthFactor > 100.0) resolvedWidthFactor = 100.0;
 
@@ -5657,10 +5668,10 @@ namespace netDxf.IO
                 }
             }
 
-            if (u == Vector3.Zero || v == Vector3.Zero || width <= 0.0 || height <= 0.0) return null;
+            if (Vector3.Equals(Vector3.Zero, u, 0.0) || Vector3.Equals(Vector3.Zero, v, 0.0) || width <= 0.0 || height <= 0.0) return null;
 
             Vector3 normal = Vector3.CrossProduct(u, v);
-            if (Vector3.IsZero(normal)) return null;
+            if (Vector3.Equals(Vector3.Zero, normal, 0.0)) return null;
             List<Vector3> uvOCS = MathHelper.Transform(new [] {u, v}, normal, CoordinateSystem.World, CoordinateSystem.Object);
             //double rotation = Vector2.Angle(new Vector2(uOCS.X, uOCS.Y))*MathHelper.RadToDeg;
             double uLength = u.Modulus();
@@ -5672,7 +5683,7 @@ namespace netDxf.IO
             if (fade < 0) fade = 0; else if (fade > 100) fade = 100;
 
             // for polygonal boundaries the last vertex is equal to the first, we will remove it
-            if (boundaryType == ClippingBoundaryType.Polygonal && vertexes.Count > 1 && vertexes[0].Equals(vertexes[vertexes.Count - 1]))
+            if (boundaryType == ClippingBoundaryType.Polygonal && vertexes.Count > 1 && vertexes[0].Equals(vertexes[vertexes.Count - 1], 1e-12))
             {
                 vertexes.RemoveAt(vertexes.Count - 1);
             }
@@ -7805,7 +7816,7 @@ namespace netDxf.IO
             Vector2 arcEnd = new Vector2(ocsPoints[2].X, ocsPoints[2].Y);
 
             double radius = Vector2.Distance(arcCenter, arcStart);
-            if (radius <= MathHelper.Epsilon || double.IsNaN(radius) || double.IsInfinity(radius))
+            if (radius <= 0.0 || double.IsNaN(radius) || double.IsInfinity(radius))
             {
                 return null;
             }
@@ -8914,7 +8925,7 @@ namespace netDxf.IO
                 entity.KnotParameterization = SplineKnotParameterization.FitCustom;
             }
 
-            if ((stopAtHelix || hasNormal) && !Vector3.IsZero(normal))
+            if ((stopAtHelix || hasNormal) && !Vector3.Equals(Vector3.Zero, normal, 0.0))
             {
                 entity.Normal = normal;
             }
@@ -9236,7 +9247,7 @@ namespace netDxf.IO
                 }
             }
 
-            if (Vector3.IsZero(direction))
+            if (Vector3.Equals(Vector3.Zero, direction, 0.0))
             {
                 return null;
             }
@@ -9310,7 +9321,7 @@ namespace netDxf.IO
                 }
             }
 
-            if (Vector3.IsZero(direction))
+            if (Vector3.Equals(Vector3.Zero, direction, 0.0))
             {
                 return null;
             }
@@ -10261,7 +10272,7 @@ namespace netDxf.IO
                     if (!hasRotation && hasSecondAlignmentPoint)
                     {
                         Vector2 alignDelta = new Vector2(secondAlignmentPoint.X - firstAlignmentPoint.X, secondAlignmentPoint.Y - firstAlignmentPoint.Y);
-                        if (!Vector2.Equals(Vector2.Zero, alignDelta))
+                        if (!Vector2.Equals(Vector2.Zero, alignDelta, 0.0))
                         {
                             rotation = Vector2.Angle(alignDelta) * MathHelper.RadToDeg;
                         }
@@ -11901,7 +11912,7 @@ namespace netDxf.IO
             string handle = null;
             string name = string.Empty;
             short? controlFlags = null;
-            short tabOrder = 1;
+            short? tabOrder = null;
             short ucsOrthographicType = 0;
             Vector2 minLimit = new Vector2(-20.0, -7.5);
             Vector2 maxLimit = new Vector2(277.0, 202.5);
@@ -12159,13 +12170,16 @@ namespace netDxf.IO
                 AssociatedBlock = ownerRecord == null ? null : this.GetBlock(ownerRecord.Name)
             };
 
-            if (tabOrder > 0)
+            if (layout.IsPaperSpace)
             {
-                layout.TabOrder = tabOrder;
-            }
-            else if (layout.IsPaperSpace)
-            {
-                layout.TabOrder = (short) (this.doc.Layouts.Count + 1);
+                if (tabOrder.HasValue && tabOrder.Value > 0)
+                {
+                    layout.TabOrder = tabOrder.Value;
+                }
+                else
+                {
+                    layout.TabOrder = (short) ((this.doc.Layouts?.Count ?? 0) + 1);
+                }
             }
 
             layout.XData.AddRange(xData);

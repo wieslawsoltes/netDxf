@@ -136,9 +136,9 @@ impl DimensionStyleOverride {
                 | T::JogAngle,
                 V::Float64(v),
             ) => v.is_finite(),
+            (T::AngularPrecision, V::Int16(v)) => *v >= -1,
             (
-                T::AngularPrecision
-                | T::LengthPrecision
+                T::LengthPrecision
                 | T::AltUnitsLengthPrecision
                 | T::TolerancesPrecision
                 | T::TolerancesAlternatePrecision

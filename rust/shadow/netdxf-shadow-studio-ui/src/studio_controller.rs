@@ -703,7 +703,7 @@ impl SceneSpatialGrid {
         }
     }
 
-    fn build(scene: &RenderScene) -> Self {
+    fn build(scene: &RenderScene, snap: &ShadowSnapshot) -> Self {
         let n = scene.items.len();
         if n < 64 || scene.bounds.is_empty() {
             return Self::empty();
@@ -720,6 +720,7 @@ impl SceneSpatialGrid {
         let inv_h = (side as f64) / h;
         for (idx, item) in scene.items.iter().enumerate() {
             if item.bounds.is_empty() {
+                overflow.push(idx);
                 continue;
             }
             let x0 = ((item.bounds.min_x - scene.bounds.min_x) * inv_w).floor().clamp(0.0, (side - 1) as f64) as usize;
@@ -727,13 +728,46 @@ impl SceneSpatialGrid {
             let y0 = ((item.bounds.min_y - scene.bounds.min_y) * inv_h).floor().clamp(0.0, (side - 1) as f64) as usize;
             let y1 = ((item.bounds.max_y - scene.bounds.min_y) * inv_h).floor().clamp(0.0, (side - 1) as f64) as usize;
             let span = (x1 - x0 + 1) * (y1 - y0 + 1);
+            let mut in_overflow = false;
             if span > 16 {
                 overflow.push(idx);
+                in_overflow = true;
             } else {
                 for cy in y0..=y1 {
                     let row = cy * side;
                     for cx in x0..=x1 {
                         cells[row + cx].push(idx);
+                    }
+                }
+            }
+            // For Arc/Circle/Ellipse entities, Center OSNAP can lie outside the curve's AABB
+            // (and even outside `scene.bounds`), so also register the center cell or overflow.
+            if !in_overflow {
+                if let Some(obj) = snap.objects.get(&item.entity) {
+                    if matches!(obj.short_type(), "Arc" | "Circle" | "Ellipse") {
+                        if let Some(ctr) = read_vec3(&obj.properties, "Center") {
+                            if ctr.x.is_finite() && ctr.y.is_finite() {
+                                if ctr.x >= scene.bounds.min_x
+                                    && ctr.x <= scene.bounds.max_x
+                                    && ctr.y >= scene.bounds.min_y
+                                    && ctr.y <= scene.bounds.max_y
+                                {
+                                    let ccx = ((ctr.x - scene.bounds.min_x) * inv_w)
+                                        .floor()
+                                        .clamp(0.0, (side - 1) as f64)
+                                        as usize;
+                                    let ccy = ((ctr.y - scene.bounds.min_y) * inv_h)
+                                        .floor()
+                                        .clamp(0.0, (side - 1) as f64)
+                                        as usize;
+                                    if ccx < x0 || ccx > x1 || ccy < y0 || ccy > y1 {
+                                        cells[ccy * side + ccx].push(idx);
+                                    }
+                                } else {
+                                    overflow.push(idx);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -754,23 +788,24 @@ impl SceneSpatialGrid {
             out.extend(0..total_items);
             return;
         }
-        if !bounds_intersects(self.bounds, query_bounds) {
-            return;
-        }
-        let inv_w = (self.cols as f64) / self.bounds.width();
-        let inv_h = (self.rows as f64) / self.bounds.height();
-        let x0 = ((query_bounds.min_x - self.bounds.min_x) * inv_w).floor().clamp(0.0, (self.cols - 1) as f64) as usize;
-        let x1 = ((query_bounds.max_x - self.bounds.min_x) * inv_w).floor().clamp(0.0, (self.cols - 1) as f64) as usize;
-        let y0 = ((query_bounds.min_y - self.bounds.min_y) * inv_h).floor().clamp(0.0, (self.rows - 1) as f64) as usize;
-        let y1 = ((query_bounds.max_y - self.bounds.min_y) * inv_h).floor().clamp(0.0, (self.rows - 1) as f64) as usize;
-        for cy in y0..=y1 {
-            let row = cy * self.cols;
-            for cx in x0..=x1 {
-                out.extend_from_slice(&self.cells[row + cx]);
+        let mut collected_cells = false;
+        if bounds_intersects(self.bounds, query_bounds) {
+            let inv_w = (self.cols as f64) / self.bounds.width();
+            let inv_h = (self.rows as f64) / self.bounds.height();
+            let x0 = ((query_bounds.min_x - self.bounds.min_x) * inv_w).floor().clamp(0.0, (self.cols - 1) as f64) as usize;
+            let x1 = ((query_bounds.max_x - self.bounds.min_x) * inv_w).floor().clamp(0.0, (self.cols - 1) as f64) as usize;
+            let y0 = ((query_bounds.min_y - self.bounds.min_y) * inv_h).floor().clamp(0.0, (self.rows - 1) as f64) as usize;
+            let y1 = ((query_bounds.max_y - self.bounds.min_y) * inv_h).floor().clamp(0.0, (self.rows - 1) as f64) as usize;
+            for cy in y0..=y1 {
+                let row = cy * self.cols;
+                for cx in x0..=x1 {
+                    out.extend_from_slice(&self.cells[row + cx]);
+                }
             }
+            collected_cells = x1 > x0 || y1 > y0 || !self.overflow.is_empty();
         }
         out.extend_from_slice(&self.overflow);
-        if (x1 > x0 || y1 > y0) && out.len() > 1 {
+        if collected_cells && out.len() > 1 {
             out.sort_unstable();
             out.dedup();
         }
@@ -806,10 +841,11 @@ impl StudioDocumentTab {
             ..Viewport::default()
         };
         let scene = Arc::new(studio.compile_render_scene("Model"));
+        let snap = studio.current_snapshot();
         let entity_index = build_entity_item_index(&scene);
-        let spatial_grid = SceneSpatialGrid::build(&scene);
+        let spatial_grid = SceneSpatialGrid::build(&scene, &snap);
         fit_viewport_to_bounds(&mut viewport, scene.bounds, 0.12);
-        let rev = studio.current_snapshot().revision;
+        let rev = snap.revision;
         Self {
             id,
             title: title.into(),
@@ -853,10 +889,11 @@ impl StudioDocumentTab {
             ..Viewport::default()
         };
         let scene = Arc::new(studio.compile_render_scene("Model"));
+        let snap = studio.current_snapshot();
         let entity_index = build_entity_item_index(&scene);
-        let spatial_grid = SceneSpatialGrid::build(&scene);
+        let spatial_grid = SceneSpatialGrid::build(&scene, &snap);
         fit_viewport_to_bounds(&mut viewport, scene.bounds, 0.12);
-        let rev = studio.current_snapshot().revision;
+        let rev = snap.revision;
         Ok(Self {
             id,
             title: title.into(),
@@ -1008,8 +1045,9 @@ impl StudioDocumentTab {
             }
         }
         let scene = Arc::new(self.studio.compile_render_scene(&self.active_layout));
+        let snap = self.studio.current_snapshot();
         self.cached_entity_items = build_entity_item_index(&scene);
-        self.cached_spatial_grid = SceneSpatialGrid::build(&scene);
+        self.cached_spatial_grid = SceneSpatialGrid::build(&scene, &snap);
         self.cached_scene_revision = rev;
         self.cached_scene_layout = self.active_layout.clone();
         self.cached_scene = Some(Arc::clone(&scene));
@@ -2120,11 +2158,22 @@ impl StudioController {
                 .query(aperture_bounds, scene.items.len(), &mut candidates);
             for &idx in &candidates {
                 let item = &scene.items[idx];
-                if !item.bounds.is_empty() && !bounds_intersects(item.bounds, aperture_bounds) {
-                    continue;
-                }
                 let obj_opt = snap_doc.objects.get(&item.entity);
                 let short_ty = obj_opt.map(|o| o.short_type()).unwrap_or("");
+                if !item.bounds.is_empty() && !bounds_intersects(item.bounds, aperture_bounds) {
+                    let ctr_in_aperture = matches!(short_ty, "Circle" | "Arc" | "Ellipse")
+                        && obj_opt
+                            .and_then(|o| read_vec3(&o.properties, "Center"))
+                            .is_some_and(|ctr| {
+                                ctr.x >= aperture_bounds.min_x
+                                    && ctr.x <= aperture_bounds.max_x
+                                    && ctr.y >= aperture_bounds.min_y
+                                    && ctr.y <= aperture_bounds.max_y
+                            });
+                    if !ctr_in_aperture {
+                        continue;
+                    }
+                }
 
                 // True Center / Quadrant / Tangent snaps from entity properties for Circle, Arc, Ellipse
                 if matches!(short_ty, "Circle" | "Arc" | "Ellipse") {
@@ -6524,5 +6573,73 @@ fn mirror_object_properties(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod spatial_grid_tests {
+    use super::*;
+    use netdxf_shadow_rendering::RenderItem;
+
+    #[test]
+    fn spatial_grid_retains_empty_bounds_items_and_arc_centers_outside_curve_aabb() {
+        let mut items = Vec::new();
+        let mut objects: BTreeMap<ObjectId, Arc<ShadowObject>> = BTreeMap::new();
+        for i in 0..70 {
+            let x = (i as f64) * 10.0;
+            items.push(RenderItem {
+                key: format!("line-{i}"),
+                entity: ObjectId::new(format!("e{i}")),
+                bounds: Bounds2::new(x, 0.0, x + 5.0, 5.0),
+                ..RenderItem::default()
+            });
+        }
+        // Empty-bounds item
+        let empty_idx = items.len();
+        items.push(RenderItem {
+            key: "empty-item".into(),
+            entity: ObjectId::new("empty1"),
+            bounds: Bounds2::EMPTY,
+            ..RenderItem::default()
+        });
+        // Arc whose curve lies near (650..700, 0..5) but whose Center lies far away at (10, 50)
+        let arc_idx = items.len();
+        let arc_id = ObjectId::new("arc1");
+        items.push(RenderItem {
+            key: "arc-item".into(),
+            entity: arc_id.clone(),
+            bounds: Bounds2::new(650.0, 0.0, 700.0, 5.0),
+            ..RenderItem::default()
+        });
+        let mut arc_obj = ShadowObject::new(arc_id.clone(), "Arc");
+        arc_obj
+            .properties
+            .insert("Center".into(), ShadowValue::from_vec3(Vec3::xy(10.0, 50.0), false));
+        objects.insert(arc_id, Arc::new(arc_obj));
+
+        let scene = RenderScene {
+            document_id: "grid-doc".into(),
+            revision: 1,
+            layout: "Model".into(),
+            items,
+            diagnostics: Vec::new(),
+            bounds: Bounds2::new(0.0, 0.0, 700.0, 100.0),
+            scene_generation: 1,
+        };
+        let snap = ShadowSnapshot::new(
+            "grid-doc",
+            1,
+            ObjectId::new("root"),
+            objects,
+            BTreeSet::new(),
+            Vec::new(),
+        );
+        let grid = SceneSpatialGrid::build(&scene, &snap);
+        assert!(grid.active);
+
+        let mut out = Vec::new();
+        grid.query(Bounds2::new(8.0, 48.0, 12.0, 52.0), scene.items.len(), &mut out);
+        assert!(out.contains(&empty_idx), "empty-bounds item must be returned via overflow");
+        assert!(out.contains(&arc_idx), "Arc must be returned when querying near its Center");
     }
 }

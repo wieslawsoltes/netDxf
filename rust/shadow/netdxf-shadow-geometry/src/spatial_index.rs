@@ -26,13 +26,22 @@ pub struct SpatialIndex {
     pub refit_count: usize,
 }
 
+#[inline]
+fn is_valid_bounds(b: Bounds2) -> bool {
+    !b.is_empty()
+        && b.min_x.is_finite()
+        && b.min_y.is_finite()
+        && b.max_x.is_finite()
+        && b.max_y.is_finite()
+}
+
 impl SpatialIndex {
     pub fn build(occurrences: &[CadOccurrence]) -> Self {
         Self::from_bounds(
             occurrences
                 .iter()
                 .enumerate()
-                .filter(|(_, o)| !o.bounds.is_empty())
+                .filter(|(_, o)| is_valid_bounds(o.bounds))
                 .map(|(i, o)| (o.bounds, i)),
         )
     }
@@ -44,7 +53,7 @@ impl SpatialIndex {
     {
         let mut items: Vec<(Bounds2, usize)> = bounds
             .into_iter()
-            .filter(|(b, _)| !b.is_empty())
+            .filter(|(b, _)| is_valid_bounds(*b))
             .collect();
         let nodes = build_bvh(&mut items);
         Self {
@@ -73,7 +82,7 @@ impl SpatialIndex {
         self.items = occurrences
             .iter()
             .enumerate()
-            .filter(|(_, o)| !o.bounds.is_empty())
+            .filter(|(_, o)| is_valid_bounds(o.bounds))
             .map(|(i, o)| (o.bounds, i))
             .collect();
         self.nodes = build_bvh(&mut self.items);
@@ -86,7 +95,7 @@ impl SpatialIndex {
     }
 
     pub fn query(&self, region: Bounds2) -> Vec<usize> {
-        if self.nodes.is_empty() || region.is_empty() {
+        if self.nodes.is_empty() || !is_valid_bounds(region) {
             return Vec::new();
         }
         let mut results = Vec::new();

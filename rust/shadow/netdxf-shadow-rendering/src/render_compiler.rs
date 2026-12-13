@@ -122,6 +122,8 @@ impl RenderCompiler {
                 options.curve_tolerance,
                 options.background_argb,
                 provider_rev,
+                text_engine.engine_id(),
+                text_engine.revision(),
             );
             if let Some(cached) = self.item_cache.get(&occ.key) {
                 if cached.fingerprint == fp {
@@ -192,6 +194,10 @@ impl RenderCompiler {
                     RenderClip {
                         bounds: cb,
                         polygon: poly.clone(),
+                        contours: vec![RenderContour {
+                            points: poly.clone(),
+                            closed: true,
+                        }],
                         inverted: occ.clip_inversions.get(idx).copied().unwrap_or(false),
                     }
                 })
@@ -213,23 +219,38 @@ impl RenderCompiler {
             };
 
             let mut produced: Vec<Arc<RenderItem>> = Vec::with_capacity(1);
+            let mut truncated = false;
 
             // Expand complex linetype text/shape decorations along contours before moving `compiled.contours`
             let remaining_after_primary = options.maximum_items.saturating_sub(items.len() + 1);
-            let lt_decorations = if remaining_after_primary > 0
-                && occ.style.linetype.is_some()
+            let has_lt_decorations = occ
+                .style
+                .linetype
+                .as_ref()
+                .is_some_and(|lt| lt.elements.iter().any(|e| e.decoration.is_some()))
                 && !compiled.contours.is_empty()
-            {
-                LinetypeRenderCompiler::expand_items(
-                    occ,
-                    &compiled.contours,
-                    &base_paint,
-                    &clips,
-                    &lt_plan_opts,
-                    text_engine,
-                    provider_ref,
-                    remaining_after_primary,
-                )
+                && !occ.geometry.filled;
+            let lt_decorations = if has_lt_decorations {
+                if remaining_after_primary == 0 {
+                    truncated = true;
+                    Vec::new()
+                } else {
+                    let probe_limit = remaining_after_primary.saturating_add(1);
+                    let expanded = LinetypeRenderCompiler::expand_items(
+                        occ,
+                        &compiled.contours,
+                        &base_paint,
+                        &clips,
+                        &lt_plan_opts,
+                        text_engine,
+                        provider_ref,
+                        probe_limit,
+                    );
+                    if expanded.len() > remaining_after_primary {
+                        truncated = true;
+                    }
+                    expanded
+                }
             } else {
                 Vec::new()
             };
@@ -268,6 +289,7 @@ impl RenderCompiler {
                         continue;
                     }
                     if items.len() + produced.len() >= options.maximum_items {
+                        truncated = true;
                         break;
                     }
                     let extra_layout = compiled
@@ -318,6 +340,7 @@ impl RenderCompiler {
             // Append complex linetype decoration items
             for dec_item in lt_decorations {
                 if items.len() + produced.len() >= options.maximum_items {
+                    truncated = true;
                     break;
                 }
                 produced.push(Arc::new(dec_item));
@@ -329,7 +352,7 @@ impl RenderCompiler {
             }
             scene_bounds = scene_bounds.union(group_bounds);
             self.statistics.items_compiled += produced.len();
-            if self.item_cache.len() < 250_000 {
+            if !truncated && self.item_cache.len() < 250_000 {
                 let shared: Arc<[Arc<RenderItem>]> = Arc::from(produced.as_slice());
                 self.item_cache.insert(
                     occ.key.clone(),
@@ -373,6 +396,7 @@ impl RenderCompiler {
             items,
             diagnostics: Vec::new(),
             bounds,
+            scene_generation: next_render_scene_generation(),
         }
     }
 }
@@ -447,6 +471,10 @@ impl FnvHasher {
                 self.write_f64(w.start_width);
                 self.write_f64(w.end_width);
                 self.write_f64(w.side);
+                self.write_vec3(w.frame.x);
+                self.write_vec3(w.frame.y);
+                self.write_vec3(w.frame.z);
+                self.write_vec3(w.frame.translation);
             }
             Curve3::Reversed(r) => {
                 self.write_u64(5);
@@ -477,6 +505,7 @@ impl FnvHasher {
             self.write_u64(r.argb.is_some() as u64);
             self.write_u64(r.fill_rule as u64);
             if let Some(ref grad) = r.gradient {
+                self.write_u64(1);
                 self.write_str(&grad.kind);
                 self.write_u64(grad.color1 as u64);
                 self.write_u64(grad.color2 as u64);
@@ -485,6 +514,8 @@ impl FnvHasher {
                 self.write_vec3(grad.frame.z);
                 self.write_vec3(grad.frame.translation);
                 self.write_f64(grad.shift);
+            } else {
+                self.write_u64(0);
             }
         }
         self.write_u64(g.stroke_groups.len() as u64);
@@ -509,6 +540,9 @@ impl FnvHasher {
             self.write_u64(t.multiline as u64);
             self.write_f64(t.line_spacing.factor);
             self.write_u64(t.line_spacing.exact as u64);
+            self.write_u64(t.has_background_mask as u64);
+            self.write_u64(t.has_text_frame as u64);
+            self.write_f64(t.background_border_factor);
         }
         self.write_u64(g.images.len() as u64);
         for img in &g.images {
@@ -537,12 +571,24 @@ fn fingerprint_occurrence(
     curve_tolerance: f64,
     background_argb: u32,
     provider_rev: i64,
+    text_engine_id: &str,
+    text_engine_rev: i64,
 ) -> u64 {
     let mut h = FnvHasher::new();
     h.write_f64(curve_tolerance);
     h.write_u64(background_argb as u64);
     h.write_u64(provider_rev as u64);
+    h.write_str(text_engine_id);
+    h.write_u64(text_engine_rev as u64);
     h.write_str(occ.entity.as_str());
+    h.write_u64(occ.insert_path.len() as u64);
+    for anc in &occ.insert_path {
+        h.write_str(anc.as_str());
+    }
+    h.write_f64(occ.bounds.min_x);
+    h.write_f64(occ.bounds.min_y);
+    h.write_f64(occ.bounds.max_x);
+    h.write_f64(occ.bounds.max_y);
     h.write_str(&occ.style.layer);
     h.write_u64(occ.style.argb as u64);
     h.write_f64(occ.style.lineweight);
@@ -553,22 +599,36 @@ fn fingerprint_occurrence(
         h.write_f64(d);
     }
     if let Some(ref lt) = occ.style.linetype {
+        h.write_u64(1);
         h.write_f64(lt.scale);
         h.write_vec3(lt.normal);
         h.write_u64(lt.elements.len() as u64);
         for el in &lt.elements {
             h.write_f64(el.length);
             if let Some(ref dec) = el.decoration {
+                h.write_u64(1);
                 h.write_u64(dec.kind as u64);
                 h.write_str(&dec.content);
                 h.write_str(&dec.resource);
+                h.write_str(&dec.big_font);
+                h.write_str(&dec.font_family);
                 h.write_u64(dec.shape_number as u64);
                 h.write_u64(dec.rotation as u64);
                 h.write_f64(dec.angle);
                 h.write_f64(dec.scale);
                 h.write_vec3(dec.offset);
+                h.write_f64(dec.style_height);
+                h.write_f64(dec.width_factor);
+                h.write_f64(dec.oblique_angle);
+                h.write_u64(dec.is_backward as u64);
+                h.write_u64(dec.is_upside_down as u64);
+                h.write_u64(dec.is_vertical as u64);
+            } else {
+                h.write_u64(0);
             }
         }
+    } else {
+        h.write_u64(0);
     }
     h.write_vec3(occ.transform.x);
     h.write_vec3(occ.transform.y);
